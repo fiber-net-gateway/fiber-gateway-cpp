@@ -496,6 +496,19 @@ common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
         options.retry_token_lifetime.count() < 0 || options.new_token_lifetime.count() < 0) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    if (options.supported_version_count == 0 || options.supported_version_count > kQuicMaxEndpointVersions) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    for (std::size_t i = 0; i < options.supported_version_count; ++i) {
+        if (quic_version_spec(options.supported_versions[i]) == nullptr) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (options.supported_versions[j] == options.supported_versions[i]) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+        }
+    }
 
     // A caller-owned connection still alive from an earlier run may hold
     // credit in the budget about to be reinitialized.
@@ -745,6 +758,11 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
     connections_.push_back(*connection);
     ++active_connection_count_;
     return {};
+}
+
+std::span<const std::uint32_t> QuicUdpEndpoint::supported_versions() const noexcept {
+    FIBER_ASSERT(options_.supported_version_count <= options_.supported_versions.size());
+    return {options_.supported_versions.data(), options_.supported_version_count};
 }
 
 common::IoResult<QuicClientIdentity> QuicUdpEndpoint::allocate_client_identity() noexcept {
@@ -1563,7 +1581,7 @@ QuicUdpEndpoint::validate_initial_address(const QuicPacketHeader &packet,
     }
 
     auto checked = quic_validate_address_token(options_.address_validation_key, datagram.peer, quic_unix_seconds_now(),
-                                               packet.token);
+                                               packet.version, packet.token);
     if (!checked) {
         return std::unexpected(checked.error());
     }
@@ -1618,7 +1636,7 @@ common::IoResult<void> QuicUdpEndpoint::queue_new_token(QuicConnection &connecti
     const std::uint64_t expires =
             quic_unix_seconds_now() + static_cast<std::uint64_t>(options_.new_token_lifetime.count());
     auto token = quic_create_address_token(options_.address_validation_key, path.remote, expires,
-                                           QuicAddressTokenKind::NewToken, nullptr);
+                                           QuicAddressTokenKind::NewToken, connection.version(), nullptr);
     if (!token) {
         return std::unexpected(token.error());
     }
@@ -1779,11 +1797,23 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             ++dropped_datagram_count_;
             return std::unexpected(common::IoErr::Invalid);
         }
-        if (packet->type == QuicPacketType::UnsupportedVersion) {
+        // The Offered Versions of this deployment (RFC 9368 §5): an Initial
+        // in a version outside the list gets the same Version Negotiation
+        // reply as a globally unknown version.
+        const std::span<const std::uint32_t> offered_versions = supported_versions();
+        const auto version_offered = [offered_versions](std::uint32_t version) noexcept {
+            for (const std::uint32_t candidate: offered_versions) {
+                if (candidate == version) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (packet->type == QuicPacketType::UnsupportedVersion ||
+            (packet->type == QuicPacketType::Initial && !version_offered(packet->version))) {
             // RFC 9000 §5.2.2: an unsupported-version datagram that is too
             // small to initiate a connection in any supported version MUST be
-            // dropped. This endpoint currently supports QUIC v1, whose minimum
-            // Initial datagram size is 1200 bytes.
+            // dropped; the minimum Initial datagram size is 1200 bytes.
             if (recv.size < kMinInitialDatagramSize) {
                 ++dropped_datagram_count_;
                 return std::unexpected(common::IoErr::Invalid);
@@ -1802,7 +1832,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
 
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicWriteCursor writer(out.data(), out.size());
-            auto written = quic_create_version_negotiation_packet(response, writer);
+            auto written = quic_create_version_negotiation_packet(response, offered_versions, writer);
             if (!written) {
                 ++dropped_datagram_count_;
                 return std::unexpected(written.error());
@@ -1814,8 +1844,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
             return std::unexpected(common::IoErr::WouldBlock);
         }
-        if (!packet->long_header || packet->type != QuicPacketType::Initial ||
-            !quic_is_supported_version(packet->version) || recv.size < kMinInitialDatagramSize) {
+        if (!packet->long_header || packet->type != QuicPacketType::Initial || !version_offered(packet->version) ||
+            recv.size < kMinInitialDatagramSize) {
             ++dropped_datagram_count_;
             return std::unexpected(common::IoErr::Invalid);
         }
@@ -1855,7 +1885,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             const std::uint64_t expires =
                     quic_unix_seconds_now() + static_cast<std::uint64_t>(options_.retry_token_lifetime.count());
             auto token = quic_create_address_token(options_.address_validation_key, datagram.peer, expires,
-                                                   QuicAddressTokenKind::Retry, &packet->dcid);
+                                                   QuicAddressTokenKind::Retry, packet->version, &packet->dcid);
             if (!token) {
                 ++dropped_datagram_count_;
                 return std::unexpected(token.error());

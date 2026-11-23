@@ -530,6 +530,16 @@ public:
         // Wire version, fixed for the connection's lifetime (feature/quic_v2.md
         // §5.1). Must resolve via quic_version_spec(); version_spec() asserts it.
         std::uint32_t version = kQuicVersion1;
+        // Client: preference order over wire versions, most preferred first —
+        // both the fallback pick after a Version Negotiation packet and the
+        // input to RFC 9368 §4's "would have selected the same version"
+        // downgrade check. Zero (the default) means "only this version".
+        std::array<std::uint32_t, kQuicMaxEndpointVersions> version_preference{};
+        std::size_t version_preference_count = 0;
+        // Client: this attempt was created in response to a Version
+        // Negotiation packet (RFC 9368 §4) — every subsequent VN packet is
+        // ignored, and the version_information validation is strictest.
+        bool version_negotiation_reacted = false;
         net::SocketAddress local_addr{};
         net::SocketAddress remote_addr{};
         QuicConnectionId original_destination_connection_id{};
@@ -585,6 +595,17 @@ public:
     // derivation goes through.
     [[nodiscard]] std::uint32_t version() const noexcept { return options_.version; }
     [[nodiscard]] const QuicVersionSpec &version_spec() const noexcept;
+    // Client: the list a received Version Negotiation packet advertised,
+    // truncated to kQuicVersionNegotiationListCapacity entries; empty unless
+    // connect_error() reports QuicConnectPhase::VersionNegotiation. Valid
+    // while the connection lives.
+    [[nodiscard]] std::span<const std::uint32_t> version_negotiation_list() const noexcept {
+        return {version_negotiation_list_.data(), version_negotiation_list_len_};
+    }
+    // Client: the effective preference list — Options::version_preference,
+    // or empty when unset (callers treat empty as "only this version").
+    [[nodiscard]] std::span<const std::uint32_t> version_preference() const noexcept;
+    [[nodiscard]] bool version_negotiation_reacted() const noexcept { return options_.version_negotiation_reacted; }
     // Server: whether 0-RTT is accepted. Client: whether connect() offered it.
     [[nodiscard]] bool early_data_enabled() const noexcept;
     [[nodiscard]] bool early_data_attempted() const noexcept { return early_data_attempted_; }
@@ -1166,6 +1187,11 @@ private:
     bool idle_send_timer_set_ = false;
     bool has_server_initial_source_connection_id_ = false;
     bool has_authenticated_server_packet_ = false;
+    // Copy of the last validated Version Negotiation packet's list (the wire
+    // slice borrows a transient datagram buffer).
+    static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;
+    std::array<std::uint32_t, kQuicVersionNegotiationListCapacity> version_negotiation_list_{};
+    std::size_t version_negotiation_list_len_ = 0;
     bool retry_processed_ = false;
     // Client 0-RTT: what connect() offered, and the peer transport remembered
     // with the resumed session while early data is in flight.

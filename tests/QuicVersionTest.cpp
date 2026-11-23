@@ -10,7 +10,6 @@
 
 namespace {
 
-using fiber::quic::kQuicSupportedVersions;
 using fiber::quic::kQuicV1Spec;
 using fiber::quic::kQuicVersion1;
 using fiber::quic::QuicVersionSpec;
@@ -98,11 +97,50 @@ TEST(QuicVersionTest, V2SpecMatchesRfc9369Constants) {
     EXPECT_EQ(kQuicV2Spec.retry_type_bits, 0x00);
 }
 
-TEST(QuicVersionTest, SupportedVersionsListIsNonEmptyAndSupported) {
-    static_assert(!kQuicSupportedVersions.empty());
-    for (const std::uint32_t version: kQuicSupportedVersions) {
-        EXPECT_TRUE(fiber::quic::quic_is_supported_version(version)) << std::hex << version;
-    }
+TEST(QuicVersionTest, SelectsNegotiatedVersionByPreference) {
+    using fiber::quic::kQuicVersion1;
+    using fiber::quic::kQuicVersion2;
+    const std::uint32_t prefer_v2_first[] = {kQuicVersion2, kQuicVersion1};
+    const std::uint32_t offers_v1_only[] = {kQuicVersion1};
+    const std::uint32_t offers_both[] = {kQuicVersion1, kQuicVersion2};
+    const std::uint32_t offers_garbage[] = {0x709a50c4U, 0x0a0a0a0aU};
+
+    // After a failed v2 attempt, a v1-only server falls back to v1.
+    EXPECT_EQ(fiber::quic::quic_select_negotiated_version(prefer_v2_first, offers_v1_only, kQuicVersion2),
+              kQuicVersion1);
+    // Nothing new on offer — the sequence ends.
+    EXPECT_EQ(fiber::quic::quic_select_negotiated_version(prefer_v2_first, offers_garbage, kQuicVersion2), 0U);
+    EXPECT_EQ(fiber::quic::quic_select_negotiated_version(prefer_v2_first, {&kQuicVersion2, 1}, kQuicVersion2), 0U);
+    // The attempted version is skipped even if listed first.
+    EXPECT_EQ(fiber::quic::quic_select_negotiated_version(prefer_v2_first, offers_both, kQuicVersion2), kQuicVersion1);
 }
 
 } // namespace
+
+TEST(QuicVersionTest, VersionNegotiationConsistencyMatrix) {
+    using fiber::quic::kQuicVersion1;
+    using fiber::quic::kQuicVersion2;
+    const std::uint32_t prefer_v2_first[] = {kQuicVersion2, kQuicVersion1};
+    const std::uint32_t v1_only[] = {kQuicVersion1};
+    const std::uint32_t both[] = {kQuicVersion1, kQuicVersion2};
+
+    // Benign fallback: a v1-only server's list vouches for the negotiated v1.
+    EXPECT_TRUE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion1, v1_only, true, true));
+    // Downgrade attack (RFC 9368 §4 example): the forged VN hid v2, but the
+    // authenticated list shows the server still offers it — v2 would win.
+    EXPECT_FALSE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion1, both, true, true));
+    // §8: a v1 connection to a server without the parameter defaults to
+    // Chosen=v1, Available=[v1].
+    EXPECT_TRUE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion1, {}, false, true));
+    // §4: any other version without the parameter fails.
+    EXPECT_FALSE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion2, {}, false, true));
+    // §4: a present-but-empty list vouches for nothing.
+    EXPECT_FALSE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion1, {}, true, true));
+    // A non-reacted client is never validated here.
+    EXPECT_TRUE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_first, kQuicVersion1, both, true, false));
+    // A v2-only preference cannot be behind a v1 fallback (§8 default).
+    const std::uint32_t prefer_v2_only[] = {kQuicVersion2};
+    EXPECT_FALSE(fiber::quic::quic_version_negotiation_consistent(prefer_v2_only, kQuicVersion1, {}, false, true));
+    // No preference recorded: "only this version" is always consistent.
+    EXPECT_TRUE(fiber::quic::quic_version_negotiation_consistent({}, kQuicVersion1, v1_only, true, true));
+}

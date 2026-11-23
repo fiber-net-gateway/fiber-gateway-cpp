@@ -92,8 +92,9 @@ inline constexpr std::uint8_t kShortReservedBitsMask = 0x18;
 } // namespace
 
 common::IoResult<std::size_t> quic_create_version_negotiation_packet(const QuicPacketHeader &request,
+                                                                     std::span<const std::uint32_t> supported_versions,
                                                                      QuicWriteCursor &out) noexcept {
-    if (!request.long_header) {
+    if (!request.long_header || supported_versions.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -122,10 +123,9 @@ common::IoResult<std::size_t> quic_create_version_negotiation_packet(const QuicP
     if (!wrote) {
         return std::unexpected(wrote.error());
     }
-    // The advertised list mirrors this build's supported versions
-    // (feature/quic_v2.md §5.2); it is never empty, so the packet always
-    // carries at least one entry.
-    for (const std::uint32_t supported: kQuicSupportedVersions) {
+    // The advertisement carries the caller's Offered Versions (RFC 9368
+    // §2.1); a server MAY append reserved 0x?a?a?a?a grease entries.
+    for (const std::uint32_t supported: supported_versions) {
         wrote = out.write_be32(supported);
         if (!wrote) {
             return std::unexpected(wrote.error());

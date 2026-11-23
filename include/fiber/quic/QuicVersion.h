@@ -1,7 +1,7 @@
 #ifndef FIBER_QUIC_QUIC_VERSION_H
 #define FIBER_QUIC_QUIC_VERSION_H
 
-#include <array>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -13,6 +13,11 @@ namespace fiber::quic {
 // constant below derives the same way (see feature/quic_v2_kat.py).
 inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
 inline constexpr std::uint32_t kQuicVersion2 = 0x6b3343cf;
+
+// Capacity of the per-endpoint supported/preference lists. Grease entries a
+// server may add to Version Negotiation (RFC 9000 §6.3) do not count — they
+// never enter a negotiation decision.
+inline constexpr std::size_t kQuicMaxEndpointVersions = 4;
 
 // Everything that differs between QUIC versions. RFC 9369 keeps v2 a
 // constants-only delta over v1, so a version is fully described by this row:
@@ -109,12 +114,6 @@ inline constexpr QuicVersionSpec kQuicVersionSpecs[] = {
 
 } // namespace detail
 
-// Versions a server advertises (Version Negotiation packets and the
-// version_information transport parameter's Available Versions), most
-// preferred first. Version negotiation wiring (feature/quic_v2.md S3) will
-// source this from endpoint configuration.
-inline constexpr std::array<std::uint32_t, 2> kQuicSupportedVersions{kQuicVersion1, kQuicVersion2};
-
 // Returns nullptr for versions this build cannot speak (including grease and
 // the version-negotiation sentinel 0).
 [[nodiscard]] constexpr const QuicVersionSpec *quic_version_spec(std::uint32_t version) noexcept {
@@ -128,6 +127,64 @@ inline constexpr std::array<std::uint32_t, 2> kQuicSupportedVersions{kQuicVersio
 
 [[nodiscard]] constexpr bool quic_is_supported_version(std::uint32_t version) noexcept {
     return quic_version_spec(version) != nullptr;
+}
+
+// First preference that a Version Negotiation packet's list offers, skipping
+// the version the failed attempt already used (RFC 9368 §2.1: select a
+// mutually supported version and send a new first flight). Returns 0 — never
+// a valid wire version — when the list offers nothing new: the attempt
+// sequence ends and the connect fails.
+[[nodiscard]] constexpr std::uint32_t quic_select_negotiated_version(std::span<const std::uint32_t> preference,
+                                                                     std::span<const std::uint32_t> offered,
+                                                                     std::uint32_t attempted) noexcept {
+    for (const std::uint32_t preferred: preference) {
+        if (preferred == attempted) {
+            continue;
+        }
+        for (const std::uint32_t version: offered) {
+            if (version == preferred) {
+                return preferred;
+            }
+        }
+    }
+    return 0;
+}
+
+// RFC 9368 §4 downgrade check for a client connection. Only a client that
+// acted on a Version Negotiation packet is validated: with the server's
+// Available Versions (plus the negotiated version) in hand, the client must
+// still select the version it is connected with. `server_vi_present == false`
+// uses the §8 v1-only-server default (Chosen=v1, Available=[v1]) and fails
+// every other version. An empty present list vouches for nothing (§4).
+[[nodiscard]] constexpr bool quic_version_negotiation_consistent(std::span<const std::uint32_t> preference,
+                                                                 std::uint32_t negotiated,
+                                                                 std::span<const std::uint32_t> server_available,
+                                                                 bool server_vi_present, bool reacted) noexcept {
+    if (!reacted) {
+        return true;
+    }
+    if (!server_vi_present) {
+        if (negotiated != kQuicVersion1) {
+            return false;
+        }
+        return preference.empty() || std::find(preference.begin(), preference.end(), kQuicVersion1) != preference.end();
+    }
+    if (server_available.empty()) {
+        return false;
+    }
+    const auto offered = [&](std::uint32_t version) noexcept {
+        return version == negotiated ||
+               std::find(server_available.begin(), server_available.end(), version) != server_available.end();
+    };
+    if (preference.empty()) {
+        return true; // "only this version" — nothing better could have been picked
+    }
+    for (const std::uint32_t preferred: preference) {
+        if (offered(preferred)) {
+            return preferred == negotiated;
+        }
+    }
+    return false;
 }
 
 // Direct handles on the rows — test harnesses and fixtures that do not model

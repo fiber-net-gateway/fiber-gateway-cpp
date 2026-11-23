@@ -10,6 +10,7 @@
 #include <cstring>
 #include <future>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1784,6 +1785,60 @@ TEST(QuicConnectionTest, ClientVersionNegotiationWithoutV1FailsConnect) {
         EXPECT_TRUE(conn.handle_version_negotiation(packet));
         EXPECT_EQ(conn.connect_failure(), fiber::common::IoErr::NotSupported);
         EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Closed);
+    });
+}
+
+TEST(QuicConnectionTest, ClientReactedVersionNegotiationIgnoresFurtherPackets) {
+    // RFC 9368 §4: once an attempt was made in response to a Version
+    // Negotiation packet, every later VN packet is ignored — spoofable noise.
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.original_destination_connection_id = cid_from({0x01, 0x02, 0x03, 0x04});
+        options.local_connection_id = cid_from({0x11, 0x12, 0x13, 0x14});
+        // A reacted fallback connection carries the ranking it was selected
+        // from (ctor asserts this).
+        options.version_preference = {fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion1};
+        options.version_preference_count = 2;
+        options.version_negotiation_reacted = true;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.start_handshake());
+
+        const std::uint8_t versions[] = {0x6b, 0x33, 0x43, 0xcf};
+        fiber::quic::QuicPacketHeader packet{};
+        packet.type = fiber::quic::QuicPacketType::VersionNegotiation;
+        packet.dcid = options.local_connection_id;
+        packet.scid = options.original_destination_connection_id;
+        packet.version_list = {.data = versions, .len = sizeof(versions)};
+
+        EXPECT_FALSE(conn.handle_version_negotiation(packet));
+        EXPECT_EQ(conn.connect_failure(), fiber::common::IoErr::None);
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Handshaking);
+    });
+}
+
+TEST(QuicConnectionTest, ClientExposesVersionNegotiationListAfterFailure) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.original_destination_connection_id = cid_from({0x01, 0x02, 0x03, 0x04});
+        options.local_connection_id = cid_from({0x11, 0x12, 0x13, 0x14});
+        options.version = fiber::quic::kQuicVersion2;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.start_handshake());
+
+        const std::uint8_t versions[] = {0x00, 0x00, 0x00, 0x01, 0x0a, 0x0a, 0x1a, 0x2a};
+        fiber::quic::QuicPacketHeader packet{};
+        packet.type = fiber::quic::QuicPacketType::VersionNegotiation;
+        packet.dcid = options.local_connection_id;
+        packet.scid = options.original_destination_connection_id;
+        packet.version_list = {.data = versions, .len = sizeof(versions)};
+
+        EXPECT_TRUE(conn.handle_version_negotiation(packet));
+        const std::span<const std::uint32_t> list = conn.version_negotiation_list();
+        ASSERT_EQ(list.size(), 2U);
+        EXPECT_EQ(list[0], fiber::quic::kQuicVersion1);
+        EXPECT_EQ(list[1], 0x0a0a1a2aU);
     });
 }
 

@@ -53,8 +53,12 @@ struct QuicRetryPacketSpec {
     QuicSlice token{};
 };
 
-[[nodiscard]] common::IoResult<std::size_t> quic_create_version_negotiation_packet(const QuicPacketHeader &request,
-                                                                                   QuicWriteCursor &out) noexcept;
+// `supported_versions` is the deployment's Offered Versions list (RFC 9368
+// §5); it must be non-empty — the packet always carries at least one entry.
+[[nodiscard]] common::IoResult<std::size_t>
+quic_create_version_negotiation_packet(const QuicPacketHeader &request,
+                                       std::span<const std::uint32_t> supported_versions,
+                                       QuicWriteCursor &out) noexcept;
 
 [[nodiscard]] common::IoResult<std::size_t> quic_create_retry_packet(const QuicRetryPacketSpec &spec,
                                                                      QuicWriteCursor &out) noexcept;

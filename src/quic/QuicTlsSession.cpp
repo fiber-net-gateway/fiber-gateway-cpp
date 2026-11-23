@@ -1,5 +1,7 @@
 #include <fiber/quic/QuicTlsSession.h>
 
+#include <fiber/quic/QuicUdpEndpoint.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -161,14 +163,18 @@ void fill_version_information(QuicConnection &connection, QuicTransportParams &p
         params.version_information.available[0] = kQuicVersion2;
         return;
     }
-    std::uint8_t count = 0;
-    for (const std::uint32_t supported: kQuicSupportedVersions) {
-        if (count >= params.version_information.available.size()) {
-            break;
+    if (owner == QuicTransportParamOwner::Server) {
+        // Fully Deployed Versions of this deployment (RFC 9368 §5): the
+        // endpoint's configured list.
+        std::uint8_t count = 0;
+        for (const std::uint32_t supported: connection.endpoint().supported_versions()) {
+            if (count >= params.version_information.available.size()) {
+                break;
+            }
+            params.version_information.available[count++] = supported;
         }
-        params.version_information.available[count++] = supported;
+        params.version_information.available_count = count;
     }
-    params.version_information.available_count = count;
 }
 
 [[nodiscard]] common::IoResult<std::size_t>
@@ -729,6 +735,20 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
     if (params.version_information.present && params.version_information.chosen != connection_.version()) {
         connection_.close(QuicErrorCode::VersionNegotiationError);
         return std::unexpected(common::IoErr::Invalid);
+    }
+    if (is_client()) {
+        // Downgrade prevention (RFC 9368 §4): a client that acted on a
+        // Version Negotiation packet re-derives its choice from the server's
+        // authenticated Version Information — a mismatch means the VN packet
+        // that drove the fallback was spoofed.
+        const QuicVersionInfo &vi = params.version_information;
+        const std::span<const std::uint32_t> server_available{vi.available.data(), vi.available_count};
+        if (!quic_version_negotiation_consistent(connection_.version_preference(), connection_.version(),
+                                                 server_available, vi.present,
+                                                 connection_.version_negotiation_reacted())) {
+            connection_.close(QuicErrorCode::VersionNegotiationError);
+            return std::unexpected(common::IoErr::Invalid);
+        }
     }
     auto applied = connection_.apply_peer_transport_params(params);
     if (!applied) {

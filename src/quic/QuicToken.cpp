@@ -43,6 +43,18 @@ void write_be64(std::uint8_t *out, std::uint64_t value) noexcept {
     }
 }
 
+void write_be32(std::uint8_t *out, std::uint32_t value) noexcept {
+    out[0] = static_cast<std::uint8_t>(value >> 24U);
+    out[1] = static_cast<std::uint8_t>(value >> 16U);
+    out[2] = static_cast<std::uint8_t>(value >> 8U);
+    out[3] = static_cast<std::uint8_t>(value);
+}
+
+[[nodiscard]] std::uint32_t read_be32(const std::uint8_t *in) noexcept {
+    return (static_cast<std::uint32_t>(in[0]) << 24U) | (static_cast<std::uint32_t>(in[1]) << 16U) |
+           (static_cast<std::uint32_t>(in[2]) << 8U) | static_cast<std::uint32_t>(in[3]);
+}
+
 [[nodiscard]] std::uint64_t read_be64(const std::uint8_t *in) noexcept {
     std::uint64_t value = 0;
     for (std::size_t i = 0; i < sizeof(value); ++i) {
@@ -110,7 +122,7 @@ open_token(const std::array<std::uint8_t, kQuicAddressValidationKeyLength> &key,
 common::IoResult<QuicAddressToken>
 quic_create_address_token(const std::array<std::uint8_t, kQuicAddressValidationKeyLength> &key,
                           const net::SocketAddress &peer, std::uint64_t expires_unix_seconds, QuicAddressTokenKind kind,
-                          const QuicConnectionId *original_dcid) noexcept {
+                          std::uint32_t version, const QuicConnectionId *original_dcid) noexcept {
     if (kind == QuicAddressTokenKind::Retry && (original_dcid == nullptr || original_dcid->empty())) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -130,6 +142,9 @@ quic_create_address_token(const std::array<std::uint8_t, kQuicAddressValidationK
     offset += sizeof(std::uint64_t);
     plaintext[offset++] = static_cast<std::uint8_t>(kind);
 
+    write_be32(plaintext + offset, version);
+    offset += sizeof(std::uint32_t);
+
     const std::uint8_t odcid_len = original_dcid == nullptr ? 0 : static_cast<std::uint8_t>(original_dcid->size());
     plaintext[offset++] = odcid_len;
     if (odcid_len != 0) {
@@ -147,7 +162,8 @@ quic_create_address_token(const std::array<std::uint8_t, kQuicAddressValidationK
 
 common::IoResult<QuicAddressTokenValidation>
 quic_validate_address_token(const std::array<std::uint8_t, kQuicAddressValidationKeyLength> &key,
-                            const net::SocketAddress &peer, std::uint64_t now_unix_seconds, QuicSlice token) noexcept {
+                            const net::SocketAddress &peer, std::uint64_t now_unix_seconds, std::uint32_t version,
+                            QuicSlice token) noexcept {
     QuicAddressTokenValidation result{};
     std::uint8_t plaintext[kQuicAddressTokenPlaintextMaxLength]{};
     auto opened = open_token(key, token, plaintext);
@@ -156,7 +172,7 @@ quic_validate_address_token(const std::array<std::uint8_t, kQuicAddressValidatio
         return result;
     }
 
-    const std::size_t min_len = kQuicAddressTokenHashLength + sizeof(std::uint64_t) + 1 + 1;
+    const std::size_t min_len = kQuicAddressTokenHashLength + sizeof(std::uint64_t) + 1 + sizeof(std::uint32_t) + 1;
     if (*opened < min_len) {
         result.status = QuicAddressTokenValidationStatus::Garbage;
         return result;
@@ -172,6 +188,14 @@ quic_validate_address_token(const std::array<std::uint8_t, kQuicAddressValidatio
         return result;
     }
     result.kind = kind;
+
+    const std::uint32_t embedded_version = read_be32(plaintext + offset);
+    offset += sizeof(std::uint32_t);
+    if (embedded_version != version) {
+        // RFC 9369 §5: tokens never cross QUIC versions.
+        result.status = QuicAddressTokenValidationStatus::Invalid;
+        return result;
+    }
 
     const std::uint8_t odcid_len = plaintext[offset++];
     if (odcid_len > kMaxConnectionIdLength || *opened - offset != odcid_len) {

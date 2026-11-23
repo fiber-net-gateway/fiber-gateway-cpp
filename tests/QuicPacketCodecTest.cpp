@@ -165,7 +165,8 @@ TEST(QuicPacketCodecTest, CreatesVersionNegotiationPacket) {
 
     std::array<std::uint8_t, 64> buf{};
     fiber::quic::QuicWriteCursor out(buf.data(), buf.size());
-    auto written = fiber::quic::quic_create_version_negotiation_packet(request, out);
+    const std::uint32_t offered[] = {fiber::quic::kQuicVersion1, fiber::quic::kQuicVersion2};
+    auto written = fiber::quic::quic_create_version_negotiation_packet(request, offered, out);
 
     ASSERT_TRUE(written.has_value());
     ASSERT_GE(*written, 1U + 4U + 1U + request.dcid.size() + 1U + request.scid.size() + 4U);

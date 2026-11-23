@@ -216,8 +216,35 @@ VN 只在握手前、无已认证包时被接受(现有状态门),回落走既�
 |---|---|---|
 | **S1** 版本参数化 | QuicVersionSpec 表 + 硬编码收编 + Options.version | 纯重构,v1 行为零变化,全量绿。**已完成(2026-11-23)** |
 | **S2** v2 常量 | v2 行入表(含 Type 位)+ RFC 常量公式化验证 + KAT + version_information TP + 服务端按 Initial 版本建连接 + v2↔v2 自驱全握手(含 Retry) | v2↔v2 握手绿,KAT 绿。**已完成(2026-11-23)** |
-| **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落(延迟/上限/token/ticket 版本隔离)+ RFC 9368 防降级状态机 + 测试矩阵 | 三种端到端场景绿 |
-| **S4** 收尾 | grease、可观测 counters、interop、fuzz corpus、文档收尾 | 全绿收口 |
+| **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落 + RFC 9368 防降级状态机 + token/ticket 版本隔离 + 测试矩阵 | 三种端到端场景绿。**已完成(2026-11-23)** |
+| **S4** 收尾 | grease、可观测 counters、H3 客户端协商循环接入、interop、fuzz corpus、文档收尾 | 全绿收口 |
+
+**D3 修正(2026-11-23,RFC 核对)**:RFC 9000 §6.2.1 **不存在** 3×PTO 反欺骗延迟 ——
+原文将版本协商机制整体委托给 RFC 9368。9368 的防欺骗 = ①回落连接忽略一切后续 VN
+(§4,`Options.version_negotiation_reacted`);②经认证的 version_information
+"会同选择"校验(§4,`quic_version_negotiation_consistent` 纯函数);③§8 v1-only
+服务端缺省回退。无人为延迟,直接实现全部三条。
+
+S3 实施记录:
+
+- **per-endpoint `supported_versions`**(QuicUdpEndpoint::Options,默认 {v1,v2} 可收窄
+  v1-only;init 校验查表命中且无重复):VN 应答列表、Initial 准入门禁、服务端 VI
+  Available Versions 三处统一取该列表;全局 `kQuicSupportedVersions` 删除。
+- **客户端回落**:`handle_version_negotiation` 存列表(拷贝,截断 8 条)+ reacted
+  忽略 + 列表含 offered version 丢弃(既有);`version_negotiation_list()`/`Options.
+  version_preference(_count)`/`quic_select_negotiated_version()`;驱动模式 = 构造层
+  循环重建连接(测试 connect_negotiating 为参考实现,见 QuicClientTest)。
+- **防降级**:`quic_version_negotiation_consistent(preference, negotiated,
+  server_available, vi_present, reacted)` 纯函数覆盖 §4 全矩阵 + §8 缺省;QuicTlsSession
+  在 apply_peer_transport_params 调用,失配 → VERSION_NEGOTIATION_ERROR。
+- **版本隔离(RFC 9369 §5)**:QuicAddressToken 明文内嵌 version(4B),创建/校验
+  双侧签名加 version,跨版本 → Invalid(仅损失地址验证,服务端回 Retry);
+  QuicClientCacheKey 增 version 字段(Http3ClientConnection::cache_key 填 quic 版本)。
+- **测试**:回落闭环(v2→v1-only server→Established@v1,含 §8 路径 + retry)、
+  reacted 忽略、VN 列表带出、一致性矩阵(含降级攻击反例)、跨版本 token 拒收。
+- **明确未做**:H3 客户端(Http3ClientConnection)自身的协商循环 —— 其 quic_ 成员被
+  control/gate 按引用持有,回落须在构造层循环重建整个 H3 连接,与连接池语义耦合,
+  列为 S4 独立项;接入前 H3 默认保持 v1,不受影响。
 
 S2 实施记录:QuicVersion.h v2 行 + `quic_long_header_type_bits()`;解析/编码全链
 spec 化(parse_long_header、quic_init_packet_header 加 spec 参数、retry/0-RTT 编

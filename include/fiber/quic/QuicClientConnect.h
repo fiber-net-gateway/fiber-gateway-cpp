@@ -29,6 +29,9 @@ struct QuicClientCacheKey {
     net::SocketAddress remote_addr{};
     const net::TlsCredential *credential = nullptr;
     const net::TrustStore *trust_store = nullptr;
+    // Tickets and tokens never cross QUIC versions (RFC 9369 §5): the cache
+    // identity includes the version the material was issued under.
+    std::uint32_t version = kQuicVersion1;
 };
 
 struct QuicClientCachedState {

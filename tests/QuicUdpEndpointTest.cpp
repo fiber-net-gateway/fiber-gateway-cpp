@@ -3177,9 +3177,9 @@ TEST(QuicUdpEndpointTest, InvalidRetryTokenCloseResponsesAreRateLimited) {
 
     const auto dcid = cid_from_hex("4041424344454647");
     const auto scid = cid_from_hex("51525354");
-    auto token = fiber::quic::quic_create_address_token(options.address_validation_key, loopback(1),
-                                                        fiber::quic::quic_unix_seconds_now() + 60,
-                                                        fiber::quic::QuicAddressTokenKind::Retry, &dcid);
+    auto token = fiber::quic::quic_create_address_token(
+            options.address_validation_key, loopback(1), fiber::quic::quic_unix_seconds_now() + 60,
+            fiber::quic::QuicAddressTokenKind::Retry, fiber::quic::kQuicVersion1, &dcid);
     ASSERT_TRUE(token.has_value()) << static_cast<int>(token.error());
 
     std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> datagram{};
@@ -3388,8 +3388,8 @@ TEST(QuicUdpEndpointTest, SendsNewTokenWhenPathValidationCompletes) {
     }
     ASSERT_FALSE(token.empty());
 
-    auto checked = fiber::quic::quic_validate_address_token(key, loopback(initial_send->port),
-                                                            fiber::quic::quic_unix_seconds_now(), token);
+    auto checked = fiber::quic::quic_validate_address_token(
+            key, loopback(initial_send->port), fiber::quic::quic_unix_seconds_now(), fiber::quic::kQuicVersion1, token);
     ASSERT_TRUE(checked.has_value()) << static_cast<int>(checked.error());
     EXPECT_EQ(checked->status, fiber::quic::QuicAddressTokenValidationStatus::Valid);
     EXPECT_EQ(checked->kind, fiber::quic::QuicAddressTokenKind::NewToken);

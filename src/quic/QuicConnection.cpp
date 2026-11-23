@@ -454,6 +454,20 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     // quic_v2.md §5.1); rejecting an unknown one here pins the invariant at
     // the construction boundary instead of at the first version_spec() call.
     FIBER_ASSERT(quic_version_spec(options_.version) != nullptr);
+    // The preference list, when present, is the ranking the driver selected
+    // this version from (RFC 9368 §4 validates against it): the connection's
+    // version must be one of its entries, and a reacted fallback connection
+    // must carry one at all — an empty list would silently neuter the
+    // downgrade check.
+    if (options_.version_preference_count > 0) {
+        FIBER_ASSERT(options_.version_preference_count <= options_.version_preference.size());
+        bool contains_version = false;
+        for (std::size_t i = 0; i < options_.version_preference_count; ++i) {
+            contains_version = contains_version || options_.version_preference[i] == options_.version;
+        }
+        FIBER_ASSERT(contains_version);
+    }
+    FIBER_ASSERT(!options_.version_negotiation_reacted || options_.version_preference_count > 0);
     recv_storage_budget_.init(options_.recv_flow.retained_storage_limit, &endpoint_.recv_storage_budget_);
     auto peer_stream_limit = [](std::uint64_t concurrent_limit, std::uint64_t transport_limit,
                                 std::uint64_t default_limit) noexcept {
@@ -2291,6 +2305,14 @@ const QuicVersionSpec &QuicConnection::version_spec() const noexcept {
     return *spec;
 }
 
+std::span<const std::uint32_t> QuicConnection::version_preference() const noexcept {
+    if (options_.version_preference_count == 0) {
+        return {};
+    }
+    FIBER_ASSERT(options_.version_preference_count <= options_.version_preference.size());
+    return {options_.version_preference.data(), options_.version_preference_count};
+}
+
 common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionId &original_dcid) noexcept {
     return quic_init_initial_crypto(crypto_, options_.role, original_dcid, version_spec());
 }
@@ -2470,16 +2492,32 @@ bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) 
         packet.version_list.len % sizeof(std::uint32_t) != 0) {
         return false;
     }
+    // RFC 9368 §4: a client that made this attempt based on a Version
+    // Negotiation packet ignores every VN packet it receives from now on —
+    // this connection's version is settled; further VNs are spoofable noise.
+    if (options_.version_negotiation_reacted) {
+        return false;
+    }
 
+    std::size_t entries = 0;
     for (std::size_t offset = 0; offset < packet.version_list.len; offset += sizeof(std::uint32_t)) {
         const std::uint8_t *version = packet.version_list.data + offset;
         const std::uint32_t value =
                 (static_cast<std::uint32_t>(version[0]) << 24U) | (static_cast<std::uint32_t>(version[1]) << 16U) |
                 (static_cast<std::uint32_t>(version[2]) << 8U) | static_cast<std::uint32_t>(version[3]);
         if (value == options_.version) {
+            // RFC 9000 §6.2: a server listing the offered version would have
+            // accepted it — this packet is not a genuine negotiation.
             return false;
         }
+        if (entries < version_negotiation_list_.size()) {
+            version_negotiation_list_[entries] = value;
+        }
+        ++entries;
     }
+    // Longer lists than the stored prefix are truncated: only the
+    // intersection with the client's preferences is ever consumed.
+    version_negotiation_list_len_ = std::min(entries, version_negotiation_list_.size());
 
     fail_client_connect(common::IoErr::NotSupported);
     return true;

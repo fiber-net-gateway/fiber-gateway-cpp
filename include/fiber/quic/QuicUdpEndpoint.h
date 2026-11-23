@@ -135,6 +135,15 @@ public:
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
         bool retry = false;
         bool issue_new_token = false;
+        // Wire versions this endpoint accepts and advertises — Version
+        // Negotiation replies, Initial admission, and the server's
+        // version_information Available Versions (RFC 9368 §5: Fully
+        // Deployed Versions). Ordered by preference; every entry must resolve
+        // via quic_version_spec (init rejects the options otherwise). Default
+        // {v1, v2} (feature/quic_v2.md D2); narrow to v1 only for legacy
+        // deployments.
+        std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
+        std::size_t supported_version_count = 2;
         bool address_validation_key_set = false;
         std::array<std::uint8_t, kQuicAddressValidationKeyLength> address_validation_key{};
         bool stateless_reset_secret_set = false;
@@ -214,6 +223,9 @@ public:
     // local CID that is unique in this endpoint's index and differs from the
     // ODCID. Nothing is registered until the connection built with them calls
     // connect().
+    // The validated supported-version list from Options (span into options_).
+    [[nodiscard]] std::span<const std::uint32_t> supported_versions() const noexcept;
+
     [[nodiscard]] common::IoResult<QuicClientIdentity> allocate_client_identity() noexcept;
 
     // Manual one-shot receive for focused callers and tests. It is unavailable
