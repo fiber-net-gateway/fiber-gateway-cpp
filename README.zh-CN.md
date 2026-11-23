@@ -14,11 +14,12 @@ Fiber Gateway 是一个性能优先的 C++23 网关框架，面向反向代理�
 - 内置 TLS 1.2/1.3 客户端与服务端引擎，集成 TCP Stream 与 QUIC，使用 BoringSSL 加密原语。
 - HTTP/1.1、HTTP/2 和 HTTP/3 服务端协议栈。
 - HTTP/1.1 和 HTTP/2 连接池，以及 HTTP/3 客户端连接。
-- 内置 QUIC v1 传输实现，包含 TLS、Stream、丢包恢复、拥塞控制、发送 pacing、Connection ID、地址验证，以及系统支持时的 UDP GSO。
+- 内置 QUIC v1 与 v2（RFC 9369）传输实现，包含 TLS、Stream、丢包恢复、拥塞控制、发送 pacing、Connection ID、地址验证，以及系统支持时的 UDP GSO，并补齐版本协商与兼容版本协商（RFC 9368）。
 - HPACK、QPACK、流式请求与响应，以及通过 HTTP/1 Upgrade 或 HTTP/2/3 Extended CONNECT 实现的 WebSocket 代理。
 - Nacos 客户端库及其私有的 gRPC/protobuf 传输实现。
 - 面向网关定制的类 JS 字节码引擎，支持编译期宿主绑定、请求级 GC，以及与原生协程协作的 HTTP API。
 - 内置流式 gzip 编码器，以及可选的 HTTP gzip 响应写入组件。
+- 内置线性时间正则引擎（架构移植自 RE2，无外部依赖）：RE2 语法、多模式集合匹配、Aho-Corasick 字面量集合、流式扫描，以及对不可信模式和输入的有界工作量控制。
 - 通用 JSON 编解码、结构化日志，以及关注分配成本的 Buffer 和内存工具。
 
 ## 面向网关定制的脚本引擎
@@ -73,7 +74,7 @@ resp.sendJson(200, {status: "ready", path: $req.path});
 ├── example/      # 小型可运行示例和 benchmark 工具
 ├── apps/         # 完整应用和可选应用层库
 ├── tests/        # 核心 GoogleTest 测试集
-├── fuzz/         # TLS libFuzzer harness 和回归语料
+├── fuzz/         # TLS、QUIC 和正则的 libFuzzer harness 与语料
 ├── docs/         # 稳定的模块文档
 ├── feature/      # 设计说明、审计记录和实现报告
 ├── cmake/        # 工具链、依赖和 target 辅助逻辑
@@ -91,6 +92,7 @@ resp.sendJson(200, {status: "ready", path: $req.path});
 - `quic/`：QUIC 传输、加密、恢复、拥塞控制和 stream。
 - `http/`：HTTP/1.1、HTTP/2、HTTP/3、客户端、服务端和连接池。
 - `dns/`：DNS 消息、客户端、resolver 和缓存。
+- `regex/`：线性时间正则引擎（移植自 RE2）。
 - `common/`：错误、JSON、内存、容器和通用工具。
 - `script/` 与 `http_script/`：脚本运行时和 HTTP 绑定。
 - `log/`：logger 层级、格式化和 appender。
@@ -153,7 +155,7 @@ build/apps/lite_nginx
 | `FIBER_BUILD_CAT` | `FIBER_BUILD_APPS` 的初始值 | 构建可复用的 `fiber::cat` 组件。 |
 | `FIBER_BUILD_PROMETHEUS` | `FIBER_BUILD_APPS` 的初始值 | 构建可复用的 `fiber::prometheus` 组件。 |
 | `FIBER_BUILD_HTTP_COMPRESSION` | `FIBER_BUILD_APPS` 的初始值 | 构建 `fiber::http_compression`；`lite_nginx` 依赖此组件。 |
-| `FIBER_BUILD_FUZZERS` | `OFF` | 使用 Clang、ASan 和 UBSan 构建 TLS libFuzzer harness，并关闭 LTO。 |
+| `FIBER_BUILD_FUZZERS` | `OFF` | 使用 Clang、ASan 和 UBSan 构建 TLS、QUIC 和正则的 libFuzzer harness，并关闭 LTO。 |
 | `FIBER_BUILD_CAT_DEMO` | `OFF` | 构建 CAT 客户端 demo。 |
 | `FIBER_BUILD_PROMETHEUS_BENCHMARK` | `OFF` | 构建 Prometheus 记录路径 benchmark。 |
 | `FIBER_FETCH_DEPS` | `ON` | 允许获取缺失的 GoogleTest、jemalloc 等可选依赖。 |
@@ -205,7 +207,7 @@ ctest --test-dir build-release --output-on-failure
 
 ## 示例
 
-`example/` 下的单文件程序覆盖 HTTP/HTTPS 服务端、TCP/UDP Echo、DNS 查询、Git Smart HTTP 服务、HTTP/2 连接池与 HTTP/3 benchmark，以及 TLS 探测工具。启用 Nacos 组件时还会构建 `nacos_demo`。它们用于提供紧凑的 API 参考和 smoke test，不代表完整生产应用的目录结构。
+`example/` 下的单文件程序覆盖 HTTP/HTTPS 服务端、TCP/UDP Echo、DNS 查询、Git Smart HTTP 服务、HTTP/2 连接池与 HTTP/3 benchmark、基于 OWASP CRS 规则集的正则 benchmark，以及 TLS 探测工具。启用 Nacos 组件时还会构建 `nacos_demo`。它们用于提供紧凑的 API 参考和 smoke test，不代表完整生产应用的目录结构。
 
 详细信息见 [example/README.zh-CN.md](example/README.zh-CN.md)。
 
@@ -253,11 +255,13 @@ target_link_libraries(my_gateway PRIVATE fiber::nacos fiber::cat fiber::promethe
 - [HTTP/2 连接池](docs/http2-connection-pool.md)
 - [Happy Eyeballs TCP 连接器](docs/happy-eyeballs-connector.md)
 - [TLS 客户端证书身份](docs/tls-client-identity.md)
-- [TLS 模糊测试](fuzz/README.md)
+- [TLS、QUIC 与正则模糊测试](fuzz/README.md)
 - [OpenSSL 互操作测试矩阵](scripts/interop/openssl_matrix.sh)
 - [脚本函数签名 ABI](docs/script-function-signature-abi.md)
+- [正则引擎设计](feature/regex.md)
 - [HTTP/3 客户端设计](feature/http3_client.md)
 - [QUIC 客户端设计](feature/quic_client.md)
+- [QUIC v2 与版本协商](feature/quic_v2.md)
 - [Nacos ConfigService 设计](feature/nacos_config_service.md)
 - [Nacos NamingService 设计](feature/nacos_naming_service.md)
 - [Prometheus 指标设计](feature/prometheus_cpp_metrics_design.md)

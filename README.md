@@ -25,15 +25,19 @@ application, and optional application-layer libraries such as
   and QUIC, using BoringSSL crypto primitives.
 - HTTP/1.1, HTTP/2, and HTTP/3 server stacks.
 - HTTP/1.1 and HTTP/2 connection pools, plus HTTP/3 client connections.
-- In-tree QUIC v1 transport with TLS, streams, loss recovery, congestion
-  control, pacing, connection IDs, address validation, and UDP GSO support
-  where available.
+- In-tree QUIC v1 and v2 (RFC 9369) transport with TLS, streams, loss
+  recovery, congestion control, pacing, connection IDs, address validation,
+  and UDP GSO support where available, plus version negotiation and
+  compatible version negotiation (RFC 9368).
 - HPACK, QPACK, streaming request and response bodies, and WebSocket proxying
   through HTTP/1 Upgrade or HTTP/2/3 Extended CONNECT.
 - A Nacos client library with its own private gRPC/protobuf transport.
 - A purpose-built JS-like bytecode engine with compile-time host bindings,
   request-scoped GC, and native coroutine-aware HTTP APIs.
 - In-tree streaming gzip encoding and an optional HTTP gzip response writer.
+- An in-tree linear-time regex engine ported from RE2 without external
+  dependencies: RE2 syntax, many-pattern set matching, Aho-Corasick literal
+  sets, streaming scans, and bounded work for untrusted patterns and inputs.
 - Common JSON codecs, structured logging, and allocation-conscious buffer and
   memory utilities.
 
@@ -105,7 +109,7 @@ library, HTTP API, and C++ embedding contract.
 ├── example/      # Small runnable examples and benchmark helpers
 ├── apps/         # Applications and optional app-layer libraries
 ├── tests/        # Core GoogleTest suite
-├── fuzz/         # TLS libFuzzer harnesses and regression corpora
+├── fuzz/         # TLS, QUIC, and regex libFuzzer harnesses and corpora
 ├── docs/         # Stable module documentation
 ├── feature/      # Design notes, audits, and implementation reports
 ├── cmake/        # Toolchain, dependency, and target helpers
@@ -125,6 +129,7 @@ The `include/` root is propagated to consumers for `<fiber/...>` includes;
 - `quic/` — QUIC transport, crypto, recovery, congestion, and streams.
 - `http/` — HTTP/1.1, HTTP/2, HTTP/3, clients, servers, and pools.
 - `dns/` — DNS messages, clients, resolvers, and caches.
+- `regex/` — linear-time regular expression engine ported from RE2.
 - `common/` — errors, JSON, memory, containers, and shared utilities.
 - `script/` and `http_script/` — scripting runtime and HTTP bindings.
 - `log/` — logger hierarchy, formatting, and appenders.
@@ -195,7 +200,7 @@ benchmark invocation.
 | `FIBER_BUILD_CAT` | initial value of `FIBER_BUILD_APPS` | Build the reusable `fiber::cat` component. |
 | `FIBER_BUILD_PROMETHEUS` | initial value of `FIBER_BUILD_APPS` | Build the reusable `fiber::prometheus` component. |
 | `FIBER_BUILD_HTTP_COMPRESSION` | initial value of `FIBER_BUILD_APPS` | Build `fiber::http_compression`; required by `lite_nginx`. |
-| `FIBER_BUILD_FUZZERS` | `OFF` | Build TLS libFuzzer harnesses with Clang, ASan and UBSan; disables LTO. |
+| `FIBER_BUILD_FUZZERS` | `OFF` | Build TLS, QUIC, and regex libFuzzer harnesses with Clang, ASan and UBSan; disables LTO. |
 | `FIBER_BUILD_CAT_DEMO` | `OFF` | Build the CAT demo program. |
 | `FIBER_BUILD_PROMETHEUS_BENCHMARK` | `OFF` | Build the Prometheus record-path benchmark. |
 | `FIBER_FETCH_DEPS` | `ON` | Allow fetching missing optional dependencies such as GoogleTest and jemalloc. |
@@ -255,9 +260,10 @@ ctest --test-dir build-release --output-on-failure
 
 The single-file programs under `example/` cover HTTP/HTTPS servers, TCP and
 UDP echo services, DNS lookup, a Git smart-HTTP server, HTTP/2 pool and
-HTTP/3 benchmarks, and TLS probes. `nacos_demo` is also built when the Nacos
-component is enabled. They are intended as compact API references and smoke
-tests, not as production application layouts.
+HTTP/3 benchmarks, a regex benchmark over the OWASP Core Rule Set, and TLS
+probes. `nacos_demo` is also built when the Nacos component is enabled. They
+are intended as compact API references and smoke tests, not as production
+application layouts.
 
 Read [example/README.md](example/README.md) for details.
 
@@ -326,12 +332,14 @@ See [apps/README.md](apps/README.md) for module layout and CMake conventions.
 - [HTTP/1 connection pool](docs/http1-connection-pool.md)
 - [HTTP/2 connection pool](docs/http2-connection-pool.md)
 - [Happy Eyeballs TCP connector](docs/happy-eyeballs-connector.md)
-- [TLS fuzzing](fuzz/README.md)
+- [TLS, QUIC, and regex fuzzing](fuzz/README.md)
 - [OpenSSL interoperability matrix](scripts/interop/openssl_matrix.sh)
 - [TLS client certificate identity](docs/tls-client-identity.md)
 - [Script function signature ABI](docs/script-function-signature-abi.md)
+- [Regex engine design](feature/regex.md)
 - [HTTP/3 client design](feature/http3_client.md)
 - [QUIC client design](feature/quic_client.md)
+- [QUIC v2 and version negotiation](feature/quic_v2.md)
 - [Nacos ConfigService design](feature/nacos_config_service.md)
 - [Nacos NamingService design](feature/nacos_naming_service.md)
 - [Prometheus metrics design](feature/prometheus_cpp_metrics_design.md)
