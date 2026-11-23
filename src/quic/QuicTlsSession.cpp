@@ -339,18 +339,16 @@ void QuicTlsSession::on_version_transition() noexcept {
     if (is_client()) {
         return;
     }
-    // C3 (feature/quic_v2.md §11.1): a switched connection rejects 0-RTT.
-    // The client's early flight is original-version-labeled and cannot be
+    // C3 (feature/quic_v2.md §11.1): a switched connection rejects 0-RTT —
+    // the client's early flight is original-version-labeled and cannot be
     // read under the negotiated version's keys; refusing early data makes
     // the client retransmit it at 1-RTT (RFC 9368 §2.2 sanctions the loss).
-    // The engine reads this flag when it builds EncryptedExtensions — the
-    // transition happens before that verdict in the same handshake pass.
     server_cfg_.enable_early_data = false;
-    // The staging must not move once the engine borrowed it — the buffer is a
-    // stable std::array member, only lengths and the Chosen Version change.
-    FIBER_ASSERT(!connection_.peer_transport_params_received() || connection_.version_transitioned());
     auto restaged = restage_server_transport_params();
     FIBER_ASSERT(restaged.has_value());
+    // The engine holds its own config copy (the mounted sub-flow references
+    // it) — rebind the staged spans and the early-data verdict there too.
+    server().on_quic_version_transition(server_cfg_.quic_transport_params, server_cfg_.quic_early_data_context);
 }
 
 common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &options) noexcept {
@@ -810,13 +808,18 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
         connection_.close(QuicErrorCode::TransportParameterError);
         return std::unexpected(parsed.error());
     }
-    // RFC 9368 §4: the client's Chosen Version must equal the version the
-    // client actually used — the ORIGINAL version, which under compatible
-    // version negotiation differs from the negotiated one (feature/
-    // quic_v2.md §11.2).
-    if (params.version_information.present && params.version_information.chosen != connection_.original_version()) {
-        connection_.close(QuicErrorCode::VersionNegotiationError);
-        return std::unexpected(common::IoErr::Invalid);
+    // RFC 9368 §4, role-split under compatible version negotiation
+    // (feature/quic_v2.md §11.2): the server validates the client's Chosen
+    // Version against the version the client actually used (the ORIGINAL —
+    // it legitimately differs from the negotiated one), while the client
+    // validates the server's Chosen Version against the NEGOTIATED version
+    // (RFC 9369 §4.1).
+    if (params.version_information.present) {
+        const std::uint32_t expected_chosen = is_client() ? connection_.version() : connection_.original_version();
+        if (params.version_information.chosen != expected_chosen) {
+            connection_.close(QuicErrorCode::VersionNegotiationError);
+            return std::unexpected(common::IoErr::Invalid);
+        }
     }
     if (is_client()) {
         // Downgrade prevention (RFC 9368 §4): a client that acted on a

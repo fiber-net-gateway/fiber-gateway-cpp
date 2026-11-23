@@ -759,10 +759,13 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         if (packet->long_header && packet->version != conn.version()) {
             // Compatible version negotiation (RFC 9368 §2.3): the client
             // learns the negotiated version from the first long header that
-            // differs from the original — the transition validates the target
-            // against the advertised preference set and fails closed, falling
-            // through to the drop below for anything else.
-            if (conn.transition_version(packet->version).has_value()) {
+            // differs from the original — during the Initial phase only.
+            // RFC 9369 §4.1: once the handshake is underway every other
+            // version MUST be dropped, and an out-of-phase transition is a
+            // protocol error, not an assert.
+            const bool initial_phase =
+                    conn.state() == QuicConnectionState::Init || conn.state() == QuicConnectionState::Handshaking;
+            if (initial_phase && conn.transition_version(packet->version).has_value()) {
                 // Fall through: this very packet decodes with the new epoch.
             } else if (has_good_packet) {
                 return aggregate;

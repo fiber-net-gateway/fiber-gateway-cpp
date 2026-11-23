@@ -87,6 +87,17 @@ public:
     // from take_state(). A second take is empty.
     [[nodiscard]] mem::IoBufChain take_inbound_leftover() noexcept;
 
+    // Compatible version negotiation (feature/quic_v2.md §11.2): rebind the
+    // transport-parameter spans after the QUIC layer re-staged its buffer
+    // and withdraw early data (a switched connection rejects 0-RTT). The
+    // mounted sub-flow references cfg_, so the change reaches it directly.
+    void on_quic_version_transition(std::span<const std::uint8_t> transport_params,
+                                    std::span<const std::uint8_t> early_data_context) noexcept {
+        cfg_.quic_transport_params = transport_params;
+        cfg_.quic_early_data_context = early_data_context;
+        cfg_.enable_early_data = false;
+    }
+
 private:
     static constexpr std::size_t kScratchCap = 32768; // server-flight staging (chains ≪ 32 KiB)
 

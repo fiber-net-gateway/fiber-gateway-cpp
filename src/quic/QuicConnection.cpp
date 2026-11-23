@@ -2374,12 +2374,9 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
     // first flight arrives (Handshaking is published later in its flow); a
     // client is Handshaking from start_handshake on.
     FIBER_ASSERT(state_ == QuicConnectionState::Init || state_ == QuicConnectionState::Handshaking);
-    // The Initial epoch derives from the CID the connection was created from:
-    // the client's original DCID (client role) or the received Initial's DCID
-    // (server role).
-    const QuicConnectionId &derivation_cid = options_.role == QuicConnectionRole::Client
-                                                     ? options_.original_destination_connection_id
-                                                     : options_.initial_destination_connection_id;
+    // RFC 9001 §5.2: Initial secrets derive from the client's ORIGINAL DCID
+    // and are Retry-invariant — both roles, both epochs, the same CID.
+    const QuicConnectionId &derivation_cid = options_.original_destination_connection_id;
     auto stashed = crypto_.install_legacy_initial(options_.role, derivation_cid, version_spec());
     if (!stashed) {
         return std::unexpected(stashed.error());
@@ -2392,6 +2389,12 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
     version_transitioned_ = true;
     if (options_.role == QuicConnectionRole::Server) {
         tls_.on_version_transition();
+    } else {
+        // RFC 9369 §4.1: the client MUST NOT send 0-RTT in the negotiated
+        // version. Dropping the early keys stops the send path (pending
+        // frames are discarded there); the server's 0-RTT rejection makes
+        // the application retransmit at 1-RTT.
+        crypto_.discard_level(QuicEncryptionLevel::EarlyData);
     }
     return {};
 }
