@@ -298,6 +298,8 @@ struct ConnectSummary {
     bool server_scid_adopted = false;
     bool retry_processed = false;
     std::uint32_t negotiated_version = 0;
+    std::uint32_t original_version = 0;
+    bool version_transitioned = false;
     std::size_t client_endpoint_connections = 0;
     std::size_t server_endpoint_connections = 0;
 };
@@ -591,17 +593,20 @@ void fill_connected(ConnectSummary &summary, const fiber::quic::QuicConnection &
     summary.server_scid_adopted = connection.has_server_initial_source_connection_id();
     summary.retry_processed = connection.retry_processed();
     summary.negotiated_version = connection.version();
+    summary.original_version = connection.original_version();
+    summary.version_transitioned = connection.version_transitioned();
 }
 
 // Connects, waits for Established (or, with `confirmed`, for the handshake to
 // be confirmed), records the outcome, tears the connection down and shuts
 // both endpoints.
-fiber::async::DetachedTask connect_loopback(fiber::quic::QuicUdpEndpoint *server_endpoint,
-                                            fiber::quic::QuicUdpEndpoint *client_endpoint,
-                                            const fiber::net::TlsClientSecurity *security, const char *server_name,
-                                            std::promise<ConnectSummary> *promise, std::string_view verify_name = {},
-                                            bool confirmed = false,
-                                            std::uint32_t version = fiber::quic::kQuicVersion1) {
+fiber::async::DetachedTask
+connect_loopback(fiber::quic::QuicUdpEndpoint *server_endpoint, fiber::quic::QuicUdpEndpoint *client_endpoint,
+                 const fiber::net::TlsClientSecurity *security, const char *server_name,
+                 std::promise<ConnectSummary> *promise, std::string_view verify_name = {}, bool confirmed = false,
+                 std::uint32_t version = fiber::quic::kQuicVersion1,
+                 const std::array<std::uint32_t, fiber::quic::kQuicMaxEndpointVersions> *preference = nullptr,
+                 std::size_t preference_count = 0) {
     ConnectSummary summary{};
     auto server_started = server_endpoint->start();
     auto client_started = client_endpoint->start();
@@ -617,6 +622,10 @@ fiber::async::DetachedTask connect_loopback(fiber::quic::QuicUdpEndpoint *server
                                        {fiber::net::IpAddress::loopback_v4(), server_endpoint->local_addr().port()});
     if (options) {
         options->version = version;
+        if (preference != nullptr) {
+            options->version_preference = *preference;
+            options->version_preference_count = preference_count;
+        }
     }
     if (!options) {
         summary.error = options.error();
@@ -1134,6 +1143,61 @@ fiber::async::DetachedTask connect_negotiating(fiber::quic::QuicUdpEndpoint *ser
     co_await client_endpoint->shutdown();
     co_await server_endpoint->shutdown();
     promise->set_value(summary);
+}
+
+TEST(QuicClientTest, CompatibleNegotiationSwitchesV1FirstFlightToV2) {
+    // feature/quic_v2.md CS2/C1/C2: a v1 first flight advertising
+    // Available=[v2, v1] is switched by the dual-version server at the
+    // client's transport parameters — one connection, zero extra round
+    // trips, both ends speaking v2 (RFC 9368 §2.3 / RFC 9369 §4.1).
+    fiber::test::QuicTestTlsFile cert("cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key("key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert.valid());
+    ASSERT_TRUE(key.valid());
+
+    auto server_material = create_quic_tls(cert.path(), key.path());
+    ASSERT_TRUE(server_material);
+    auto server_tls = make_quic_server_tls(*server_material);
+    auto client_material = create_quic_tls({}, {}, cert.path());
+    ASSERT_TRUE(client_material);
+    auto client_tls = make_quic_client_tls(*client_material);
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::Options server_options{};
+    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    server_options.tls = &server_tls;
+    server_options.create_connection = create_connection;
+    ASSERT_TRUE(server_endpoint.init(server_options));
+
+    fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
+    client_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    ASSERT_TRUE(client_endpoint.init(client_options));
+
+    const std::array<std::uint32_t, fiber::quic::kQuicMaxEndpointVersions> preference{fiber::quic::kQuicVersion2,
+                                                                                      fiber::quic::kQuicVersion1};
+    std::promise<ConnectSummary> promise;
+    auto future = promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() {
+        return connect_loopback(&server_endpoint, &client_endpoint, &client_tls, "localhost", &promise, {},
+                                /*confirmed=*/true, fiber::quic::kQuicVersion1, &preference, 2);
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    const ConnectSummary summary = future.get();
+    EXPECT_EQ(summary.error, fiber::common::IoErr::None);
+    EXPECT_EQ(summary.state, fiber::quic::QuicConnectionState::Established);
+    EXPECT_EQ(summary.original_version, fiber::quic::kQuicVersion1);
+    EXPECT_EQ(summary.negotiated_version, fiber::quic::kQuicVersion2);
+    EXPECT_TRUE(summary.version_transitioned);
+    EXPECT_EQ(summary.selected_alpn, "fiber-quic-test");
+    EXPECT_TRUE(summary.peer_transport_received);
+
+    group.stop();
+    group.join();
 }
 
 TEST(QuicClientTest, NegotiatesV1FallbackWhenServerIsV1Only) {

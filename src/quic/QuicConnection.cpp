@@ -389,10 +389,9 @@ common::IoResult<void> QuicCryptoState::install_legacy_initial(QuicConnectionRol
     // Read direction = the peer's writing secret.
     const std::array<std::uint8_t, kQuicInitialSecretLength> &peer_secret =
             role == QuicConnectionRole::Server ? secrets->client : secrets->server;
-    auto installed =
-            quic_set_packet_protection_secret(transient_->legacy_initial_read.view(),
-                                              QuicCryptoSuite::InitialAes128GcmSha256, peer_secret.data(),
-                                              peer_secret.size(), spec);
+    auto installed = quic_set_packet_protection_secret(transient_->legacy_initial_read.view(),
+                                                       QuicCryptoSuite::InitialAes128GcmSha256, peer_secret.data(),
+                                                       peer_secret.size(), spec);
     if (!installed) {
         return std::unexpected(installed.error());
     }
@@ -409,7 +408,7 @@ void QuicCryptoState::discard_legacy_initial() noexcept {
 
 QuicPacketProtectionKeyView QuicCryptoState::legacy_initial_read() noexcept {
     return transient_ != nullptr && has_legacy_initial() ? transient_->legacy_initial_read.view()
-                                                        : QuicPacketProtectionKeyView{};
+                                                         : QuicPacketProtectionKeyView{};
 }
 
 QuicPacketProtectionKeyView QuicCryptoState::select_initial_read(std::uint32_t packet_version) noexcept {
@@ -2371,7 +2370,10 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
             return std::unexpected(common::IoErr::Invalid);
         }
     }
-    FIBER_ASSERT(state_ == QuicConnectionState::Handshaking);
+    // The Initial phase: a server connection is still Init when the client's
+    // first flight arrives (Handshaking is published later in its flow); a
+    // client is Handshaking from start_handshake on.
+    FIBER_ASSERT(state_ == QuicConnectionState::Init || state_ == QuicConnectionState::Handshaking);
     // The Initial epoch derives from the CID the connection was created from:
     // the client's original DCID (client role) or the received Initial's DCID
     // (server role).

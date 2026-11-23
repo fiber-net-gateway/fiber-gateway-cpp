@@ -757,10 +757,18 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         }
 
         if (packet->long_header && packet->version != conn.version()) {
-            if (has_good_packet) {
+            // Compatible version negotiation (RFC 9368 §2.3): the client
+            // learns the negotiated version from the first long header that
+            // differs from the original — the transition validates the target
+            // against the advertised preference set and fails closed, falling
+            // through to the drop below for anything else.
+            if (conn.transition_version(packet->version).has_value()) {
+                // Fall through: this very packet decodes with the new epoch.
+            } else if (has_good_packet) {
                 return aggregate;
+            } else {
+                return std::unexpected(common::IoErr::NotSupported);
             }
-            return std::unexpected(common::IoErr::NotSupported);
         }
         if (packet->type == QuicPacketType::Retry || packet->type == QuicPacketType::VersionNegotiation) {
             if (has_good_packet) {

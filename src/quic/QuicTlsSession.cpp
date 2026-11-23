@@ -153,14 +153,32 @@ struct QuicServerTransportParamsWire {
 // speaks only v2. Server: the Fully Deployed Versions of this build.
 void fill_version_information(QuicConnection &connection, QuicTransportParams &params,
                               QuicTransportParamOwner owner) noexcept {
-    if (connection.version() != kQuicVersion2) {
+    // v2 connections always carry it (RFC 9369 §4); a v1 connection carries
+    // it when the client advertises a multi-version preference — the invite
+    // for compatible version negotiation (feature/quic_v2.md C1).
+    const bool client_advertises =
+            owner == QuicTransportParamOwner::Client && connection.version_preference().size() > 1;
+    if (connection.version() != kQuicVersion2 && !client_advertises) {
         return;
     }
     params.version_information.present = true;
     params.version_information.chosen = connection.version();
-    if (owner == QuicTransportParamOwner::Client) {
+    if (owner == QuicTransportParamOwner::Client && connection.version() == kQuicVersion2) {
         params.version_information.available_count = 1;
         params.version_information.available[0] = kQuicVersion2;
+        return;
+    }
+    if (owner == QuicTransportParamOwner::Client) {
+        // Available Versions = versions this first flight is compatible with,
+        // descending preference (RFC 9368 §3) — the preference list itself.
+        std::uint8_t count = 0;
+        for (const std::uint32_t preferred: connection.version_preference()) {
+            if (count >= params.version_information.available.size()) {
+                break;
+            }
+            params.version_information.available[count++] = preferred;
+        }
+        params.version_information.available_count = count;
         return;
     }
     if (owner == QuicTransportParamOwner::Server) {
@@ -321,6 +339,13 @@ void QuicTlsSession::on_version_transition() noexcept {
     if (is_client()) {
         return;
     }
+    // C3 (feature/quic_v2.md §11.1): a switched connection rejects 0-RTT.
+    // The client's early flight is original-version-labeled and cannot be
+    // read under the negotiated version's keys; refusing early data makes
+    // the client retransmit it at 1-RTT (RFC 9368 §2.2 sanctions the loss).
+    // The engine reads this flag when it builds EncryptedExtensions — the
+    // transition happens before that verdict in the same handshake pass.
+    server_cfg_.enable_early_data = false;
     // The staging must not move once the engine borrowed it — the buffer is a
     // stable std::array member, only lengths and the Chosen Version change.
     FIBER_ASSERT(!connection_.peer_transport_params_received() || connection_.version_transitioned());
@@ -548,7 +573,42 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
     return true;
 }
 
+// Compatible version negotiation decision (RFC 9368 §2.3, feature/
+// quic_v2.md §11.2 / C2): server role, at the client's transport parameters
+// — which the outer engine extracts before the 1.3 engine derives any
+// secret, so the transition precedes every key export (and the early-data
+// verdict). Selection: the first endpoint-supported version the client's
+// Available Versions lists that differs from the original.
+void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept {
+    if (is_client() || params.empty() || connection_.version_transitioned() ||
+        !connection_.endpoint().compatible_version_negotiation()) {
+        return;
+    }
+    QuicTransportParams parsed{};
+    QuicReadCursor reader(params.data(), params.size());
+    if (!quic_parse_transport_params(QuicTransportParamOwner::Server, reader, parsed)) {
+        return; // the apply path fails the handshake properly
+    }
+    const QuicVersionInfo &vi = parsed.version_information;
+    if (!vi.present) {
+        return;
+    }
+    const std::uint32_t original = connection_.original_version();
+    for (const std::uint32_t supported: connection_.endpoint().supported_versions()) {
+        if (supported == original) {
+            continue;
+        }
+        for (std::uint8_t i = 0; i < vi.available_count; ++i) {
+            if (vi.available[i] == supported) {
+                (void) connection_.transition_version(supported);
+                return;
+            }
+        }
+    }
+}
+
 void QuicTlsSession::on_quic_peer_params(std::span<const std::uint8_t> params) noexcept {
+    maybe_compatible_version_transition(params);
     if (params.size() > peer_transport_params_.size()) {
         // Oversized (or absent-but-hostile) parameters fail the handshake's
         // completeness check as TransportParameterError rather than here —

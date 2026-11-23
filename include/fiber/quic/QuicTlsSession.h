@@ -59,6 +59,7 @@ public:
 
 private:
     [[nodiscard]] common::IoResult<void> restage_server_transport_params() noexcept;
+    void maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept;
 
 public:
     [[nodiscard]] common::IoResult<void> init_client(const net::TlsClientParam &param, bool allow_insecure,

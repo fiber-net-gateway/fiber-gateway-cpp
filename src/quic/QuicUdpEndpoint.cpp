@@ -473,6 +473,7 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
     options.tls = server_options.tls;
     options.supported_versions = server_options.supported_versions;
     options.supported_version_count = server_options.supported_version_count;
+    options.compatible_version_negotiation = server_options.compatible_version_negotiation;
     options.transport = server_options.transport;
     options.keepalive_interval = server_options.keepalive_interval;
     options.recv_flow = server_options.recv_flow;

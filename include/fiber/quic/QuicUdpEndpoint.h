@@ -110,6 +110,10 @@ public:
         // deployments. Mirrored on the legacy Options aggregate.
         std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
         std::size_t supported_version_count = 2;
+        // Compatible version negotiation (RFC 9368 §2.3, feature/quic_v2.md
+        // C4): switch a connection to a preferred mutually available version
+        // at the client's transport parameters, with no extra round trip.
+        bool compatible_version_negotiation = true;
         QuicTransportSettings transport{};
         std::chrono::milliseconds keepalive_interval{0};
         QuicRecvFlowControlSettings recv_flow{};
@@ -153,6 +157,7 @@ public:
         // deployments.
         std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
         std::size_t supported_version_count = 2;
+        bool compatible_version_negotiation = true;
         bool address_validation_key_set = false;
         std::array<std::uint8_t, kQuicAddressValidationKeyLength> address_validation_key{};
         bool stateless_reset_secret_set = false;
@@ -242,6 +247,9 @@ public:
     // connect().
     // The validated supported-version list from Options (span into options_).
     [[nodiscard]] std::span<const std::uint32_t> supported_versions() const noexcept;
+    [[nodiscard]] bool compatible_version_negotiation() const noexcept {
+        return options_.compatible_version_negotiation;
+    }
 
     [[nodiscard]] common::IoResult<QuicClientIdentity> allocate_client_identity() noexcept;
 
