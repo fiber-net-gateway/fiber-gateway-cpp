@@ -1,10 +1,12 @@
 #ifndef FIBER_HTTP_HTTP3_CLIENT_CONNECTION_H
 #define FIBER_HTTP_HTTP3_CLIENT_CONNECTION_H
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -57,6 +59,16 @@ struct Http3ClientConnectOptions {
     std::chrono::milliseconds keepalive_interval{0};
     std::chrono::milliseconds handshake_timeout{net::kDefaultTlsHandshakeTimeout};
     bool allow_insecure = false;
+    // QUIC version selection (feature/quic_v2.md D1): connect_negotiating()
+    // tries the preference in order, restarting a fresh connection on a
+    // Version Negotiation packet (RFC 9368 §2.1). A direct connect() keeps
+    // quic_version alone. The ctor asserts that a reacted attempt carries a
+    // preference containing quic_version.
+    std::array<std::uint32_t, quic::kQuicMaxEndpointVersions> quic_version_preference{quic::kQuicVersion2,
+                                                                                      quic::kQuicVersion1};
+    std::size_t quic_version_preference_count = 2;
+    std::uint32_t quic_version = quic::kQuicVersion1;
+    bool quic_version_negotiation_reacted = false;
 };
 
 // A request's registration with its connection, so GOAWAY and connection
@@ -96,6 +108,15 @@ public:
     // cannot await cleanup: the caller must co_await wait_closed() before
     // destroying this object.
     [[nodiscard]] async::Task<Http3ClientConnectResult> connect() noexcept;
+    // Incompatible version negotiation (RFC 9368 §2.1): tries
+    // quic_version_preference in order, constructing one connection per
+    // attempt in the caller-owned `slot` and restarting on a Version
+    // Negotiation packet. On success the established connection stays in the
+    // slot; on failure a fully torn-down connection is left there for error
+    // inspection and the caller destroys it. `slot` must outlive this call.
+    [[nodiscard]] static async::Task<Http3ClientConnectResult>
+    connect_negotiating(std::optional<Http3ClientConnection> &slot, Http3Client &client,
+                        const Http3ClientConnectOptions &options) noexcept;
 
     // The buffer pool and this connection must outlive the exchange.
     [[nodiscard]] ClientHttp3Exchange open_exchange(mem::BufPool &pool) noexcept;

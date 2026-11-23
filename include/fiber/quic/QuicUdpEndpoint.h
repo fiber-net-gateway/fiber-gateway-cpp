@@ -101,6 +101,15 @@ public:
 
     struct ServerAdmissionOptions {
         const net::TlsServerParam *tls = nullptr;
+        // Wire versions this endpoint accepts and advertises — Version
+        // Negotiation replies, Initial admission, and the server's
+        // version_information Available Versions (RFC 9368 §5: Fully
+        // Deployed Versions). Ordered by preference; every entry must resolve
+        // via quic_version_spec (init rejects the options otherwise). Default
+        // {v1, v2} (feature/quic_v2.md D2); narrow to v1 only for legacy
+        // deployments. Mirrored on the legacy Options aggregate.
+        std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
+        std::size_t supported_version_count = 2;
         QuicTransportSettings transport{};
         std::chrono::milliseconds keepalive_interval{0};
         QuicRecvFlowControlSettings recv_flow{};
@@ -210,6 +219,14 @@ public:
     }
     [[nodiscard]] std::size_t retained_recv_storage_rejected_count() const noexcept {
         return recv_storage_budget_.rejected_count();
+    }
+    // Version Negotiation packets this endpoint sent (server role) and
+    // dispatched to client connections (client role).
+    [[nodiscard]] std::size_t version_negotiation_sent_count() const noexcept {
+        return version_negotiation_sent_count_;
+    }
+    [[nodiscard]] std::size_t version_negotiation_received_count() const noexcept {
+        return version_negotiation_received_count_;
     }
     [[nodiscard]] std::size_t rate_limited_stateless_response_count() const noexcept {
         return rate_limited_stateless_response_count_;
@@ -396,6 +413,8 @@ private:
     std::size_t external_connections_alive_ = 0;
     std::size_t active_connection_count_ = 0;
     std::size_t dropped_datagram_count_ = 0;
+    std::size_t version_negotiation_sent_count_ = 0;
+    std::size_t version_negotiation_received_count_ = 0;
     std::size_t rejected_connection_count_ = 0;
     std::size_t rate_limited_stateless_response_count_ = 0;
     // Fixed-memory per-kind limiter. The endpoint-wide ceiling remains

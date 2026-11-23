@@ -471,6 +471,8 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
     options.stateless_reset_secret_set = endpoint_options.stateless_reset_secret_set;
     options.stateless_reset_secret = endpoint_options.stateless_reset_secret;
     options.tls = server_options.tls;
+    options.supported_versions = server_options.supported_versions;
+    options.supported_version_count = server_options.supported_version_count;
     options.transport = server_options.transport;
     options.keepalive_interval = server_options.keepalive_interval;
     options.recv_flow = server_options.recv_flow;
@@ -758,6 +760,20 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
     connections_.push_back(*connection);
     ++active_connection_count_;
     return {};
+}
+
+std::uint32_t quic_random_grease_version() noexcept {
+    std::uint8_t bytes[4] = {};
+    if (RAND_bytes(bytes, sizeof(bytes)) != 1) {
+        return 0x0a0a0a0aU; // deterministic fallback; still a valid pattern
+    }
+    // 0x?a?a?a?a: every byte carries the low nibble 0xa (RFC 9000 §15).
+    std::uint32_t version = 0;
+    for (std::uint8_t &byte: bytes) {
+        byte = static_cast<std::uint8_t>((byte & 0xf0U) | 0x0aU);
+        version = (version << 8U) | byte;
+    }
+    return version;
 }
 
 std::span<const std::uint32_t> QuicUdpEndpoint::supported_versions() const noexcept {
@@ -1830,9 +1846,20 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             response.dcid = packet->scid;
             response.scid = packet->dcid;
 
+            // RFC 9000 §6.3: a server MAY append a reserved 0x?a?a?a?a
+            // version to exercise the client's discard logic; it is never
+            // selected.
+            std::array<std::uint32_t, kQuicMaxEndpointVersions + 1> advertised{};
+            std::size_t advertised_count = 0;
+            for (const std::uint32_t offered: offered_versions) {
+                advertised[advertised_count++] = offered;
+            }
+            advertised[advertised_count++] = quic_random_grease_version();
+
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicWriteCursor writer(out.data(), out.size());
-            auto written = quic_create_version_negotiation_packet(response, offered_versions, writer);
+            auto written =
+                    quic_create_version_negotiation_packet(response, {advertised.data(), advertised_count}, writer);
             if (!written) {
                 ++dropped_datagram_count_;
                 return std::unexpected(written.error());
@@ -1842,6 +1869,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
                 ++dropped_datagram_count_;
                 return std::unexpected(sent.error());
             }
+            ++version_negotiation_sent_count_;
             return std::unexpected(common::IoErr::WouldBlock);
         }
         if (!packet->long_header || packet->type != QuicPacketType::Initial || !version_offered(packet->version) ||
@@ -1958,6 +1986,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             return out;
         }
         if (packet->type == QuicPacketType::VersionNegotiation) {
+            ++version_negotiation_received_count_;
             (void) connection->handle_version_negotiation(*packet);
             return std::unexpected(common::IoErr::WouldBlock);
         }

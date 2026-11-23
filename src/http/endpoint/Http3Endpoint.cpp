@@ -49,6 +49,10 @@ public:
         endpoint_options.send = options_->send;
 
         quic::QuicUdpEndpoint::ServerAdmissionOptions admission{};
+        if (options_->quic_supported_version_count > 0) {
+            admission.supported_versions = options_->quic_supported_versions;
+            admission.supported_version_count = options_->quic_supported_version_count;
+        }
         admission.tls = &tls;
         admission.transport = options_->transport;
         admission.transport.max_ack_delay = options_->max_ack_delay;

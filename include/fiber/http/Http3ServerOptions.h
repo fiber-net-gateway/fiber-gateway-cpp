@@ -1,6 +1,7 @@
 #ifndef FIBER_HTTP_HTTP3_SERVER_OPTIONS_H
 #define FIBER_HTTP_HTTP3_SERVER_OPTIONS_H
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,11 @@ struct Http3ServerOptions {
     // One QuicUdpEndpoint is bound per worker loop (SO_REUSEPORT), so this is
     // a per-shard ceiling rather than a server-wide one.
     std::size_t max_connections_per_shard = 1024;
+    // Wire versions the sharded QUIC endpoints accept and advertise
+    // (feature/quic_v2.md §5.6). Zero count keeps the endpoint default
+    // {v1, v2}; narrowing to v1 serves legacy-only deployments.
+    std::array<std::uint32_t, quic::kQuicMaxEndpointVersions> quic_supported_versions{};
+    std::size_t quic_supported_version_count = 0;
     std::size_t retained_storage_limit = quic::kQuicDefaultEndpointRetainedStorageLimit;
     net::UdpBindOptions udp{};
     quic::QuicSendScheduler::Options send{};

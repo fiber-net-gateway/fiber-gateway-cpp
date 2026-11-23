@@ -187,6 +187,10 @@ inline constexpr QuicVersionSpec kQuicVersionSpecs[] = {
     return false;
 }
 
+// A random reserved 0x?a?a?a?a version (RFC 9000 §6.3 / §15): valid in
+// version lists to exercise a peer's discard logic, never selected.
+[[nodiscard]] std::uint32_t quic_random_grease_version() noexcept;
+
 // Direct handles on the rows — test harnesses and fixtures that do not model
 // a versioned connection pass these to the crypto entry points. Production
 // paths resolve through QuicConnection::version_spec() instead.

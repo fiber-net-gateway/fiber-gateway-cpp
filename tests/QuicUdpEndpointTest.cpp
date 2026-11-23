@@ -4064,6 +4064,16 @@ TEST(QuicUdpEndpointTest, SendsVersionNegotiationForUnsupportedVersionLongHeader
     EXPECT_EQ(response[supported_versions_offset + 1], 0U);
     EXPECT_EQ(response[supported_versions_offset + 2], 0U);
     EXPECT_EQ(response[supported_versions_offset + 3], 1U);
+    // {v1, v2} from the endpoint options plus one trailing 0x?a?a?a?a grease
+    // entry (RFC 9000 §6.3), never selected.
+    const std::size_t version_entries = (len - supported_versions_offset) / 4U;
+    ASSERT_EQ(version_entries, 3U);
+    EXPECT_EQ(response[supported_versions_offset + 4U], 0x6bU);
+    for (std::size_t i = 0; i < 4U; ++i) {
+        // 0x?a?a?a?a: low nibble of every byte is 0xa.
+        EXPECT_EQ(response[supported_versions_offset + 8U + i] & 0x0fU, 0x0aU);
+    }
+    EXPECT_EQ(endpoint.version_negotiation_sent_count(), 1U);
     EXPECT_EQ(endpoint.active_connection_count(), 0U);
     EXPECT_EQ(endpoint.find_connection(dcid), nullptr);
     EXPECT_EQ(endpoint.dropped_datagram_count(), 0U);

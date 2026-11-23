@@ -217,7 +217,37 @@ VN 只在握手前、无已认证包时被接受(现有状态门),回落走既�
 | **S1** 版本参数化 | QuicVersionSpec 表 + 硬编码收编 + Options.version | 纯重构,v1 行为零变化,全量绿。**已完成(2026-11-23)** |
 | **S2** v2 常量 | v2 行入表(含 Type 位)+ RFC 常量公式化验证 + KAT + version_information TP + 服务端按 Initial 版本建连接 + v2↔v2 自驱全握手(含 Retry) | v2↔v2 握手绿,KAT 绿。**已完成(2026-11-23)** |
 | **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落 + RFC 9368 防降级状态机 + token/ticket 版本隔离 + 测试矩阵 | 三种端到端场景绿。**已完成(2026-11-23)** |
-| **S4** 收尾 | grease、可观测 counters、H3 客户端协商循环接入、interop、fuzz corpus、文档收尾 | 全绿收口 |
+| **S4** 收尾 | grease、可观测 counters、H3 客户端协商循环接入、interop、fuzz corpus、文档收尾 | 全绿收口。**已完成(2026-11-23)** |
+
+S4 实施记录:
+
+- **grease(D4)**:服务端 VN 应答在 Offered Versions 后追加一个随机
+  `0x?a?a?a?a` 条目(RFC 9000 §6.3,`quic_random_grease_version()`;0x?a?a?a?a
+  = 每字节低半字节为 a)。客户端选择器天然跳过 grease;客户端 grease 探测以测试
+  形态覆盖(未知/grease 版本 Initial → 服务端回 VN,既有测试矩阵)。
+- **可观测**:`version_negotiation_sent_count()`(服务端)/
+  `version_negotiation_received_count()`(客户端分发点)。
+- **H3 客户端协商接入(D1 落地)**:`Http3ClientConnection::connect_negotiating
+  (slot, client, options)` 静态协程 —— 每次尝试在调用方持有的 optional 槽位重建
+  连接(fresh identity,`fail_connect` 已内置 wait_closed 拆除),按
+  `Http3ClientConnectOptions.quic_version_preference`(默认 **[v2, v1]**)顺序尝试,
+  VN 相位触发 `quic_select_negotiated_version` 回落;直接 `connect()` 行为不变(v1)。
+  `Http3ServerOptions.quic_supported_versions`(0=端点默认 {v1,v2})透传到分片
+  endpoint 的 ServerAdmissionOptions。
+- **fuzz corpus**:quic_codec_fuzzer 增补 4 种子(hdr_version_negotiation、
+  hdr_v2_initial/handshake/retry),25 runs 回放绿;endpoint fuzzer 的 v2 hello
+  种子须走 seedgen,列为后续项。
+- **interop**:本机 curl 8.23(ngtcp2 1.25,具备 v2)不暴露 QUIC 版本选择、无
+  ngtcp2 客户端样例 —— 记为本地受阻;双版本矩阵(v2 直连、v1-only 回落、v1 直连)
+  由自驱测试覆盖。ngtcp2/quiche interop 待有可强制版本的对端时补验。
+- **明确不做(维持 S2 定谳)**:兼容协商(RFC 9368 §2.3)。
+
+## 10. 收官状态(2026-11-23)
+
+S1-S4 全部完成:QUIC v1/v2 双版本互通、不兼容版本协商闭环(VN 回落 + 防降级 +
+版本隔离)、H3 客户端协商接入、grease 与可观测。后续可选项:兼容协商(省一 RTT,
+需原地换版本)、endpoint fuzzer 的 v2 hello 种子、ngtcp2/quiche 真机 interop、
+VN 列表掺 grease 的配置化开关。
 
 **D3 修正(2026-11-23,RFC 核对)**:RFC 9000 §6.2.1 **不存在** 3×PTO 反欺骗延迟 ——
 原文将版本协商机制整体委托给 RFC 9368。9368 的防欺骗 = ①回落连接忽略一切后续 VN

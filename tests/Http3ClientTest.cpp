@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -51,6 +52,7 @@ struct ClientObservation {
     bool body_complete = false;
     bool head_body_complete = false;
     bool trailer_end_stream = false;
+    std::uint32_t negotiated_quic_version = 0;
 };
 
 struct PartialClientObservation {
@@ -143,7 +145,7 @@ fiber::async::Task<void> echo_handler(fiber::http::HttpExchange &exchange,
 
 fiber::async::DetachedTask run_client(fiber::quic::QuicUdpEndpoint *endpoint,
                                       const fiber::net::SocketAddress *server_addr, const std::string *cert_path,
-                                      std::promise<ClientObservation> *promise) {
+                                      std::promise<ClientObservation> *promise, bool negotiate = false) {
     ClientObservation observation{};
     auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(*cert_path));
     if (!trust_store) {
@@ -167,20 +169,42 @@ fiber::async::DetachedTask run_client(fiber::quic::QuicUdpEndpoint *endpoint,
     connect_options.remote_addr = *server_addr;
     connect_options.server_name = "localhost";
     connect_options.handshake_timeout = 2s;
-    fiber::http::Http3ClientConnection connection(client, connect_options);
-    auto connected = co_await connection.connect();
-    if (!connected) {
-        observation.error = connected.error().io_error;
-        observation.connect_phase = connected.error().phase;
+    // The slot lives on this frame: connect_negotiating reconstructs it per
+    // attempt; a direct connect() uses it exactly once.
+    std::optional<fiber::http::Http3ClientConnection> connection;
+    if (negotiate) {
+        auto negotiated =
+                co_await fiber::http::Http3ClientConnection::connect_negotiating(connection, client, connect_options);
+        if (!negotiated) {
+            observation.error = negotiated.error().io_error;
+            observation.connect_phase = negotiated.error().phase;
+            promise->set_value(std::move(observation));
+            co_return;
+        }
+    } else {
+        connection.emplace(client, connect_options);
+        auto connected = co_await connection->connect();
+        if (!connected) {
+            observation.error = connected.error().io_error;
+            observation.connect_phase = connected.error().phase;
+            promise->set_value(std::move(observation));
+            co_return;
+        }
+    }
+    if (!connection.has_value()) {
+        observation.error = fiber::common::IoErr::Invalid;
         promise->set_value(std::move(observation));
         co_return;
+    }
+    if (negotiate) {
+        observation.negotiated_quic_version = connection->quic().version();
     }
 
     {
         fiber::mem::BufPool pool;
         fiber::http::HttpHeaders headers(pool);
         headers.set("content-length", "17");
-        fiber::http::ClientHttp3Exchange exchange = connection.open_exchange(pool);
+        fiber::http::ClientHttp3Exchange exchange = connection->open_exchange(pool);
         fiber::http::Http3RequestHead head{
                 .method = fiber::http::HttpMethod::Post,
                 .scheme = "https",
@@ -242,7 +266,7 @@ fiber::async::DetachedTask run_client(fiber::quic::QuicUdpEndpoint *endpoint,
             }
         }
 
-        fiber::http::ClientHttp3Exchange head_exchange = connection.open_exchange(pool);
+        fiber::http::ClientHttp3Exchange head_exchange = connection->open_exchange(pool);
         fiber::http::Http3RequestHead head_request{
                 .method = fiber::http::HttpMethod::Head,
                 .scheme = "https",
@@ -274,11 +298,11 @@ fiber::async::DetachedTask run_client(fiber::quic::QuicUdpEndpoint *endpoint,
         }
     }
 
-    connection.shutdown(fiber::http::Http3ErrorCode::NoError);
+    connection->shutdown(fiber::http::Http3ErrorCode::NoError);
     // The endpoint's shutdown cuts the closing period short; the connection
     // object is then joined before this frame destroys it.
     co_await endpoint->shutdown();
-    co_await connection.wait_closed();
+    co_await connection->wait_closed();
     promise->set_value(std::move(observation));
 }
 
@@ -608,6 +632,76 @@ TEST(Http3ClientTest, RejectedConnectOnUninitializedEndpointClosesConnection) {
 
 TEST(Http3ClientTest, RejectedConnectOnUnstartedEndpointClosesConnection) {
     check_rejected_connect(ConnectRejection::EndpointNotStarted);
+}
+
+TEST(Http3ClientTest, NegotiatesV1FallbackWhenServerIsV1Only) {
+    // feature/quic_v2.md S4: connect_negotiating() tries v2 first, falls back
+    // to v1 through the server's Version Negotiation reply, and completes a
+    // full HTTP/3 exchange over the fallback connection.
+    fiber::test::QuicTestTlsFile cert("h3-client-cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key("h3-client-key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert.valid());
+    ASSERT_TRUE(key.valid());
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    auto server_promise = std::make_shared<std::promise<ServerObservation>>();
+    auto server_future = server_promise->get_future();
+    fiber::net::TlsCredentialOptions credential_options{};
+    credential_options.certificate_chain = fiber::net::TlsPemSource::from_file(cert.path());
+    credential_options.private_key = fiber::net::TlsPemSource::from_file(key.path());
+    auto credential = fiber::net::TlsCredential::create(credential_options);
+    ASSERT_TRUE(credential);
+    fiber::http::Http3Endpoint::Options server_options{};
+    server_options.tls.configure_callback = &fiber::net::configure_tls_with_credential;
+    server_options.tls.configure_ctx = &*credential;
+    server_options.http3.quic_supported_versions = {fiber::quic::kQuicVersion1};
+    server_options.http3.quic_supported_version_count = 1;
+
+    fiber::http::HttpHandler handler = [server_promise](fiber::http::HttpExchange &exchange) {
+        return echo_handler(exchange, server_promise);
+    };
+    fiber::http::Server server(group.at(0), std::move(handler));
+    server_options.address = {fiber::net::IpAddress::loopback_v4(), 0};
+    auto *server_endpoint = server.add_endpoint<fiber::http::Http3Endpoint>(std::move(server_options));
+    ASSERT_TRUE(server.start());
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask { co_await server.serve(); });
+
+    fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    ASSERT_TRUE(client_endpoint.init(endpoint_options));
+
+    std::promise<ClientObservation> client_promise;
+    auto client_future = client_promise.get_future();
+    const fiber::net::SocketAddress server_addr = server_endpoint->local_addr();
+    const std::string &cert_path = cert.path();
+    fiber::async::spawn(group.at(0), [&]() {
+        return run_client(&client_endpoint, &server_addr, &cert_path, &client_promise, /*negotiate=*/true);
+    });
+
+    ASSERT_EQ(client_future.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(server_future.wait_for(5s), std::future_status::ready);
+    ClientObservation client = client_future.get();
+    ServerObservation observed = server_future.get();
+
+    EXPECT_EQ(client.error, fiber::common::IoErr::None);
+    EXPECT_EQ(client.negotiated_quic_version, fiber::quic::kQuicVersion1);
+    EXPECT_EQ(client.status, 200);
+    EXPECT_EQ(client.body, "http3-client-body");
+    EXPECT_EQ(observed.error, fiber::common::IoErr::None);
+
+    std::promise<void> close_promise;
+    auto close_future = close_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        co_await server.stop_and_wait();
+        close_promise.set_value();
+        co_return;
+    });
+    close_future.get();
+    group.stop();
+    group.join();
 }
 
 TEST(Http3ClientTest, RoundTripsStreamingRequestAndResponse) {

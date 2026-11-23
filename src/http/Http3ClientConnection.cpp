@@ -49,6 +49,10 @@ quic::QuicConnection::Options Http3ClientConnection::make_quic_options(Http3Clie
                                                                        common::IoErr &identity_error) noexcept {
     quic::QuicConnection::Options quic_options{};
     quic_options.role = quic::QuicConnectionRole::Client;
+    quic_options.version = options.quic_version;
+    quic_options.version_preference = options.quic_version_preference;
+    quic_options.version_preference_count = options.quic_version_preference_count;
+    quic_options.version_negotiation_reacted = options.quic_version_negotiation_reacted;
     quic_options.remote_addr = options.remote_addr;
     quic_options.transport = options.transport;
     quic_options.transport.initial_max_streams_bidi = 0;
@@ -349,6 +353,47 @@ async::Task<void> Http3ClientConnection::join_protocol_tasks() noexcept {
     co_await control_.join_readers();
     co_await drain_tasks_.join();
     state_ = Http3ConnectionState::Closed;
+}
+
+
+// Incompatible version negotiation (RFC 9368 §2.1, feature/quic_v2.md S4):
+// the loop owns one connection per attempt. fail_connect() tears every
+// failed attempt down to wait_closed(), so destroying the slot between
+// attempts is safe.
+async::Task<Http3ClientConnectResult>
+Http3ClientConnection::connect_negotiating(std::optional<Http3ClientConnection> &slot, Http3Client &client,
+                                           const Http3ClientConnectOptions &options) noexcept {
+    Http3ClientConnectOptions attempt = options;
+    const std::span<const std::uint32_t> preference{
+            attempt.quic_version_preference.data(),
+            std::min(attempt.quic_version_preference_count, attempt.quic_version_preference.size())};
+    Http3ClientConnectError last_error{.phase = Http3ClientConnectPhase::ClientInit,
+                                       .io_error = common::IoErr::Unknown};
+    std::uint32_t version = preference.empty() ? attempt.quic_version : preference.front();
+    bool reacted = false;
+    for (std::size_t attempt_index = 0; attempt_index <= preference.size(); ++attempt_index) {
+        attempt.quic_version = version;
+        attempt.quic_version_negotiation_reacted = reacted;
+        slot.emplace(client, attempt);
+        auto result = co_await slot->connect();
+        if (result.has_value()) {
+            co_return result;
+        }
+        last_error = result.error();
+        if (last_error.quic_error.phase != quic::QuicConnectPhase::VersionNegotiation) {
+            co_return std::unexpected(last_error);
+        }
+        // The failed attempt carries the server's offered versions.
+        const std::uint32_t next =
+                quic::quic_select_negotiated_version(preference, slot->quic().version_negotiation_list(), version);
+        slot.reset();
+        if (next == 0U) {
+            break;
+        }
+        version = next;
+        reacted = true;
+    }
+    co_return std::unexpected(last_error);
 }
 
 async::Task<void> Http3ClientConnection::wait_closed() noexcept {
