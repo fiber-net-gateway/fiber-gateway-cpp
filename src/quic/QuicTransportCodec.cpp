@@ -183,8 +183,9 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
         return std::unexpected(fixed.error());
     }
 
+    const QuicVersionSpec *version_spec = quic_version_spec(*version);
     const std::uint8_t long_type = flags & kPacketFlagLongTypeMask;
-    if (long_type == kLongPacketTypeRetry) {
+    if (long_type == version_spec->retry_type_bits) {
         if (in.remaining() < kAeadTagLength) {
             return std::unexpected(common::IoErr::Invalid);
         }
@@ -195,7 +196,7 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
         return packet;
     }
 
-    if (long_type == kLongPacketTypeInitial) {
+    if (long_type == version_spec->initial_type_bits) {
         auto token_len = quic_parse_varint(in);
         if (!token_len) {
             return std::unexpected(token_len.error());
@@ -208,11 +209,11 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
         packet.level = QuicEncryptionLevel::Initial;
         packet.token = *token;
 
-    } else if (long_type == kLongPacketTypeZeroRtt) {
+    } else if (long_type == version_spec->zero_rtt_type_bits) {
         packet.type = QuicPacketType::ZeroRtt;
         packet.level = QuicEncryptionLevel::EarlyData;
 
-    } else if (long_type == kLongPacketTypeHandshake) {
+    } else if (long_type == version_spec->handshake_type_bits) {
         packet.type = QuicPacketType::Handshake;
         packet.level = QuicEncryptionLevel::Handshake;
 
@@ -549,7 +550,8 @@ common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet, const Q
     return {};
 }
 
-void quic_init_packet_header(QuicPacketHeader &packet, const QuicPacketNumberSpace &space, bool key_phase) noexcept {
+void quic_init_packet_header(QuicPacketHeader &packet, const QuicPacketNumberSpace &space,
+                             const QuicVersionSpec &version, bool key_phase) noexcept {
     const std::uint8_t pn_len = quic_packet_number_len(space);
     const std::uint8_t pn_bits = static_cast<std::uint8_t>(pn_len - 1);
 
@@ -562,17 +564,17 @@ void quic_init_packet_header(QuicPacketHeader &packet, const QuicPacketNumberSpa
         case QuicEncryptionLevel::Initial:
             packet.long_header = true;
             packet.type = QuicPacketType::Initial;
-            packet.flags = kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeInitial | pn_bits;
+            packet.flags = kPacketFlagLong | kPacketFlagFixed | version.initial_type_bits | pn_bits;
             break;
         case QuicEncryptionLevel::Handshake:
             packet.long_header = true;
             packet.type = QuicPacketType::Handshake;
-            packet.flags = kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeHandshake | pn_bits;
+            packet.flags = kPacketFlagLong | kPacketFlagFixed | version.handshake_type_bits | pn_bits;
             break;
         case QuicEncryptionLevel::EarlyData:
             packet.long_header = true;
             packet.type = QuicPacketType::ZeroRtt;
-            packet.flags = kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeZeroRtt | pn_bits;
+            packet.flags = kPacketFlagLong | kPacketFlagFixed | version.zero_rtt_type_bits | pn_bits;
             break;
         case QuicEncryptionLevel::Application:
             packet.long_header = false;

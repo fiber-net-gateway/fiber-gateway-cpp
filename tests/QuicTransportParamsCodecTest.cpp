@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "quic/QuicTransportCodec.h"
 #include "quic/QuicTransportParamsCodec.h"
@@ -298,4 +299,134 @@ TEST(QuicTransportParamsCodecTest, AcceptsConstrainedParamBoundaries) {
     EXPECT_EQ(parsed.ack_delay_exponent, params.ack_delay_exponent);
     EXPECT_EQ(parsed.max_ack_delay, params.max_ack_delay);
     EXPECT_EQ(parsed.active_connection_id_limit, params.active_connection_id_limit);
+}
+
+// ---------------------------------------------------------------------------
+// version_information (RFC 9368 §3/§4).
+
+namespace {
+
+// Hand-built version_information wire: varint id 0x11, varint length, then
+// Chosen Version + Available Versions, each 4 bytes big-endian.
+std::vector<std::uint8_t> version_information_bytes(std::initializer_list<std::uint32_t> versions) {
+    std::vector<std::uint8_t> body;
+    const auto push32 = [&body](std::uint32_t value) {
+        body.push_back(static_cast<std::uint8_t>(value >> 24U));
+        body.push_back(static_cast<std::uint8_t>(value >> 16U));
+        body.push_back(static_cast<std::uint8_t>(value >> 8U));
+        body.push_back(static_cast<std::uint8_t>(value));
+    };
+    for (const std::uint32_t version: versions) {
+        push32(version);
+    }
+    std::vector<std::uint8_t> wire;
+    wire.push_back(0x11);
+    wire.push_back(static_cast<std::uint8_t>(body.size()));
+    wire.insert(wire.end(), body.begin(), body.end());
+    return wire;
+}
+
+} // namespace
+
+TEST(QuicTransportParamsCodecTest, VersionInformationRoundTripsBothDirections) {
+    // Client: Chosen + compatible versions, Chosen included (RFC 9368 §3).
+    fiber::quic::QuicTransportParams client_params{};
+    client_params.version_information.present = true;
+    client_params.version_information.chosen = fiber::quic::kQuicVersion2;
+    client_params.version_information.available_count = 2;
+    client_params.version_information.available = {fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion1};
+
+    std::array<std::uint8_t, 256> buf{};
+    fiber::quic::QuicWriteCursor out(buf.data(), buf.size());
+    auto written = fiber::quic::quic_create_transport_params(fiber::quic::QuicTransportParamOwner::Client, &out,
+                                                             client_params);
+    ASSERT_TRUE(written.has_value());
+
+    fiber::quic::QuicTransportParams parsed{};
+    fiber::quic::QuicReadCursor in(buf.data(), *written);
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed));
+    ASSERT_TRUE(parsed.version_information.present);
+    EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion2);
+    ASSERT_EQ(parsed.version_information.available_count, 2U);
+    EXPECT_EQ(parsed.version_information.available[0], fiber::quic::kQuicVersion2);
+    EXPECT_EQ(parsed.version_information.available[1], fiber::quic::kQuicVersion1);
+
+    // Server: Chosen + Fully Deployed Versions; the Chosen Version may be
+    // absent from the list (RFC 9368 §5: a version being retired).
+    fiber::quic::QuicTransportParams server_params{};
+    server_params.version_information.present = true;
+    server_params.version_information.chosen = fiber::quic::kQuicVersion1;
+    server_params.version_information.available_count = 1;
+    server_params.version_information.available[0] = fiber::quic::kQuicVersion2;
+
+    fiber::quic::QuicWriteCursor out2(buf.data(), buf.size());
+    written = fiber::quic::quic_create_transport_params(fiber::quic::QuicTransportParamOwner::Server, &out2,
+                                                        server_params);
+    ASSERT_TRUE(written.has_value());
+    fiber::quic::QuicReadCursor in2(buf.data(), *written);
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in2, parsed));
+    ASSERT_TRUE(parsed.version_information.present);
+    EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion1);
+    ASSERT_EQ(parsed.version_information.available_count, 1U);
+
+    // A lone Chosen Version (empty Available list) is legal from a server.
+    fiber::quic::QuicTransportParams lone{};
+    lone.version_information.present = true;
+    lone.version_information.chosen = fiber::quic::kQuicVersion2;
+    fiber::quic::QuicWriteCursor out3(buf.data(), buf.size());
+    written = fiber::quic::quic_create_transport_params(fiber::quic::QuicTransportParamOwner::Server, &out3, lone);
+    ASSERT_TRUE(written.has_value());
+    fiber::quic::QuicReadCursor in3(buf.data(), *written);
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in3, parsed));
+    EXPECT_EQ(parsed.version_information.available_count, 0U);
+}
+
+TEST(QuicTransportParamsCodecTest, RejectsMalformedVersionInformation) {
+    const std::uint32_t v2 = fiber::quic::kQuicVersion2;
+    const std::uint32_t v1 = fiber::quic::kQuicVersion1;
+
+    struct Case {
+        const char *name;
+        std::vector<std::uint8_t> wire;
+    };
+    const std::vector<Case> cases = {
+            {.name = "too short", .wire = version_information_bytes({})},
+            {.name = "not multiple of four", .wire = {0x11, 0x05, 0x6b, 0x33, 0x43, 0xcf, 0x00}},
+            {.name = "zero chosen", .wire = version_information_bytes({0U, v1})},
+            {.name = "zero available", .wire = version_information_bytes({v2, 0U})},
+            {.name = "nine available entries",
+             .wire = version_information_bytes({v2, v2, v2, v2, v2, v2, v2, v2, v2, v1})},
+    };
+    for (const Case &test: cases) {
+        fiber::quic::QuicTransportParams parsed{};
+        fiber::quic::QuicReadCursor in(test.wire.data(), test.wire.size());
+        EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed))
+                << test.name;
+    }
+}
+
+TEST(QuicTransportParamsCodecTest, ServerRejectsClientChosenMissingFromAvailable) {
+    // RFC 9368 §3: the client's Available Versions MUST contain the Chosen
+    // Version; a server treats anything else as a parsing failure.
+    const auto wire = version_information_bytes({fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion1});
+
+    fiber::quic::QuicTransportParams parsed{};
+    fiber::quic::QuicReadCursor server_side(wire.data(), wire.size());
+    EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, server_side,
+                                                          parsed));
+
+    // The same list from a server (Chosen may be outside Available) parses.
+    fiber::quic::QuicReadCursor client_side(wire.data(), wire.size());
+    EXPECT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, client_side,
+                                                         parsed));
+}
+
+TEST(QuicTransportParamsCodecTest, RejectsDuplicateVersionInformation) {
+    auto wire = version_information_bytes({fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion2});
+    const auto again = version_information_bytes({fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion2});
+    wire.insert(wire.end(), again.begin(), again.end());
+
+    fiber::quic::QuicTransportParams parsed{};
+    fiber::quic::QuicReadCursor in(wire.data(), wire.size());
+    EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed));
 }

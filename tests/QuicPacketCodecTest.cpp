@@ -176,8 +176,11 @@ TEST(QuicPacketCodecTest, CreatesVersionNegotiationPacket) {
     auto parsed = fiber::quic::quic_parse_packet_header(buf.data(), *written, 0);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->type, fiber::quic::QuicPacketType::VersionNegotiation);
-    ASSERT_EQ(parsed->version_list.len, 4U);
+    // The advertisement mirrors kQuicSupportedVersions (v1, then v2).
+    ASSERT_EQ(parsed->version_list.len, 8U);
     EXPECT_EQ(parsed->version_list.data[3], 1U);
+    EXPECT_EQ(parsed->version_list.data[7], 0xcfU);
+    EXPECT_EQ(parsed->version_list.data[4], 0x6bU);
 
     auto malformed = fiber::quic::quic_parse_packet_header(buf.data(), *written - 1, 0);
     EXPECT_FALSE(malformed.has_value());

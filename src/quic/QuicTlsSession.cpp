@@ -144,6 +144,33 @@ struct QuicServerTransportParamsWire {
     std::size_t zero_rtt_len = 0; // the leading slice governing early data — the 0-RTT gate's binding
 };
 
+// version_information (RFC 9368 §3): mandatory on v2 connections (RFC 9369
+// §4), absent on v1 — v1-only peers predate it and §8 keeps them tolerated.
+// Client: Available Versions = versions this first flight is compatible with,
+// descending preference; without compatible negotiation the v2 first flight
+// speaks only v2. Server: the Fully Deployed Versions of this build.
+void fill_version_information(QuicConnection &connection, QuicTransportParams &params,
+                              QuicTransportParamOwner owner) noexcept {
+    if (connection.version() != kQuicVersion2) {
+        return;
+    }
+    params.version_information.present = true;
+    params.version_information.chosen = connection.version();
+    if (owner == QuicTransportParamOwner::Client) {
+        params.version_information.available_count = 1;
+        params.version_information.available[0] = kQuicVersion2;
+        return;
+    }
+    std::uint8_t count = 0;
+    for (const std::uint32_t supported: kQuicSupportedVersions) {
+        if (count >= params.version_information.available.size()) {
+            break;
+        }
+        params.version_information.available[count++] = supported;
+    }
+    params.version_information.available_count = count;
+}
+
 [[nodiscard]] common::IoResult<std::size_t>
 create_client_transport_params(QuicConnection &connection, std::uint8_t *out, std::size_t out_cap) noexcept {
     const QuicTransportSettings &settings = connection.local_transport();
@@ -162,6 +189,7 @@ create_client_transport_params(QuicConnection &connection, std::uint8_t *out, st
     params.disable_active_migration = settings.disable_active_migration;
     params.has_initial_source_connection_id = true;
     params.initial_source_connection_id = connection.local_connection_id();
+    fill_version_information(connection, params, QuicTransportParamOwner::Client);
 
     QuicWriteCursor writer(out, out_cap);
     return quic_create_transport_params(QuicTransportParamOwner::Client, &writer, params);
@@ -196,6 +224,7 @@ create_server_transport_params(QuicConnection &connection, std::uint8_t *out, st
         params.has_retry_source_connection_id = true;
         params.retry_source_connection_id = connection.retry_source_connection_id();
     }
+    fill_version_information(connection, params, QuicTransportParamOwner::Server);
 
     QuicWriteCursor writer(out, out_cap);
     std::size_t zero_rtt_len = 0;
@@ -301,7 +330,6 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
     server_cfg_.now_unix_ms = system_now_unix_ms();
     server_cfg_.quic = &quic_cb_;
     server_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
-    server_cfg_.quic_transport_params_type = connection_.version_spec().transport_params_ext;
     // The 0-RTT consistency gate's binding (10 §6.1): the codec guarantees the
     // early-data-relevant params sit in the leading slice, so the context is a
     // prefix view of the same stable buffer the EE extension borrows.
@@ -396,7 +424,6 @@ common::IoResult<void> QuicTlsSession::init_client(const net::TlsClientParam &pa
     client_cfg_.max_version = tls::kTlsVersionTls13;
     client_cfg_.quic = &quic_cb_;
     client_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
-    client_cfg_.quic_transport_params_type = connection_.version_spec().transport_params_ext;
 
     quic_cb_ = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
                                      .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
@@ -695,6 +722,13 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
     if (!parsed) {
         connection_.close(QuicErrorCode::TransportParameterError);
         return std::unexpected(parsed.error());
+    }
+    // RFC 9368 §4: the peer's Chosen Version must equal the connection's
+    // version — anything else is a version negotiation failure with its own
+    // error code, not a transport parameter error.
+    if (params.version_information.present && params.version_information.chosen != connection_.version()) {
+        connection_.close(QuicErrorCode::VersionNegotiationError);
+        return std::unexpected(common::IoErr::Invalid);
     }
     auto applied = connection_.apply_peer_transport_params(params);
     if (!applied) {

@@ -135,6 +135,7 @@ enum class QuicErrorCode : std::uint64_t {
     KeyUpdateError = 0x0E,
     AeadLimitReached = 0x0F,
     NoViablePath = 0x10,
+    VersionNegotiationError = 0x11, // RFC 9368 §10.2
 };
 
 // RFC 9000 §20.1: a TLS failure during the handshake is reported to the peer as

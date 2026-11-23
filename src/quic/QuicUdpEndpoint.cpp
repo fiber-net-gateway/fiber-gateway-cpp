@@ -74,6 +74,7 @@ encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHea
 
     QuicConnection::Options conn_options{};
     conn_options.role = QuicConnectionRole::Server;
+    conn_options.version = packet.version;
     conn_options.local_addr = datagram.local;
     conn_options.remote_addr = datagram.peer;
     conn_options.original_destination_connection_id = packet.dcid;
@@ -1673,6 +1674,7 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
 
     QuicConnection::Options conn_options{};
     conn_options.role = QuicConnectionRole::Server;
+    conn_options.version = packet.version;
     conn_options.local_addr = datagram.local;
     conn_options.remote_addr = datagram.peer;
     conn_options.original_destination_connection_id = validation.original_destination_connection_id;
@@ -2076,7 +2078,7 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         }
 
         QuicPacketHeader header{};
-        quic_init_packet_header(header, space, connection.key_phase());
+        quic_init_packet_header(header, space, connection.version_spec(), connection.key_phase());
         header.version = connection.version();
         header.dcid = candidate.remote_connection_id;
         header.scid = connection.local_connection_id();
@@ -2264,7 +2266,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
         }
 
         QuicPacketHeader header{};
-        quic_init_packet_header(header, space, connection.key_phase());
+        quic_init_packet_header(header, space, connection.version_spec(), connection.key_phase());
         header.version = connection.version();
         header.dcid = path->remote_connection_id;
         header.scid = connection.local_connection_id();
@@ -2272,7 +2274,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             header.level = level;
             header.long_header = true;
             header.type = QuicPacketType::ZeroRtt;
-            header.flags = kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeZeroRtt |
+            header.flags = kPacketFlagLong | kPacketFlagFixed | connection.version_spec().zero_rtt_type_bits |
                            static_cast<std::uint8_t>(header.pn_len - 1);
             header.protected_flags = header.flags;
         }

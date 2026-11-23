@@ -457,3 +457,96 @@ TEST(QuicCryptoTest, ClosesAtConnectionLifetimeAuthenticationFailureLimit) {
     EXPECT_FALSE(connection.record_application_authentication_failure());
     EXPECT_EQ(connection.close_error(), fiber::quic::QuicErrorCode::AeadLimitReached);
 }
+
+// ---------------------------------------------------------------------------
+// QUIC v2 (RFC 9369 Appendix A) known-answer vectors. Every constant these
+// derive from is independently reproducible: feature/quic_v2_kat.py recomputes
+// salt, retry statics and all secrets from the RFC's derivation strings.
+
+TEST(QuicCryptoTest, DerivesRfc9369V2InitialSecrets) {
+    auto dcid = cid_from_hex("8394c8f03e515708");
+
+    auto secrets = fiber::quic::quic_derive_initial_secrets(fiber::quic::kQuicV2Spec, dcid);
+
+    ASSERT_TRUE(secrets.has_value());
+    // RFC 9369 Appendix A.1.
+    EXPECT_EQ(vec_from_array(secrets->initial),
+              hex("2062e8b3cd8d52092614b8071d0aa1fb7c2e3ac193f78b280e72d8f5751f6aba"));
+    EXPECT_EQ(vec_from_array(secrets->client), hex("14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"));
+    EXPECT_EQ(vec_from_array(secrets->server), hex("0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1"));
+}
+
+TEST(QuicCryptoTest, InitializesV2InitialPacketProtectionKeysForServerRole) {
+    auto dcid = cid_from_hex("8394c8f03e515708");
+    fiber::quic::QuicCryptoState state{};
+
+    auto initialized = fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                             fiber::quic::kQuicV2Spec);
+
+    ASSERT_TRUE(initialized.has_value());
+    ASSERT_TRUE(state.initial_ready());
+    // Server reads with the client secret, writes with the server secret
+    // (RFC 9369 Appendix A.1): IV via "quicv2 iv", HP via "quicv2 hp".
+    EXPECT_EQ(vec_from_bytes(state.initial_read().packet->secret.data(), state.initial_read().packet->secret_len),
+              hex("14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"));
+    EXPECT_EQ(vec_from_array(state.initial_read().packet->iv), hex("91f73e2351d8fa91660e909f"));
+    EXPECT_EQ(vec_from_bytes(state.initial_read().header->key.data(), state.initial_read().header->key_len),
+              hex("45b95e15235d6f45a6b19cbcb0294ba9"));
+    EXPECT_EQ(vec_from_bytes(state.initial_write().packet->secret.data(), state.initial_write().packet->secret_len),
+              hex("0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1"));
+    EXPECT_EQ(vec_from_array(state.initial_write().packet->iv), hex("dd13c276499c0249d3310652"));
+    EXPECT_EQ(vec_from_bytes(state.initial_write().header->key.data(), state.initial_write().header->key_len),
+              hex("edf6d05c83121201b436e16877593c3a"));
+}
+
+TEST(QuicCryptoTest, ValidatesRfc9369V2RetryIntegrityTag) {
+    // RFC 9369 Appendix A.4: a complete v2 Retry packet for ODCID
+    // 0x8394c8f03e515708. The v1 statics must not validate it.
+    const auto packet = hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d9555436"
+                            "65dcc7b6");
+    ASSERT_GE(packet.size(), fiber::quic::kAeadTagLength);
+    auto odcid = cid_from_hex("8394c8f03e515708");
+
+    auto valid = fiber::quic::quic_validate_retry_integrity_tag(fiber::quic::kQuicV2Spec, odcid, packet.data(),
+                                                                packet.size());
+    ASSERT_TRUE(valid.has_value());
+    EXPECT_TRUE(*valid);
+
+    auto as_v1 = fiber::quic::quic_validate_retry_integrity_tag(fiber::quic::kQuicV1Spec, odcid, packet.data(),
+                                                                packet.size());
+    ASSERT_TRUE(as_v1.has_value());
+    EXPECT_FALSE(*as_v1);
+
+    std::vector<std::uint8_t> tampered = packet;
+    tampered[tampered.size() - 1] ^= 0x01U;
+    auto invalid = fiber::quic::quic_validate_retry_integrity_tag(fiber::quic::kQuicV2Spec, odcid, tampered.data(),
+                                                                  tampered.size());
+    ASSERT_TRUE(invalid.has_value());
+    EXPECT_FALSE(*invalid);
+}
+
+TEST(QuicCryptoTest, V2LabelsApplyToTrafficSecretsAndKeyUpdate) {
+    // RFC 9369 Appendix A.5: a 1-RTT secret expanded through the quicv2
+    // key/iv/hp/ku labels (ChaCha20-Poly1305 shape, 32-byte key material).
+    const auto secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
+    ASSERT_EQ(secret.size(), 32U);
+
+    fiber::quic::QuicCryptoState state{};
+    ASSERT_TRUE(state.ensure_application());
+    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(state.application_read(),
+                                                               fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
+                                                               secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(state.application_write(),
+                                                               fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
+                                                               secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
+    EXPECT_EQ(vec_from_array(state.application_write().packet->iv), hex("a6b5bc6ab7dafce30ffff5dd"));
+    EXPECT_EQ(vec_from_bytes(state.application_write().header->key.data(), state.application_write().header->key_len),
+              hex("d659760d2ba434a226fd37b35c69e2da8211d10c4f12538787d65645d5d1b8e2"));
+
+    // The next-generation secret comes from "quicv2 ku".
+    auto derived = fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV2Spec);
+    ASSERT_TRUE(derived.has_value());
+    EXPECT_EQ(vec_from_bytes(state.next_application_write().packet->secret.data(),
+                             state.next_application_write().packet->secret_len),
+              hex("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88"));
+}

@@ -1,6 +1,7 @@
 #ifndef FIBER_QUIC_QUIC_TRANSPORT_PARAMS_CODEC_H
 #define FIBER_QUIC_QUIC_TRANSPORT_PARAMS_CODEC_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -28,6 +29,9 @@ inline constexpr std::uint64_t kQuicTpPreferredAddress = 0x0D;
 inline constexpr std::uint64_t kQuicTpActiveConnectionIdLimit = 0x0E;
 inline constexpr std::uint64_t kQuicTpInitialSourceConnectionId = 0x0F;
 inline constexpr std::uint64_t kQuicTpRetrySourceConnectionId = 0x10;
+// RFC 9368 §3/§10.1: Chosen Version + Available Versions. Mandatory for QUIC
+// v2 endpoints (RFC 9369 §4) to authenticate version negotiation.
+inline constexpr std::uint64_t kQuicTpVersionInformation = 0x11;
 
 enum class QuicTransportParamOwner : std::uint8_t {
     Client,
@@ -39,6 +43,18 @@ struct QuicPreferredAddress {
     net::SocketAddress ipv6 = net::SocketAddress::any_v6();
     QuicConnectionId connection_id{};
     std::uint8_t stateless_reset_token[kStatelessResetTokenLength]{};
+};
+
+// version_information (RFC 9368 §3). Bounded wire list: no legitimate peer
+// needs more than a handful of versions plus grease entries; longer lists
+// are a parsing failure rather than a truncation.
+inline constexpr std::uint8_t kQuicMaxVersionInformationEntries = 8;
+
+struct QuicVersionInfo {
+    bool present = false;
+    std::uint32_t chosen = 0;
+    std::uint8_t available_count = 0;
+    std::array<std::uint32_t, kQuicMaxVersionInformationEntries> available{};
 };
 
 struct QuicTransportParams {
@@ -66,6 +82,7 @@ struct QuicTransportParams {
     QuicConnectionId retry_source_connection_id{};
     std::uint8_t stateless_reset_token[kStatelessResetTokenLength]{};
     QuicPreferredAddress preferred_address{};
+    QuicVersionInfo version_information{};
 };
 
 [[nodiscard]] bool quic_is_reserved_transport_param(std::uint64_t id) noexcept;

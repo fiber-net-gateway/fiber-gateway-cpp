@@ -8,8 +8,11 @@
 
 namespace fiber::quic {
 
-// Wire version identifiers (RFC 9000 §15, RFC 9369 §3).
+// Wire version identifiers (RFC 9000 §15, RFC 9369 §3.1). The v2 number is
+// the first four bytes of sha256("QUICv2 version number"); every other v2
+// constant below derives the same way (see feature/quic_v2_kat.py).
 inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
+inline constexpr std::uint32_t kQuicVersion2 = 0x6b3343cf;
 
 // Everything that differs between QUIC versions. RFC 9369 keeps v2 a
 // constants-only delta over v1, so a version is fully described by this row:
@@ -18,23 +21,26 @@ inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
 // threads it explicitly through the crypto entry points.
 struct QuicVersionSpec {
     std::uint32_t version = kQuicVersion1;
-    // Initial-secret salt, 20 bytes (RFC 9001 §5.2 / RFC 9369 §3.2).
+    // Initial-secret salt, 20 bytes (RFC 9001 §5.2 / RFC 9369 §3.3.1).
     std::span<const std::uint8_t> initial_salt{};
-    // Packet-protection labels (RFC 9001 §5.1 / RFC 9369 §3.3). They apply to
-    // every packet number space — the traffic secrets of each space are mapped
-    // to key/iv/hp through these — not just to Initial.
+    // Packet-protection labels (RFC 9001 §5.1 / RFC 9369 §3.3.2). They apply
+    // to every packet number space — the traffic secrets of each space are
+    // mapped to key/iv/hp through these — not just to Initial.
     const char *key_label = nullptr;
     const char *iv_label = nullptr;
     const char *hp_label = nullptr;
-    // Key-update secret label (RFC 9001 §6.1 / RFC 9369 §3.3).
+    // Key-update secret label (RFC 9001 §6.1 / RFC 9369 §3.3.2).
     const char *ku_label = nullptr;
     // Retry integrity static AEAD key (16 bytes) and nonce (12 bytes)
-    // (RFC 9001 §5.8 / RFC 9369 §4).
+    // (RFC 9001 §5.8 / RFC 9369 §3.3.3).
     std::span<const std::uint8_t> retry_key{};
     std::span<const std::uint8_t> retry_nonce{};
-    // TLS extension carrying the transport parameters (RFC 9001 §7.4 /
-    // RFC 9369 §5): 0x39 for v1, 0x3a for v2.
-    std::uint16_t transport_params_ext = 0x39;
+    // Long-header Type bits (the 0x30 mask) for each packet type. v2 permutes
+    // all four (RFC 9369 §3.2); the header layout itself is unchanged.
+    std::uint8_t initial_type_bits = 0x00;
+    std::uint8_t zero_rtt_type_bits = 0x00;
+    std::uint8_t handshake_type_bits = 0x00;
+    std::uint8_t retry_type_bits = 0x00;
 };
 
 namespace detail {
@@ -52,6 +58,22 @@ inline constexpr std::uint8_t kQuicV1RetryIntegrityNonce[] = {
         0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 };
 
+// sha256("QUICv2 salt"), first 20 bytes (RFC 9369 §3.3.1).
+inline constexpr std::uint8_t kQuicV2InitialSalt[] = {
+        0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93,
+        0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+};
+
+// Static key/nonce for the v2 Retry Integrity Tag (RFC 9369 §3.3.3), derived
+// from sha256("QUICv2 retry secret") via the quicv2 key/iv labels.
+inline constexpr std::uint8_t kQuicV2RetryIntegrityKey[] = {
+        0x8f, 0xb4, 0xb0, 0x1b, 0x56, 0xac, 0x48, 0xe2, 0x60, 0xfb, 0xcb, 0xce, 0xad, 0x7c, 0xcc, 0x92,
+};
+
+inline constexpr std::uint8_t kQuicV2RetryIntegrityNonce[] = {
+        0xd8, 0x69, 0x69, 0xbc, 0x2d, 0x7c, 0x6d, 0x99, 0x90, 0xef, 0xb0, 0x4a,
+};
+
 inline constexpr QuicVersionSpec kQuicVersionSpecs[] = {
         {
                 .version = kQuicVersion1,
@@ -62,16 +84,36 @@ inline constexpr QuicVersionSpec kQuicVersionSpecs[] = {
                 .ku_label = "quic ku",
                 .retry_key = kQuicV1RetryIntegrityKey,
                 .retry_nonce = kQuicV1RetryIntegrityNonce,
-                .transport_params_ext = 0x39,
+                // RFC 9000 §17: Initial 0b00, 0-RTT 0b01, Handshake 0b10, Retry 0b11.
+                .initial_type_bits = 0x00,
+                .zero_rtt_type_bits = 0x10,
+                .handshake_type_bits = 0x20,
+                .retry_type_bits = 0x30,
+        },
+        {
+                .version = kQuicVersion2,
+                .initial_salt = kQuicV2InitialSalt,
+                .key_label = "quicv2 key",
+                .iv_label = "quicv2 iv",
+                .hp_label = "quicv2 hp",
+                .ku_label = "quicv2 ku",
+                .retry_key = kQuicV2RetryIntegrityKey,
+                .retry_nonce = kQuicV2RetryIntegrityNonce,
+                // RFC 9369 §3.2: Initial 0b01, 0-RTT 0b10, Handshake 0b11, Retry 0b00.
+                .initial_type_bits = 0x10,
+                .zero_rtt_type_bits = 0x20,
+                .handshake_type_bits = 0x30,
+                .retry_type_bits = 0x00,
         },
 };
 
 } // namespace detail
 
-// Versions a server advertises in Version Negotiation packets, most preferred
-// first. Version negotiation wiring (feature/quic_v2.md S3) will source this
-// from endpoint configuration.
-inline constexpr std::array<std::uint32_t, 1> kQuicSupportedVersions{kQuicVersion1};
+// Versions a server advertises (Version Negotiation packets and the
+// version_information transport parameter's Available Versions), most
+// preferred first. Version negotiation wiring (feature/quic_v2.md S3) will
+// source this from endpoint configuration.
+inline constexpr std::array<std::uint32_t, 2> kQuicSupportedVersions{kQuicVersion1, kQuicVersion2};
 
 // Returns nullptr for versions this build cannot speak (including grease and
 // the version-negotiation sentinel 0).
@@ -88,10 +130,11 @@ inline constexpr std::array<std::uint32_t, 1> kQuicSupportedVersions{kQuicVersio
     return quic_version_spec(version) != nullptr;
 }
 
-// Direct handle on the v1 row — test harnesses and fixtures that do not model
-// a versioned connection pass this to the crypto entry points. Production
+// Direct handles on the rows — test harnesses and fixtures that do not model
+// a versioned connection pass these to the crypto entry points. Production
 // paths resolve through QuicConnection::version_spec() instead.
 inline constexpr const QuicVersionSpec &kQuicV1Spec = *quic_version_spec(kQuicVersion1);
+inline constexpr const QuicVersionSpec &kQuicV2Spec = *quic_version_spec(kQuicVersion2);
 
 } // namespace fiber::quic
 

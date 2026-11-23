@@ -75,7 +75,6 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
     // driven by the config staging.
     if (cfg.quic != nullptr) {
         in.quic_transport_params = cfg.quic_transport_params;
-        in.quic_transport_params_type = cfg.quic_transport_params_type;
     }
     if (psk_offered) {
         const TlsSuiteInfo *psk_info = tls_suite_info(session->suite);

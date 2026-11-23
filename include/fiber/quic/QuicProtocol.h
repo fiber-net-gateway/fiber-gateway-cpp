@@ -25,6 +25,10 @@ inline constexpr std::uint8_t kPacketFlagLongTypeMask = 0x30;
 inline constexpr std::uint8_t kPacketFlagKeyPhase = 0x04;
 inline constexpr std::uint8_t kPacketFlagPnLengthMask = 0x03;
 
+// v1 long-header Type bits (RFC 9000 §17). v2 permutes all four
+// (RFC 9369 §3.2) — encoding goes through quic_long_header_type_bits()
+// with the connection's version spec; these stay for v1-only call sites
+// (fuzzer crafting, vectors).
 inline constexpr std::uint8_t kLongPacketTypeInitial = 0x00;
 inline constexpr std::uint8_t kLongPacketTypeZeroRtt = 0x10;
 inline constexpr std::uint8_t kLongPacketTypeHandshake = 0x20;
@@ -39,6 +43,25 @@ enum class QuicPacketType : std::uint8_t {
     VersionNegotiation,
     UnsupportedVersion,
 };
+
+// The 0x30-mask Type bits a long header of `version` carries for `type`.
+// Retry/VersionNegotiation/UnsupportedVersion/Short never encode through
+// here on the send path except Retry; the value is 0 for the rest.
+[[nodiscard]] constexpr std::uint8_t quic_long_header_type_bits(QuicPacketType type,
+                                                                const QuicVersionSpec &version) noexcept {
+    switch (type) {
+        case QuicPacketType::Initial:
+            return version.initial_type_bits;
+        case QuicPacketType::ZeroRtt:
+            return version.zero_rtt_type_bits;
+        case QuicPacketType::Handshake:
+            return version.handshake_type_bits;
+        case QuicPacketType::Retry:
+            return version.retry_type_bits;
+        default:
+            return 0;
+    }
+}
 
 struct QuicPacketHeader {
     const std::uint8_t *packet_data = nullptr;

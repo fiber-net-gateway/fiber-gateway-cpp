@@ -113,6 +113,54 @@ TEST(QuicTransportCodecTest, ParsesInitialLongHeaderAndPacketLength) {
     EXPECT_EQ(packet->protected_pn, datagram.data() + protected_pn_offset);
 }
 
+TEST(QuicTransportCodecTest, ParsesV2LongHeaderTypeBits) {
+    // RFC 9369 §3.2 permutes the long-header Type field: Initial 0b01,
+    // 0-RTT 0b10, Handshake 0b11, Retry 0b00 — the v1 Initial pattern (0b00)
+    // is a v2 Retry.
+    const std::array<std::uint8_t, 4> dcid{0x01, 0x02, 0x03, 0x04};
+    const auto build = [&](std::uint8_t type_bits, std::size_t payload_len) {
+        std::vector<std::uint8_t> datagram(64);
+        fiber::quic::QuicWriteCursor out(datagram.data(), datagram.size());
+        (void) out.write_u8(fiber::quic::kPacketFlagLong | fiber::quic::kPacketFlagFixed | type_bits | 0x03);
+        (void) out.write_be32(fiber::quic::kQuicVersion2);
+        (void) out.write_u8(4);
+        (void) out.write_bytes(dcid.data(), dcid.size());
+        (void) out.write_u8(0);
+        if (type_bits != fiber::quic::kQuicV2Spec.retry_type_bits) {
+            (void) fiber::quic::quic_write_varint(out, 0); // token length (Initial)
+            (void) fiber::quic::quic_write_varint(out, payload_len);
+        }
+        (void) out.write_be32(0x01020304);
+        datagram.resize(out.offset());
+        return datagram;
+    };
+
+    auto retry = build(fiber::quic::kQuicV2Spec.retry_type_bits, 0);
+    retry.resize(retry.size() + fiber::quic::kAeadTagLength);
+    auto packet = fiber::quic::quic_parse_packet_header(retry.data(), retry.size(), 0);
+    ASSERT_TRUE(packet.has_value());
+    EXPECT_EQ(packet->type, fiber::quic::QuicPacketType::Retry);
+    EXPECT_EQ(packet->version, fiber::quic::kQuicVersion2);
+
+    auto datagram = build(fiber::quic::kQuicV2Spec.initial_type_bits, 4);
+    packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 0);
+    ASSERT_TRUE(packet.has_value());
+    EXPECT_EQ(packet->type, fiber::quic::QuicPacketType::Initial);
+    EXPECT_EQ(packet->level, fiber::quic::QuicEncryptionLevel::Initial);
+
+    datagram = build(fiber::quic::kQuicV2Spec.zero_rtt_type_bits, 4);
+    packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 0);
+    ASSERT_TRUE(packet.has_value());
+    EXPECT_EQ(packet->type, fiber::quic::QuicPacketType::ZeroRtt);
+    EXPECT_EQ(packet->level, fiber::quic::QuicEncryptionLevel::EarlyData);
+
+    datagram = build(fiber::quic::kQuicV2Spec.handshake_type_bits, 4);
+    packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 0);
+    ASSERT_TRUE(packet.has_value());
+    EXPECT_EQ(packet->type, fiber::quic::QuicPacketType::Handshake);
+    EXPECT_EQ(packet->level, fiber::quic::QuicEncryptionLevel::Handshake);
+}
+
 TEST(QuicTransportCodecTest, ParsesUnsupportedVersionLongHeaderCids) {
     std::array<std::uint8_t, 32> datagram{};
     fiber::quic::QuicWriteCursor out(datagram.data(), datagram.size());
@@ -219,7 +267,8 @@ TEST(QuicTransportCodecTest, ParsesVersionNegotiationWithoutFixedBit) {
 // server still recognizes another version (and can answer it with Version
 // Negotiation) whatever the rest of the first byte holds.
 TEST(QuicTransportCodecTest, ParsesUnsupportedVersionWithoutFixedBit) {
-    auto datagram = long_header_with(fiber::quic::kPacketFlagLong, 0x6b3343cfU, {});
+    // 0x709a50c4 is RFC 9369's provisional v2 draft codepoint — unknown here.
+    auto datagram = long_header_with(fiber::quic::kPacketFlagLong, 0x709a50c4U, {});
     datagram.resize(64, 0);
 
     auto packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 0);
@@ -343,7 +392,7 @@ TEST(QuicTransportCodecTest, InitializesPacketHeaderFromPacketNumberSpaceLevel) 
     initial.next_packet_number = 127;
     fiber::quic::QuicPacketHeader initial_packet{};
 
-    fiber::quic::quic_init_packet_header(initial_packet, initial);
+    fiber::quic::quic_init_packet_header(initial_packet, initial, fiber::quic::kQuicV1Spec);
 
     EXPECT_TRUE(initial_packet.long_header);
     EXPECT_EQ(initial_packet.type, fiber::quic::QuicPacketType::Initial);
@@ -357,7 +406,7 @@ TEST(QuicTransportCodecTest, InitializesPacketHeaderFromPacketNumberSpaceLevel) 
     application.reset(fiber::quic::QuicEncryptionLevel::Application);
     fiber::quic::QuicPacketHeader app_packet{};
 
-    fiber::quic::quic_init_packet_header(app_packet, application);
+    fiber::quic::quic_init_packet_header(app_packet, application, fiber::quic::kQuicV1Spec);
 
     EXPECT_FALSE(app_packet.long_header);
     EXPECT_EQ(app_packet.type, fiber::quic::QuicPacketType::Short);

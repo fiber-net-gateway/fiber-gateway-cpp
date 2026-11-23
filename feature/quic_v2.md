@@ -25,12 +25,40 @@
 
 | 项 | v1 (RFC 9001) | v2 (RFC 9369) |
 |---|---|---|
-| 版本号 | `0x00000001` | `0x6b3343cf` |
-| Initial salt(20B) | `38762cf7f55934b34d179ae6a4c80cadccbb7f0a` | RFC 9369 §3.2(S2 摘录) |
-| 包保护 HKDF 标签 | `quic key` / `quic iv` / `quic hp` | `quicv2 key` / `quicv2 iv` / `quicv2 hp` |
+| 版本号 | `0x00000001` | `0x6b3343cf`(§3.1) |
+| Initial salt(20B) | `38762cf7f55934b34d179ae6a4c80cadccbb7f0a` | `0dede3def700a6db819381be6e269dcbf9bd2ed9`(§3.3.1) |
+| 包保护 HKDF 标签 | `quic key` / `quic iv` / `quic hp` | `quicv2 key` / `quicv2 iv` / `quicv2 hp`(§3.3.2) |
 | 密钥更新标签 | `quic ku` | `quicv2 ku` |
-| Retry 完整性静态 key/nonce | `be0c690b9f66575a1d766b54e368c84e` / `461599d35d632bf2239825bb` | RFC 9369 §4 新静态值(S2 摘录) |
-| 传输参数 TLS 扩展号 | `0x39` (57) | `0x3a` (58)(RFC 9369 §5) |
+| Retry 完整性静态 key/nonce | `be0c690b9f66575a1d766b54e368c84e` / `461599d35d632bf2239825bb` | `8fb4b01b56ac48e260fbcbcead7ccc92` / `d86969bc2d7c6d9990efb04a`(§3.3.3) |
+| **长头 Type 位(0x30 掩码)** | Initial=00 / 0-RTT=01 / Handshake=10 / Retry=11 | **Initial=01 / 0-RTT=10 / Handshake=11 / Retry=00**(§3.2) |
+
+> 2026-11-23 RFC 原文核对修正两处:①v2 **没有**传输参数 TLS 扩展号变更(0x39 两版本
+> 通用,S1 预留的 `quic_transport_params_type` 线程化已在 S2 回退);②长头 Type 位
+> 全排列不同 —— 原方案误把"长头布局"整体列为不变项,布局不变但类型编码必须参数化
+> (QuicVersionSpec 的 `*_type_bits` 四字段)。
+
+**v2 常量全部可从 RFC 给出的生成公式独立派生**(version=sha256("QUICv2 version
+number")[:4]、salt=sha256("QUICv2 salt")[:20]、retry 静态值=sha256("QUICv2 retry
+secret") 经 quicv2 标签展开),`feature/quic_v2_kat.py` 一键复核并与 RFC 9369
+Appendix A 向量交叉验证 —— 常量零手抄风险。
+
+### 3.1 RFC 9368 带来的必做项(S2/S3 范围修正)
+
+RFC 9369 §4:"任何支持 v2 的端点 **MUST** 发送、处理并校验 RFC 9368 的
+`version_information` 传输参数"(TP id 0x11:Chosen Version + Available Versions):
+
+- 结构性解析失败(长度非 4 倍、Chosen/Available 为 0、客户端 Available 不含
+  Chosen)→ TRANSPORT_PARAMETER_ERROR 关闭(RFC 9368 §4)。
+- 语义失配(peer Chosen ≠ 连接版本)→ **VERSION_NEGOTIATION_ERROR(0x11,新增传输
+  错误码)**关闭。
+- v1 连接不发送该参数(v1-only 对端依赖 RFC 9368 §8 的容忍规则)。
+- S3 追加:client" reacted-to-VN"状态跟踪 + Available Versions"会同选择"校验 +
+  §8 v1 缺省回退。
+
+兼容协商(compatible negotiation,RFC 9368 §2.3:v1↔v2 握手中途无 RTT 损失切换)
+是 SHOULD:**暂不实现**。理由:D1(客户端 v2 优先)+ 不兼容 VN 回落已功能完备,
+兼容协商需要首飞转换与双版本 Initial 密钥并存,收益(省一 RTT)与本实现当前阶段
+不匹配;列为后续独立事项。
 
 语义要点:
 
@@ -186,10 +214,20 @@ VN 只在握手前、无已认证包时被接受(现有状态门),回落走既�
 
 | Slice | 内容 | 出口判据 |
 |---|---|---|
-| **S1** 版本参数化 | QuicVersionSpec 表 + 硬编码收编 + TLS 扩展号参数化 + Options.version | 纯重构,v1 行为零变化,全量绿。**已完成(2026-11-23)** |
-| **S2** v2 常量 | v2 行入表 + RFC 常量核对 + KAT 管线 + 双端 supported_versions=[v2] 自驱全握手 | v2↔v2 握手+数据绿,KAT 绿 |
-| **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落(延迟/上限/token/ticket 版本隔离)+ 测试矩阵 | 三种端到端场景绿 |
+| **S1** 版本参数化 | QuicVersionSpec 表 + 硬编码收编 + Options.version | 纯重构,v1 行为零变化,全量绿。**已完成(2026-11-23)** |
+| **S2** v2 常量 | v2 行入表(含 Type 位)+ RFC 常量公式化验证 + KAT + version_information TP + 服务端按 Initial 版本建连接 + v2↔v2 自驱全握手(含 Retry) | v2↔v2 握手绿,KAT 绿。**已完成(2026-11-23)** |
+| **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落(延迟/上限/token/ticket 版本隔离)+ RFC 9368 防降级状态机 + 测试矩阵 | 三种端到端场景绿 |
 | **S4** 收尾 | grease、可观测 counters、interop、fuzz corpus、文档收尾 | 全绿收口 |
+
+S2 实施记录:QuicVersion.h v2 行 + `quic_long_header_type_bits()`;解析/编码全链
+spec 化(parse_long_header、quic_init_packet_header 加 spec 参数、retry/0-RTT 编
+码点);endpoint 两处连接构造按 Initial 版本盖章;`QuicVersionInfo` TP 编解码+
+结构性校验,`fill_version_information()`(v2 连接发送:client [v2]、server=
+kQuicSupportedVersions),QuicTlsSession 语义校验(Chosen≠连接版本 →
+VersionNegotiationError);KAT:QuicCryptoTest A.1/A.4/A.5 四测 + QuicVersionTest
+v2 行钉死 + QuicTransportCodecTest v2 四类型位 + QuicTransportParamsCodecTest VI
+六测 + QuicClientTest `CompletesV2LoopbackHandshakeAfterRetry`(完整 v2 连接:
+retry + VI 双向 + 握手确认)。TLS 扩展号线程化已回退(RFC 无此项)。
 
 ## 9. S1 变更清单(已实施,2026-11-23)
 

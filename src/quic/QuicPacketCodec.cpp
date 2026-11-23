@@ -135,7 +135,7 @@ common::IoResult<std::size_t> quic_create_version_negotiation_packet(const QuicP
 }
 
 common::IoResult<std::size_t> quic_create_retry_packet(const QuicRetryPacketSpec &spec, QuicWriteCursor &out) noexcept {
-    if (spec.token.empty() || (spec.token.data == nullptr && spec.token.len != 0)) {
+    if (spec.token.empty() || spec.token.data == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const QuicVersionSpec *version = quic_version_spec(spec.version);
@@ -144,7 +144,7 @@ common::IoResult<std::size_t> quic_create_retry_packet(const QuicRetryPacketSpec
     }
 
     const std::size_t start = out.offset();
-    auto wrote = out.write_u8(kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeRetry);
+    auto wrote = out.write_u8(kPacketFlagLong | kPacketFlagFixed | version->retry_type_bits);
     if (!wrote) {
         return std::unexpected(wrote.error());
     }
@@ -249,12 +249,12 @@ common::IoResult<QuicPacketEncodeResult> quic_encode_packet(QuicConnection &conn
     const auto pn_snapshot = quic_preserve_packet_number(space);
 
     QuicPacketHeader packet{};
-    quic_init_packet_header(packet, space, connection.key_phase());
+    quic_init_packet_header(packet, space, connection.version_spec(), connection.key_phase());
     if (spec.level == QuicEncryptionLevel::EarlyData) {
         packet.level = QuicEncryptionLevel::EarlyData;
         packet.long_header = true;
         packet.type = QuicPacketType::ZeroRtt;
-        packet.flags = kPacketFlagLong | kPacketFlagFixed | kLongPacketTypeZeroRtt |
+        packet.flags = kPacketFlagLong | kPacketFlagFixed | connection.version_spec().zero_rtt_type_bits |
                        static_cast<std::uint8_t>(packet.pn_len - 1);
         packet.protected_flags = packet.flags;
     }

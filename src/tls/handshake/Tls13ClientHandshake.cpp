@@ -382,8 +382,7 @@ void Tls13ClientHandshake::handle_encrypted_extensions(std::span<const std::uint
         // ride the EE; the span borrows the inbound stream (the callback
         // copies). Absence is the QUIC layer's completeness check to raise.
         std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ee.extensions_block,
-                                       static_cast<TlsExtensionType>(cfg_.quic_transport_params_type), params)) {
+        if (tls_find_extension_payload(ee.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
             cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
         }
     }

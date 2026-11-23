@@ -372,6 +372,51 @@ common::IoResult<void> quic_parse_transport_params(QuicTransportParamOwner owner
                 break;
             }
 
+            case kQuicTpVersionInformation: {
+                // RFC 9368 §4: a malformed or zero-carrying Version
+                // Information is a parsing failure for either endpoint.
+                if (out.version_information.present) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                const std::size_t param_len = param.remaining();
+                if (param_len < 4 || (param_len - 4) % sizeof(std::uint32_t) != 0) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                const std::size_t count = (param_len - 4) / sizeof(std::uint32_t);
+                if (count > kQuicMaxVersionInformationEntries) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                QuicVersionInfo info{};
+                info.present = true;
+                auto chosen = param.read_be32();
+                if (!chosen || *chosen == 0) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                info.chosen = *chosen;
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto available = param.read_be32();
+                    if (!available || *available == 0) {
+                        return std::unexpected(common::IoErr::Invalid);
+                    }
+                    info.available[i] = *available;
+                }
+                info.available_count = static_cast<std::uint8_t>(count);
+                // RFC 9368 §3: a client's Available Versions MUST contain the
+                // Chosen Version; a server receiving otherwise fails parsing.
+                if (owner == QuicTransportParamOwner::Server && count == 0) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                bool chosen_offered = false;
+                for (std::size_t i = 0; i < count; ++i) {
+                    chosen_offered = chosen_offered || info.available[i] == info.chosen;
+                }
+                if (owner == QuicTransportParamOwner::Server && !chosen_offered) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                out.version_information = info;
+                break;
+            }
+
             default:
                 break;
         }
@@ -486,6 +531,27 @@ common::IoResult<std::size_t> quic_create_transport_params(QuicTransportParamOwn
     }
     if (owner == QuicTransportParamOwner::Server && params.has_preferred_address) {
         wrote = write_preferred_address(out, params.preferred_address, len);
+        if (!wrote) {
+            return std::unexpected(wrote.error());
+        }
+    }
+
+    // Outside the zero-RTT prefix: version negotiation is not an early-data
+    // concern (the 0-RTT context is frozen at the marker above).
+    if (params.version_information.present) {
+        std::array<std::uint8_t, 4U + (4U * kQuicMaxVersionInformationEntries)> wire{};
+        QuicWriteCursor writer(wire.data(), wire.size());
+        auto wrote_be32 = writer.write_be32(params.version_information.chosen);
+        if (!wrote_be32) {
+            return std::unexpected(wrote_be32.error());
+        }
+        for (std::uint8_t i = 0; i < params.version_information.available_count; ++i) {
+            wrote_be32 = writer.write_be32(params.version_information.available[i]);
+            if (!wrote_be32) {
+                return std::unexpected(wrote_be32.error());
+            }
+        }
+        wrote = write_bytes_param(out, kQuicTpVersionInformation, wire.data(), writer.offset(), len);
         if (!wrote) {
             return std::unexpected(wrote.error());
         }

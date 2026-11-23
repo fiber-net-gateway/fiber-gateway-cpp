@@ -389,8 +389,7 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
         // CH1 copy (the span borrows the inbound stream — the callback
         // copies).
         std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ch2.extensions_block,
-                                       static_cast<TlsExtensionType>(cfg_.quic_transport_params_type), params)) {
+        if (tls_find_extension_payload(ch2.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
             cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
         }
     }
@@ -593,8 +592,7 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
     ee.alpn = negotiated;
     ee.early_data = early_accepted_;
     if (cfg_.quic != nullptr) {
-        ee.quic_transport_params = cfg_.quic_transport_params; // 0x39 v1 / 0x3a v2 (10 §5)
-        ee.quic_transport_params_type = cfg_.quic_transport_params_type;
+        ee.quic_transport_params = cfg_.quic_transport_params; // 0x39 (10 §5)
     }
     if (alpn_result == TlsServerAlpnResult::Matched) {
         record_alpn(ee.alpn);
