@@ -95,7 +95,7 @@ void with_server_flight(F &&test) {
         };
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
         ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid));
+                                                          server_cid, fiber::quic::kQuicV1Spec));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -114,7 +114,7 @@ void with_server_flight(F &&test) {
         server_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
         ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid));
+                                                          server_cid, fiber::quic::kQuicV1Spec));
         ASSERT_TRUE(server.tls().init_server(server_tls));
         auto hello_chain = crypto_chain(hello);
         ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
@@ -163,8 +163,8 @@ TEST(QuicTlsSessionTest, RoleMismatchLeavesSessionAvailableForCorrectRole) {
             options.remote_connection_id = cid(0x40);
             options.original_destination_connection_id = options.remote_connection_id;
             fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), options);
-            ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(connection.crypto(), role,
-                                                              options.original_destination_connection_id));
+            ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(
+                    connection.crypto(), role, options.original_destination_connection_id, fiber::quic::kQuicV1Spec));
             auto &session = connection.tls();
             const bool is_client = role == QuicConnectionRole::Client;
             auto rejected = is_client ? session.init_server(server_tls) : session.init_client(client_tls, true);
@@ -213,7 +213,7 @@ TEST(QuicTlsSessionTest, CryptoBelowProvidedLevelClosesWithUnexpectedMessage) {
         client_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
         ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid));
+                                                          server_cid, fiber::quic::kQuicV1Spec));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -232,7 +232,7 @@ TEST(QuicTlsSessionTest, CryptoBelowProvidedLevelClosesWithUnexpectedMessage) {
         server_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
         ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid));
+                                                          server_cid, fiber::quic::kQuicV1Spec));
         ASSERT_TRUE(server.tls().init_server(server_tls));
         auto hello_chain = crypto_chain(hello);
         ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));

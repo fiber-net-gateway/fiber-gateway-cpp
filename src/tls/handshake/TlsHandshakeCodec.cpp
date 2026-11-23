@@ -1258,7 +1258,7 @@ common::IoResult<TlsClientHelloEncoded> tls_encode_client_hello(const TlsClientH
     // quic_transport_parameters (10 §5): opaque passthrough ahead of the
     // mandatory-last pre_shared_key.
     if (!in.quic_transport_params.empty() &&
-        (!w.ext(TlsExtensionType::QuicTransportParameters, in.quic_transport_params.size()) ||
+        (!w.ext(static_cast<TlsExtensionType>(in.quic_transport_params_type), in.quic_transport_params.size()) ||
          !w.bytes(in.quic_transport_params))) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -1562,7 +1562,7 @@ common::IoResult<std::size_t> tls_encode_encrypted_extensions(const TlsEncrypted
         return std::unexpected(common::IoErr::Invalid);
     }
     if (!in.quic_transport_params.empty() &&
-        (!w.ext(TlsExtensionType::QuicTransportParameters, in.quic_transport_params.size()) ||
+        (!w.ext(static_cast<TlsExtensionType>(in.quic_transport_params_type), in.quic_transport_params.size()) ||
          !w.bytes(in.quic_transport_params))) {
         return std::unexpected(common::IoErr::Invalid);
     }

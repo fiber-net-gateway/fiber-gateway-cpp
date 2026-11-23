@@ -285,7 +285,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             case 7: {
                 const QuicConnectionId dcid = initial_dcid(srv, kind);
                 QuicCryptoState keys{};
-                if (!quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid)) {
+                if (!quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid, fiber::quic::kQuicV1Spec)) {
                     break;
                 }
                 QuicAddressToken token_storage{};

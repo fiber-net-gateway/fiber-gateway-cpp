@@ -406,7 +406,7 @@ void retry(const std::uint8_t *data, std::size_t size) {
     const std::span<const std::uint8_t> rest = in.bytes(in.remaining());
 
     // The bytes as a Retry: validating the tag must stay in bounds.
-    (void) quic_validate_retry_integrity_tag(odcid, rest.data(), rest.size());
+    (void) quic_validate_retry_integrity_tag(fiber::quic::kQuicV1Spec, odcid, rest.data(), rest.size());
     auto packet = quic_parse_packet_header(rest.data(), rest.size(), 0);
     if (packet && packet->type == QuicPacketType::Retry) {
         touch(packet->token);
@@ -429,7 +429,7 @@ void retry(const std::uint8_t *data, std::size_t size) {
     FIBER_FUZZ_CHECK(parsed->type == QuicPacketType::Retry);
     FIBER_FUZZ_CHECK(cid_equal(parsed->dcid, dcid) && cid_equal(parsed->scid, scid));
     FIBER_FUZZ_CHECK(slice_equal(parsed->token, spec.token));
-    auto tag = quic_validate_retry_integrity_tag(odcid, out.data(), *built);
+    auto tag = quic_validate_retry_integrity_tag(fiber::quic::kQuicV1Spec, odcid, out.data(), *built);
     FIBER_FUZZ_CHECK(tag.has_value() && *tag);
 }
 

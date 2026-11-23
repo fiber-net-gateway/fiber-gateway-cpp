@@ -450,6 +450,10 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     crypto_.set_block_pool(&endpoint_.crypto_block_pool_);
     destroy_owner_ = options_.destroy_owner;
     on_destroy_ = options_.on_destroy;
+    // The wire version is fixed for this connection's lifetime (feature/
+    // quic_v2.md §5.1); rejecting an unknown one here pins the invariant at
+    // the construction boundary instead of at the first version_spec() call.
+    FIBER_ASSERT(quic_version_spec(options_.version) != nullptr);
     recv_storage_budget_.init(options_.recv_flow.retained_storage_limit, &endpoint_.recv_storage_budget_);
     auto peer_stream_limit = [](std::uint64_t concurrent_limit, std::uint64_t transport_limit,
                                 std::uint64_t default_limit) noexcept {
@@ -668,7 +672,7 @@ QuicConnectError QuicConnection::connect_error(common::IoErr error) const noexce
     result.io_error = error;
     if (connect_phase_ != QuicConnectPhase::Handshake) {
         result.phase = connect_phase_;
-        result.offered_version = kQuicVersion1;
+        result.offered_version = options_.version;
         return result;
     }
     result.phase = error == common::IoErr::TimedOut ? QuicConnectPhase::Timeout : QuicConnectPhase::Handshake;
@@ -683,7 +687,7 @@ QuicConnectError QuicConnection::connect_error(common::IoErr error) const noexce
     if (error != common::IoErr::TimedOut) {
         if (connect_failure_ == common::IoErr::NotSupported && !has_authenticated_server_packet_) {
             result.phase = QuicConnectPhase::VersionNegotiation;
-            result.offered_version = kQuicVersion1;
+            result.offered_version = options_.version;
         } else if (result.close.error_code == static_cast<std::uint64_t>(QuicErrorCode::TransportParameterError)) {
             result.phase = QuicConnectPhase::TransportParameters;
         } else if (result.tls_alert != 0 || result.tls_verify_result != 0) {
@@ -1295,7 +1299,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
         epoch.previous_discard_deadline = {};
         epoch.next_update_not_before = {};
         epoch.current_write_acked = false;
-        auto derived = quic_derive_next_key_pair(crypto_);
+        auto derived = quic_derive_next_key_pair(crypto_, version_spec());
         if (!derived) {
             close(QuicErrorCode::InternalError);
             return std::unexpected(derived.error());
@@ -1350,7 +1354,7 @@ common::IoResult<void> QuicConnection::apply_peer_key_update(std::uint64_t packe
     epoch.previous_discard_deadline = {};
     epoch.next_update_not_before = {};
     epoch.current_write_acked = false;
-    auto derived = quic_derive_next_key_pair(crypto_);
+    auto derived = quic_derive_next_key_pair(crypto_, version_spec());
     if (!derived) {
         close(QuicErrorCode::InternalError);
         return std::unexpected(derived.error());
@@ -2281,12 +2285,18 @@ const QuicPacketNumberSpace &QuicConnection::packet_number_space(QuicEncryptionL
     return packet_number_spaces_[packet_number_space_index(level)];
 }
 
+const QuicVersionSpec &QuicConnection::version_spec() const noexcept {
+    const QuicVersionSpec *spec = quic_version_spec(options_.version);
+    FIBER_ASSERT(spec != nullptr);
+    return *spec;
+}
+
 common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionId &original_dcid) noexcept {
-    return quic_init_initial_crypto(crypto_, options_.role, original_dcid);
+    return quic_init_initial_crypto(crypto_, options_.role, original_dcid, version_spec());
 }
 
 common::IoResult<void> QuicConnection::reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept {
-    return quic_reinit_initial_crypto(crypto_, options_.role, destination_cid);
+    return quic_reinit_initial_crypto(crypto_, options_.role, destination_cid, version_spec());
 }
 
 common::IoResult<void> QuicConnection::set_initial_token(const std::uint8_t *token, std::size_t token_len) noexcept {
@@ -2399,9 +2409,9 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
                                                     const QuicReceivedDatagram &datagram) noexcept {
     constexpr std::size_t kMaxRetryTokenLength = static_cast<const std::size_t>(16 * 1024);
     if (role() != QuicConnectionRole::Client || state_ != QuicConnectionState::Handshaking || retry_processed_ ||
-        has_authenticated_server_packet_ || packet.type != QuicPacketType::Retry || packet.version != kQuicVersion1 ||
-        packet.scid.empty() || packet.token.len == 0 || packet.token.len > kMaxRetryTokenLength ||
-        !connection_id_equal(packet.dcid, options_.local_connection_id)) {
+        has_authenticated_server_packet_ || packet.type != QuicPacketType::Retry ||
+        packet.version != options_.version || packet.scid.empty() || packet.token.len == 0 ||
+        packet.token.len > kMaxRetryTokenLength || !connection_id_equal(packet.dcid, options_.local_connection_id)) {
         return false;
     }
 
@@ -2411,8 +2421,8 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
         return false;
     }
 
-    auto valid_tag = quic_validate_retry_integrity_tag(options_.original_destination_connection_id, packet.packet_data,
-                                                       packet.packet_len);
+    auto valid_tag = quic_validate_retry_integrity_tag(version_spec(), options_.original_destination_connection_id,
+                                                       packet.packet_data, packet.packet_len);
     if (!valid_tag) {
         return std::unexpected(valid_tag.error());
     }
@@ -2466,7 +2476,7 @@ bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) 
         const std::uint32_t value =
                 (static_cast<std::uint32_t>(version[0]) << 24U) | (static_cast<std::uint32_t>(version[1]) << 16U) |
                 (static_cast<std::uint32_t>(version[2]) << 8U) | static_cast<std::uint32_t>(version[3]);
-        if (value == kQuicVersion1) {
+        if (value == options_.version) {
             return false;
         }
     }

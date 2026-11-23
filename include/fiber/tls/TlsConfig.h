@@ -92,6 +92,10 @@ struct TlsClientConfig {
     // that outlives the engine (borrowed here, injected into the CH).
     const TlsQuicCallbacks *quic = nullptr;
     std::span<const std::uint8_t> quic_transport_params; // non-empty (in QUIC mode) => CH extension 0x39
+    // Extension type for quic_transport_params: 0x39 (v1) or 0x3a (v2,
+    // RFC 9369 §5). Set by the QUIC glue from the connection's version spec;
+    // the engine stays version-blind.
+    std::uint16_t quic_transport_params_type = 0x39;
 };
 
 // Resumption attempt: a borrowed projection of 08's future TlsSessionState
@@ -158,6 +162,9 @@ struct TlsServerConfig {
     // quic pointer (the engine asserts it — the context binds at ctor).
     const TlsQuicCallbacks *quic = nullptr;
     std::span<const std::uint8_t> quic_transport_params; // non-empty (in QUIC mode) => EE extension 0x39
+    // Extension type for quic_transport_params, as on TlsClientConfig
+    // (0x39 v1 / 0x3a v2, RFC 9369 §5).
+    std::uint16_t quic_transport_params_type = 0x39;
     // The server's 0-RTT-relevant transport params prefix (10 §6.1) — the
     // leading slice of quic_transport_params the codec marks as governing
     // early data (BoringSSL SSL_set_quic_early_data_context's context). The

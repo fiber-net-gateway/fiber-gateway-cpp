@@ -29,6 +29,7 @@
 #include "QuicStream.h"
 #include "QuicStreamTable.h"
 #include "QuicTlsSession.h"
+#include "QuicVersion.h"
 
 namespace fiber::tls {
 struct TlsSessionState;
@@ -525,6 +526,9 @@ public:
 
     struct Options {
         QuicConnectionRole role = QuicConnectionRole::Server;
+        // Wire version, fixed for the connection's lifetime (feature/quic_v2.md
+        // §5.1). Must resolve via quic_version_spec(); version_spec() asserts it.
+        std::uint32_t version = kQuicVersion1;
         net::SocketAddress local_addr{};
         net::SocketAddress remote_addr{};
         QuicConnectionId original_destination_connection_id{};
@@ -574,6 +578,12 @@ public:
 
     [[nodiscard]] QuicConnectionRole role() const noexcept { return options_.role; }
     [[nodiscard]] QuicConnectionState state() const noexcept { return state_; }
+    // The connection's wire version (feature/quic_v2.md §5.1): set at
+    // construction, never renegotiated in place — a version change is a new
+    // connection. version_spec() is the single resolution point every crypto
+    // derivation goes through.
+    [[nodiscard]] std::uint32_t version() const noexcept { return options_.version; }
+    [[nodiscard]] const QuicVersionSpec &version_spec() const noexcept;
     // Server: whether 0-RTT is accepted. Client: whether connect() offered it.
     [[nodiscard]] bool early_data_enabled() const noexcept;
     [[nodiscard]] bool early_data_attempted() const noexcept { return early_data_attempted_; }

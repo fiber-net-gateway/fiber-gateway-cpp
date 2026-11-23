@@ -679,7 +679,8 @@ fiber::async::Task<ServerFlight> capture_server_flight(const Bytes &hello) {
 
     const QuicConnectionId dcid = fiber::fuzz::make_cid(0xA0, 8);
     QuicCryptoState keys{};
-    FIBER_ASSERT(quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid).has_value());
+    FIBER_ASSERT(
+            quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid, fiber::quic::kQuicV1Spec).has_value());
     static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> datagram{};
     const Bytes frame = crypto_frame(0, hello.data(), hello.size());
     const std::size_t len = fiber::fuzz::seal_long_packet(

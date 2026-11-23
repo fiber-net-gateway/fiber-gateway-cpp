@@ -1,0 +1,218 @@
+# QUIC v2(RFC 9369)与版本协商设计
+
+日期:2026-11-23。基线:master(362b7c20)。
+
+## 1. 目标与范围
+
+- 实现 QUIC v2(RFC 9369,版本号 `0x6b3343cf`)。v2 有意设计为 v1 的"常量替换"变体:
+  **0 个协议逻辑差异,全部差异都是可参数化的常量**。实现主轴是把散落各处的隐式 v1
+  常量收编成显式的版本参数表,然后加一行 v2。
+- 补完版本协商闭环(RFC 9000 §6):本仓服务端 VN 发送与客户端 VN 校验已存在,
+  缺口是客户端收到 VN 后的**版本回落重启**。
+- 不做:单连接多版本并存、连接中途换版本、服务端主动升级(QUIC 协商永远取客户端
+  offered version)。
+
+## 2. 已拍板决策(2026-11-23)
+
+| # | 决策 |
+|---|------|
+| D1 | 客户端默认尝试顺序 `[v2, v1]`:先发 v2 Initial,VN 后回落 v1 |
+| D2 | 服务端 v2 默认开启:默认支持版本 `[v2, v1]`(双版本同时接纳) |
+| D3 | 客户端反欺骗延迟严格按 RFC 9000 §6.2.1(收到 VN 后 ≥3×PTO 才能用新版本发包) |
+| D4 | 实现 grease(RFC 8999):服务端 VN 列表掺入 `0x?a?a?a?a` grease 版本;客户端可选 grease 探测(S4) |
+
+## 3. RFC 差异清单(全部为常量)
+
+| 项 | v1 (RFC 9001) | v2 (RFC 9369) |
+|---|---|---|
+| 版本号 | `0x00000001` | `0x6b3343cf` |
+| Initial salt(20B) | `38762cf7f55934b34d179ae6a4c80cadccbb7f0a` | RFC 9369 §3.2(S2 摘录) |
+| 包保护 HKDF 标签 | `quic key` / `quic iv` / `quic hp` | `quicv2 key` / `quicv2 iv` / `quicv2 hp` |
+| 密钥更新标签 | `quic ku` | `quicv2 ku` |
+| Retry 完整性静态 key/nonce | `be0c690b9f66575a1d766b54e368c84e` / `461599d35d632bf2239825bb` | RFC 9369 §4 新静态值(S2 摘录) |
+| 传输参数 TLS 扩展号 | `0x39` (57) | `0x3a` (58)(RFC 9369 §5) |
+
+语义要点:
+
+- 标签替换作用于**所有 packet number space** 的包保护派生(Initial/Handshake/1-RTT 的
+  traffic secret → key/iv/hp 映射),以及 key update(ku 标签)。不只是 Initial。
+- `client in` / `server in` 标签不变,Initial 秘密仅靠换盐区分(S2 时以 RFC 原文核对;
+  若有出入,KAT 会红)。
+- 不变项:帧格式、长/短头布局、PN 混淆与 16B 采样、Retry 包格式、CID 语义、
+  拥塞/恢复、状态机、1200B 最小 datagram。
+- ALPN 仍为 `h3`,HTTP/3 层零感知。
+
+## 4. 现状盘点(2026-11-23,census)
+
+已就绪:
+
+- VN 包构造 `quic_create_version_negotiation_packet`(src/quic/QuicPacketCodec.cpp:94),
+  但支持版本列表写死 v1(:125)。
+- 服务端 VN 发送:UnsupportedVersion → 1200B 下限 → stateless 限速
+  (src/quic/QuicUdpEndpoint.cpp:1352)→ 构造发送(QuicUdpEndpoint.cpp:1780 起)。
+- 客户端 VN 校验(角色/状态门、DCID=local CID、SCID=original DCID、列表非空、
+  "列表含 offered version 则丢弃")全部已实现:src/quic/QuicConnection.cpp:2454。
+  但校验通过后仅 `fail_client_connect(NotSupported)`(QuicConnection.cpp:2485)。
+- `QuicConnectError` 已有 `QuicConnectPhase::VersionNegotiation` + `offered_version`
+  (当前写死 v1,QuicConnection.cpp:671/686)。
+- Retry + integrity tag 创建/校验完整(src/quic/QuicCrypto.h:29)。
+- 头部解析版本分类(version 0 → VN 包;!v1 → UnsupportedVersion)在
+  `quic_parse_packet_header`:src/quic/QuicTransportCodec.cpp:165-176。
+
+`kQuicVersion1` 硬编码全景(定义 include/fiber/quic/QuicProtocol.h:12):
+
+| 位置 | 语义 |
+|---|---|
+| QuicPacketCodec.cpp:125 / :252 | VN 列表写入 / 长头编码默认版本 |
+| QuicPacketProcessor.cpp:618 / :759 | 收包版本门禁(Initial / 逐包) |
+| QuicTransportCodec.cpp:173 | 解析分类:v1 之外 → UnsupportedVersion |
+| QuicUdpEndpoint.cpp:1815 / :2080 / :2268 | Initial 分发门禁 / 两处出包 header 构造 |
+| QuicConnection.cpp:671 / :686 / :2402 / :2469 | connect_error / Retry 校验 / VN 拒收 |
+| QuicConnection::Options(include/fiber/quic/QuicConnection.h:524) | **无 version 字段** |
+
+密码学常量高度集中:src/quic/QuicCrypto.cpp:18-36(v1 salt、6 个标签、retry key/nonce)。
+TLS 层传输参数扩展 `TlsExtensionType::QuicTransportParameters = 57`
+(include/fiber/tls/handshake/TlsExtensionCodec.h:42),配置字段在
+`TlsClientConfig`/`TlsServerConfig`(include/fiber/tls/TlsConfig.h:94/:160),
+codec in/out 结构 `TlsClientHelloInput`/`TlsEncryptedExtensionsInput`
+(include/fiber/tls/handshake/TlsHandshakeCodec.h:104/:194),CH/EE 提取各一处
+(src/tls/handshake/TlsServerHandshakeEngine.cpp:274、Tls13ClientHandshake.cpp:381)。
+
+## 5. 设计
+
+### 5.1 版本参数化(S1)
+
+新头 `include/fiber/quic/QuicVersion.h`(轻量,无重依赖):
+
+- `struct QuicVersionSpec`:version、initial_salt(span)、key/iv/hp/ku 标签
+  (string_view)、retry_key/retry_nonce(span)、transport_params_ext(u16)。
+- constexpr 表(先只有 v1 行,S2 加 v2 行)+ `quic_version_spec(u32)` 查表
+  (未知返回 nullptr)+ `quic_is_supported_version(u32)` + `kQuicSupportedVersions`
+  (VN 列表数据源,S3 起来自 endpoint 配置)。
+- `kQuicVersion1` 常量移入此头,`QuicProtocol.h` 转发 include,旧引用不断。
+
+规则:
+
+- **连接构造时定版本,生命周期内不变**:`QuicConnection::Options` 增加
+  `std::uint32_t version = kQuicVersion1`;连接内经
+  `QuicConnection::version_spec()`(唯一解析点,FIBER_ASSERT 查表命中)取 spec。
+- 密码学公共函数显式收 `const QuicVersionSpec &`:
+  `quic_derive_initial_secrets` / `quic_init_initial_crypto` / `quic_reinit_initial_crypto` /
+  `quic_set_packet_protection_secret` / `quic_set_encryption_secret` /
+  `quic_derive_next_key_pair` / retry tag 两个函数。
+  不在 QuicCryptoState 里存版本指针——显式参数与现有测试直调形态兼容。
+- 上表硬编码逐点收编为 `options_.version` / `conn.version()` / spec 引用。
+- TLS 层保持"opaque 字节"原则:引擎不感知 QUIC 版本,配置加
+  `quic_transport_params_type`(u16,默认 0x39),由 `QuicTlsSession` 按连接版本
+  从 spec 填入;codec/提取/staging 各点跟随。扩展号不匹配即握手失败,这正是
+  RFC 9369 防 transport parameter 跨版本混淆的设计,无需额外交验。
+
+明确不做:per-packet 查表分支、虚函数派发、多版本并存。S1 完成后 v2 只是表里加一行。
+
+### 5.2 服务端 VN(S3 前半)
+
+- `quic_create_version_negotiation_packet` 版本列表来自 endpoint 的
+  supported_versions(默认 `[v2, v1]`,按 D2);可掺 grease(见 5.5)。
+- UnsupportedVersion 判定 = 不在 supported set(QuicTransportCodec.cpp:173 分类处)。
+- 1200B 下限与 stateless 限速语义不变(v1/v2 同值)。
+
+### 5.3 客户端版本回落(S3 主菜)
+
+**位置:连接编排层(客户端 connect 驱动,Http3Client 侧),不在 QuicConnection
+内原地换版本。** 理由:Initial secrets、TLS 状态、0-RTT 票据、retry token、CID
+状态全部按版本绑定,原对象复用只会埋雷;重建新连接对象 + 新 CIDL 干净,且对上层
+API 完全透明。同时规避已知 H3 client teardown UAF(feature/fiber-lib-h3-client-teardown-uaf.md):
+VN 只在握手前、无已认证包时被接受(现有状态门),回落走既有 fail→destroy 路径。
+
+流程:
+
+1. `handle_version_negotiation` 校验通过后,把 VN 版本列表带回
+   (`QuicConnectError` 增载荷或连接查询接口),fail 为 `VersionNegotiation`。
+2. 编排层按 `列表 ∩ supported_versions` 取客户端优先序(默认 `[v2, v1]`,D1)第一个。
+3. 反欺骗延迟:≥3×PTO(D3,RFC 9000 §6.2.1;实现为常量因子可覆盖,默认遵循)。
+4. 新连接对象、新 CIDL、**不带**旧 retry token(与签发版本绑定)、**不复用**跨版本
+   session ticket(`QuicClientCacheKey` 增加版本维度)重发 connect。
+5. 回落次数上限默认 1,防振荡;无交集 → 维持 NotSupported 失败。
+
+丢弃矩阵(前三项已实现,补齐测试):列表含 offered version → 丢弃;列表空/长度非
+4 倍数 → 丢弃;已有已认证包 → 丢弃;无交集 → 失败;重复 VN → 只处理首个。
+
+### 5.4 TLS/QUIC 胶水
+
+`QuicTlsSession` 构造时绑定 `connection.version_spec()`,staging
+`quic_transport_params_type = spec.transport_params_ext`
+(src/quic/QuicTlsSession.cpp:303/:397 两个配置装配点)。TLS 引擎其余不动。
+
+### 5.5 grease(D4,RFC 8999)
+
+- 服务端 VN 列表可掺入 `0x?a?a?a?a`(随机 4 位十六进制每字节形如 0x?a),默认掺 1 个。
+- 客户端 grease 探测(可选,发送 grease 版本 Initial 验证对端回 VN)列为 S4 项,
+  默认关闭、仅测试通道使用。
+- 解析侧:grease 版本自然落入 UnsupportedVersion 分类,无需专门处理。
+
+### 5.6 配置与可观测性
+
+- 服务端/客户端 options 各加有序 supported_versions(默认见 D1/D2)。
+- `QuicConnection::version()` 暴露最终版本;`QuicConnectError.offered_version` 记录
+  每次尝试的版本与回落轨迹。
+- counters:VN sent / rate-limited / client received / accepted / dropped(按原因)/
+  version-restart 次数。
+
+## 6. 测试与验证
+
+- **KAT 纪律(硬性)**:v2 全部新常量以 RFC 9369 原文逐字节核对后录入;同时用
+  python hashlib 流水线(沿用 TLS 02 的"原文重算、禁手抄"纪律)生成 v2 Initial
+  secrets / retry tag / key update 向量,常量抄错测试即红。上游
+  (quiche/ngtcp2)v2 向量如可得则交叉验证。
+- 单测:VN 构造/解析往返(多版本 + grease)、非法 VN 丢弃矩阵、<1200B 与限速不发、
+  回落选版本优先级、跨版本 0-RTT/token 拒用、token 版本校验、版本 spec 查表。
+- 自驱端到端:v2↔v2 全握手+数据;client `[v2,v1]` ↔ v1-only server → VN → 回落成功;
+  client v1 ↔ `[v2,v1]` server 直连 v1;双版本服务端接纳 Initial(v2) 不走 VN。
+- interop:ngtcp2/quiche v2(尽力项);现有 curl v1 interop 回归不退。
+- fuzz:corpus 增补 version=0 VN 包与 v2 长头样例。
+- 每步出口:全量 ctest + ASan 配方 + `./run_tidy.sh` 零告警。
+
+## 7. 风险与核对项
+
+1. RFC 9369 常量逐项对照原文(salt、retry 静态值、`0x3a` 扩展号、`quicv2 *` 标签
+   拼写)——KAT 兜底。
+2. VN 无认证:off-path 伪造 → 反欺骗延迟 + 现有状态门已覆盖主要面。
+3. 放大面:VN 应答已走 stateless 限速,多版本列表不改变限速语义。
+4. 已知 H3 client teardown UAF 不因回落路径扩大(回落发生在握手前)。
+5. 0-RTT/session cache 与 retry token 的版本隔离(5.3 步骤 4)必须落实,
+   否则跨版本重放静默失败。
+
+## 8. 分阶段落地
+
+| Slice | 内容 | 出口判据 |
+|---|---|---|
+| **S1** 版本参数化 | QuicVersionSpec 表 + 硬编码收编 + TLS 扩展号参数化 + Options.version | 纯重构,v1 行为零变化,全量绿。**已完成(2026-11-23)** |
+| **S2** v2 常量 | v2 行入表 + RFC 常量核对 + KAT 管线 + 双端 supported_versions=[v2] 自驱全握手 | v2↔v2 握手+数据绿,KAT 绿 |
+| **S3** 协商闭环 | 服务端多版本 VN 列表 + 客户端回落(延迟/上限/token/ticket 版本隔离)+ 测试矩阵 | 三种端到端场景绿 |
+| **S4** 收尾 | grease、可观测 counters、interop、fuzz corpus、文档收尾 | 全绿收口 |
+
+## 9. S1 变更清单(已实施,2026-11-23)
+
+- 新增 `include/fiber/quic/QuicVersion.h`:spec 表(v1 行)+ `quic_version_spec()` /
+  `quic_is_supported_version()` / `kQuicSupportedVersions` / `kQuicV1Spec`(测试直调
+  句柄);`kQuicVersion1` 迁入,`QuicProtocol.h` 转发 include。
+- `QuicConnection::Options.version`(默认 v1)+ `version()` / `version_spec()`
+  (唯一解析点,FIBER_ASSERT 查表命中)。
+- QuicCrypto.cpp 删 file-local salt/labels/retry 静态常量(client/server in 标签保留,
+  版本无关);8 个公共派生函数显式收 `const QuicVersionSpec &`。
+- 硬编码收编:QuicPacketCodec(VN 列表循环化、retry 创建按 spec 版本解析、长头编码
+  取 connection.version())、QuicPacketProcessor ×2、QuicTransportCodec 分类点、
+  QuicUdpEndpoint ×3、QuicConnection ×6。
+- TLS 层:`TlsClientConfig`/`TlsServerConfig`/`TlsClientHelloInput`/
+  `TlsEncryptedExtensionsInput` 增 `quic_transport_params_type`(默认 0x39);CH/EE
+  编码 ×2、CH/CH2/EE 提取 ×3、staging ×2、QuicTlsSession 装配 ×2 全部跟随。
+- 测试:tests/fuzz 直调密码学函数的 ~75 处补 v1 spec 参数;新增 QuicVersionTest.cpp
+  (查表命中/未命中、v1 常量逐项钉死、supported 列表一致性)。
+- 实施中发现的额外收编点(原清单外):QuicPacketProcessor.cpp:241(key update)、
+  QuicTlsSession.cpp:458(set_encryption_secret)。
+- 顺手清零的存量 tidy 发现(非 S1 引入,闭包扩大带出):TlsQuicHandshakeTest 5 处
+  小写字面量后缀、IntrusiveListTest 9 处 designated-init(clang-tidy 20 新检查)、
+  IntrusiveList.h unlink_self/node_or_null 两处 analyzer 误报(环形链 containerof
+  指针运算失跟,带理由 NOLINT;该文件既有 FP 前科)。
+- 出口验证:3058/3058 ctest 绿、run_tidy exit 0(0 findings)、build-fuzz 独立树
+  构建绿、6 个 QUIC fuzzer corpus 回放绿。

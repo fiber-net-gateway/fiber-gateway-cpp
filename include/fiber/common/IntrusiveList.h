@@ -29,10 +29,16 @@ struct IntrusiveListHook {
     [[nodiscard]] bool linked() const noexcept { return next != this; }
 
     void unlink_self() noexcept {
+        // The analyzer models ring relinks through freed owners as
+        // use-after-free here (it cannot track the neighbor hooks staying
+        // alive while an owner is deleted); same family as the node_or_null
+        // suppression below. Ring invariants are test- and ASan-covered.
+        // NOLINTBEGIN(clang-analyzer-cplusplus.NewDelete)
         prev->next = next;
         next->prev = prev;
         prev = this;
         next = this;
+        // NOLINTEND(clang-analyzer-cplusplus.NewDelete)
     }
 
     // Join the ring that `position` belongs to, immediately before/after it.
@@ -235,6 +241,11 @@ private:
     }
 
     [[nodiscard]] T *node_or_null(IntrusiveListHook *hook) noexcept {
+        // False positive: the analyzer cannot track anchor_ being relinked by
+        // unlink_self() through the containerof pointer math below, so a
+        // pop_front loop that deletes owners looks like a use-after-free on
+        // the next front(); the release paths are ASan-clean across the suite.
+        // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDelete)
         return hook == &anchor_ ? nullptr : owner_from_hook(hook);
     }
 

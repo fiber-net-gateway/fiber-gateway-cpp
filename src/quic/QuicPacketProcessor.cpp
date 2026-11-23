@@ -238,7 +238,7 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
         // respond to a peer-initiated key update without deriving on the fly
         // (which would also leak a timing side channel).
         if (conn.crypto().application_read().ready() && conn.crypto().application_write().ready()) {
-            auto derived = quic_derive_next_key_pair(conn.crypto());
+            auto derived = quic_derive_next_key_pair(conn.crypto(), conn.version_spec());
             if (!derived) {
                 return std::unexpected(derived.error());
             }
@@ -615,7 +615,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_initial_datagram(QuicConn
         return std::unexpected(packet.error());
     }
     if (!packet->long_header || packet->type != QuicPacketType::Initial ||
-        packet->level != QuicEncryptionLevel::Initial || packet->version != kQuicVersion1) {
+        packet->level != QuicEncryptionLevel::Initial || packet->version != conn.version()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -756,7 +756,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
             return std::unexpected(packet.error());
         }
 
-        if (packet->long_header && packet->version != kQuicVersion1) {
+        if (packet->long_header && packet->version != conn.version()) {
             if (has_good_packet) {
                 return aggregate;
             }

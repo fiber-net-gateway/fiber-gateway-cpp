@@ -6,10 +6,10 @@
 
 #include "QuicConnection.h"
 #include "QuicFrame.h"
+#include "QuicVersion.h"
 
 namespace fiber::quic {
 
-inline constexpr std::uint32_t kQuicVersion1 = 0x00000001;
 inline constexpr std::size_t kMinInitialDatagramSize = 1200;
 inline constexpr std::size_t kAeadTagLength = 16;
 inline constexpr std::size_t kHeaderProtectionMaskLength = 5;

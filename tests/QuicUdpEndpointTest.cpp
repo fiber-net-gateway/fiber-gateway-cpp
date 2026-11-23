@@ -333,8 +333,9 @@ fiber::common::IoResult<void> prepare_paced_handshake_output(fiber::quic::QuicCo
     for (std::size_t i = 0; i < 32; ++i) {
         handshake_secret[i] = static_cast<std::uint8_t>(0xc0U + i);
     }
-    auto write_secret = fiber::quic::quic_set_encryption_secret(
-            connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, handshake_secret.data(), 32);
+    auto write_secret =
+            fiber::quic::quic_set_encryption_secret(connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
+                                                    true, suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!write_secret) {
         return std::unexpected(write_secret.error());
     }
@@ -373,7 +374,8 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
     ASSERT_TRUE(payload_len.has_value());
 
     fiber::quic::QuicCryptoState crypto{};
-    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(crypto, fiber::quic::QuicConnectionRole::Server, dcid));
+    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(crypto, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                      fiber::quic::kQuicV1Spec));
 
     fiber::quic::QuicPacketHeader packet{};
     packet.long_header = true;
@@ -448,10 +450,12 @@ exercise_delayed_application_ack(fiber::event::EventLoop *loop, fiber::quic::Qui
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x30U + i);
     }
-    auto server_read = fiber::quic::quic_set_encryption_secret(
-            connection->crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, secret.data(), 32);
-    auto server_write = fiber::quic::quic_set_encryption_secret(
-            connection->crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, secret.data(), 32);
+    auto server_read =
+            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    false, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_write =
+            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_read || !server_write) {
         done_promise->set_value(std::unexpected(!server_read ? server_read.error() : server_write.error()));
         co_return;
@@ -461,10 +465,12 @@ exercise_delayed_application_ack(fiber::event::EventLoop *loop, fiber::quic::Qui
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    auto peer_write = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, secret.data(), 32);
-    auto peer_read = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, secret.data(), 32);
+    auto peer_write =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
+                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_read =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
+                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_write || !peer_read) {
         done_promise->set_value(std::unexpected(!peer_write ? peer_write.error() : peer_read.error()));
         co_return;
@@ -574,8 +580,9 @@ exercise_separate_pto_probe_packets(fiber::event::EventLoop *loop, fiber::quic::
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x60U + i);
     }
-    auto server_write = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, secret.data(), 32);
+    auto server_write =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_write) {
         done_promise->set_value(std::unexpected(server_write.error()));
         co_return;
@@ -589,8 +596,9 @@ exercise_separate_pto_probe_packets(fiber::event::EventLoop *loop, fiber::quic::
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    auto peer_read = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, secret.data(), 32);
+    auto peer_read =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
+                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_read) {
         done_promise->set_value(std::unexpected(peer_read.error()));
         co_return;
@@ -1043,14 +1051,16 @@ DetachedTask prepare_connection_for_new_token(fiber::quic::QuicConnection *conne
     std::array<std::uint8_t, fiber::quic::kQuicMaxSecretLength> app_secret{};
     fill_new_token_test_secret(app_secret);
 
-    auto read_secret = fiber::quic::quic_set_encryption_secret(
-            connection->crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, app_secret.data(), 32);
+    auto read_secret =
+            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    false, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!read_secret) {
         done_promise->set_value(std::unexpected(read_secret.error()));
         co_return;
     }
-    auto write_secret = fiber::quic::quic_set_encryption_secret(
-            connection->crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, app_secret.data(), 32);
+    auto write_secret =
+            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!write_secret) {
         done_promise->set_value(std::unexpected(write_secret.error()));
         co_return;
@@ -1115,8 +1125,9 @@ recv_coalesced_initial_handshake(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(initial_ready.error()));
         co_return;
     }
-    auto server_handshake_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, handshake_secret.data(), 32);
+    auto server_handshake_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_handshake_secret) {
         done_promise->set_value(std::unexpected(server_handshake_secret.error()));
         co_return;
@@ -1148,8 +1159,9 @@ recv_coalesced_initial_handshake(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(peer_initial_ready.error()));
         co_return;
     }
-    auto peer_handshake_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false, suite, handshake_secret.data(), 32);
+    auto peer_handshake_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_handshake_secret) {
         done_promise->set_value(std::unexpected(peer_handshake_secret.error()));
         co_return;
@@ -1242,8 +1254,9 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
     }
     path->validated = true;
 
-    auto server_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, handshake_secret.data(), 32);
+    auto server_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1265,8 +1278,9 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false, suite, handshake_secret.data(), 32);
+    auto peer_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1352,8 +1366,9 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
     path->validated = true;
     server.congestion().window = fiber::quic::kQuicCongestionMinInitialSize;
 
-    auto server_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, handshake_secret.data(), 32);
+    auto server_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1382,8 +1397,9 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false, suite, handshake_secret.data(), 32);
+    auto peer_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1469,8 +1485,9 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
     server.congestion().window = fiber::quic::kQuicCongestionMinInitialSize;
     server.congestion().in_flight = server.congestion().window;
 
-    auto server_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, handshake_secret.data(), 32);
+    auto server_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1492,8 +1509,9 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false, suite, handshake_secret.data(), 32);
+    auto peer_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
+                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1572,8 +1590,9 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     }
     path->validated = true;
 
-    auto server_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, app_secret.data(), 32);
+    auto server_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1608,8 +1627,9 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, app_secret.data(), 32);
+    auto peer_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
+                                                    suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1700,9 +1720,9 @@ void run_application_stream_packet_test(F &&body) {
             constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
             constexpr auto level = fiber::quic::QuicEncryptionLevel::Application;
             ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(), level, true, suite, secret.data(),
-                                                                secret.size()));
+                                                                secret.size(), fiber::quic::kQuicV1Spec));
             ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), level, false, suite, secret.data(),
-                                                                secret.size()));
+                                                                secret.size(), fiber::quic::kQuicV1Spec));
             ASSERT_TRUE(server.recv_max_data_frame({.max_data = 65536}));
             for (std::uint64_t id: {0ULL, 4ULL}) {
                 ASSERT_TRUE(server.get_or_create_peer_stream(id));
@@ -1838,8 +1858,9 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
     }
     path->validated = true;
 
-    auto server_secret = fiber::quic::quic_set_encryption_secret(
-            server.crypto(), fiber::quic::QuicEncryptionLevel::Application, true, suite, app_secret.data(), 32);
+    auto server_secret =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1884,8 +1905,9 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret = fiber::quic::quic_set_encryption_secret(
-            peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false, suite, app_secret.data(), 32);
+    auto peer_secret =
+            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
+                                                    suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -3308,9 +3330,9 @@ TEST(QuicUdpEndpointTest, SendsNewTokenWhenPathValidationCompletes) {
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        true, suite, app_secret.data(), 32));
+                                                        true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec));
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        false, suite, app_secret.data(), 32));
+                                                        false, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec));
 
     fiber::quic::QuicOutputFrame path_response{};
     path_response.type = fiber::quic::QuicFrameType::PathResponse;

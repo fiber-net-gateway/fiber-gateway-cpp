@@ -122,15 +122,24 @@ common::IoResult<std::size_t> quic_create_version_negotiation_packet(const QuicP
     if (!wrote) {
         return std::unexpected(wrote.error());
     }
-    wrote = out.write_be32(kQuicVersion1);
-    if (!wrote) {
-        return std::unexpected(wrote.error());
+    // The advertised list mirrors this build's supported versions
+    // (feature/quic_v2.md §5.2); it is never empty, so the packet always
+    // carries at least one entry.
+    for (const std::uint32_t supported: kQuicSupportedVersions) {
+        wrote = out.write_be32(supported);
+        if (!wrote) {
+            return std::unexpected(wrote.error());
+        }
     }
     return out.offset() - start;
 }
 
 common::IoResult<std::size_t> quic_create_retry_packet(const QuicRetryPacketSpec &spec, QuicWriteCursor &out) noexcept {
     if (spec.token.empty() || (spec.token.data == nullptr && spec.token.len != 0)) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const QuicVersionSpec *version = quic_version_spec(spec.version);
+    if (version == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -166,8 +175,8 @@ common::IoResult<std::size_t> quic_create_retry_packet(const QuicRetryPacketSpec
 
     std::uint8_t tag[kAeadTagLength]{};
     const std::size_t retry_without_tag_len = out.offset() - start;
-    auto tagged = quic_create_retry_integrity_tag(spec.original_dcid, out.begin() + start, retry_without_tag_len, tag,
-                                                  sizeof(tag));
+    auto tagged = quic_create_retry_integrity_tag(*version, spec.original_dcid, out.begin() + start,
+                                                  retry_without_tag_len, tag, sizeof(tag));
     if (!tagged) {
         return std::unexpected(tagged.error());
     }
@@ -249,7 +258,7 @@ common::IoResult<QuicPacketEncodeResult> quic_encode_packet(QuicConnection &conn
                        static_cast<std::uint8_t>(packet.pn_len - 1);
         packet.protected_flags = packet.flags;
     }
-    packet.version = kQuicVersion1;
+    packet.version = connection.version();
     packet.dcid = spec.dcid;
     packet.scid = spec.scid;
     packet.token = spec.token;

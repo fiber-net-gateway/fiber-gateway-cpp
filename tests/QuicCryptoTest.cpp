@@ -97,7 +97,7 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
 TEST(QuicCryptoTest, DerivesRfc9001InitialSecrets) {
     auto dcid = cid_from_hex("8394c8f03e515708");
 
-    auto secrets = fiber::quic::quic_derive_initial_secrets(dcid);
+    auto secrets = fiber::quic::quic_derive_initial_secrets(fiber::quic::kQuicV1Spec, dcid);
 
     ASSERT_TRUE(secrets.has_value());
     EXPECT_EQ(vec_from_array(secrets->initial),
@@ -110,7 +110,8 @@ TEST(QuicCryptoTest, InitializesInitialPacketProtectionKeysForServerRole) {
     auto dcid = cid_from_hex("8394c8f03e515708");
     fiber::quic::QuicCryptoState state{};
 
-    auto initialized = fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid);
+    auto initialized = fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                             fiber::quic::kQuicV1Spec);
 
     ASSERT_TRUE(initialized.has_value());
     ASSERT_TRUE(state.initial_ready());
@@ -127,7 +128,8 @@ TEST(QuicCryptoTest, InitializesInitialPacketProtectionKeysForServerRole) {
 TEST(QuicCryptoTest, AppliesAndRemovesInitialHeaderProtection) {
     auto dcid = cid_from_hex("8394c8f03e515708");
     fiber::quic::QuicCryptoState state{};
-    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid));
+    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                      fiber::quic::kQuicV1Spec));
 
     std::array<std::uint8_t, 64> datagram{};
     datagram[0] =
@@ -257,10 +259,12 @@ TEST(QuicCryptoTest, DerivesNextKeyPair) {
     fiber::quic::QuicCryptoState state{};
     ASSERT_TRUE(state.ensure_application());
     auto set_read = fiber::quic::quic_set_packet_protection_secret(
-            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size());
+            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(),
+            fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(set_read.has_value());
     auto set_write = fiber::quic::quic_set_packet_protection_secret(
-            state.application_write(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size());
+            state.application_write(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(),
+            fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(set_write.has_value());
 
     // Capture the original HP material so we can verify it carries forward.
@@ -268,7 +272,7 @@ TEST(QuicCryptoTest, DerivesNextKeyPair) {
     const std::size_t original_hp_len = state.application_read().header->key_len;
 
     // Derive the next-generation keys.
-    auto derived = fiber::quic::quic_derive_next_key_pair(state);
+    auto derived = fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(derived.has_value());
     EXPECT_TRUE(state.next_application_keys_ready());
     EXPECT_TRUE(state.next_application_read().ready());
@@ -305,11 +309,12 @@ TEST(QuicCryptoTest, KeyPromotionRotatesApplicationKeys) {
     fiber::quic::QuicCryptoState state{};
     ASSERT_TRUE(state.ensure_application());
     ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(
-            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(), secret_a.size()));
-    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(state.application_write(),
-                                                               fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
-                                                               secret_a.data(), secret_a.size()));
-    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(state));
+            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(), secret_a.size(),
+            fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(
+            state.application_write(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(), secret_a.size(),
+            fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV1Spec));
 
     // Snapshot the next-generation key material.
     const auto next_secret_before = state.next_application_read().packet->secret;
@@ -330,10 +335,11 @@ TEST(QuicCryptoTest, CryptoBlockPoolReusesReleasedStages) {
     {
         fiber::quic::QuicCryptoState state{};
         state.set_block_pool(&pool);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid));
+        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                          fiber::quic::kQuicV1Spec));
         ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
                                                             fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
-                                                            secret.data(), secret.size()));
+                                                            secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
         EXPECT_EQ(pool.active_blocks(), 2U);
         EXPECT_EQ(pool.allocation_misses(), 2U);
 
@@ -348,7 +354,8 @@ TEST(QuicCryptoTest, CryptoBlockPoolReusesReleasedStages) {
     {
         fiber::quic::QuicCryptoState state{};
         state.set_block_pool(&pool);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Client, dcid));
+        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Client, dcid,
+                                                          fiber::quic::kQuicV1Spec));
         ASSERT_TRUE(state.ensure_application());
         EXPECT_EQ(pool.active_blocks(), 2U);
         EXPECT_EQ(pool.cached_blocks(), 0U);
@@ -362,14 +369,16 @@ TEST(QuicCryptoTest, DiscardedInitialKeysCannotReplaceApplicationState) {
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto secret = hex("9ac72ae2655b796a2e76aeee5ac549a70bc028b7b5ee39ed6add81c59e5a5f06");
     fiber::quic::QuicCryptoState state{};
-    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid));
+    ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                      fiber::quic::kQuicV1Spec));
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
                                                         fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(),
-                                                        secret.size()));
+                                                        secret.size(), fiber::quic::kQuicV1Spec));
 
     state.discard_level(fiber::quic::QuicEncryptionLevel::Initial);
     EXPECT_TRUE(state.initial_discarded());
-    EXPECT_FALSE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid));
+    EXPECT_FALSE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Server, dcid,
+                                                       fiber::quic::kQuicV1Spec));
     EXPECT_TRUE(state.application_read().ready());
 }
 
@@ -383,11 +392,11 @@ TEST(QuicCryptoTest, ProactivelyUpdatesApplicationKeysNearConfidentialityLimit) 
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size()));
+            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
-            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size()));
-    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(connection.crypto()));
+            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(connection.crypto(), fiber::quic::kQuicV1Spec));
 
     connection.on_application_packet_encrypted(7);
     connection.on_application_packet_acked(7, std::chrono::steady_clock::now());
@@ -425,10 +434,10 @@ TEST(QuicCryptoTest, ClosesWhenAeadUsageCannotBeUpdated) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size()));
+            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
-            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size()));
+            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
     connection.crypto().epoch().encrypted_packets =
             fiber::quic::quic_confidentiality_limit(fiber::quic::QuicCryptoSuite::Aes128GcmSha256);
 
@@ -441,7 +450,7 @@ TEST(QuicCryptoTest, ClosesAtConnectionLifetimeAuthenticationFailureLimit) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size()));
+            fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
     connection.crypto().epoch().authentication_failures =
             fiber::quic::quic_integrity_limit(fiber::quic::QuicCryptoSuite::Aes128GcmSha256) - 1;
 

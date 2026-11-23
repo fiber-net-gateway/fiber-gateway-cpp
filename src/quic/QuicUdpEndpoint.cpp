@@ -1812,8 +1812,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
             return std::unexpected(common::IoErr::WouldBlock);
         }
-        if (!packet->long_header || packet->type != QuicPacketType::Initial || packet->version != kQuicVersion1 ||
-            recv.size < kMinInitialDatagramSize) {
+        if (!packet->long_header || packet->type != QuicPacketType::Initial ||
+            !quic_is_supported_version(packet->version) || recv.size < kMinInitialDatagramSize) {
             ++dropped_datagram_count_;
             return std::unexpected(common::IoErr::Invalid);
         }
@@ -2077,7 +2077,7 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
 
         QuicPacketHeader header{};
         quic_init_packet_header(header, space, connection.key_phase());
-        header.version = kQuicVersion1;
+        header.version = connection.version();
         header.dcid = candidate.remote_connection_id;
         header.scid = connection.local_connection_id();
 
@@ -2265,7 +2265,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
         QuicPacketHeader header{};
         quic_init_packet_header(header, space, connection.key_phase());
-        header.version = kQuicVersion1;
+        header.version = connection.version();
         header.dcid = path->remote_connection_id;
         header.scid = connection.local_connection_id();
         if (level == QuicEncryptionLevel::EarlyData) {

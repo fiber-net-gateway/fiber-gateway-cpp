@@ -7,6 +7,7 @@
 
 #include <fiber/common/IoError.h>
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicVersion.h>
 
 namespace fiber::quic {
 
@@ -17,38 +18,43 @@ struct QuicInitialSecrets {
 };
 
 [[nodiscard]] common::IoResult<QuicInitialSecrets>
-quic_derive_initial_secrets(const QuicConnectionId &original_dcid) noexcept;
+quic_derive_initial_secrets(const QuicVersionSpec &version, const QuicConnectionId &original_dcid) noexcept;
 
 [[nodiscard]] common::IoResult<void> quic_init_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
-                                                              const QuicConnectionId &original_dcid) noexcept;
+                                                              const QuicConnectionId &original_dcid,
+                                                              const QuicVersionSpec &version) noexcept;
 
 [[nodiscard]] common::IoResult<void> quic_reinit_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
-                                                                const QuicConnectionId &destination_cid) noexcept;
+                                                                const QuicConnectionId &destination_cid,
+                                                                const QuicVersionSpec &version) noexcept;
 
 [[nodiscard]] common::IoResult<void>
-quic_create_retry_integrity_tag(const QuicConnectionId &original_dcid, const std::uint8_t *retry_packet,
-                                std::size_t retry_packet_len, std::uint8_t *tag_out, std::size_t tag_len) noexcept;
+quic_create_retry_integrity_tag(const QuicVersionSpec &version, const QuicConnectionId &original_dcid,
+                                const std::uint8_t *retry_packet, std::size_t retry_packet_len, std::uint8_t *tag_out,
+                                std::size_t tag_len) noexcept;
 
-[[nodiscard]] common::IoResult<bool> quic_validate_retry_integrity_tag(const QuicConnectionId &original_dcid,
+[[nodiscard]] common::IoResult<bool> quic_validate_retry_integrity_tag(const QuicVersionSpec &version,
+                                                                       const QuicConnectionId &original_dcid,
                                                                        const std::uint8_t *retry_packet,
                                                                        std::size_t retry_packet_len) noexcept;
 
-[[nodiscard]] common::IoResult<void> quic_set_packet_protection_secret(QuicPacketProtectionKeyView keys,
-                                                                       QuicCryptoSuite suite,
-                                                                       const std::uint8_t *secret,
-                                                                       std::size_t secret_len) noexcept;
+[[nodiscard]] common::IoResult<void>
+quic_set_packet_protection_secret(QuicPacketProtectionKeyView keys, QuicCryptoSuite suite, const std::uint8_t *secret,
+                                  std::size_t secret_len, const QuicVersionSpec &version) noexcept;
 
 [[nodiscard]] common::IoResult<void> quic_set_encryption_secret(QuicCryptoState &state, QuicEncryptionLevel level,
                                                                 bool write_secret, QuicCryptoSuite suite,
-                                                                const std::uint8_t *secret,
-                                                                std::size_t secret_len) noexcept;
+                                                                const std::uint8_t *secret, std::size_t secret_len,
+                                                                const QuicVersionSpec &version) noexcept;
 
 // Derive the next-generation Application keys from the current Application keys, per
 // RFC 9001 §6.1 Algorithm 8. The Application secrets are extended via
-// HKDF-Expand-Label("tls13 quic ku") and the resulting key/IV are installed into
-// the next read/write slots. Application header-protection state is shared by
-// every epoch because RFC 9001 §5.4.3 does not rotate HP keys on key update.
-[[nodiscard]] common::IoResult<void> quic_derive_next_key_pair(QuicCryptoState &state) noexcept;
+// HKDF-Expand-Label("tls13 quic ku" — the version's ku label) and the resulting
+// key/IV are installed into the next read/write slots. Application
+// header-protection state is shared by every epoch because RFC 9001 §5.4.3 does
+// not rotate HP keys on key update.
+[[nodiscard]] common::IoResult<void> quic_derive_next_key_pair(QuicCryptoState &state,
+                                                               const QuicVersionSpec &version) noexcept;
 
 [[nodiscard]] QuicPacketProtectionKeyView quic_packet_keys(QuicCryptoState &state, QuicEncryptionLevel level,
                                                            bool write_keys) noexcept;

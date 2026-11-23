@@ -276,7 +276,8 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
         // retained copy — the callback copies). Absence is the QUIC layer's
         // completeness check to raise.
         std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ch.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
+        if (tls_find_extension_payload(ch.extensions_block,
+                                       static_cast<TlsExtensionType>(cfg_.quic_transport_params_type), params)) {
             cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
         }
     }

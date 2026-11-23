@@ -196,7 +196,8 @@ TEST(QuicPacketCodecTest, CreatesAndParsesRetryPacket) {
     auto written = fiber::quic::quic_create_retry_packet(spec, out);
 
     ASSERT_TRUE(written.has_value());
-    auto valid_tag = fiber::quic::quic_validate_retry_integrity_tag(spec.original_dcid, buf.data(), *written);
+    auto valid_tag = fiber::quic::quic_validate_retry_integrity_tag(fiber::quic::kQuicV1Spec, spec.original_dcid,
+                                                                    buf.data(), *written);
     ASSERT_TRUE(valid_tag.has_value());
     EXPECT_TRUE(*valid_tag);
     auto parsed = fiber::quic::quic_parse_packet_header(buf.data(), *written, 0);
@@ -209,7 +210,8 @@ TEST(QuicPacketCodecTest, CreatesAndParsesRetryPacket) {
               1U + 4U + 1U + spec.dcid.size() + 1U + spec.scid.size() + token.size() + fiber::quic::kAeadTagLength);
 
     buf[*written - 1] ^= 0x01;
-    valid_tag = fiber::quic::quic_validate_retry_integrity_tag(spec.original_dcid, buf.data(), *written);
+    valid_tag = fiber::quic::quic_validate_retry_integrity_tag(fiber::quic::kQuicV1Spec, spec.original_dcid, buf.data(),
+                                                               *written);
     ASSERT_TRUE(valid_tag.has_value());
     EXPECT_FALSE(*valid_tag);
 }
@@ -228,13 +230,15 @@ TEST_P(QuicPacketCodecSuiteTest, EncodesAndDecodesApplicationPacket) {
     server_options.role = fiber::quic::QuicConnectionRole::Server;
     fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        true, suite, secret.data(), secret_len));
+                                                        true, suite, secret.data(), secret_len,
+                                                        fiber::quic::kQuicV1Spec));
 
     fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        false, suite, secret.data(), secret_len));
+                                                        false, suite, secret.data(), secret_len,
+                                                        fiber::quic::kQuicV1Spec));
     const auto server_keys =
             fiber::quic::quic_packet_keys(server.crypto(), fiber::quic::QuicEncryptionLevel::Application, true);
     const auto client_keys =

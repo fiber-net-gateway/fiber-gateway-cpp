@@ -56,8 +56,9 @@ void install_handshake_write_keys(QuicConnection &connection) {
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x70U + i);
     }
-    auto installed = fiber::quic::quic_set_encryption_secret(
-            connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true, suite, secret.data(), 32);
+    auto installed =
+            fiber::quic::quic_set_encryption_secret(connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
+                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(installed.has_value()) << static_cast<int>(installed.error());
 }
 

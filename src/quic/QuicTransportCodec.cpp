@@ -170,7 +170,7 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
         packet.packet_len = datagram_len;
         return packet;
     }
-    if (*version != kQuicVersion1) {
+    if (!quic_is_supported_version(*version)) {
         packet.type = QuicPacketType::UnsupportedVersion;
         packet.packet_len = datagram_len;
         return packet;

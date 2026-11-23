@@ -301,6 +301,7 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
     server_cfg_.now_unix_ms = system_now_unix_ms();
     server_cfg_.quic = &quic_cb_;
     server_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
+    server_cfg_.quic_transport_params_type = connection_.version_spec().transport_params_ext;
     // The 0-RTT consistency gate's binding (10 §6.1): the codec guarantees the
     // early-data-relevant params sit in the leading slice, so the context is a
     // prefix view of the same stable buffer the EE extension borrows.
@@ -395,6 +396,7 @@ common::IoResult<void> QuicTlsSession::init_client(const net::TlsClientParam &pa
     client_cfg_.max_version = tls::kTlsVersionTls13;
     client_cfg_.quic = &quic_cb_;
     client_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
+    client_cfg_.quic_transport_params_type = connection_.version_spec().transport_params_ext;
 
     quic_cb_ = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
                                      .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
@@ -456,7 +458,7 @@ bool QuicTlsSession::on_quic_set_secret(tls::TlsQuicLevel level, bool write_secr
     negotiated_suite_ = suite; // the hs/app exports carry the negotiated suite
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
     auto installed = quic_set_encryption_secret(connection_.crypto(), quic_level, write_secret, *quic_suite,
-                                                secret.data(), secret.size());
+                                                secret.data(), secret.size(), connection_.version_spec());
     if (installed && quic_level == QuicEncryptionLevel::Application &&
         connection_.role() == QuicConnectionRole::Client && connection_.crypto().application_read().ready() &&
         connection_.crypto().application_write().ready()) {

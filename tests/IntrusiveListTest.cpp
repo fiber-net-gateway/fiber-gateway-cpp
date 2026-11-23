@@ -281,7 +281,7 @@ TEST(IntrusiveListDeathTest, ListDestructorAssertsWhenNotEmpty) {
 
 TEST(IntrusiveListTest, PopEndsDetachNodesAndAllowReinsertion) {
     TestList list;
-    TestNode a{1}, b{2}, c{3};
+    TestNode a{.value = 1}, b{.value = 2}, c{.value = 3};
     EXPECT_EQ(list.pop_front(), nullptr);
     EXPECT_EQ(list.pop_back(), nullptr);
     list.push_back(a);
@@ -306,7 +306,7 @@ TEST(IntrusiveListTest, PopEndsDetachNodesAndAllowReinsertion) {
 
 TEST(IntrusiveListTest, SpliceFrontPreservesOrderAndTransfersMembership) {
     TestList dst, src;
-    TestNode a{1}, b{2}, c{3}, d{4};
+    TestNode a{.value = 1}, b{.value = 2}, c{.value = 3}, d{.value = 4};
     dst.push_back(c);
     dst.push_back(d);
     src.push_back(a);
@@ -329,7 +329,7 @@ TEST(IntrusiveListTest, SpliceFrontPreservesOrderAndTransfersMembership) {
 
 TEST(IntrusiveListTest, SpliceFrontHandlesEmptyListsAndSelfSplice) {
     TestList dst, src;
-    TestNode a{1}, b{2};
+    TestNode a{.value = 1}, b{.value = 2};
     dst.splice_front(src);
     EXPECT_TRUE(dst.empty());
     src.push_back(a);

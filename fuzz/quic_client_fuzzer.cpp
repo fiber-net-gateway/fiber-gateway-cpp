@@ -100,7 +100,7 @@ std::size_t seal_server_long(QuicConnection &conn, Server &server, QuicPacketTyp
     if (type == QuicPacketType::Initial) {
         QuicCryptoState keys{};
         if (!quic_init_initial_crypto(keys, QuicConnectionRole::Server,
-                                      conn.current_initial_destination_connection_id())) {
+                                      conn.current_initial_destination_connection_id(), fiber::quic::kQuicV1Spec)) {
             return 0;
         }
         return fiber::fuzz::seal_long_packet(type, kQuicVersion1, conn.local_connection_id(), scid, {},

@@ -1599,15 +1599,15 @@ TEST(TlsQuicHandshake, ChainInputPreservesContiguousStorageAndReleasesNodes) {
         const auto first = ctx.step();
         ASSERT_EQ(first.kind, fiber::tls::TlsInboundStep::Kind::Message);
         EXPECT_EQ(first.body.data(), original + 4);
-        EXPECT_EQ(first.body.size(), 2u);
+        EXPECT_EQ(first.body.size(), 2U);
         const auto second = ctx.step();
         ASSERT_EQ(second.kind, fiber::tls::TlsInboundStep::Kind::Message);
         EXPECT_EQ(second.body.data(), original + 10);
         EXPECT_EQ(second.body[1], 0x44);
-        EXPECT_EQ(ctx.pending_bytes(), 0u);
+        EXPECT_EQ(ctx.pending_bytes(), 0U);
         auto leftover = ctx.take_inbound_leftover();
         EXPECT_TRUE(leftover.empty()); // consumed nodes must not pin receive storage
-        EXPECT_EQ(storage.use_count(), 2u); // owner + last returned message
+        EXPECT_EQ(storage.use_count(), 2U); // owner + last returned message
     });
 }
 
@@ -1634,10 +1634,10 @@ TEST(TlsQuicHandshake, ChainInputReassemblesSplitHeaderBodyAndPartialTail) {
             ASSERT_TRUE(ctx.provide_quic(TlsQuicLevel::Initial, input));
             const auto first = ctx.step();
             ASSERT_EQ(first.kind, fiber::tls::TlsInboundStep::Kind::Message);
-            ASSERT_EQ(first.body.size(), 3u);
+            ASSERT_EQ(first.body.size(), 3U);
             EXPECT_EQ(std::memcmp(first.body.data(), wire.data() + 4, 3), 0);
             ASSERT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
-            EXPECT_EQ(ctx.pending_bytes(), 2u);
+            EXPECT_EQ(ctx.pending_bytes(), 2U);
             append(input, std::span(wire).last(2));
             ASSERT_TRUE(ctx.provide_quic(TlsQuicLevel::Initial, input));
             const auto second = ctx.step();

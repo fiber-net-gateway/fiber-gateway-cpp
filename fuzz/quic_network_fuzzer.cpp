@@ -335,7 +335,7 @@ struct Net {
                 const QuicConnectionId &initial = to_server ? receiver.initial_destination_connection_id()
                                                             : receiver.current_initial_destination_connection_id();
                 if (quic_init_initial_crypto(keys, to_server ? QuicConnectionRole::Client : QuicConnectionRole::Server,
-                                             initial)) {
+                                             initial, fiber::quic::kQuicV1Spec)) {
                     len = fiber::fuzz::seal_long_packet(QuicPacketType::Initial, kQuicVersion1,
                                                         to_server ? initial : dcid, scid, {}, keys.initial_write(), pn,
                                                         frames, to_server ? kMinInitialDatagramSize : 0,

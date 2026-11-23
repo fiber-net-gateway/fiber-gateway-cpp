@@ -912,7 +912,8 @@ void install_application_read_keys(fiber::quic::QuicConnection &conn) {
         app_secret[i] = static_cast<std::uint8_t>(0x5aU ^ static_cast<std::uint8_t>(i));
     }
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(conn.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        /*write_secret=*/false, suite, app_secret.data(), 32));
+                                                        /*write_secret=*/false, suite, app_secret.data(), 32,
+                                                        fiber::quic::kQuicV1Spec));
 }
 
 // Record a peer-issued NEW_CONNECTION_ID (carrying a stateless_reset_token) at
