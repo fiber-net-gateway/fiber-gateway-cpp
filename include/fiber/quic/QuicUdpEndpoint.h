@@ -233,6 +233,11 @@ public:
     [[nodiscard]] std::size_t version_negotiation_received_count() const noexcept {
         return version_negotiation_received_count_;
     }
+    // Connections this endpoint switched to a preferred version at the
+    // client's transport parameters (server role, RFC 9368 §2.3).
+    [[nodiscard]] std::size_t compatible_version_switch_count() const noexcept {
+        return compatible_version_switch_count_;
+    }
     [[nodiscard]] std::size_t rate_limited_stateless_response_count() const noexcept {
         return rate_limited_stateless_response_count_;
     }
@@ -247,6 +252,7 @@ public:
     // connect().
     // The validated supported-version list from Options (span into options_).
     [[nodiscard]] std::span<const std::uint32_t> supported_versions() const noexcept;
+    void note_compatible_version_switch() noexcept { ++compatible_version_switch_count_; }
     [[nodiscard]] bool compatible_version_negotiation() const noexcept {
         return options_.compatible_version_negotiation;
     }
@@ -423,6 +429,7 @@ private:
     std::size_t dropped_datagram_count_ = 0;
     std::size_t version_negotiation_sent_count_ = 0;
     std::size_t version_negotiation_received_count_ = 0;
+    std::size_t compatible_version_switch_count_ = 0;
     std::size_t rejected_connection_count_ = 0;
     std::size_t rate_limited_stateless_response_count_ = 0;
     // Fixed-memory per-kind limiter. The endpoint-wide ceiling remains

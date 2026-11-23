@@ -598,7 +598,9 @@ void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::ui
         }
         for (std::uint8_t i = 0; i < vi.available_count; ++i) {
             if (vi.available[i] == supported) {
-                (void) connection_.transition_version(supported);
+                if (connection_.transition_version(supported).has_value()) {
+                    connection_.endpoint().note_compatible_version_switch();
+                }
                 return;
             }
         }

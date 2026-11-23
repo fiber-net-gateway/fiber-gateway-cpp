@@ -369,7 +369,13 @@ Http3ClientConnection::connect_negotiating(std::optional<Http3ClientConnection> 
             std::min(attempt.quic_version_preference_count, attempt.quic_version_preference.size())};
     Http3ClientConnectError last_error{.phase = Http3ClientConnectPhase::ClientInit,
                                        .io_error = common::IoErr::Unknown};
-    std::uint32_t version = preference.empty() ? attempt.quic_version : preference.front();
+    // C1 (feature/quic_v2.md §11.1, RFC 9368 §2.5): the ORIGINAL version is
+    // the OLDEST in the preference set — universally parseable, so a dual
+    // server switches it compatibly with no round trip and a v1-only server
+    // completes it as-is. The preference order remains the advertisement and
+    // the incompatible-fallback ranking (a Version Negotiation reply selects
+    // the next entry).
+    std::uint32_t version = preference.empty() ? attempt.quic_version : preference.back();
     bool reacted = false;
     for (std::size_t attempt_index = 0; attempt_index <= preference.size(); ++attempt_index) {
         attempt.quic_version = version;

@@ -196,9 +196,7 @@ fiber::async::DetachedTask run_client(fiber::quic::QuicUdpEndpoint *endpoint,
         promise->set_value(std::move(observation));
         co_return;
     }
-    if (negotiate) {
-        observation.negotiated_quic_version = connection->quic().version();
-    }
+    observation.negotiated_quic_version = connection->quic().version();
 
     {
         fiber::mem::BufPool pool;
@@ -635,9 +633,10 @@ TEST(Http3ClientTest, RejectedConnectOnUnstartedEndpointClosesConnection) {
 }
 
 TEST(Http3ClientTest, NegotiatesV1FallbackWhenServerIsV1Only) {
-    // feature/quic_v2.md S4: connect_negotiating() tries v2 first, falls back
-    // to v1 through the server's Version Negotiation reply, and completes a
-    // full HTTP/3 exchange over the fallback connection.
+    // feature/quic_v2.md CS4/C1: connect_negotiating() now starts at the
+    // OLDEST preference (v1) — a v1-only server completes it directly in a
+    // single attempt; the Version Negotiation fallback stays armed for
+    // servers that refuse v1.
     fiber::test::QuicTestTlsFile cert("h3-client-cert", fiber::test::kQuicTestCertificatePem);
     fiber::test::QuicTestTlsFile key("h3-client-key", fiber::test::kQuicTestPrivateKeyPem);
     ASSERT_TRUE(cert.valid());
@@ -691,6 +690,7 @@ TEST(Http3ClientTest, NegotiatesV1FallbackWhenServerIsV1Only) {
     EXPECT_EQ(client.status, 200);
     EXPECT_EQ(client.body, "http3-client-body");
     EXPECT_EQ(observed.error, fiber::common::IoErr::None);
+    EXPECT_FALSE(client.body.empty());
 
     std::promise<void> close_promise;
     auto close_future = close_promise.get_future();
@@ -751,6 +751,10 @@ TEST(Http3ClientTest, RoundTripsStreamingRequestAndResponse) {
     ServerObservation observed = server_future.get();
 
     EXPECT_EQ(client.error, fiber::common::IoErr::None);
+    // C1/C4 (feature/quic_v2.md §11.1): the default v1 first flight carries
+    // Available=[v2, v1] and the dual server switches it — HTTP/3 runs over
+    // v2 with no extra round trip and no reconnect.
+    EXPECT_EQ(client.negotiated_quic_version, fiber::quic::kQuicVersion2);
     EXPECT_EQ(client.informational_status, 103);
     EXPECT_EQ(client.status, 200);
     EXPECT_EQ(client.head_status, 200);

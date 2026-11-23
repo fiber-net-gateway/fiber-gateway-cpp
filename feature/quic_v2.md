@@ -354,3 +354,23 @@ retry + VI 双向 + 握手确认)。TLS 扩展号线程化已回退(RFC 无此�
 | **CS2** 服务端切换 | 决策点 + 导出顺序断言 + TP 重暂存 | v1 首发被切 v2,零 RTT |
 | **CS3** 客户端镜像 | 门禁放宽 + 触发切换 + 0-RTT 拒 + legacy 丢弃时机 | 全矩阵绿 |
 | **CS4** 策略与收尾 | C1 默认策略翻转、H3 接入、counters、fuzz、文档 | 收官 |
+
+## 11.4 兼容协商收官(2026-11-23)
+
+| Slice | 提交 | 内容 |
+|---|---|---|
+| CS1 | 1095e563 | 跃迁基元(双 Initial 纪元 + transition_version + Chosen 校验) |
+| CS2 | af848254 | 服务端切换(TP 回调决策 + 引擎重绑 + 客户端最小镜像) |
+| CS3 | 84559b7f | 客户端收尾(门禁相位 + 0-RTT 停发 + 三 bug:ODCID 派生/引擎 cfg 副本/Chosen 角色分) |
+| CS4 | (本次) | C1 默认策略翻转 + 计数器 + 收官 |
+
+CS4 记录:**C1 落地** —— `connect_negotiating` 改为从偏好集**最老版本**首发
+(RFC 9368 §2.5:最可解析的 original + 降序 Available),H3 默认路径(v1 +
+Available=[v2,v1])对双版本服务端零 RTT 切 v2、对 v1-only 服务端单次完成,VN 回落
+仅对拒绝 v1 的对端触发;`RoundTripsStreamingRequestAndResponse` 断言默认协商结果
+为 v2。**可观测**:`compatible_version_switch_count()`。明确未做:endpoint/network
+fuzzer 的"VI 广告首飞"种子(需 handshake 级 harness,与 S4 的 v2 hello 种子同因
+延后)、ngtcp2/quiche 兼容协商真机 interop(本地无版本可选对端)。
+
+最终能力矩阵:双版本原生(v1/v2)、不兼容协商(VN 回落 + 防降级 + 版本隔离)、
+**兼容协商(v1 首发零 RTT 切换 + 0-RTT 相遇即拒 + Retry 跨切换)**,H3 默认启用。
