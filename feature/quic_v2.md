@@ -311,3 +311,46 @@ retry + VI 双向 + 握手确认)。TLS 扩展号线程化已回退(RFC 无此�
   指针运算失跟,带理由 NOLINT;该文件既有 FP 前科)。
 - 出口验证:3058/3058 ctest 绿、run_tidy exit 0(0 findings)、build-fuzz 独立树
   构建绿、6 个 QUIC fuzzer corpus 回放绿。
+
+---
+
+# 11. 兼容版本协商(RFC 9368 §2.3 / RFC 9369 §4.1)
+
+2026-11-23 立项,方案定稿。
+
+## 11.1 已拍板决策
+
+| # | 决策 |
+|---|------|
+| C1 | 兼容模式客户端 **v1 首发** + Available=[v2, v1](RFC 9368 §2.5 最优策略:对 v1-only 与双版本对端均零额外 RTT);v2 首发降级为可选策略 |
+| C2 | 服务端切换偏好默认 **[v2, v1]**:客户端 Available 含 v2 即切 v2 |
+| C3 | 0-RTT 与切换相遇即拒(服务端拒绝 early data,客户端切换后停发 EarlyData;RFC 9368 §2.2 允许转换丢弃 v1 0-RTT) |
+| C4 | 兼容模式默认开启(与 D2 精神一致);不兼容 VN 回落保留为兜底,两者互斥 |
+
+## 11.2 核心设计
+
+- **版本跃迁原语** `QuicConnection::transition_version(target)`:S1 定谳修正为
+  "Initial 阶段内、单次、服务端发起、客户端镜像";断言钉死(状态/次数/方向/目标 ∈ 偏好集)。
+- **双 Initial 密钥纪元**:legacy Initial 读密钥槽(版本标签);读路径按长头 Version
+  字段确定性分派;服务端 legacy 读密钥在"首个新版本 Handshake 认证成功"后丢弃
+  (§4.1),客户端对称同规则。
+- **服务端决策点** = 客户端传输参数应用回调内(先于首次 set_secret 导出 → 新版本
+  密钥自然带 v2 标签);顺序以断言钉死。选择 = 服务端偏好 ∩ 客户端 Available。
+- **客户端触发** = 首个异版本长头(∈ 偏好集);Handshaking 期收包门禁放宽为
+  "版本 ∈ 偏好集",握手确认后回严格门禁。
+- **VI 语义**:客户端 v1 也发送(Chosen=原版本,Available=偏好序);服务端
+  Chosen=协商版本;**服务端校验修正:Chosen == 原版本**(S2 引入的检查按连接版本,
+  兼容切换后必炸,本项一并修)。
+- **TP 重暂存**:服务端 `local_transport_params_` 在跃迁时重建(VI Chosen 更新);
+  客户端 TP 已随 v1 首飞发出,不重暂存。
+- Retry 恒原版本(决策点晚于 Retry 流程);token/ticket 隔离自动满足(跃迁后
+  version()=协商版本)。
+
+## 11.3 分片
+
+| Slice | 内容 | 出口判据 |
+|---|---|---|
+| **CS1** 跃迁基元 | 双 Initial 纪元 + transition_version + 不变式断言 + Chosen==原版本修正 | 纯机制,无 wire 变化,全量绿 |
+| **CS2** 服务端切换 | 决策点 + 导出顺序断言 + TP 重暂存 | v1 首发被切 v2,零 RTT |
+| **CS3** 客户端镜像 | 门禁放宽 + 触发切换 + 0-RTT 拒 + legacy 丢弃时机 | 全矩阵绿 |
+| **CS4** 策略与收尾 | C1 默认策略翻转、H3 接入、counters、fuzz、文档 | 收官 |

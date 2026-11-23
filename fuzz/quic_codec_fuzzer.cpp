@@ -351,7 +351,8 @@ void packet_header(std::uint8_t selector, const std::uint8_t *data, std::size_t 
     request.scid = packet->dcid;
     std::array<std::uint8_t, 256> out{};
     QuicWriteCursor writer(out.data(), out.size());
-    auto vn = quic_create_version_negotiation_packet(request, writer);
+    const std::uint32_t offered[] = {kQuicVersion1, kQuicVersion2};
+    auto vn = quic_create_version_negotiation_packet(request, offered, writer);
     if (!vn) {
         return;
     }
@@ -376,7 +377,7 @@ void address_token(const std::uint8_t *data, std::size_t size) {
     const std::uint64_t now = kTokenNow + (in.u8() & 0x7f);
     const std::span<const std::uint8_t> token = in.bytes(in.remaining());
 
-    auto checked = quic_validate_address_token(kTokenKey, peer, now, {.data = token.data(), .len = token.size()});
+    auto checked = quic_validate_address_token(kTokenKey, peer, now, kQuicVersion1, {.data = token.data(), .len = token.size()});
     if (checked && checked->status == QuicAddressTokenValidationStatus::Valid) {
         touch(checked->original_destination_connection_id.data(), checked->original_destination_connection_id.size());
     }
@@ -385,11 +386,11 @@ void address_token(const std::uint8_t *data, std::size_t size) {
     const auto kind = (size & 1) != 0 ? QuicAddressTokenKind::Retry : QuicAddressTokenKind::NewToken;
     const QuicConnectionId odcid = fiber::fuzz::make_cid(static_cast<std::uint8_t>(size), size % 21);
     const bool with_odcid = kind == QuicAddressTokenKind::Retry && !odcid.empty();
-    auto minted = quic_create_address_token(kTokenKey, peer, now + 10, kind, with_odcid ? &odcid : nullptr);
+    auto minted = quic_create_address_token(kTokenKey, peer, now + 10, kind, kQuicVersion1, with_odcid ? &odcid : nullptr);
     if (!minted) {
         return;
     }
-    auto valid = quic_validate_address_token(kTokenKey, peer, now, minted->slice());
+    auto valid = quic_validate_address_token(kTokenKey, peer, now, kQuicVersion1, minted->slice());
     FIBER_FUZZ_CHECK(valid.has_value());
     FIBER_FUZZ_CHECK(valid->status == QuicAddressTokenValidationStatus::Valid);
     FIBER_FUZZ_CHECK(valid->kind == kind);

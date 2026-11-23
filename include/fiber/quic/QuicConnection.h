@@ -289,6 +289,9 @@ struct QuicTransientCryptoBlock : public common::NonCopyable, public common::Non
 
     QuicProtectionKeySlot initial_read{};
     QuicProtectionKeySlot initial_write{};
+    // Compatible version negotiation: the pre-transition Initial read epoch
+    // (feature/quic_v2.md §11.2), pool-kept like every other key context.
+    QuicProtectionKeySlot legacy_initial_read{};
     QuicProtectionKeySlot early_read{};
     QuicProtectionKeySlot early_write{};
     QuicProtectionKeySlot handshake_read{};
@@ -379,6 +382,22 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
 
     [[nodiscard]] QuicPacketProtectionKeyView initial_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView initial_write() noexcept;
+    // Compatible version negotiation (RFC 9368 §2.3, feature/quic_v2.md §11):
+    // the pre-transition Initial read epoch. Long headers of the original
+    // version route here until the first authenticated packet in the new
+    // version's Handshake space retires them (RFC 9369 §4.1). Keys are
+    // re-derived, not moved — Initial keys are a pure function of (role, CID,
+    // version spec).
+    [[nodiscard]] common::IoResult<void> install_legacy_initial(QuicConnectionRole role,
+                                                                const QuicConnectionId &derivation_cid,
+                                                                const QuicVersionSpec &spec) noexcept;
+    void discard_legacy_initial() noexcept;
+    [[nodiscard]] bool has_legacy_initial() const noexcept { return legacy_initial_version_ != 0; }
+    [[nodiscard]] std::uint32_t legacy_initial_version() const noexcept { return legacy_initial_version_; }
+    [[nodiscard]] QuicPacketProtectionKeyView legacy_initial_read() noexcept;
+    // Read-epoch routing for Initial packets: the long-header Version field
+    // picks legacy vs current — deterministic, no trial decryption.
+    [[nodiscard]] QuicPacketProtectionKeyView select_initial_read(std::uint32_t packet_version) noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView early_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView early_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView handshake_read() noexcept;
@@ -416,6 +435,7 @@ private:
     void release_application() noexcept;
 
     QuicCryptoBlockPool *pool_ = nullptr;
+    std::uint32_t legacy_initial_version_ = 0;
     QuicTransientCryptoBlock *transient_ = nullptr;
     QuicApplicationCryptoBlock *application_ = nullptr;
     QuicKeyEpochState epoch_{};
@@ -594,6 +614,18 @@ public:
     // connection. version_spec() is the single resolution point every crypto
     // derivation goes through.
     [[nodiscard]] std::uint32_t version() const noexcept { return options_.version; }
+    // The version this connection started with: the client's Chosen Version
+    // (RFC 9368 §4 validates against it) and, under compatible version
+    // negotiation, the pre-transition epoch (feature/quic_v2.md §11).
+    [[nodiscard]] std::uint32_t original_version() const noexcept { return original_version_; }
+    [[nodiscard]] bool version_transitioned() const noexcept { return version_transitioned_; }
+    // Compatible version negotiation (RFC 9368 §2.3): a single mid-handshake
+    // transition to `target`. Stashes the original version's Initial read
+    // epoch (same derivation CID, re-derived), re-keys Initial for the new
+    // version, and — server role — re-stages the transport parameters with
+    // the new Chosen Version. Fails on a second transition, an unknown
+    // target, or a target outside the advertised preference set.
+    [[nodiscard]] common::IoResult<void> transition_version(std::uint32_t target) noexcept;
     [[nodiscard]] const QuicVersionSpec &version_spec() const noexcept;
     // Client: the list a received Version Negotiation packet advertised,
     // truncated to kQuicVersionNegotiationListCapacity entries; empty unless
@@ -1187,6 +1219,8 @@ private:
     bool idle_send_timer_set_ = false;
     bool has_server_initial_source_connection_id_ = false;
     bool has_authenticated_server_packet_ = false;
+    std::uint32_t original_version_ = 0;
+    bool version_transitioned_ = false;
     // Copy of the last validated Version Negotiation packet's list (the wire
     // slice borrows a transient datagram buffer).
     static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;

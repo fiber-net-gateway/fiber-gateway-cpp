@@ -350,7 +350,8 @@ void codec_seeds() {
         req.scid = dcid;
         std::array<std::uint8_t, 256> buf{};
         QuicWriteCursor w(buf.data(), buf.size());
-        auto n = quic_create_version_negotiation_packet(req, w);
+        const std::uint32_t offered[] = {kQuicVersion1, kQuicVersion2};
+        auto n = quic_create_version_negotiation_packet(req, offered, w);
         FIBER_ASSERT(n.has_value());
         Bytes b;
         put_u8(b, header_selector);
@@ -365,7 +366,8 @@ void codec_seeds() {
         const auto odcid = fiber::fuzz::make_cid(0x70, 8);
         auto minted = quic_create_address_token(
                 fiber::fuzz::kTokenKey, fiber::fuzz::loopback(port), 1'800'000'000 + 600,
-                kind == 1 ? QuicAddressTokenKind::Retry : QuicAddressTokenKind::NewToken, kind == 1 ? &odcid : nullptr);
+                kind == 1 ? QuicAddressTokenKind::Retry : QuicAddressTokenKind::NewToken, fiber::quic::kQuicVersion1,
+                kind == 1 ? &odcid : nullptr);
         FIBER_ASSERT(minted.has_value());
         Bytes b;
         put_u8(b, 3);

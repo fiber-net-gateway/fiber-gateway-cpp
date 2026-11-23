@@ -364,7 +364,11 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
                                                             QuicPacketHeader packet) noexcept {
     FIBER_ASSERT(datagram != nullptr && packet.packet_data == datagram);
 
-    const auto keys = keys_for_packet(connection, packet.level, false);
+    // Compatible version negotiation: Initial long headers route to the
+    // legacy read epoch by their Version field (feature/quic_v2.md §11.2).
+    const auto keys = packet.long_header && packet.level == QuicEncryptionLevel::Initial
+                              ? connection.crypto().select_initial_read(packet.version)
+                              : keys_for_packet(connection, packet.level, false);
     if (!keys.ready()) {
         return std::unexpected(common::IoErr::NotFound);
     }

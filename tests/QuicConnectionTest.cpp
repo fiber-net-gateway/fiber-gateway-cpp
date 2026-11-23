@@ -24,6 +24,7 @@
 #include <fiber/quic/QuicPacketProcessor.h>
 #include <fiber/quic/QuicProtocol.h>
 #include "quic/QuicAckHandler.h"
+#include "quic/QuicCrypto.h"
 #include "quic/QuicLossRecovery.h"
 #include "quic/QuicTransportCodec.h"
 #include "quic/QuicTransportParamsCodec.h"
@@ -450,6 +451,22 @@ std::size_t count_pending_streams_blocked(const fiber::quic::QuicConnection &con
         }
     }
     return count;
+}
+
+} // namespace
+
+
+namespace {
+
+std::string vec_hex(const std::array<std::uint8_t, fiber::quic::kQuicIvLength> &iv) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(iv.size() * 2);
+    for (const std::uint8_t byte: iv) {
+        out.push_back(kHex[byte >> 4U]);
+        out.push_back(kHex[byte & 0x0fU]);
+    }
+    return out;
 }
 
 } // namespace
@@ -1839,6 +1856,80 @@ TEST(QuicConnectionTest, ClientExposesVersionNegotiationListAfterFailure) {
         ASSERT_EQ(list.size(), 2U);
         EXPECT_EQ(list[0], fiber::quic::kQuicVersion1);
         EXPECT_EQ(list[1], 0x0a0a1a2aU);
+    });
+}
+
+TEST(QuicConnectionTest, TransitionVersionRekeysInitialAndStashesLegacy) {
+    // Compatible version negotiation primitive (feature/quic_v2.md CS1): the
+    // pre-transition Initial read epoch is re-derived (not moved) from the
+    // same CID, and reads route by the long-header Version field. Key
+    // material pinned to the RFC 9001/9369 Appendix A vectors for ODCID
+    // 0x8394c8f03e515708.
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        const auto odcid = cid_from({0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08});
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.original_destination_connection_id = odcid;
+        options.initial_destination_connection_id = odcid;
+        options.local_connection_id = cid_from({0x11, 0x12, 0x13, 0x14});
+        options.version_preference = {fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion1};
+        options.version_preference_count = 2;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.start_handshake());
+        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(conn.crypto(), fiber::quic::QuicConnectionRole::Client, odcid,
+                                                          fiber::quic::kQuicV1Spec));
+
+        auto transitioned = conn.transition_version(fiber::quic::kQuicVersion2);
+        ASSERT_TRUE(transitioned.has_value()) << static_cast<int>(transitioned.error());
+        EXPECT_EQ(conn.version(), fiber::quic::kQuicVersion2);
+        EXPECT_EQ(conn.original_version(), fiber::quic::kQuicVersion1);
+        EXPECT_TRUE(conn.version_transitioned());
+        EXPECT_TRUE(conn.crypto().has_legacy_initial());
+        EXPECT_EQ(conn.crypto().legacy_initial_version(), fiber::quic::kQuicVersion1);
+
+        // Client role reads with the server secret: v1 legacy keeps the
+        // pre-transition IV; the current epoch matches the v2 vectors.
+        EXPECT_EQ(vec_hex(conn.crypto().legacy_initial_read().packet->iv), "0ac1493ca1905853b0bba03e");
+        EXPECT_EQ(vec_hex(conn.crypto().initial_read().packet->iv), "dd13c276499c0249d3310652");
+        EXPECT_EQ(vec_hex(conn.crypto().initial_write().packet->iv), "91f73e2351d8fa91660e909f");
+
+        // Routing: the Version field picks the epoch, deterministically.
+        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion1).packet->iv),
+                  "0ac1493ca1905853b0bba03e");
+        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion2).packet->iv),
+                  "dd13c276499c0249d3310652");
+
+        // Defensive paths: no second transition, no unknown or current target.
+        EXPECT_FALSE(conn.transition_version(fiber::quic::kQuicVersion1).has_value());
+        EXPECT_FALSE(conn.transition_version(0x709a50c4U).has_value());
+        EXPECT_FALSE(conn.transition_version(fiber::quic::kQuicVersion2).has_value());
+
+        // Retirement: after discard, every version routes to the current
+        // epoch (RFC 9369 §4.1's legacy-key drop).
+        conn.crypto().discard_legacy_initial();
+        EXPECT_FALSE(conn.crypto().has_legacy_initial());
+        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion1).packet->iv),
+                  "dd13c276499c0249d3310652");
+    });
+}
+
+TEST(QuicConnectionTest, TransitionVersionRejectsTargetOutsideAdvertisedSet) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        const auto odcid = cid_from({0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08});
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.original_destination_connection_id = odcid;
+        options.local_connection_id = cid_from({0x11, 0x12, 0x13, 0x14});
+        // Only v1 advertised: a peer cannot select v2 for us.
+        options.version_preference = {fiber::quic::kQuicVersion1};
+        options.version_preference_count = 1;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.start_handshake());
+
+        auto transitioned = conn.transition_version(fiber::quic::kQuicVersion2);
+        EXPECT_FALSE(transitioned.has_value());
+        EXPECT_EQ(conn.version(), fiber::quic::kQuicVersion1);
+        EXPECT_FALSE(conn.version_transitioned());
     });
 }
 

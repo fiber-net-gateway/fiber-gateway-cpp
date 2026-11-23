@@ -104,6 +104,7 @@ void QuicHeaderProtectionKeys::reset() noexcept {
 void QuicTransientCryptoBlock::reset() noexcept {
     initial_read.reset();
     initial_write.reset();
+    legacy_initial_read.reset();
     early_read.reset();
     early_write.reset();
     handshake_read.reset();
@@ -112,8 +113,9 @@ void QuicTransientCryptoBlock::reset() noexcept {
 }
 
 bool QuicTransientCryptoBlock::empty() const noexcept {
-    return !initial_read.packet.ready && !initial_write.packet.ready && !early_read.packet.ready &&
-           !early_write.packet.ready && !handshake_read.packet.ready && !handshake_write.packet.ready;
+    return !initial_read.packet.ready && !initial_write.packet.ready && !legacy_initial_read.packet.ready &&
+           !early_read.packet.ready && !early_write.packet.ready && !handshake_read.packet.ready &&
+           !handshake_write.packet.ready;
 }
 
 void QuicApplicationCryptoBlock::reset() noexcept {
@@ -302,6 +304,7 @@ void QuicCryptoState::release_transient_if_empty() noexcept {
 void QuicCryptoState::reset() noexcept {
     release_transient();
     release_application();
+    discard_legacy_initial();
     epoch_ = {};
     initial_discarded_ = false;
 }
@@ -325,6 +328,7 @@ void QuicCryptoState::discard_level(QuicEncryptionLevel level) noexcept {
     }
     if (level == QuicEncryptionLevel::Initial) {
         initial_discarded_ = true;
+        discard_legacy_initial();
     }
     if (transient_ == nullptr) {
         return;
@@ -366,6 +370,53 @@ QuicPacketProtectionKeyView QuicCryptoState::initial_read() noexcept {
 
 QuicPacketProtectionKeyView QuicCryptoState::initial_write() noexcept {
     return transient_ != nullptr ? transient_->initial_write.view() : QuicPacketProtectionKeyView{};
+}
+
+common::IoResult<void> QuicCryptoState::install_legacy_initial(QuicConnectionRole role,
+                                                               const QuicConnectionId &derivation_cid,
+                                                               const QuicVersionSpec &spec) noexcept {
+    if (legacy_initial_version_ != 0 || derivation_cid.empty()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    auto allocated = ensure_transient();
+    if (!allocated) {
+        return std::unexpected(allocated.error());
+    }
+    auto secrets = quic_derive_initial_secrets(spec, derivation_cid);
+    if (!secrets) {
+        return std::unexpected(secrets.error());
+    }
+    // Read direction = the peer's writing secret.
+    const std::array<std::uint8_t, kQuicInitialSecretLength> &peer_secret =
+            role == QuicConnectionRole::Server ? secrets->client : secrets->server;
+    auto installed =
+            quic_set_packet_protection_secret(transient_->legacy_initial_read.view(),
+                                              QuicCryptoSuite::InitialAes128GcmSha256, peer_secret.data(),
+                                              peer_secret.size(), spec);
+    if (!installed) {
+        return std::unexpected(installed.error());
+    }
+    legacy_initial_version_ = spec.version;
+    return {};
+}
+
+void QuicCryptoState::discard_legacy_initial() noexcept {
+    if (transient_ != nullptr) {
+        transient_->legacy_initial_read.reset();
+    }
+    legacy_initial_version_ = 0;
+}
+
+QuicPacketProtectionKeyView QuicCryptoState::legacy_initial_read() noexcept {
+    return transient_ != nullptr && has_legacy_initial() ? transient_->legacy_initial_read.view()
+                                                        : QuicPacketProtectionKeyView{};
+}
+
+QuicPacketProtectionKeyView QuicCryptoState::select_initial_read(std::uint32_t packet_version) noexcept {
+    if (transient_ != nullptr && has_legacy_initial() && packet_version == legacy_initial_version_) {
+        return transient_->legacy_initial_read.view();
+    }
+    return initial_read();
 }
 
 QuicPacketProtectionKeyView QuicCryptoState::early_read() noexcept {
@@ -454,6 +505,7 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     // quic_v2.md §5.1); rejecting an unknown one here pins the invariant at
     // the construction boundary instead of at the first version_spec() call.
     FIBER_ASSERT(quic_version_spec(options_.version) != nullptr);
+    original_version_ = options_.version;
     // The preference list, when present, is the ranking the driver selected
     // this version from (RFC 9368 §4 validates against it): the connection's
     // version must be one of its entries, and a reacted fallback connection
@@ -2303,6 +2355,43 @@ const QuicVersionSpec &QuicConnection::version_spec() const noexcept {
     const QuicVersionSpec *spec = quic_version_spec(options_.version);
     FIBER_ASSERT(spec != nullptr);
     return *spec;
+}
+
+common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) noexcept {
+    if (version_transitioned_ || target == options_.version || quic_version_spec(target) == nullptr) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    // A peer-driven target must lie inside the set we advertised.
+    if (options_.version_preference_count > 0) {
+        bool offered = false;
+        for (std::size_t i = 0; i < options_.version_preference_count; ++i) {
+            offered = offered || options_.version_preference[i] == target;
+        }
+        if (!offered) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+    }
+    FIBER_ASSERT(state_ == QuicConnectionState::Handshaking);
+    // The Initial epoch derives from the CID the connection was created from:
+    // the client's original DCID (client role) or the received Initial's DCID
+    // (server role).
+    const QuicConnectionId &derivation_cid = options_.role == QuicConnectionRole::Client
+                                                     ? options_.original_destination_connection_id
+                                                     : options_.initial_destination_connection_id;
+    auto stashed = crypto_.install_legacy_initial(options_.role, derivation_cid, version_spec());
+    if (!stashed) {
+        return std::unexpected(stashed.error());
+    }
+    options_.version = target;
+    auto rekeyed = reinit_initial_crypto(derivation_cid);
+    if (!rekeyed) {
+        return std::unexpected(rekeyed.error());
+    }
+    version_transitioned_ = true;
+    if (options_.role == QuicConnectionRole::Server) {
+        tls_.on_version_transition();
+    }
+    return {};
 }
 
 std::span<const std::uint32_t> QuicConnection::version_preference() const noexcept {

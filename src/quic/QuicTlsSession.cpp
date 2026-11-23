@@ -301,6 +301,33 @@ void QuicTlsSession::quic_send_alert_thunk(void *ctx, tls::TlsAlertDesc alert) n
 // init — config staging + engine construction (10 §8)
 // =====================================================================
 
+// (Re)build the server's transport-parameter staging: the wire bytes in
+// local_transport_params_ plus the config's borrowed spans — the 0-RTT
+// consistency context is a prefix view of the same stable buffer (10 §6.1).
+common::IoResult<void> QuicTlsSession::restage_server_transport_params() noexcept {
+    auto transport_params_wire =
+            create_server_transport_params(connection_, local_transport_params_.data(), local_transport_params_.size());
+    if (!transport_params_wire) {
+        return std::unexpected(transport_params_wire.error());
+    }
+    local_transport_params_len_ = transport_params_wire->len;
+    server_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
+    server_cfg_.quic_early_data_context = {local_transport_params_.data(), transport_params_wire->zero_rtt_len};
+    return {};
+}
+
+void QuicTlsSession::on_version_transition() noexcept {
+    // Server role only; the client's parameters left with its first flight.
+    if (is_client()) {
+        return;
+    }
+    // The staging must not move once the engine borrowed it — the buffer is a
+    // stable std::array member, only lengths and the Chosen Version change.
+    FIBER_ASSERT(!connection_.peer_transport_params_received() || connection_.version_transitioned());
+    auto restaged = restage_server_transport_params();
+    FIBER_ASSERT(restaged.has_value());
+}
+
 common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &options) noexcept {
     if (initialized()) {
         return std::unexpected(common::IoErr::Already);
@@ -317,13 +344,6 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto transport_params_wire =
-            create_server_transport_params(connection_, local_transport_params_.data(), local_transport_params_.size());
-    if (!transport_params_wire) {
-        return std::unexpected(transport_params_wire.error());
-    }
-    local_transport_params_len_ = transport_params_wire->len;
-
     server_cfg_ = tls::TlsServerConfig{};
     if (options.trust_store != nullptr) {
         server_cfg_.client_trust = &options.trust_store->tls_store();
@@ -335,11 +355,12 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
     server_cfg_.enable_early_data = options.enable_early_data;
     server_cfg_.now_unix_ms = system_now_unix_ms();
     server_cfg_.quic = &quic_cb_;
-    server_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
-    // The 0-RTT consistency gate's binding (10 §6.1): the codec guarantees the
-    // early-data-relevant params sit in the leading slice, so the context is a
-    // prefix view of the same stable buffer the EE extension borrows.
-    server_cfg_.quic_early_data_context = {local_transport_params_.data(), transport_params_wire->zero_rtt_len};
+    // The staging spans (transport params + 0-RTT context) are set last:
+    // restage writes into the built config.
+    auto restaged = restage_server_transport_params();
+    if (!restaged) {
+        return std::unexpected(restaged.error());
+    }
 
     quic_cb_ = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
                                      .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
@@ -729,10 +750,11 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
         connection_.close(QuicErrorCode::TransportParameterError);
         return std::unexpected(parsed.error());
     }
-    // RFC 9368 §4: the peer's Chosen Version must equal the connection's
-    // version — anything else is a version negotiation failure with its own
-    // error code, not a transport parameter error.
-    if (params.version_information.present && params.version_information.chosen != connection_.version()) {
+    // RFC 9368 §4: the client's Chosen Version must equal the version the
+    // client actually used — the ORIGINAL version, which under compatible
+    // version negotiation differs from the negotiated one (feature/
+    // quic_v2.md §11.2).
+    if (params.version_information.present && params.version_information.chosen != connection_.original_version()) {
         connection_.close(QuicErrorCode::VersionNegotiationError);
         return std::unexpected(common::IoErr::Invalid);
     }

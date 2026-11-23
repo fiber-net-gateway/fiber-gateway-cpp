@@ -51,6 +51,16 @@ public:
     ~QuicTlsSession();
 
     [[nodiscard]] common::IoResult<void> init_server(const net::TlsServerParam &options) noexcept;
+    // Compatible version negotiation (feature/quic_v2.md §11.2): rebuild the
+    // server's transport-parameter staging after a version transition — the
+    // version_information Chosen Version becomes the negotiated version. The
+    // client's parameters left with its first flight and are never re-staged.
+    void on_version_transition() noexcept;
+
+private:
+    [[nodiscard]] common::IoResult<void> restage_server_transport_params() noexcept;
+
+public:
     [[nodiscard]] common::IoResult<void> init_client(const net::TlsClientParam &param, bool allow_insecure,
                                                      const tls::TlsSessionState *session = nullptr) noexcept;
     // Takes all nodes after validation, leaving data empty even if TLS then fails.

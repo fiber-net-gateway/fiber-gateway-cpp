@@ -236,17 +236,17 @@ QuicSlice initial_token(std::uint8_t kind, const fiber::net::SocketAddress &peer
     fiber::common::IoResult<QuicAddressToken> minted = std::unexpected(fiber::common::IoErr::Invalid);
     switch ((kind >> 5) & 0x07) {
         case 1:
-            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
             break;
         case 2:
-            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken);
+            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken, kQuicVersion1);
             break;
         case 3:
             minted = quic_create_address_token(kTokenKey, {peer.ip(), static_cast<std::uint16_t>(peer.port() + 7)},
-                                               now + 60, QuicAddressTokenKind::Retry, &odcid);
+                                               now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
             break;
         case 4:
-            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
             break;
         case 5:
             return {.data = kGarbage, .len = sizeof(kGarbage)};
