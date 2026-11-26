@@ -474,8 +474,8 @@ TEST(GzipEncoderTest, EmptyWriteDoesNotStartTheStream) {
     EXPECT_EQ(step->written, 0U);
     EXPECT_EQ(step->status, EncodeStatus::NeedInput);
 
-    const std::string rest =
-            drive_write_all(*enc, "payload", 4096, 4096, false, 1) + drive_finish(*enc, 4096, false, 1);
+    std::string rest = drive_write_all(*enc, "payload", 4096, 4096, false, 1);
+    rest += drive_finish(*enc, 4096, false, 1);
     EXPECT_EQ(rest, reference_gzip("payload", 6));
 }
 
@@ -489,7 +489,8 @@ TEST(GzipEncoderTest, VirginFlushProducesNothingAndStartsNoHeader) {
     EXPECT_EQ(step->written, 0U);
     EXPECT_EQ(step->status, EncodeStatus::Flushed);
 
-    const std::string rest = drive_write_all(*enc, "data", 4096, 4096, false, 1) + drive_finish(*enc, 4096, false, 1);
+    std::string rest = drive_write_all(*enc, "data", 4096, 4096, false, 1);
+    rest += drive_finish(*enc, 4096, false, 1);
     EXPECT_EQ(rest, reference_gzip("data", 6));
 }
 
@@ -506,7 +507,8 @@ TEST(GzipEncoderTest, ZeroOutputSpanIsLegal) {
     EXPECT_EQ(step->written, 0U);
     EXPECT_EQ(step->status, EncodeStatus::NeedOutput);
 
-    const std::string rest = drive_write_all(*enc, "hello", 4096, 4096, false, 1) + drive_finish(*enc, 4096, false, 1);
+    std::string rest = drive_write_all(*enc, "hello", 4096, 4096, false, 1);
+    rest += drive_finish(*enc, 4096, false, 1);
     EXPECT_EQ(rest, reference_gzip("hello", 6));
 }
 
@@ -523,8 +525,8 @@ TEST(GzipEncoderTest, FlushBarrierIsDecodableBeforeEof) {
     BufPool pool;
     ScopedEncoder enc(pool, 6);
     ASSERT_TRUE(static_cast<bool>(enc));
-    const std::string first =
-            drive_write_all(*enc, "part-one-", 4096, 4096, false, 1) + drive_flush(*enc, 4096, false, 1);
+    std::string first = drive_write_all(*enc, "part-one-", 4096, 4096, false, 1);
+    first += drive_flush(*enc, 4096, false, 1);
     ASSERT_FALSE(first.empty());
 
     // Before any EOF, a decoder must recover everything written so far.
@@ -534,8 +536,8 @@ TEST(GzipEncoderTest, FlushBarrierIsDecodableBeforeEof) {
     EXPECT_EQ(part.output, "part-one-");
     EXPECT_FALSE(inflate.stream_end());
 
-    const std::string tail =
-            drive_write_all(*enc, "part-two", 4096, 4096, false, 1) + drive_finish(*enc, 4096, false, 1);
+    std::string tail = drive_write_all(*enc, "part-two", 4096, 4096, false, 1);
+    tail += drive_finish(*enc, 4096, false, 1);
     const fiber::test::ZlibReferenceResult rest = inflate.step(tail, 4096);
     ASSERT_TRUE(rest.ok);
     EXPECT_EQ(rest.output, "part-two");
@@ -559,7 +561,8 @@ TEST(GzipEncoderTest, FlushCompletesPartiallySentHeader) {
     ASSERT_EQ(completed.size(), 5U); // header bytes 5..9: MTIME zeros, XFL=4, OS
     EXPECT_EQ(completed, std::string("\x00\x00\x00\x04\x03", 5));
 
-    const std::string rest = drive_write_all(*enc, "body", 4096, 4096, false, 1) + drive_finish(*enc, 4096, false, 1);
+    std::string rest = drive_write_all(*enc, "body", 4096, 4096, false, 1);
+    rest += drive_finish(*enc, 4096, false, 1);
     const std::string member =
             std::string(reinterpret_cast<const char *>(buf.data()), step->written) + completed + rest;
     EXPECT_EQ(member, reference_gzip("body", 1));

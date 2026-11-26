@@ -26,7 +26,7 @@ jobs:
           - name: Clang 18 (Release)
             cc: clang-18
             cxx: clang++-18
-            apt_packages: clang-18 lld g++
+            apt_packages: clang-18 lld libstdc++-14-dev
             build_type: Release
             cmake_extra: >-
               -DFIBER_ENABLE_LTO=OFF
@@ -42,7 +42,7 @@ jobs:
           - name: Clang 18 (ASan + UBSan)
             cc: clang-18
             cxx: clang++-18
-            apt_packages: clang-18 lld g++
+            apt_packages: clang-18 lld libstdc++-14-dev
             build_type: RelWithDebInfo
             cmake_extra: >-
               -DFIBER_ENABLE_LTO=OFF
@@ -97,6 +97,13 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DFIBER_DEPS_DIR="${{ github.workspace }}/.ci-deps" \
             ${{ matrix.cmake_extra }}
+
+      - name: Dump CMake configure log on failure
+        if: failure()
+        run: |
+          if [ -f build/CMakeFiles/CMakeConfigureLog.yaml ]; then
+            tail -n 120 build/CMakeFiles/CMakeConfigureLog.yaml
+          fi
 
       - name: Build
         run: |

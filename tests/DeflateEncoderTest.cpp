@@ -347,7 +347,8 @@ TEST(DeflateEncoderTest, EmptyWriteIsInert) {
     EXPECT_EQ(step.written, 0U);
     EXPECT_EQ(step.status, EncodeStatus::NeedInput);
 
-    const std::string rest = drive_write_all(enc, "payload", 4096, 4096, false, 1) + drive_finish(enc, 4096, false, 1);
+    std::string rest = drive_write_all(enc, "payload", 4096, 4096, false, 1);
+    rest += drive_finish(enc, 4096, false, 1);
     EXPECT_EQ(rest, reference_raw("payload", 6));
 }
 
@@ -468,7 +469,8 @@ TEST(DeflateEncoderTest, FlushEmitsSyncMarkerAndIsDecodableWithoutEof) {
     // Everything before the marker must be decodable without the final block.
     EXPECT_EQ(gunzip_raw_incremental(body + marker, 4096), input);
 
-    const std::string tail = drive_write_all(enc, "!!", 4096, 4096, false, 1) + drive_finish(enc, 4096, false, 1);
+    std::string tail = drive_write_all(enc, "!!", 4096, 4096, false, 1);
+    tail += drive_finish(enc, 4096, false, 1);
     EXPECT_EQ(gunzip_raw_incremental(body + marker + tail, 4096), input + "!!");
 }
 
@@ -513,7 +515,8 @@ TEST(DeflateEncoderTest, FlushOnVirginStreamEmitsBareMarker) {
     std::string expected = ref.step({}, 4096, fiber::test::ZlibReferenceFlush::Sync).output;
     ASSERT_EQ(expected.size(), 5U);
 
-    const std::string rest = drive_write_all(enc, "data", 4096, 4096, false, 1) + drive_finish(enc, 4096, false, 1);
+    std::string rest = drive_write_all(enc, "data", 4096, 4096, false, 1);
+    rest += drive_finish(enc, 4096, false, 1);
     std::size_t offset = 0;
     while (offset < 4) {
         const fiber::test::ZlibReferenceResult r =
