@@ -332,9 +332,9 @@ macro(_fiber_configure_clang_stdlib)
 
         set(FIBER_CLANG_INCLUDEDIR "${fiber_selected_clang_includedir}")
         set(CMAKE_CXX_FLAGS_INIT
-            "${CMAKE_CXX_FLAGS_INIT} -stdlib=libc++ -isystem ${fiber_selected_clang_includedir}"
+            "${CMAKE_CXX_FLAGS_INIT} -stdlib=libc++ -isystem ${fiber_selected_clang_includedir} -fexperimental-library"
         )
-        list(APPEND FIBER_STDLIB_LINK_OPTIONS -stdlib=libc++)
+        list(APPEND FIBER_STDLIB_LINK_OPTIONS -stdlib=libc++ -fexperimental-library)
 
         if (FIBER_STATIC_LIBCXX)
             if (APPLE)
