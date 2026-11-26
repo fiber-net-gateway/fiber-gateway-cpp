@@ -46,7 +46,7 @@ jobs:
             cc: clang-20
             cxx: clang++-20
             use_llvm20: true
-            apt_packages: clang-20 libstdc++-14-dev
+            apt_packages: clang-20 libclang-rt-20-dev libstdc++-14-dev
             build_type: RelWithDebInfo
             cmake_extra: >-
               -DFIBER_ENABLE_LTO=OFF
@@ -106,6 +106,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
             -DFIBER_DEPS_DIR="${{ github.workspace }}/.ci-deps" \
             ${{ matrix.cmake_extra }}
 
