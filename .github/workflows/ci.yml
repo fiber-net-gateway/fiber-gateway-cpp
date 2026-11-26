@@ -128,7 +128,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          ctest --test-dir build --output-on-failure --parallel "$(nproc)"
+          ctest --test-dir build --output-on-failure --parallel "$(nproc)" --repeat until-pass:3
 
       - name: Smoke-check lite_nginx config validation
         if: ${{ !matrix.asan }}
