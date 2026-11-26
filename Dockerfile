@@ -7,7 +7,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     clang-18 \
-    lld-18 \
+    g++ \
+    lld \
     ninja-build \
     openssl \
     python3 \
@@ -22,7 +23,7 @@ RUN cmake -S . -B /build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang-18 \
     -DCMAKE_CXX_COMPILER=clang++-18 \
-    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-18" \
+    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
     -DFIBER_BUILD_TESTS=OFF \
     -DFIBER_BUILD_EXAMPLES=OFF \
     -DFIBER_BUILD_NACOS=OFF \

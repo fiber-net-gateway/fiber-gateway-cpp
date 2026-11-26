@@ -6,8 +6,14 @@
 
 // fiber_tests replaces the global operator new in GzipEncoderTest.cpp. The TSan runtime
 // owns those symbols, so there is no replacement, and no failure injection, under TSan.
-#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+#if defined(__SANITIZE_THREAD__)
 #define FIBER_TEST_REPLACES_OPERATOR_NEW 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define FIBER_TEST_REPLACES_OPERATOR_NEW 0
+#else
+#define FIBER_TEST_REPLACES_OPERATOR_NEW 1
+#endif
 #else
 #define FIBER_TEST_REPLACES_OPERATOR_NEW 1
 #endif
