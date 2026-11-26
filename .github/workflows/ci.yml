@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Clang 18 (Release)
+            cc: clang-18
+            cxx: clang++-18
+            apt_packages: clang-18 lld-18
+            build_type: Release
+            cmake_extra: >-
+              -DFIBER_ENABLE_LTO=OFF
+              -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-18
+            asan: false
+          - name: GCC 13 (Release)
+            cc: gcc-13
+            cxx: g++-13
+            apt_packages: g++-13
+            build_type: Release
+            cmake_extra: -DFIBER_ENABLE_LTO=OFF
+            asan: false
+          - name: Clang 18 (ASan + UBSan)
+            cc: clang-18
+            cxx: clang++-18
+            apt_packages: clang-18 lld-18
+            build_type: RelWithDebInfo
+            cmake_extra: >-
+              -DFIBER_ENABLE_LTO=OFF
+              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fuse-ld=lld-18"
+            asan: true
+
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            ccache \
+            python3 \
+            python3-pip \
+            ca-certificates \
+            ${{ matrix.apt_packages }}
+          python3 -m pip install --no-cache-dir --break-system-packages "cmake>=4.1,<5"
+          cmake --version
+          ${{ matrix.cxx }} --version
+
+      - name: Cache third-party sources
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ci-deps
+          key: ${{ runner.os }}-deps-${{ matrix.name }}-${{ hashFiles('cmake/Deps.cmake') }}
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-${{ matrix.name }}-
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFIBER_DEPS_DIR="${{ github.workspace }}/.ci-deps" \
+            ${{ matrix.cmake_extra }}
+
+      - name: Build
+        run: |
+          ccache --zero-stats
+          cmake --build build --parallel "$(nproc)"
+          ccache --show-stats
+
+      - name: Run CTest
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build --output-on-failure --parallel "$(nproc)"
+
+      - name: Smoke-check lite_nginx config validation
+        if: ${{ !matrix.asan }}
+        run: |
+          ./build/apps/lite_nginx --check-config --config apps/lite_nginx/conf/docker.conf
