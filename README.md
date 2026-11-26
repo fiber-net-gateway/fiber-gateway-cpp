@@ -27,44 +27,11 @@ Fiber Gateway implements its full data plane in-tree — from Linux `epoll` and 
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    subgraph Apps["Applications & Reusable Modules (apps/)"]
-        LN["lite_nginx (HTTP/1.1 + H2 + H3 Reverse Proxy)"]
-        NACOS["fiber::nacos (gRPC Config & Naming)"]
-        CAT["fiber::cat (CAT 3.0 Client)"]
-        PROM["fiber::prometheus (Loop-Sharded Metrics)"]
-        GZIPW["fiber::http_compression (Gzip Writer)"]
-    end
-
-    subgraph Policy["Policy & Gateway Primitives"]
-        SCRIPT["JS-like Bytecode VM & Request-Scoped GC (script/ + http_script/)"]
-        REGEX["Linear-Time Regex Engine (regex/)"]
-        GZIP["Streaming Gzip & JSON & Log (compression/ + common/ + log/)"]
-    end
-
-    subgraph Proto["Protocol Stack (fiber_lib)"]
-        HTTP["HTTP/1.1 · HTTP/2 · HTTP/3 · Pools · WebSocket (http/)"]
-        QUIC["QUIC v1 & v2 · RFC 9368/9369 · Pacing · UDP GSO (quic/)"]
-        TLS["TLS 1.2 / 1.3 Engine (tls/) + BoringSSL crypto"]
-        DNS["DNS Resolver & Cache · Happy Eyeballs (dns/ + net/)"]
-    end
-
-    subgraph Core["Async Runtime (fiber_lib)"]
-        ASYNC["C++23 Coroutines · Task · Mutex · WaitGroup · Watch (async/)"]
-        EVENT["Multi-Loop Linux epoll · Timers · IoBuf Zero-Copy (event/ + common/mem/)"]
-    end
-
-    Apps --> Policy
-    Apps --> Proto
-    Policy --> Proto
-    HTTP --> QUIC
-    HTTP --> TLS
-    QUIC --> TLS
-    Proto --> DNS
-    DNS --> Core
-    ASYNC --> EVENT
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-en-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-en-light.svg">
+  <img alt="Fiber Gateway Architecture" src="docs/assets/architecture-en-light.svg">
+</picture>
 
 ---
 

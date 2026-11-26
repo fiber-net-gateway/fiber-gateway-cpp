@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Fiber Gateway 架构图（可导出高清 PNG / SVG）</title>
+<style>
+  :root {
+    --page-bg: #f1f5f9;
+    --bar-bg: #ffffff;
+    --bar-border: #e2e8f0;
+    --text-main: #0f172a;
+    --text-muted: #64748b;
+    --btn-bg: #ffffff;
+    --btn-border: #cbd5e1;
+    --btn-hover: #f8fafc;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--page-bg);
+    color: var(--text-main);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC",
+      "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    min-height: 100vh;
+  }
+
+  .toolbar {
+    width: 100%;
+    max-width: 1240px;
+    background: var(--bar-bg);
+    border: 1px solid var(--bar-border);
+    border-radius: 12px;
+    padding: 12px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  }
+
+  .toolbar-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .toolbar-title {
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .toolbar-tip {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  button {
+    appearance: none;
+    border: 1px solid var(--btn-border);
+    background: var(--btn-bg);
+    color: var(--text-main);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+  }
+
+  button:hover {
+    background: var(--btn-hover);
+    border-color: #94a3b8;
+  }
+
+  button:active {
+    transform: translateY(1px);
+  }
+
+  button.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+  }
+
+  button.primary:hover {
+    background: var(--primary-hover);
+    border-color: var(--primary-hover);
+  }
+
+  .canvas-frame {
+    width: 100%;
+    max-width: 1240px;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 12px 36px rgba(15, 23, 42, 0.10);
+    background: #ffffff;
+    line-height: 0;
+  }
+
+  .canvas-frame svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .status {
+    font-size: 12px;
+    color: #059669;
+    font-weight: 500;
+    min-height: 18px;
+  }
+
+  @media print {
+    body {
+      padding: 0;
+      background: #ffffff;
+    }
+    .toolbar, .status {
+      display: none;
+    }
+    .canvas-frame {
+      box-shadow: none;
+      border-radius: 0;
+    }
+  }
+</style>
+</head>
+<body>
+
+<div class="toolbar">
+  <div class="toolbar-info">
+    <div class="toolbar-title">Fiber Gateway 架构图导出工具</div>
+    <div class="toolbar-tip">纯本地离线渲染（无外部 CDN 依赖），点击右侧按钮直接下载高清 PNG 或矢量 SVG，适合公众号 / 知乎 / 掘金配图</div>
+  </div>
+  <div class="toolbar-actions">
+    <button id="btn-theme" type="button">切换深色主题</button>
+    <button id="btn-png-2x" class="primary" type="button">导出 PNG（2× 高清）</button>
+    <button id="btn-png-3x" type="button">导出 PNG（3× 超清）</button>
+    <button id="btn-svg" type="button">导出 SVG</button>
+  </div>
+</div>
+
+<div class="canvas-frame" id="canvas-frame">
+  <svg id="arch-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 824" width="1240" height="824">
+    <defs>
+      <style id="svg-theme-style"></style>
+      <filter id="card-shadow" x="-6%" y="-10%" width="112%" height="128%">
+        <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+      </filter>
+      <marker id="arrow-head" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" class="arrow-fill"/>
+      </marker>
+      <marker id="arrow-head-accent" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" class="arrow-accent-fill"/>
+      </marker>
+    </defs>
+
+    <!-- Background -->
+    <rect x="0" y="0" width="1240" height="824" rx="0" class="bg-canvas"/>
+
+    <!-- Subtle top accent bar -->
+    <rect x="0" y="0" width="1240" height="5" class="top-stripe"/>
+
+    <!-- Header -->
+    <g id="header">
+      <text x="48" y="54" class="title-main">Fiber Gateway 架构总览</text>
+      <text x="48" y="80" class="title-sub">全栈自研 C++23 协程网关与异步网络框架 · 零异常 · 全链路零拷贝 · 原生协程脚本引擎</text>
+
+      <!-- Top-right badges -->
+      <g transform="translate(766, 36)">
+        <rect x="0" y="0" width="106" height="28" rx="14" class="header-pill"/>
+        <text x="53" y="18.5" text-anchor="middle" class="header-pill-text">C++23 协程</text>
+
+        <rect x="116" y="0" width="106" height="28" rx="14" class="header-pill"/>
+        <text x="169" y="18.5" text-anchor="middle" class="header-pill-text">Linux epoll</text>
+
+        <rect x="232" y="0" width="166" height="28" rx="14" class="header-pill-highlight"/>
+        <text x="315" y="18.5" text-anchor="middle" class="header-pill-highlight-text">仅链 BoringSSL crypto</text>
+      </g>
+    </g>
+
+    <!-- ==================== LAYER 1: APPS ==================== -->
+    <g id="layer-apps">
+      <rect x="48" y="106" width="1116" height="130" rx="14" class="layer-bg-1"/>
+      <rect x="68" y="118" width="10" height="16" rx="3" class="accent-1"/>
+      <text x="86" y="131" class="layer-title">应用与可复用组件</text>
+      <text x="218" y="131" class="layer-path">apps/</text>
+      <text x="1144" y="131" text-anchor="end" class="layer-note">支持 CMake FetchContent 按需独立引入</text>
+
+      <!-- Card 1: lite_nginx -->
+      <g filter="url(#card-shadow)">
+        <rect x="68" y="148" width="204" height="72" rx="10" class="card-bg card-border-1"/>
+        <text x="82" y="172" class="card-title-mono">lite_nginx</text>
+        <text x="82" y="192" class="card-desc">H1 · H2 · H3 反向代理</text>
+        <text x="82" y="209" class="card-meta">nginx 风格配置 + 脚本路由</text>
+      </g>
+
+      <!-- Card 2: fiber::nacos -->
+      <g filter="url(#card-shadow)">
+        <rect x="286" y="148" width="204" height="72" rx="10" class="card-bg card-border-1"/>
+        <text x="300" y="172" class="card-title-mono">fiber::nacos</text>
+        <text x="300" y="192" class="card-desc">Nacos 2.x 客户端</text>
+        <text x="300" y="209" class="card-meta">gRPC 配置中心与服务发现</text>
+      </g>
+
+      <!-- Card 3: fiber::cat -->
+      <g filter="url(#card-shadow)">
+        <rect x="504" y="148" width="204" height="72" rx="10" class="card-bg card-border-1"/>
+        <text x="518" y="172" class="card-title-mono">fiber::cat</text>
+        <text x="518" y="192" class="card-desc">CAT 3.0 原生客户端</text>
+        <text x="518" y="209" class="card-meta">分布式链路追踪与监控</text>
+      </g>
+
+      <!-- Card 4: fiber::prometheus -->
+      <g filter="url(#card-shadow)">
+        <rect x="722" y="148" width="204" height="72" rx="10" class="card-bg card-border-1"/>
+        <text x="736" y="172" class="card-title-mono">fiber::prometheus</text>
+        <text x="736" y="192" class="card-desc">固定 Schema 指标库</text>
+        <text x="736" y="209" class="card-meta">EventLoop 分片无锁聚合</text>
+      </g>
+
+      <!-- Card 5: fiber::http_compression -->
+      <g filter="url(#card-shadow)">
+        <rect x="940" y="148" width="204" height="72" rx="10" class="card-bg card-border-1"/>
+        <text x="952" y="172" class="card-title-mono-sm">fiber::http_compression</text>
+        <text x="952" y="192" class="card-desc">流式 Gzip 响应写入</text>
+        <text x="952" y="209" class="card-meta">覆盖 H1 / H2 / H3 响应</text>
+      </g>
+    </g>
+
+    <!-- Arrows: Layer 1 -> Layer 2 -->
+    <g id="arrows-1-2">
+      <line x1="242" y1="236" x2="242" y2="262" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="606" y1="236" x2="606" y2="262" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="970" y1="236" x2="970" y2="262" class="arrow-line" marker-end="url(#arrow-head)"/>
+    </g>
+
+    <!-- Bypass Arrow: Layer 1 -> Layer 3 (Apps directly consume Proto) -->
+    <g id="arrow-apps-proto">
+      <path d="M 1164 172 L 1196 172 Q 1204 172 1204 180 L 1204 510 Q 1204 518 1196 518 L 1170 518"
+            fill="none" class="arrow-accent-line" marker-end="url(#arrow-head-accent)"/>
+      <rect x="1191" y="300" width="26" height="94" rx="6" class="bypass-pill"/>
+      <text x="1204" y="319" text-anchor="middle" class="bypass-text">直</text>
+      <text x="1204" y="335" text-anchor="middle" class="bypass-text">连</text>
+      <text x="1204" y="351" text-anchor="middle" class="bypass-text">协</text>
+      <text x="1204" y="367" text-anchor="middle" class="bypass-text">议</text>
+      <text x="1204" y="383" text-anchor="middle" class="bypass-text">栈</text>
+    </g>
+
+    <!-- ==================== LAYER 2: POLICY & PRIMITIVES ==================== -->
+    <g id="layer-policy">
+      <rect x="48" y="268" width="1116" height="122" rx="14" class="layer-bg-2"/>
+      <rect x="68" y="280" width="10" height="16" rx="3" class="accent-2"/>
+      <text x="86" y="293" class="layer-title">网关策略与基础组件</text>
+      <text x="234" y="293" class="layer-path">fiber_lib</text>
+      <text x="1144" y="293" text-anchor="end" class="layer-note">替代不灵活静态配置与高风险外部脚本</text>
+
+      <!-- Card 1: Script VM (Featured) -->
+      <g filter="url(#card-shadow)">
+        <rect x="68" y="308" width="348" height="68" rx="10" class="card-bg card-border-2-strong"/>
+        <text x="84" y="332" class="card-title">类 JS 字节码脚本引擎</text>
+        <rect x="250" y="317" width="154" height="20" rx="6" class="tag-bg-2"/>
+        <text x="327" y="331" text-anchor="middle" class="tag-text-2">script/ · http_script/</text>
+        <text x="84" y="357" class="card-desc">编译期校验 · 请求级 GcHeap · 原生协程挂起</text>
+      </g>
+
+      <!-- Card 2: Regex Engine -->
+      <g filter="url(#card-shadow)">
+        <rect x="432" y="308" width="348" height="68" rx="10" class="card-bg card-border-2"/>
+        <text x="448" y="332" class="card-title">线性时间正则引擎</text>
+        <rect x="692" y="317" width="74" height="20" rx="6" class="tag-bg-2"/>
+        <text x="729" y="331" text-anchor="middle" class="tag-text-2">regex/</text>
+        <text x="448" y="357" class="card-desc">移植 RE2 · 零外部依赖 · 流式 Scanner · 抗 ReDoS</text>
+      </g>
+
+      <!-- Card 3: Compression / JSON / Log -->
+      <g filter="url(#card-shadow)">
+        <rect x="796" y="308" width="348" height="68" rx="10" class="card-bg card-border-2"/>
+        <text x="812" y="332" class="card-title">流式压缩 · JSON · 日志</text>
+        <rect x="978" y="317" width="152" height="20" rx="6" class="tag-bg-2"/>
+        <text x="1054" y="331" text-anchor="middle" class="tag-text-2">compression/ · log/</text>
+        <text x="812" y="357" class="card-desc">自研流式 Gzip · 零异常 JSON · 异步结构化日志</text>
+      </g>
+    </g>
+
+    <!-- Arrows: Layer 2 -> Layer 3 -->
+    <g id="arrows-2-3">
+      <line x1="242" y1="390" x2="242" y2="416" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="606" y1="390" x2="606" y2="416" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="970" y1="390" x2="970" y2="416" class="arrow-line" marker-end="url(#arrow-head)"/>
+    </g>
+
+    <!-- ==================== LAYER 3: PROTOCOL STACK ==================== -->
+    <g id="layer-proto">
+      <rect x="48" y="422" width="1116" height="196" rx="14" class="layer-bg-3"/>
+      <rect x="68" y="434" width="10" height="16" rx="3" class="accent-3"/>
+      <text x="86" y="447" class="layer-title">全栈自研协议栈</text>
+      <text x="204" y="447" class="layer-path">fiber_lib</text>
+      <text x="1144" y="447" text-anchor="end" class="layer-note">零 libssl 依赖 · 协议状态机全部仓库内自研</text>
+
+      <!-- HTTP Card (Top-Left, wide) -->
+      <g filter="url(#card-shadow)">
+        <rect x="68" y="462" width="778" height="58" rx="10" class="card-bg card-border-3"/>
+        <text x="86" y="486" class="card-title">HTTP/1.1 · HTTP/2 · HTTP/3 · 连接池 · WebSocket</text>
+        <rect x="766" y="471" width="64" height="20" rx="6" class="tag-bg-3"/>
+        <text x="798" y="485" text-anchor="middle" class="tag-text-3">http/</text>
+        <text x="86" y="508" class="card-desc">HPACK / QPACK · H1 Upgrade &amp; H2/H3 Extended CONNECT · 全链路零拷贝流式代理</text>
+      </g>
+
+      <!-- Internal Arrows: HTTP -> QUIC & HTTP -> TLS -->
+      <line x1="256" y1="520" x2="256" y2="540" class="arrow-line-sm" marker-end="url(#arrow-head)"/>
+      <line x1="658" y1="520" x2="658" y2="540" class="arrow-line-sm" marker-end="url(#arrow-head)"/>
+
+      <!-- QUIC Card (Bottom-Left) -->
+      <g filter="url(#card-shadow)">
+        <rect x="68" y="544" width="376" height="58" rx="10" class="card-bg card-border-3"/>
+        <text x="86" y="568" class="card-title">QUIC v1 &amp; v2 传输引擎</text>
+        <rect x="364" y="553" width="64" height="20" rx="6" class="tag-bg-3"/>
+        <text x="396" y="567" text-anchor="middle" class="tag-text-3">quic/</text>
+        <text x="86" y="590" class="card-desc">RFC 9368/9369 · 丢包恢复 · Pacing · UDP GSO</text>
+      </g>
+
+      <!-- Internal Arrow: QUIC -> TLS -->
+      <line x1="444" y1="573" x2="466" y2="573" class="arrow-line-sm" marker-end="url(#arrow-head)"/>
+
+      <!-- TLS Card (Bottom-Mid) -->
+      <g filter="url(#card-shadow)">
+        <rect x="470" y="544" width="376" height="58" rx="10" class="card-bg card-border-3"/>
+        <text x="488" y="568" class="card-title">TLS 1.2 / 1.3 协议引擎</text>
+        <rect x="774" y="553" width="56" height="20" rx="6" class="tag-bg-3"/>
+        <text x="802" y="567" text-anchor="middle" class="tag-text-3">tls/</text>
+        <text x="488" y="590" class="card-desc">自研握手与记录层 · 0-RTT · 仅链 BoringSSL crypto</text>
+      </g>
+
+      <!-- Internal Arrows: Proto -> DNS -->
+      <line x1="846" y1="491" x2="868" y2="491" class="arrow-line-sm" marker-end="url(#arrow-head)"/>
+      <line x1="846" y1="573" x2="868" y2="573" class="arrow-line-sm" marker-end="url(#arrow-head)"/>
+
+      <!-- DNS & Net Card (Right Column) -->
+      <g filter="url(#card-shadow)">
+        <rect x="872" y="462" width="272" height="140" rx="10" class="card-bg card-border-3"/>
+        <text x="890" y="487" class="card-title">DNS 与网络传输</text>
+        <rect x="1034" y="472" width="94" height="20" rx="6" class="tag-bg-3"/>
+        <text x="1081" y="486" text-anchor="middle" class="tag-text-3">dns/ · net/</text>
+
+        <line x1="890" y1="502" x2="1126" y2="502" class="divider-line"/>
+
+        <circle cx="896" cy="522" r="3" class="bullet-3"/>
+        <text x="908" y="526" class="card-desc">异步 DNS 解析器与多级缓存</text>
+
+        <circle cx="896" cy="550" r="3" class="bullet-3"/>
+        <text x="908" y="554" class="card-desc">Happy Eyeballs (RFC 8305)</text>
+
+        <circle cx="896" cy="578" r="3" class="bullet-3"/>
+        <text x="908" y="582" class="card-desc">TCP · UDP · Unix Socket 抽象</text>
+      </g>
+    </g>
+
+    <!-- Arrows: Layer 3 -> Layer 4 -->
+    <g id="arrows-3-4">
+      <line x1="329" y1="618" x2="329" y2="644" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="658" y1="618" x2="658" y2="644" class="arrow-line" marker-end="url(#arrow-head)"/>
+      <line x1="1008" y1="618" x2="1008" y2="644" class="arrow-line" marker-end="url(#arrow-head)"/>
+    </g>
+
+    <!-- ==================== LAYER 4: ASYNC RUNTIME ==================== -->
+    <g id="layer-core">
+      <rect x="48" y="650" width="1116" height="122" rx="14" class="layer-bg-4"/>
+      <rect x="68" y="662" width="10" height="16" rx="3" class="accent-4"/>
+      <text x="86" y="675" class="layer-title">零异常异步运行时</text>
+      <text x="220" y="675" class="layer-path">fiber_lib</text>
+      <text x="1144" y="675" text-anchor="end" class="layer-note">全库 0 throw · 统一 std::expected (IoResult&lt;T&gt;) 错误模型</text>
+
+      <!-- Async Card (Left) -->
+      <g filter="url(#card-shadow)">
+        <rect x="68" y="690" width="522" height="66" rx="10" class="card-bg card-border-4"/>
+        <text x="86" y="715" class="card-title">C++23 协程与同步原语</text>
+        <rect x="506" y="700" width="68" height="20" rx="6" class="tag-bg-4"/>
+        <text x="540" y="714" text-anchor="middle" class="tag-text-4">async/</text>
+        <text x="86" y="739" class="card-desc">惰性 Task&lt;T&gt; · Mutex · RWLock · WaitGroup · Watch · when_any · Timeout</text>
+      </g>
+
+      <!-- Internal Arrow: ASYNC -> EVENT -->
+      <line x1="590" y1="723" x2="618" y2="723" class="arrow-line" marker-end="url(#arrow-head)"/>
+
+      <!-- EventLoop & Memory Card (Right) -->
+      <g filter="url(#card-shadow)">
+        <rect x="622" y="690" width="522" height="66" rx="10" class="card-bg card-border-4"/>
+        <text x="640" y="715" class="card-title">多 Loop 事件循环与零拷贝缓冲</text>
+        <rect x="970" y="700" width="158" height="20" rx="6" class="tag-bg-4"/>
+        <text x="1049" y="714" text-anchor="middle" class="tag-text-4">event/ · common/mem/</text>
+        <text x="640" y="739" class="card-desc">Multi-Loop Linux epoll · 高精度定时器 · IoBuf / IoBufChain 散射聚集</text>
+      </g>
+    </g>
+
+    <!-- Footer -->
+    <g id="footer">
+      <text x="48" y="803" class="footer-left">github.com/fiber-net-gateway/fiber-gateway-cpp</text>
+      <text x="1164" y="803" text-anchor="end" class="footer-right">MIT License · 2,700+ CTest · BoringSSL/zlib 差分对拍 · 13 libFuzzer · clang-tidy 零告警</text>
+    </g>
+  </svg>
+</div>
+
+<div class="status" id="status"></div>
+
+<script>
+  const FONT_SANS = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif';
+  const FONT_MONO = '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+  const THEMES = {
+    light: `
+      text { font-family: ${FONT_SANS}; }
+      .bg-canvas { fill: #ffffff; }
+      .top-stripe { fill: #2563eb; }
+      .title-main { font-size: 26px; font-weight: 700; fill: #0f172a; letter-spacing: -0.3px; }
+      .title-sub { font-size: 13.5px; font-weight: 400; fill: #475569; }
+      .header-pill { fill: #f1f5f9; stroke: #cbd5e1; stroke-width: 1; }
+      .header-pill-text { font-size: 12px; font-weight: 600; fill: #334155; }
+      .header-pill-highlight { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1; }
+      .header-pill-highlight-text { font-size: 12px; font-weight: 600; fill: #1d4ed8; }
+
+      .layer-bg-1 { fill: #f5f7ff; stroke: #c7d2fe; stroke-width: 1.5; }
+      .layer-bg-2 { fill: #faf5ff; stroke: #ddd6fe; stroke-width: 1.5; }
+      .layer-bg-3 { fill: #f0f9ff; stroke: #bae6fd; stroke-width: 1.5; }
+      .layer-bg-4 { fill: #ecfdf5; stroke: #a7f3d0; stroke-width: 1.5; }
+
+      .accent-1 { fill: #4f46e5; }
+      .accent-2 { fill: #7c3aed; }
+      .accent-3 { fill: #0284c7; }
+      .accent-4 { fill: #059669; }
+
+      .layer-title { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .layer-path { font-family: ${FONT_MONO}; font-size: 12.5px; font-weight: 600; fill: #64748b; }
+      .layer-note { font-size: 12px; fill: #64748b; }
+
+      .card-bg { fill: #ffffff; stroke-width: 1.25; }
+      .card-border-1 { stroke: #c7d2fe; }
+      .card-border-2 { stroke: #ddd6fe; }
+      .card-border-2-strong { stroke: #8b5cf6; stroke-width: 1.75; }
+      .card-border-3 { stroke: #bae6fd; }
+      .card-border-4 { stroke: #a7f3d0; }
+
+      .card-title { font-size: 14.5px; font-weight: 700; fill: #0f172a; }
+      .card-title-mono { font-family: ${FONT_MONO}; font-size: 13.5px; font-weight: 700; fill: #1e1b4b; }
+      .card-title-mono-sm { font-family: ${FONT_MONO}; font-size: 12.2px; font-weight: 700; fill: #1e1b4b; }
+      .card-desc { font-size: 12px; fill: #334155; }
+      .card-meta { font-size: 11px; fill: #64748b; }
+
+      .tag-bg-2 { fill: #f3e8ff; }
+      .tag-text-2 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #6d28d9; }
+      .tag-bg-3 { fill: #e0f2fe; }
+      .tag-text-3 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #0369a1; }
+      .tag-bg-4 { fill: #d1fae5; }
+      .tag-text-4 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #047857; }
+
+      .divider-line { stroke: #e2e8f0; stroke-width: 1; }
+      .bullet-3 { fill: #0284c7; }
+
+      .arrow-line { stroke: #64748b; stroke-width: 1.8; }
+      .arrow-line-sm { stroke: #64748b; stroke-width: 1.5; }
+      .arrow-fill { fill: #64748b; }
+      .arrow-accent-line { stroke: #4f46e5; stroke-width: 1.8; stroke-dasharray: 5 4; }
+      .arrow-accent-fill { fill: #4f46e5; }
+      .bypass-pill { fill: #eef2ff; stroke: #c7d2fe; stroke-width: 1; }
+      .bypass-text { font-size: 11.5px; font-weight: 600; fill: #4338ca; }
+
+      .footer-left { font-family: ${FONT_MONO}; font-size: 12px; font-weight: 600; fill: #475569; }
+      .footer-right { font-size: 12px; fill: #64748b; }
+    `,
+    dark: `
+      text { font-family: ${FONT_SANS}; }
+      .bg-canvas { fill: #0b1120; }
+      .top-stripe { fill: #38bdf8; }
+      .title-main { font-size: 26px; font-weight: 700; fill: #f8fafc; letter-spacing: -0.3px; }
+      .title-sub { font-size: 13.5px; font-weight: 400; fill: #94a3b8; }
+      .header-pill { fill: #1e293b; stroke: #334155; stroke-width: 1; }
+      .header-pill-text { font-size: 12px; font-weight: 600; fill: #cbd5e1; }
+      .header-pill-highlight { fill: #172554; stroke: #3b82f6; stroke-width: 1; }
+      .header-pill-highlight-text { font-size: 12px; font-weight: 600; fill: #93c5fd; }
+
+      .layer-bg-1 { fill: #131b31; stroke: #312e81; stroke-width: 1.5; }
+      .layer-bg-2 { fill: #1a1530; stroke: #4c1d95; stroke-width: 1.5; }
+      .layer-bg-3 { fill: #0d1f30; stroke: #075985; stroke-width: 1.5; }
+      .layer-bg-4 { fill: #0c221f; stroke: #065f46; stroke-width: 1.5; }
+
+      .accent-1 { fill: #818cf8; }
+      .accent-2 { fill: #a78bfa; }
+      .accent-3 { fill: #38bdf8; }
+      .accent-4 { fill: #34d399; }
+
+      .layer-title { font-size: 15px; font-weight: 700; fill: #f1f5f9; }
+      .layer-path { font-family: ${FONT_MONO}; font-size: 12.5px; font-weight: 600; fill: #94a3b8; }
+      .layer-note { font-size: 12px; fill: #94a3b8; }
+
+      .card-bg { fill: #111827; stroke-width: 1.25; }
+      .card-border-1 { stroke: #3730a3; }
+      .card-border-2 { stroke: #5b21b6; }
+      .card-border-2-strong { stroke: #a78bfa; stroke-width: 1.75; }
+      .card-border-3 { stroke: #0369a1; }
+      .card-border-4 { stroke: #047857; }
+
+      .card-title { font-size: 14.5px; font-weight: 700; fill: #f8fafc; }
+      .card-title-mono { font-family: ${FONT_MONO}; font-size: 13.5px; font-weight: 700; fill: #c7d2fe; }
+      .card-title-mono-sm { font-family: ${FONT_MONO}; font-size: 12.2px; font-weight: 700; fill: #c7d2fe; }
+      .card-desc { font-size: 12px; fill: #cbd5e1; }
+      .card-meta { font-size: 11px; fill: #94a3b8; }
+
+      .tag-bg-2 { fill: #2e1065; }
+      .tag-text-2 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #ddd6fe; }
+      .tag-bg-3 { fill: #0c4a6e; }
+      .tag-text-3 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #bae6fd; }
+      .tag-bg-4 { fill: #064e3b; }
+      .tag-text-4 { font-family: ${FONT_MONO}; font-size: 11px; font-weight: 600; fill: #a7f3d0; }
+
+      .divider-line { stroke: #1e293b; stroke-width: 1; }
+      .bullet-3 { fill: #38bdf8; }
+
+      .arrow-line { stroke: #64748b; stroke-width: 1.8; }
+      .arrow-line-sm { stroke: #64748b; stroke-width: 1.5; }
+      .arrow-fill { fill: #94a3b8; }
+      .arrow-accent-line { stroke: #818cf8; stroke-width: 1.8; stroke-dasharray: 5 4; }
+      .arrow-accent-fill { fill: #818cf8; }
+      .bypass-pill { fill: #1e1b4b; stroke: #4338ca; stroke-width: 1; }
+      .bypass-text { font-size: 11.5px; font-weight: 600; fill: #c7d2fe; }
+
+      .footer-left { font-family: ${FONT_MONO}; font-size: 12px; font-weight: 600; fill: #94a3b8; }
+      .footer-right { font-size: 12px; fill: #64748b; }
+    `
+  };
+
+  let currentTheme = 'light';
+  const styleEl = document.getElementById('svg-theme-style');
+  const svgEl = document.getElementById('arch-svg');
+  const frameEl = document.getElementById('canvas-frame');
+  const statusEl = document.getElementById('status');
+  const btnTheme = document.getElementById('btn-theme');
+
+  function applyTheme(name) {
+    currentTheme = name;
+    styleEl.textContent = THEMES[name];
+    frameEl.style.background = name === 'dark' ? '#0b1120' : '#ffffff';
+    btnTheme.textContent = name === 'dark' ? '切换浅色主题' : '切换深色主题';
+  }
+
+  function showStatus(msg) {
+    statusEl.textContent = msg;
+    clearTimeout(showStatus._t);
+    showStatus._t = setTimeout(() => { statusEl.textContent = ''; }, 3500);
+  }
+
+  function serializeSvg() {
+    const serializer = new XMLSerializer();
+    let source = serializer.serializeToString(svgEl);
+    if (!source.startsWith('<?xml')) {
+      source = '<?xml version="1.0" encoding="UTF-8"?>\n' + source;
+    }
+    return source;
+  }
+
+  function triggerDownload(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  function exportSvg() {
+    const blob = new Blob([serializeSvg()], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const name = `fiber-gateway-architecture-${currentTheme}.svg`;
+    triggerDownload(url, name);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showStatus(`已导出 ${name}`);
+  }
+
+  function exportPng(scale) {
+    const width = 1240;
+    const height = 824;
+    const blob = new Blob([serializeSvg()], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = currentTheme === 'dark' ? '#0b1120' : '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0, width, height);
+      URL.revokeObjectURL(url);
+
+      canvas.toBlob((pngBlob) => {
+        if (!pngBlob) {
+          showStatus('PNG 导出失败，请尝试导出 SVG 或直接浏览器截图');
+          return;
+        }
+        const pngUrl = URL.createObjectURL(pngBlob);
+        const name = `fiber-gateway-architecture-${currentTheme}-${scale}x.png`;
+        triggerDownload(pngUrl, name);
+        setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+        showStatus(`已导出 ${name}（${width * scale} × ${height * scale}）`);
+      }, 'image/png');
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      showStatus('SVG 渲染失败，请尝试导出 SVG');
+    };
+
+    img.src = url;
+  }
+
+  btnTheme.addEventListener('click', () => {
+    applyTheme(currentTheme === 'light' ? 'dark' : 'light');
+  });
+  document.getElementById('btn-png-2x').addEventListener('click', () => exportPng(2));
+  document.getElementById('btn-png-3x').addEventListener('click', () => exportPng(3));
+  document.getElementById('btn-svg').addEventListener('click', exportSvg);
+
+  applyTheme('light');
+</script>
+</body>
+</html>

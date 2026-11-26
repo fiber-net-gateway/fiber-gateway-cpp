@@ -27,44 +27,11 @@ Fiber Gateway 在仓库内自研了从底层到应用层的完整数据面：Lin
 
 ## 架构总览
 
-```mermaid
-flowchart TB
-    subgraph Apps["应用与可复用组件 (apps/)"]
-        LN["lite_nginx (HTTP/1.1 + H2 + H3 反向代理)"]
-        NACOS["fiber::nacos (gRPC 配置与服务发现)"]
-        CAT["fiber::cat (CAT 3.0 客户端)"]
-        PROM["fiber::prometheus (Loop 分片指标库)"]
-        GZIPW["fiber::http_compression (Gzip 响应写入)"]
-    end
-
-    subgraph Policy["网关策略与基础组件"]
-        SCRIPT["类 JS 字节码 VM 与请求级 GC (script/ + http_script/)"]
-        REGEX["线性时间正则引擎 (regex/)"]
-        GZIP["流式 Gzip · JSON · 日志 (compression/ + common/ + log/)"]
-    end
-
-    subgraph Proto["协议栈 (fiber_lib)"]
-        HTTP["HTTP/1.1 · HTTP/2 · HTTP/3 · 连接池 · WebSocket (http/)"]
-        QUIC["QUIC v1 & v2 · RFC 9368/9369 · Pacing · UDP GSO (quic/)"]
-        TLS["TLS 1.2 / 1.3 引擎 (tls/) + BoringSSL crypto"]
-        DNS["DNS 解析与缓存 · Happy Eyeballs (dns/ + net/)"]
-    end
-
-    subgraph Core["异步运行时 (fiber_lib)"]
-        ASYNC["C++23 协程 · Task · Mutex · WaitGroup · Watch (async/)"]
-        EVENT["多 Loop Linux epoll · 定时器 · IoBuf 零拷贝 (event/ + common/mem/)"]
-    end
-
-    Apps --> Policy
-    Apps --> Proto
-    Policy --> Proto
-    HTTP --> QUIC
-    HTTP --> TLS
-    QUIC --> TLS
-    Proto --> DNS
-    DNS --> Core
-    ASYNC --> EVENT
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg">
+  <img alt="Fiber Gateway 架构总览" src="docs/assets/architecture-zh-light.svg">
+</picture>
 
 ---
 
