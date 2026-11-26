@@ -6,10 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    clang-18 \
-    libc++-18-dev \
-    libc++abi-18-dev \
-    lld \
+    g++ \
     ninja-build \
     openssl \
     python3 \
@@ -22,11 +19,8 @@ COPY . .
 
 RUN cmake -S . -B /build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=clang-18 \
-    -DCMAKE_CXX_COMPILER=clang++-18 \
-    -DFIBER_USE_LIBCXX=ON \
-    -DFIBER_STATIC_LIBCXX=OFF \
-    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+    -DCMAKE_C_COMPILER=gcc \
+    -DCMAKE_CXX_COMPILER=g++ \
     -DFIBER_BUILD_TESTS=OFF \
     -DFIBER_BUILD_EXAMPLES=OFF \
     -DFIBER_BUILD_NACOS=OFF \
@@ -34,7 +28,6 @@ RUN cmake -S . -B /build -G Ninja \
     -DFIBER_BUILD_PROMETHEUS=OFF \
     -DFIBER_BUILD_HTTP_COMPRESSION=ON \
     -DFIBER_BUILD_APPS=ON \
-    -DFIBER_ENABLE_LTO=ON \
     && cmake --build /build --target fiber_app_lite_nginx --parallel "$(nproc)"
 
 # Stage runtime config and generate a self-signed certificate for out-of-the-box HTTP/2 + HTTP/3 demo use.
@@ -55,8 +48,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libc++1-18 \
-    libc++abi1-18 \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/apps/lite_nginx /usr/local/bin/lite_nginx

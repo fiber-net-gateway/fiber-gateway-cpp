@@ -23,39 +23,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: clang18-libcxx
-            name: Clang 18 (Release, libc++)
-            cc: clang-18
-            cxx: clang++-18
-            apt_packages: clang-18 lld libc++-18-dev libc++abi-18-dev
+          - id: clang20-release
+            name: Clang 20 (Release)
+            cc: clang-20
+            cxx: clang++-20
+            use_llvm20: true
+            apt_packages: clang-20 libstdc++-14-dev
             build_type: Release
-            cmake_extra: >-
-              -DFIBER_USE_LIBCXX=ON
-              -DFIBER_STATIC_LIBCXX=OFF
-              -DFIBER_ENABLE_LTO=OFF
-              -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+            cmake_extra: -DFIBER_ENABLE_LTO=OFF
             asan: false
-          - id: gcc13
+          - id: gcc13-release
             name: GCC 13 (Release)
             cc: gcc-13
             cxx: g++-13
+            use_llvm20: false
             apt_packages: g++-13
             build_type: Release
             cmake_extra: -DFIBER_ENABLE_LTO=OFF
             asan: false
-          - id: clang18-asan
-            name: Clang 18 (ASan + UBSan, libc++)
-            cc: clang-18
-            cxx: clang++-18
-            apt_packages: clang-18 lld libc++-18-dev libc++abi-18-dev
+          - id: clang20-asan
+            name: Clang 20 (ASan + UBSan)
+            cc: clang-20
+            cxx: clang++-20
+            use_llvm20: true
+            apt_packages: clang-20 libstdc++-14-dev
             build_type: RelWithDebInfo
             cmake_extra: >-
-              -DFIBER_USE_LIBCXX=ON
-              -DFIBER_STATIC_LIBCXX=OFF
               -DFIBER_ENABLE_LTO=OFF
-              -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-              -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fuse-ld=lld"
+              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
             asan: true
 
     env:
@@ -69,6 +66,13 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
+          if [ "${{ matrix.use_llvm20 }}" = "true" ] && ! apt-cache show clang-20 >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends curl gnupg ca-certificates
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-20.list >/dev/null
+            sudo apt-get update
+          fi
           sudo apt-get install -y --no-install-recommends \
             ninja-build \
             ccache \
@@ -120,7 +124,7 @@ jobs:
 
       - name: Run CTest
         env:
-          ASAN_OPTIONS: detect_leaks=0:detect_container_overflow=0:abort_on_error=1
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build --output-on-failure --parallel "$(nproc)"
