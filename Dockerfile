@@ -7,7 +7,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     clang-18 \
-    g++ \
+    libc++-18-dev \
+    libc++abi-18-dev \
     lld \
     ninja-build \
     openssl \
@@ -23,6 +24,8 @@ RUN cmake -S . -B /build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=clang-18 \
     -DCMAKE_CXX_COMPILER=clang++-18 \
+    -DFIBER_USE_LIBCXX=ON \
+    -DFIBER_STATIC_LIBCXX=OFF \
     -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
     -DFIBER_BUILD_TESTS=OFF \
     -DFIBER_BUILD_EXAMPLES=OFF \
@@ -52,7 +55,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libstdc++6 \
+    libc++1-18 \
+    libc++abi1-18 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/apps/lite_nginx /usr/local/bin/lite_nginx

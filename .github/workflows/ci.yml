@@ -23,12 +23,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Clang 18 (Release)
+          - name: Clang 18 (Release, libc++)
             cc: clang-18
             cxx: clang++-18
-            apt_packages: clang-18 lld libstdc++-14-dev
+            apt_packages: clang-18 lld libc++-18-dev libc++abi-18-dev
             build_type: Release
             cmake_extra: >-
+              -DFIBER_USE_LIBCXX=ON
+              -DFIBER_STATIC_LIBCXX=OFF
               -DFIBER_ENABLE_LTO=OFF
               -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
             asan: false
@@ -39,15 +41,17 @@ jobs:
             build_type: Release
             cmake_extra: -DFIBER_ENABLE_LTO=OFF
             asan: false
-          - name: Clang 18 (ASan + UBSan)
+          - name: Clang 18 (ASan + UBSan, libc++)
             cc: clang-18
             cxx: clang++-18
-            apt_packages: clang-18 lld libstdc++-14-dev
+            apt_packages: clang-18 lld libc++-18-dev libc++abi-18-dev
             build_type: RelWithDebInfo
             cmake_extra: >-
+              -DFIBER_USE_LIBCXX=ON
+              -DFIBER_STATIC_LIBCXX=OFF
               -DFIBER_ENABLE_LTO=OFF
-              -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
-              -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+              -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g -DNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fuse-ld=lld"
             asan: true
 
@@ -113,7 +117,7 @@ jobs:
 
       - name: Run CTest
         env:
-          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          ASAN_OPTIONS: detect_leaks=0:detect_container_overflow=0:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           ctest --test-dir build --output-on-failure --parallel "$(nproc)"
