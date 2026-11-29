@@ -214,7 +214,7 @@ The data plane does not use a sender coroutine or a CAT-private cross-thread que
 packed outstanding message/byte budget and owns an `OutboundFrame` with an intrusive `NotifyEntry`. Cross-loop
 submissions enter the sender EventLoop's existing MPSC Notify queue directly; same-loop submissions append directly to
 the owner-loop FIFO. Notify callbacks only collect complete frames, and one coalesced `DeferEntry` batches up to 16 NT1
-frames for `try_writev`. `WouldBlock` arms a writable callback and a write deadline; fairness limits defer continued
+frames for `try_writev`. `WouldBlock` arms a writable callback (and an optional write deadline when `collector_write_timeout > 0`; by default it is `0`, waiting for socket writability under backpressure without disconnecting, matching the official CAT Java client); fairness limits defer continued
 pumping through the local callback. Frames are concatenated on the raw TCP stream. If a connection fails after writing
 only a prefix of a frame, that partial frame is dropped rather than resumed on a new collector connection.
 
@@ -228,7 +228,7 @@ respectively (a terminal event may arrive before either I/O callback).
 Reconnect backoff also applies when a collector accepts and immediately closes. A connection that survives for at least
 `reconnect_max_delay` resets the next failure's delay to `reconnect_initial_delay`; a successful Router refresh retains
 its existing behavior of allowing an immediate retry. These event subscriptions detect peer closure, not silent network
-blackholes; write deadlines still start only after `WouldBlock`.
+blackholes; optional write deadlines (`collector_write_timeout > 0`) start only after `WouldBlock`.
 
 Problem/system frames may overtake normal frames that have not started. Once any frame has written a prefix, it remains
 pinned until its complete frame boundary, so priority cannot interleave bytes. A Router refresh keeps the current

@@ -218,7 +218,7 @@ private:
 
     static void on_pump_deferred(CatClientCore *client) noexcept;
     void drive_write() noexcept;
-    void consume_written(std::size_t bytes) noexcept;
+    void consume_written(bool priority, std::size_t bytes) noexcept;
     void arm_write_wait() noexcept;
     void clear_write_wait() noexcept;
     static void on_write_ready(void *ctx, common::IoErr error) noexcept;

@@ -766,11 +766,15 @@ void CatClientCore::drive_write() noexcept {
     std::size_t pump_calls = 0;
     while (stream_ && has_local_frames() && pump_bytes < options_.max_send_bytes_per_pump &&
            pump_calls < options_.max_send_calls_per_pump) {
+        const bool priority = priority_front_selected();
+        OutboundFrame *first = priority ? priority_head_ : local_head_;
+        FIBER_ASSERT(first != nullptr);
         std::array<iovec, kWriteIovCapacity> iov{};
         std::size_t count = 0;
         std::size_t batch_bytes = 0;
-        const std::size_t message_limit = connection_stale_ ? 1 : options_.max_batch_messages;
-        for (OutboundFrame *frame = front_frame(); frame && count < message_limit; frame = frame->local_next) {
+        const bool yield_to_priority = !priority && priority_head_ != nullptr;
+        const std::size_t message_limit = (connection_stale_ || yield_to_priority) ? 1 : options_.max_batch_messages;
+        for (OutboundFrame *frame = first; frame && count < message_limit; frame = frame->local_next) {
             const std::size_t readable = frame->message.readable();
             if (count != 0 &&
                 (batch_bytes >= options_.max_batch_bytes || readable > options_.max_batch_bytes - batch_bytes)) {
@@ -799,7 +803,7 @@ void CatClientCore::drive_write() noexcept {
             return;
         }
         pump_bytes += *written;
-        consume_written(*written);
+        consume_written(priority, *written);
     }
 
     if (stream_ && has_local_frames() && !write_callback_armed_) {
@@ -808,13 +812,14 @@ void CatClientCore::drive_write() noexcept {
     }
 }
 
-void CatClientCore::consume_written(std::size_t bytes) noexcept {
+void CatClientCore::consume_written(bool priority, std::size_t bytes) noexcept {
     stats_.sent_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    OutboundFrame *&head = priority ? priority_head_ : local_head_;
+    OutboundFrame *&tail = priority ? priority_tail_ : local_tail_;
+    OutboundFrame *other_head = priority ? local_head_ : priority_head_;
+    FIBER_ASSERT(!other_head || other_head->message.readable() == other_head->original_size);
     std::size_t remaining = bytes;
     while (remaining > 0) {
-        const bool priority = priority_front_selected();
-        OutboundFrame *&head = priority ? priority_head_ : local_head_;
-        OutboundFrame *&tail = priority ? priority_tail_ : local_tail_;
         FIBER_ASSERT(head);
         const std::size_t readable = head->message.readable();
         const std::size_t consumed = std::min(readable, remaining);
@@ -852,8 +857,10 @@ void CatClientCore::arm_write_wait() noexcept {
         return;
     }
     write_callback_armed_ = true;
-    loop_->post_at<CatClientCore, &CatClientCore::write_timer_, &CatClientCore::on_write_timeout>(
-            loop_->now() + options_.collector_write_timeout, *this);
+    if (options_.collector_write_timeout > std::chrono::milliseconds::zero()) {
+        loop_->post_at<CatClientCore, &CatClientCore::write_timer_, &CatClientCore::on_write_timeout>(
+                loop_->now() + options_.collector_write_timeout, *this);
+    }
 }
 
 void CatClientCore::clear_write_wait() noexcept {

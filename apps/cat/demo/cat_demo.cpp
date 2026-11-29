@@ -593,7 +593,6 @@ int main(int argc, char **argv) {
     options.router_connect_timeout = 1000ms;
     options.router_request_timeout = 2000ms;
     options.collector_connect_timeout = 1000ms;
-    options.collector_write_timeout = 1000ms;
     options.shutdown_drain_timeout = 1000ms;
 
     fiber::event::EventLoop loop;

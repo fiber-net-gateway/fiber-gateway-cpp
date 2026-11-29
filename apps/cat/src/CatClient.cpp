@@ -36,7 +36,7 @@ bool valid_options(const CatClientOptions &options) noexcept {
            options.router_request_timeout > std::chrono::milliseconds::zero() &&
            options.router_refresh_interval > std::chrono::milliseconds::zero() &&
            options.collector_connect_timeout > std::chrono::milliseconds::zero() &&
-           options.collector_write_timeout > std::chrono::milliseconds::zero() &&
+           options.collector_write_timeout >= std::chrono::milliseconds::zero() &&
            options.reconnect_initial_delay > std::chrono::milliseconds::zero() &&
            options.reconnect_max_delay >= options.reconnect_initial_delay &&
            options.shutdown_drain_timeout >= std::chrono::milliseconds::zero() &&

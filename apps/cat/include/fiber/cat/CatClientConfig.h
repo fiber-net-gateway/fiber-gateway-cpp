@@ -94,7 +94,10 @@ struct CatClientOptions {
     std::chrono::milliseconds router_request_timeout{2000};
     std::chrono::milliseconds router_refresh_interval{180000};
     std::chrono::milliseconds collector_connect_timeout{500};
-    std::chrono::milliseconds collector_write_timeout{1000};
+    // 0 disables write-backpressure disconnect (wait for socket writability,
+    // matching official CAT Java/C clients); positive values disconnect after
+    // staying blocked on WouldBlock for the configured duration.
+    std::chrono::milliseconds collector_write_timeout{0};
     std::chrono::milliseconds reconnect_initial_delay{1000};
     std::chrono::milliseconds reconnect_max_delay{30000};
     std::chrono::milliseconds shutdown_drain_timeout{1000};

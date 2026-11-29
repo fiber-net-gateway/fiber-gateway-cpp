@@ -26,7 +26,47 @@ namespace {
 using namespace std::chrono_literals;
 using fiber::cat::detail::CatClientCore;
 
-enum class Scenario { Fin, Reset, HalfClose, BufferedHalfClose, Healthy, Flapping, PartialReset };
+enum class Scenario {
+    Fin,
+    Reset,
+    HalfClose,
+    BufferedHalfClose,
+    Healthy,
+    Flapping,
+    PartialReset,
+    PartialPriorityBatch,
+    BackpressureNoDisconnect,
+    ExplicitWriteTimeout,
+};
+
+fiber::mem::IoBuf make_filled_frame(std::size_t size, std::uint8_t value) {
+    auto buf = fiber::mem::IoBuf::allocate(size);
+    if (!buf) {
+        return {};
+    }
+    std::fill_n(buf.writable_data(), size, value);
+    buf.commit(size);
+    return buf;
+}
+
+fiber::async::Task<bool> read_filled_bytes(fiber::net::TcpStream &stream, std::size_t expected_size,
+                                           std::uint8_t expected_byte) {
+    std::array<std::uint8_t, 65536> buffer{};
+    std::size_t received = 0;
+    while (received < expected_size) {
+        const std::size_t chunk = std::min(buffer.size(), expected_size - received);
+        auto read = co_await stream.read(buffer.data(), chunk, 5s);
+        if (!read || *read == 0) {
+            co_return false;
+        }
+        if (!std::all_of(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(*read),
+                         [expected_byte](std::uint8_t byte) { return byte == expected_byte; })) {
+            co_return false;
+        }
+        received += *read;
+    }
+    co_return true;
+}
 
 fiber::async::Task<bool> wait_connections(CatClientCore &core, std::uint64_t count) {
     const auto deadline = core.sender_loop().now() + 2s;
@@ -102,6 +142,112 @@ fiber::async::Task<void> exercise_transport(CatClientCore &core, fiber::net::Tcp
         EXPECT_EQ(core.stats().connection_failures, 0);
         EXPECT_EQ(core.stats().read_failures, 0);
         EXPECT_EQ(core.stats().peer_closes, 0);
+        co_return;
+    }
+
+    if (scenario == Scenario::PartialPriorityBatch) {
+        constexpr std::size_t kFirstNormalBytes = static_cast<std::size_t>(8 * 1024 * 1024);
+        constexpr std::size_t kSecondNormalBytes = 4096;
+        constexpr std::size_t kPriorityBytes = 2048;
+        auto first_normal = make_filled_frame(kFirstNormalBytes, 1);
+        auto second_normal = make_filled_frame(kSecondNormalBytes, 3);
+        auto priority_frame = make_filled_frame(kPriorityBytes, 2);
+        if (!first_normal || !second_normal || !priority_frame) {
+            ADD_FAILURE() << "frame allocation failed";
+            co_return;
+        }
+        EXPECT_EQ(core.submit_encoded(std::move(first_normal)), fiber::cat::detail::SubmitResult::Submitted);
+        EXPECT_EQ(core.submit_encoded(std::move(second_normal)), fiber::cat::detail::SubmitResult::Submitted);
+        const auto blocked_deadline = loop.now() + 2s;
+        while (core.stats().write_would_block == 0 && loop.now() < blocked_deadline) {
+            co_await fiber::async::sleep(1ms);
+        }
+        EXPECT_GT(core.stats().write_would_block, 0);
+        EXPECT_EQ(core.submit_encoded(std::move(priority_frame), fiber::cat::detail::FramePriority::System,
+                                      fiber::cat::detail::FrameCategory::Aggregate),
+                  fiber::cat::detail::SubmitResult::Submitted);
+
+        EXPECT_TRUE(co_await read_filled_bytes(*peer, kFirstNormalBytes, 1));
+        EXPECT_TRUE(co_await read_filled_bytes(*peer, kPriorityBytes, 2));
+        EXPECT_TRUE(co_await read_filled_bytes(*peer, kSecondNormalBytes, 3));
+
+        const auto sent_deadline = loop.now() + 2s;
+        while (core.stats().sent_messages < 3 && loop.now() < sent_deadline) {
+            co_await fiber::async::sleep(1ms);
+        }
+        EXPECT_EQ(core.stats().connect_successes, 1);
+        EXPECT_EQ(core.stats().connection_failures, 0);
+        EXPECT_EQ(core.stats().write_failures, 0);
+        EXPECT_EQ(core.stats().dropped_partial_frame, 0);
+        EXPECT_EQ(core.stats().sent_messages, 3);
+        EXPECT_EQ(core.stats().queued_messages, 0);
+        co_await core.shutdown();
+        co_return;
+    }
+
+    if (scenario == Scenario::BackpressureNoDisconnect) {
+        constexpr std::size_t kLargeBytes = static_cast<std::size_t>(8 * 1024 * 1024);
+        constexpr std::size_t kTailBytes = 64;
+        auto large = make_filled_frame(kLargeBytes, 5);
+        auto tail = make_filled_frame(kTailBytes, 6);
+        if (!large || !tail) {
+            ADD_FAILURE() << "frame allocation failed";
+            co_return;
+        }
+        EXPECT_EQ(core.submit_encoded(std::move(large)), fiber::cat::detail::SubmitResult::Submitted);
+        EXPECT_EQ(core.submit_encoded(std::move(tail)), fiber::cat::detail::SubmitResult::Submitted);
+        const auto blocked_deadline = loop.now() + 2s;
+        while (core.stats().write_would_block == 0 && loop.now() < blocked_deadline) {
+            co_await fiber::async::sleep(1ms);
+        }
+        EXPECT_GT(core.stats().write_would_block, 0);
+
+        // Hold backpressure beyond the previous 1s timeout without disconnecting.
+        co_await fiber::async::sleep(1200ms);
+        EXPECT_EQ(core.stats().connect_successes, 1);
+        EXPECT_EQ(core.stats().connection_failures, 0);
+        EXPECT_EQ(core.stats().write_failures, 0);
+        EXPECT_EQ(core.stats().dropped_partial_frame, 0);
+
+        EXPECT_TRUE(co_await read_filled_bytes(*peer, kLargeBytes, 5));
+        EXPECT_TRUE(co_await read_filled_bytes(*peer, kTailBytes, 6));
+
+        const auto sent_deadline = loop.now() + 2s;
+        while (core.stats().sent_messages < 2 && loop.now() < sent_deadline) {
+            co_await fiber::async::sleep(1ms);
+        }
+        EXPECT_EQ(core.stats().connect_successes, 1);
+        EXPECT_EQ(core.stats().connection_failures, 0);
+        EXPECT_EQ(core.stats().write_failures, 0);
+        EXPECT_EQ(core.stats().dropped_partial_frame, 0);
+        EXPECT_EQ(core.stats().sent_messages, 2);
+        EXPECT_EQ(core.stats().queued_messages, 0);
+        co_await core.shutdown();
+        co_return;
+    }
+
+    if (scenario == Scenario::ExplicitWriteTimeout) {
+        auto large = make_filled_frame(static_cast<std::size_t>(8 * 1024 * 1024), 4);
+        auto tail = make_filled_frame(8, 9);
+        if (!large || !tail) {
+            ADD_FAILURE() << "frame allocation failed";
+            co_return;
+        }
+        EXPECT_EQ(core.submit_encoded(std::move(large)), fiber::cat::detail::SubmitResult::Submitted);
+        EXPECT_EQ(core.submit_encoded(std::move(tail)), fiber::cat::detail::SubmitResult::Submitted);
+        auto reconnected = co_await fiber::async::timeout_for([&] { return listener.accept(); }, 2s);
+        if (!reconnected) {
+            ADD_FAILURE() << "stalled writer did not reconnect after explicit write timeout";
+            co_return;
+        }
+        fiber::net::TcpStream replacement(loop, reconnected->release_fd(), reconnected->take_peer());
+        EXPECT_TRUE(co_await wait_connections(core, 2));
+        EXPECT_TRUE(co_await read_filled_bytes(replacement, 8, 9));
+        EXPECT_EQ(core.stats().connection_failures, 1);
+        EXPECT_EQ(core.stats().write_failures, 1);
+        EXPECT_EQ(core.stats().dropped_partial_frame, 1);
+        EXPECT_EQ(core.stats().sent_messages, 1);
+        co_await core.shutdown();
         co_return;
     }
 
@@ -204,7 +350,15 @@ fiber::async::DetachedTask run_transport(fiber::event::EventLoop &loop, Scenario
     options.enable_heartbeat = false;
     options.reconnect_initial_delay = 20ms;
     options.reconnect_max_delay = 80ms;
-    options.collector_write_timeout = 100ms;
+    if (scenario == Scenario::BackpressureNoDisconnect) {
+        EXPECT_EQ(options.collector_write_timeout, 0ms);
+    } else if (scenario == Scenario::ExplicitWriteTimeout) {
+        options.collector_write_timeout = 50ms;
+    } else if (scenario == Scenario::PartialPriorityBatch) {
+        options.collector_write_timeout = 0ms;
+    } else {
+        options.collector_write_timeout = 100ms;
+    }
     options.shutdown_drain_timeout = 0ms;
     options.max_queued_bytes = static_cast<std::size_t>(16 * 1024 * 1024);
     options.max_send_bytes_per_pump = static_cast<std::size_t>(16 * 1024 * 1024);
@@ -237,5 +391,14 @@ TEST(CatTransportTest, DrainsBufferedDataBeforeHalfClose) { check_transport(Scen
 TEST(CatTransportTest, InboundDataAndLocalShutdownDoNotCountAsFailure) { check_transport(Scenario::Healthy); }
 TEST(CatTransportTest, ImmediatePeerClosesBackOffUntilConnectionIsStable) { check_transport(Scenario::Flapping); }
 TEST(CatTransportTest, ResetDropsPartialFrameAndPreservesFollowingFrame) { check_transport(Scenario::PartialReset); }
+TEST(CatTransportTest, PriorityFrameDoesNotCorruptBatchedPartialNormalWrite) {
+    check_transport(Scenario::PartialPriorityBatch);
+}
+TEST(CatTransportTest, SustainedWriteBackpressureDoesNotDisconnectByDefault) {
+    check_transport(Scenario::BackpressureNoDisconnect);
+}
+TEST(CatTransportTest, ExplicitWriteTimeoutDisconnectsStalledWriter) {
+    check_transport(Scenario::ExplicitWriteTimeout);
+}
 
 } // namespace
