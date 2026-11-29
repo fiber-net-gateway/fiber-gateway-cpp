@@ -15,7 +15,7 @@ using namespace gc_detail;
 namespace {
 
 GcException *gc_new_exception_unchecked(GcHeap *heap, std::int64_t position, GcString *name, GcString *message,
-                                        const JsValue &meta) {
+                                        const JsValue &meta) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcException), GcHeapKind::Exception);
     if (!hdr) {
@@ -33,17 +33,18 @@ GcException *gc_new_exception_unchecked(GcHeap *heap, std::int64_t position, GcS
 
 } // namespace
 
-GcException *gc_new_exception(GcHeap *heap, std::int64_t position, GcString *name, GcString *message, JsValue meta) {
+GcException *gc_new_exception(GcHeap *heap, std::int64_t position, GcString *name, GcString *message,
+                              JsValue meta) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     return gc_new_exception_unchecked(heap, position, name, message, meta);
 }
 
-GcException *gc_new_exception(GcHeap *heap, std::int64_t position, GcString *name, GcString *message) {
+GcException *gc_new_exception(GcHeap *heap, std::int64_t position, GcString *name, GcString *message) noexcept {
     return gc_new_exception(heap, position, name, message, JsValue::make_undefined());
 }
 
 GcException *gc_new_exception(GcHeap *heap, std::int64_t position, const char *name, std::size_t name_len,
-                              const char *message, std::size_t message_len, JsValue meta) {
+                              const char *message, std::size_t message_len, JsValue meta) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
 
     GcString *name_str = nullptr;
@@ -70,7 +71,7 @@ GcException *gc_new_exception(GcHeap *heap, std::int64_t position, const char *n
 }
 
 GcException *gc_new_exception(GcHeap *heap, std::int64_t position, const char *name, std::size_t name_len,
-                              const char *message, std::size_t message_len) {
+                              const char *message, std::size_t message_len) noexcept {
     return gc_new_exception(heap, position, name, name_len, message, message_len, JsValue::make_undefined());
 }
 

@@ -20,11 +20,11 @@ std::string to_string(const GcString *str) {
     if (!str) {
         return {};
     }
-    std::string out;
-    if (!fiber::script::gc_string_to_utf8(str, out)) {
+    std::string_view view;
+    if (!fiber::script::gc_string_utf8_view(str, view)) {
         return {};
     }
-    return out;
+    return std::string(view);
 }
 
 const GcString *as_string(const JsValue &value) { return js_value_heap_ptr<const GcString>(value); }

@@ -85,23 +85,23 @@ public:
 };
 
 struct alignas(16) JsValue {
-    static JsValue make_undefined();
-    static JsValue make_null();
-    static JsValue make_boolean(bool value);
-    static JsValue make_integer(int64_t value);
-    static JsValue make_float(double value);
-    static JsValue make_native_string(const char *data, std::size_t len);
-    static JsValue make_native_binary(const std::uint8_t *data, std::size_t len);
-    static JsValue make_string(GcHeap &heap, const char *data, std::size_t len);
-    static JsValue make_binary(GcHeap &heap, const std::uint8_t *data, std::size_t len);
-    static JsValue make_array(GcHeap &heap, std::size_t capacity);
-    static JsValue make_object(GcHeap &heap, std::size_t capacity);
-    static JsValue make_exception(ExceptionKind kind);
+    static JsValue make_undefined() noexcept;
+    static JsValue make_null() noexcept;
+    static JsValue make_boolean(bool value) noexcept;
+    static JsValue make_integer(int64_t value) noexcept;
+    static JsValue make_float(double value) noexcept;
+    static JsValue make_native_string(const char *data, std::size_t len) noexcept;
+    static JsValue make_native_binary(const std::uint8_t *data, std::size_t len) noexcept;
+    static JsValue make_string(GcHeap &heap, const char *data, std::size_t len) noexcept;
+    static JsValue make_binary(GcHeap &heap, const std::uint8_t *data, std::size_t len) noexcept;
+    static JsValue make_array(GcHeap &heap, std::size_t capacity) noexcept;
+    static JsValue make_object(GcHeap &heap, std::size_t capacity) noexcept;
+    static JsValue make_exception(ExceptionKind kind) noexcept;
 
-    constexpr JsValue() = default;
-    JsValue(const JsValue &) = default;
+    constexpr JsValue() noexcept = default;
+    JsValue(const JsValue &) noexcept = default;
     JsValue(JsValue &&) noexcept = default;
-    JsValue &operator=(const JsValue &) = default;
+    JsValue &operator=(const JsValue &) noexcept = default;
     JsValue &operator=(JsValue &&) noexcept = default;
     ~JsValue() = default;
 
@@ -112,36 +112,36 @@ struct alignas(16) JsValue {
     std::uint8_t subtag = 0;
 };
 
-JsValue js_make_heap_ref(GcHeader *hdr, GcHeapKind kind);
-JsValue js_make_borrowed_string(const char *data, std::size_t len, JsBorrowedEncoding encoding);
-JsValue js_make_borrowed_binary(const std::uint8_t *data, std::size_t len);
+JsValue js_make_heap_ref(GcHeader *hdr, GcHeapKind kind) noexcept;
+JsValue js_make_borrowed_string(const char *data, std::size_t len, JsBorrowedEncoding encoding) noexcept;
+JsValue js_make_borrowed_binary(const std::uint8_t *data, std::size_t len) noexcept;
 
-JsTag js_value_tag(const JsValue &value);
-JsNodeType js_value_type(const JsValue &value);
-ExceptionKind js_value_exception_kind(const JsValue &value);
-bool js_value_is_string(const JsValue &value);
-bool js_value_is_binary(const JsValue &value);
-bool js_value_is_heap_ref(const JsValue &value);
-bool js_value_is_borrowed_string(const JsValue &value);
-bool js_value_is_borrowed_binary(const JsValue &value);
-bool js_value_is_undefined(const JsValue &value);
+JsTag js_value_tag(const JsValue &value) noexcept;
+JsNodeType js_value_type(const JsValue &value) noexcept;
+ExceptionKind js_value_exception_kind(const JsValue &value) noexcept;
+bool js_value_is_string(const JsValue &value) noexcept;
+bool js_value_is_binary(const JsValue &value) noexcept;
+bool js_value_is_heap_ref(const JsValue &value) noexcept;
+bool js_value_is_borrowed_string(const JsValue &value) noexcept;
+bool js_value_is_borrowed_binary(const JsValue &value) noexcept;
+bool js_value_is_undefined(const JsValue &value) noexcept;
 
-bool js_value_bool(const JsValue &value);
-std::int64_t js_value_int64(const JsValue &value);
-double js_value_double(const JsValue &value);
-NativeStr js_value_native_string(const JsValue &value);
-NativeBin js_value_native_binary(const JsValue &value);
+bool js_value_bool(const JsValue &value) noexcept;
+std::int64_t js_value_int64(const JsValue &value) noexcept;
+double js_value_double(const JsValue &value) noexcept;
+NativeStr js_value_native_string(const JsValue &value) noexcept;
+NativeBin js_value_native_binary(const JsValue &value) noexcept;
 
-GcHeader *js_value_heap_header(JsValue &value);
-const GcHeader *js_value_heap_header(const JsValue &value);
+GcHeader *js_value_heap_header(JsValue &value) noexcept;
+const GcHeader *js_value_heap_header(const JsValue &value) noexcept;
 
 template<typename T>
-T *js_value_heap_ptr(JsValue &value) {
+T *js_value_heap_ptr(JsValue &value) noexcept {
     return reinterpret_cast<T *>(js_value_heap_header(value));
 }
 
 template<typename T>
-const T *js_value_heap_ptr(const JsValue &value) {
+const T *js_value_heap_ptr(const JsValue &value) noexcept {
     return reinterpret_cast<const T *>(js_value_heap_header(value));
 }
 

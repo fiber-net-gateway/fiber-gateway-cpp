@@ -1,10 +1,11 @@
 #ifndef FIBER_SCRIPT_STD_NODE_TEXT_H
 #define FIBER_SCRIPT_STD_NODE_TEXT_H
 
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <system_error>
 
@@ -13,64 +14,60 @@
 
 namespace fiber::script::std_lib {
 
+inline constexpr std::size_t kNodeTextScratchSize = 64;
+using NodeTextScratch = std::array<char, kNodeTextScratchSize>;
+
 // Mirrors Jackson's JsonNode.asText() (no-arg): scalars render to their textual
 // form (null renders to "null"), while undefined/containers/binaries render to
 // "". Note this is the asText() variant, not asText(""): null -> "null" rather
 // than "". Used by RandFuncs.canary and HashFuncs.crc32 (Java's asText(null)
 // yields the same byte stream since both collapse Binary to empty). Internal
 // helper; not a registered script function.
-inline void node_as_text(const JsValue &value, std::string &out) {
+// Returned view borrows from `value`, static literals, or `scratch`.
+[[nodiscard]] inline std::string_view node_as_text(const JsValue &value, NodeTextScratch &scratch) noexcept {
     switch (js_value_type(value)) {
         case JsNodeType::String: {
             if (js_value_is_borrowed_string(value)) {
                 NativeStr native = js_value_native_string(value);
                 if (native.len > 0 && native.data != nullptr) {
-                    out.append(native.data, native.len);
+                    return {native.data, native.len};
                 }
-                return;
+                return {};
             }
             const GcString *str = js_value_heap_ptr<const GcString>(value);
             if (str != nullptr) {
                 std::string_view view;
-                if (gc_string_utf8_view(str, view) && !view.empty()) {
-                    out.append(view);
+                if (gc_string_utf8_view(str, view)) {
+                    return view;
                 }
             }
-            return;
+            return {};
         }
         case JsNodeType::Integer: {
-            char buffer[32];
-            auto converted = std::to_chars(buffer, buffer + sizeof(buffer), js_value_int64(value));
+            auto converted = std::to_chars(scratch.data(), scratch.data() + scratch.size(), js_value_int64(value));
             if (converted.ec == std::errc{}) {
-                out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+                return {scratch.data(), static_cast<std::size_t>(converted.ptr - scratch.data())};
             }
-            return;
+            return {};
         }
         case JsNodeType::Float: {
             double number = js_value_double(value);
             if (std::isnan(number)) {
-                out.append("NaN", 3);
-                return;
+                return {"NaN", 3};
             }
             if (std::isinf(number)) {
-                out.append(number < 0 ? "-Infinity" : "Infinity", number < 0 ? 9 : 8);
-                return;
+                return number < 0 ? std::string_view{"-Infinity", 9} : std::string_view{"Infinity", 8};
             }
-            char buffer[64];
-            auto converted = std::to_chars(buffer, buffer + sizeof(buffer), number);
+            auto converted = std::to_chars(scratch.data(), scratch.data() + scratch.size(), number);
             if (converted.ec == std::errc{}) {
-                out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+                return {scratch.data(), static_cast<std::size_t>(converted.ptr - scratch.data())};
             }
-            return;
+            return {};
         }
-        case JsNodeType::Boolean: {
-            bool b = js_value_bool(value);
-            out.append(b ? "true" : "false", b ? 4 : 5);
-            return;
-        }
+        case JsNodeType::Boolean:
+            return js_value_bool(value) ? std::string_view{"true", 4} : std::string_view{"false", 5};
         case JsNodeType::Null:
-            out.append("null", 4);
-            return;
+            return {"null", 4};
         case JsNodeType::Undefined:
         case JsNodeType::Array:
         case JsNodeType::Object:
@@ -78,7 +75,7 @@ inline void node_as_text(const JsValue &value, std::string &out) {
         case JsNodeType::Exception:
         case JsNodeType::Binary:
         default:
-            return;
+            return {};
     }
 }
 
@@ -87,33 +84,31 @@ inline void node_as_text(const JsValue &value, std::string &out) {
 // container/binary cases - Array -> "<ArrayNode>", Object -> "<ObjectNode>", Binary
 // -> the raw bytes (Java `new String(binaryValue())`, charset-dependent and treated
 // as best-effort for non-UTF-8 content). Internal helper; not a registered function.
-inline void node_json_to_string(const JsValue &value, std::string &out) {
+// Returned view borrows from `value`, static literals, or `scratch`.
+[[nodiscard]] inline std::string_view node_json_to_string(const JsValue &value, NodeTextScratch &scratch) noexcept {
     switch (js_value_type(value)) {
         case JsNodeType::Array:
-            out.append("<ArrayNode>", 11);
-            return;
+            return {"<ArrayNode>", 11};
         case JsNodeType::Object:
-            out.append("<ObjectNode>", 12);
-            return;
+            return {"<ObjectNode>", 12};
         case JsNodeType::Binary: {
             if (js_value_is_borrowed_binary(value)) {
                 NativeBin native = js_value_native_binary(value);
                 if (native.len > 0 && native.data != nullptr) {
-                    out.append(reinterpret_cast<const char *>(native.data), native.len);
+                    return {reinterpret_cast<const char *>(native.data), native.len};
                 }
-                return;
+                return {};
             }
             const GcBinary *bin = js_value_heap_ptr<const GcBinary>(value);
             if (bin != nullptr && bin->len > 0) {
-                out.append(reinterpret_cast<const char *>(bin->data), bin->len);
+                return {reinterpret_cast<const char *>(bin->data), bin->len};
             }
-            return;
+            return {};
         }
         default:
             // String/Integer/Float/Boolean/Null (and Undefined/Iterator/Exception -> "")
             // are exactly node_as_text's rendering.
-            node_as_text(value, out);
-            return;
+            return node_as_text(value, scratch);
     }
 }
 

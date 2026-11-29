@@ -371,10 +371,10 @@ std::string value_to_string(const fiber::script::JsValue &value) {
     if (js_value_is_borrowed_string(value)) {
         return {js_value_native_string(value).data, js_value_native_string(value).len};
     }
-    std::string out;
+    std::string_view out;
     const auto *str = js_value_heap_ptr<const fiber::script::GcString>(value);
-    if (fiber::script::gc_string_to_utf8(str, out)) {
-        return out;
+    if (fiber::script::gc_string_utf8_view(str, out)) {
+        return std::string(out);
     }
     return {};
 }

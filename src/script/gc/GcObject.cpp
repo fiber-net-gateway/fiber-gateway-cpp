@@ -14,7 +14,7 @@ namespace fiber::script {
 
 using namespace gc_detail;
 
-GcObject *gc_new_object(GcHeap *heap, std::size_t capacity) {
+GcObject *gc_new_object(GcHeap *heap, std::size_t capacity) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcObject), GcHeapKind::Object);
     if (!hdr) {
@@ -75,7 +75,7 @@ GcObject *gc_new_object(GcHeap *heap, std::size_t capacity) {
     return obj;
 }
 
-bool gc_object_reserve(GcHeap *heap, GcObject *obj, std::size_t expected) {
+bool gc_object_reserve(GcHeap *heap, GcObject *obj, std::size_t expected) noexcept {
     if (!obj) {
         return false;
     }
@@ -104,7 +104,7 @@ bool gc_object_reserve(GcHeap *heap, GcObject *obj, std::size_t expected) {
     return true;
 }
 
-bool gc_object_set(GcHeap *heap, GcObject *obj, GcString *key, JsValue value) {
+bool gc_object_set(GcHeap *heap, GcObject *obj, GcString *key, JsValue value) noexcept {
     if (!obj || !key) {
         return false;
     }
@@ -147,7 +147,7 @@ bool gc_object_set(GcHeap *heap, GcObject *obj, GcString *key, JsValue value) {
     return true;
 }
 
-const JsValue *gc_object_get(const GcObject *obj, const GcString *key) {
+const JsValue *gc_object_get(const GcObject *obj, const GcString *key) noexcept {
     if (!obj || !key) {
         return nullptr;
     }
@@ -159,7 +159,7 @@ const JsValue *gc_object_get(const GcObject *obj, const GcString *key) {
     return &obj->entries[idx].value;
 }
 
-bool gc_object_remove(GcObject *obj, const GcString *key) {
+bool gc_object_remove(GcObject *obj, const GcString *key) noexcept {
     if (!obj || !key || obj->bucket_count == 0 || !obj->buckets) {
         return false;
     }
@@ -208,14 +208,14 @@ bool gc_object_remove(GcObject *obj, const GcString *key) {
 // only contains live entries, so first/next never surface freed slots; callers may still
 // guard on occupied/key defensively. Each step is O(1) - a full scan is O(n), unlike the
 // old by-index gc_object_entry_at which walked from head on every lookup (O(n^2) per scan).
-const GcObjectEntry *gc_object_first_entry(const GcObject *obj) {
+const GcObjectEntry *gc_object_first_entry(const GcObject *obj) noexcept {
     if (!obj || obj->head < 0) {
         return nullptr;
     }
     return &obj->entries[obj->head];
 }
 
-const GcObjectEntry *gc_object_next_entry(const GcObject *obj, const GcObjectEntry *entry) {
+const GcObjectEntry *gc_object_next_entry(const GcObject *obj, const GcObjectEntry *entry) noexcept {
     if (!obj || !entry || entry->next_order < 0) {
         return nullptr;
     }

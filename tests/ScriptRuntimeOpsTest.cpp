@@ -329,9 +329,9 @@ TEST(ScriptRuntimeOpsTest, ExpandObjectMergesAndOverwritesInOrder) {
     std::vector<std::int64_t> values;
     for (const fiber::script::GcObjectEntry *e = fiber::script::gc_object_first_entry(obj); e != nullptr;
          e = fiber::script::gc_object_next_entry(obj, e)) {
-        std::string k;
-        fiber::script::gc_string_to_utf8(e->key, k);
-        keys.push_back(k);
+        std::string_view k;
+        EXPECT_TRUE(fiber::script::gc_string_utf8_view(e->key, k));
+        keys.emplace_back(k);
         values.push_back(js_value_int64(e->value));
     }
     ASSERT_EQ(keys.size(), 3U);

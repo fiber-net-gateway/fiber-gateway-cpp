@@ -33,9 +33,9 @@ static_assert(noexcept(fiber::script::gc_new_string(nullptr, nullptr, 0)));
 static_assert(noexcept(std::declval<const GcHeap &>().stats()));
 
 std::string to_utf8(const GcString *str) {
-    std::string out;
-    EXPECT_TRUE(fiber::script::gc_string_to_utf8(str, out));
-    return out;
+    std::string_view out;
+    EXPECT_TRUE(fiber::script::gc_string_utf8_view(str, out));
+    return std::string(out);
 }
 
 bool copy_byte_units(std::uint8_t *dst, std::size_t len, void *ctx) noexcept {
@@ -748,8 +748,8 @@ TEST(JsGcTest, ValueApiArrayKeepsPushedHeapValueAlive) {
     heap.collect();
     ASSERT_TRUE(fiber::script::gc_array_get(arr, 0, out));
 
-    std::string utf8;
-    ASSERT_TRUE(fiber::script::gc_string_to_utf8(out, utf8));
+    std::string_view utf8;
+    ASSERT_TRUE(fiber::script::gc_string_utf8_view(out, utf8));
     EXPECT_EQ(utf8, "value");
 }
 

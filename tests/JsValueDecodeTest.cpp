@@ -69,9 +69,9 @@ const JsValue *object_get(GcHeap &heap, const GcObject *obj, const char *key) {
 std::string to_utf8(const JsValue &value) {
     const auto *str = fiber::script::js_value_heap_ptr<const GcString>(value);
     EXPECT_NE(str, nullptr);
-    std::string out;
-    EXPECT_TRUE(fiber::script::gc_string_to_utf8(str, out));
-    return out;
+    std::string_view out;
+    EXPECT_TRUE(fiber::script::gc_string_utf8_view(str, out));
+    return std::string(out);
 }
 
 } // namespace

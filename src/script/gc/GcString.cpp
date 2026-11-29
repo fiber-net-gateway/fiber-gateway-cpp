@@ -10,7 +10,6 @@
 
 #include <cstring>
 #include <limits>
-#include <string>
 #include <string_view>
 
 namespace fiber::script {
@@ -231,16 +230,6 @@ GcStringUtf8Result gc_string_to_utf8(const GcString *str, GcStringUtf8Cursor &cu
         cursor.index = next;
     }
     return utf8_result(GcStringUtf8Status::Done, written);
-}
-
-bool gc_string_to_utf8(const GcString *str, std::string &out) {
-    out.clear();
-    std::string_view view;
-    if (!gc_string_utf8_view(str, view)) {
-        return false;
-    }
-    out.assign(view.data(), view.size());
-    return true;
 }
 
 } // namespace fiber::script

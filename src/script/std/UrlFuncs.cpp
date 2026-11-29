@@ -99,17 +99,17 @@ struct QueryPairSource {
     const GcObjectEntry *entry;
     const GcArray *arr;
     std::size_t arr_idx;
-    std::string key_buf;
+    std::string_view key_view;
 
-    // Not noexcept: key_buf/value staging throws on OOM, and an inner noexcept
+    // Not noexcept: key/value staging throws on OOM, and an inner noexcept
     // boundary would terminate before url_build_query_fn's oom_guard can map it.
     bool operator()(std::string &key, std::string &value) {
+        NodeTextScratch scratch;
         for (;;) {
             if (arr != nullptr) {
                 if (arr_idx < arr->size) {
-                    value.clear();
-                    node_json_to_string(arr->elems[arr_idx], value);
-                    key = key_buf;
+                    value.assign(node_json_to_string(arr->elems[arr_idx], scratch));
+                    key.assign(key_view);
                     ++arr_idx;
                     return true;
                 }
@@ -124,16 +124,15 @@ struct QueryPairSource {
                 entry = gc_object_next_entry(obj, entry);
                 continue;
             }
-            gc_string_to_utf8(entry->key, key_buf); // clears + assigns the field key
+            (void) gc_string_utf8_view(entry->key, key_view);
             const JsValue &v = entry->value;
             if (js_value_type(v) == JsNodeType::Array) {
                 arr = js_value_heap_ptr<const GcArray>(v);
                 arr_idx = 0;
                 continue; // yield first element (or skip if empty) next iteration
             }
-            key = key_buf;
-            value.clear();
-            node_json_to_string(v, value);
+            key.assign(key_view);
+            value.assign(node_json_to_string(v, scratch));
             entry = gc_object_next_entry(obj, entry);
             return true;
         }
@@ -256,11 +255,8 @@ AbiResult url_build_query_fn(void * /*userdata*/, const Library::HostCallFrame &
         if (heap == nullptr) {
             return AbiResult::abort(ScriptAbortReason::InvalidState);
         }
-        QueryPairSource src{.obj = obj,
-                            .entry = gc_object_first_entry(obj),
-                            .arr = nullptr,
-                            .arr_idx = 0,
-                            .key_buf = std::string{}};
+        QueryPairSource src{
+                .obj = obj, .entry = gc_object_first_entry(obj), .arr = nullptr, .arr_idx = 0, .key_view = {}};
         std::string out;
         fiber::util::form_build_query(out, src);
         JsValue result = JsValue::make_string(*heap, out.data(), out.size());

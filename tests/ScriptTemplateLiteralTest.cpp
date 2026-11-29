@@ -31,7 +31,9 @@ std::string string_to_utf8(const JsValue &value) {
     }
     const auto *str = as_string(value);
     if (str) {
-        EXPECT_TRUE(fiber::script::gc_string_to_utf8(str, out));
+        std::string_view view;
+        EXPECT_TRUE(fiber::script::gc_string_utf8_view(str, view));
+        out.assign(view);
     }
     return out;
 }

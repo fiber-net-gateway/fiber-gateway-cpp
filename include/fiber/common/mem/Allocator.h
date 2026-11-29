@@ -17,9 +17,9 @@ public:
     Allocator(Allocator &&) = delete;
     Allocator &operator=(Allocator &&) = delete;
 
-    [[nodiscard]] void *alloc(size_t size);
-    void free(void *ptr);
-    [[nodiscard]] void *realloc(void *ptr, size_t size);
+    [[nodiscard]] void *alloc(size_t size) noexcept;
+    void free(void *ptr) noexcept;
+    [[nodiscard]] void *realloc(void *ptr, size_t size) noexcept;
 };
 } // namespace fiber::mem
 

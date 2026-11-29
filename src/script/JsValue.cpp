@@ -13,20 +13,20 @@ namespace fiber::script {
 
 namespace {
 
-constexpr std::uint8_t to_u8(JsTag tag) { return static_cast<std::uint8_t>(tag); }
+constexpr std::uint8_t to_u8(JsTag tag) noexcept { return static_cast<std::uint8_t>(tag); }
 
-constexpr std::uint8_t to_u8(GcHeapKind kind) { return static_cast<std::uint8_t>(kind); }
+constexpr std::uint8_t to_u8(GcHeapKind kind) noexcept { return static_cast<std::uint8_t>(kind); }
 
-constexpr std::uint8_t to_u8(JsBorrowedEncoding encoding) { return static_cast<std::uint8_t>(encoding); }
+constexpr std::uint8_t to_u8(JsBorrowedEncoding encoding) noexcept { return static_cast<std::uint8_t>(encoding); }
 
-std::uint32_t clamp_len(std::size_t len) {
+std::uint32_t clamp_len(std::size_t len) noexcept {
     if (len > std::numeric_limits<std::uint32_t>::max()) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return static_cast<std::uint32_t>(len);
 }
 
-JsValue make_heap_value(GcHeader *hdr, GcHeapKind kind) {
+JsValue make_heap_value(GcHeader *hdr, GcHeapKind kind) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::HeapRef);
     result.subtag = to_u8(kind);
@@ -36,44 +36,44 @@ JsValue make_heap_value(GcHeader *hdr, GcHeapKind kind) {
 
 } // namespace
 
-JsValue JsValue::make_undefined() { return {}; }
+JsValue JsValue::make_undefined() noexcept { return {}; }
 
-JsValue JsValue::make_null() {
+JsValue JsValue::make_null() noexcept {
     JsValue value;
     value.tag = to_u8(JsTag::Null);
     return value;
 }
 
-JsValue JsValue::make_boolean(bool value) {
+JsValue JsValue::make_boolean(bool value) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::Boolean);
     result.payload = value ? 1U : 0U;
     return result;
 }
 
-JsValue JsValue::make_integer(int64_t value) {
+JsValue JsValue::make_integer(int64_t value) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::Int64);
     result.payload = std::bit_cast<std::uint64_t>(value);
     return result;
 }
 
-JsValue JsValue::make_float(double value) {
+JsValue JsValue::make_float(double value) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::Double);
     result.payload = std::bit_cast<std::uint64_t>(value);
     return result;
 }
 
-JsValue JsValue::make_native_string(const char *data, std::size_t len) {
+JsValue JsValue::make_native_string(const char *data, std::size_t len) noexcept {
     return js_make_borrowed_string(data, len, JsBorrowedEncoding::Utf8);
 }
 
-JsValue JsValue::make_native_binary(const std::uint8_t *data, std::size_t len) {
+JsValue JsValue::make_native_binary(const std::uint8_t *data, std::size_t len) noexcept {
     return js_make_borrowed_binary(data, len);
 }
 
-JsValue JsValue::make_string(GcHeap &heap, const char *data, std::size_t len) {
+JsValue JsValue::make_string(GcHeap &heap, const char *data, std::size_t len) noexcept {
     GcHeap::LocalMark mark(heap);
     ValueHandle out = heap.local_value();
     if (!out || !gc_make_string(&heap, out, data, len)) {
@@ -82,7 +82,7 @@ JsValue JsValue::make_string(GcHeap &heap, const char *data, std::size_t len) {
     return *out;
 }
 
-JsValue JsValue::make_binary(GcHeap &heap, const std::uint8_t *data, std::size_t len) {
+JsValue JsValue::make_binary(GcHeap &heap, const std::uint8_t *data, std::size_t len) noexcept {
     GcHeap::LocalMark mark(heap);
     ValueHandle out = heap.local_value();
     if (!out || !gc_make_binary(&heap, out, data, len)) {
@@ -91,7 +91,7 @@ JsValue JsValue::make_binary(GcHeap &heap, const std::uint8_t *data, std::size_t
     return *out;
 }
 
-JsValue JsValue::make_array(GcHeap &heap, std::size_t capacity) {
+JsValue JsValue::make_array(GcHeap &heap, std::size_t capacity) noexcept {
     GcHeap::LocalMark mark(heap);
     ValueHandle out = heap.local_value();
     if (!out || !gc_make_array(&heap, out, capacity)) {
@@ -100,7 +100,7 @@ JsValue JsValue::make_array(GcHeap &heap, std::size_t capacity) {
     return *out;
 }
 
-JsValue JsValue::make_object(GcHeap &heap, std::size_t capacity) {
+JsValue JsValue::make_object(GcHeap &heap, std::size_t capacity) noexcept {
     GcHeap::LocalMark mark(heap);
     ValueHandle out = heap.local_value();
     if (!out || !gc_make_object(&heap, out, capacity)) {
@@ -109,16 +109,16 @@ JsValue JsValue::make_object(GcHeap &heap, std::size_t capacity) {
     return *out;
 }
 
-JsValue JsValue::make_exception(ExceptionKind kind) {
+JsValue JsValue::make_exception(ExceptionKind kind) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::Exception);
     result.subtag = static_cast<std::uint8_t>(kind);
     return result;
 }
 
-JsValue js_make_heap_ref(GcHeader *hdr, GcHeapKind kind) { return make_heap_value(hdr, kind); }
+JsValue js_make_heap_ref(GcHeader *hdr, GcHeapKind kind) noexcept { return make_heap_value(hdr, kind); }
 
-JsValue js_make_borrowed_string(const char *data, std::size_t len, JsBorrowedEncoding encoding) {
+JsValue js_make_borrowed_string(const char *data, std::size_t len, JsBorrowedEncoding encoding) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::BorrowedString);
     result.subtag = to_u8(encoding);
@@ -127,7 +127,7 @@ JsValue js_make_borrowed_string(const char *data, std::size_t len, JsBorrowedEnc
     return result;
 }
 
-JsValue js_make_borrowed_binary(const std::uint8_t *data, std::size_t len) {
+JsValue js_make_borrowed_binary(const std::uint8_t *data, std::size_t len) noexcept {
     JsValue result;
     result.tag = to_u8(JsTag::BorrowedBinary);
     result.payload = reinterpret_cast<std::uint64_t>(data);
@@ -135,9 +135,9 @@ JsValue js_make_borrowed_binary(const std::uint8_t *data, std::size_t len) {
     return result;
 }
 
-JsTag js_value_tag(const JsValue &value) { return static_cast<JsTag>(value.tag); }
+JsTag js_value_tag(const JsValue &value) noexcept { return static_cast<JsTag>(value.tag); }
 
-JsNodeType js_value_type(const JsValue &value) {
+JsNodeType js_value_type(const JsValue &value) noexcept {
     switch (js_value_tag(value)) {
         case JsTag::Undefined:
             return JsNodeType::Undefined;
@@ -175,7 +175,9 @@ JsNodeType js_value_type(const JsValue &value) {
     return JsNodeType::Undefined;
 }
 
-ExceptionKind js_value_exception_kind(const JsValue &value) { return static_cast<ExceptionKind>(value.subtag); }
+ExceptionKind js_value_exception_kind(const JsValue &value) noexcept {
+    return static_cast<ExceptionKind>(value.subtag);
+}
 
 std::string_view exception_kind_name(ExceptionKind kind) noexcept {
     switch (kind) {
@@ -191,46 +193,48 @@ std::string_view exception_kind_name(ExceptionKind kind) noexcept {
     return "Error";
 }
 
-bool js_value_is_string(const JsValue &value) { return js_value_type(value) == JsNodeType::String; }
+bool js_value_is_string(const JsValue &value) noexcept { return js_value_type(value) == JsNodeType::String; }
 
-bool js_value_is_binary(const JsValue &value) { return js_value_type(value) == JsNodeType::Binary; }
+bool js_value_is_binary(const JsValue &value) noexcept { return js_value_type(value) == JsNodeType::Binary; }
 
-bool js_value_is_heap_ref(const JsValue &value) { return js_value_tag(value) == JsTag::HeapRef && value.payload != 0; }
+bool js_value_is_heap_ref(const JsValue &value) noexcept {
+    return js_value_tag(value) == JsTag::HeapRef && value.payload != 0;
+}
 
-bool js_value_is_borrowed_string(const JsValue &value) { return js_value_tag(value) == JsTag::BorrowedString; }
+bool js_value_is_borrowed_string(const JsValue &value) noexcept { return js_value_tag(value) == JsTag::BorrowedString; }
 
-bool js_value_is_borrowed_binary(const JsValue &value) { return js_value_tag(value) == JsTag::BorrowedBinary; }
+bool js_value_is_borrowed_binary(const JsValue &value) noexcept { return js_value_tag(value) == JsTag::BorrowedBinary; }
 
-bool js_value_is_undefined(const JsValue &value) { return js_value_tag(value) == JsTag::Undefined; }
+bool js_value_is_undefined(const JsValue &value) noexcept { return js_value_tag(value) == JsTag::Undefined; }
 
-bool js_value_bool(const JsValue &value) { return value.payload != 0; }
+bool js_value_bool(const JsValue &value) noexcept { return value.payload != 0; }
 
-std::int64_t js_value_int64(const JsValue &value) { return std::bit_cast<std::int64_t>(value.payload); }
+std::int64_t js_value_int64(const JsValue &value) noexcept { return std::bit_cast<std::int64_t>(value.payload); }
 
-double js_value_double(const JsValue &value) { return std::bit_cast<double>(value.payload); }
+double js_value_double(const JsValue &value) noexcept { return std::bit_cast<double>(value.payload); }
 
-NativeStr js_value_native_string(const JsValue &value) {
+NativeStr js_value_native_string(const JsValue &value) noexcept {
     return NativeStr{
             .len = value.aux32,
             .data = reinterpret_cast<const char *>(value.payload),
     };
 }
 
-NativeBin js_value_native_binary(const JsValue &value) {
+NativeBin js_value_native_binary(const JsValue &value) noexcept {
     return NativeBin{
             .len = value.aux32,
             .data = reinterpret_cast<const std::uint8_t *>(value.payload),
     };
 }
 
-GcHeader *js_value_heap_header(JsValue &value) {
+GcHeader *js_value_heap_header(JsValue &value) noexcept {
     if (!js_value_is_heap_ref(value)) {
         return nullptr;
     }
     return reinterpret_cast<GcHeader *>(value.payload);
 }
 
-const GcHeader *js_value_heap_header(const JsValue &value) {
+const GcHeader *js_value_heap_header(const JsValue &value) noexcept {
     if (!js_value_is_heap_ref(value)) {
         return nullptr;
     }

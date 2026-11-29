@@ -12,7 +12,6 @@
 #include <fiber/script/JsValue.h>
 #include <fiber/script/Library.h>
 #include <fiber/script/gc/GcInternal.h>
-#include <fiber/script/std/OomGuard.h>
 
 #include <algorithm>
 #include <array>
@@ -21,7 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -797,20 +795,16 @@ AbiResult to_string0_fn(void * /*userdata*/, const Library::HostCallFrame & /*fr
 // Binary -> raw bytes, scalars -> asText).
 
 AbiResult to_string1_fn(void * /*userdata*/, const Library::HostCallFrame &frame, Library::Arguments args) noexcept {
-    // Staging string throws on OOM; the guard maps it to a graceful abort.
-    return oom_guard([&] {
-        if (!args.args || args.argc < 1) {
-            return AbiResult::success(empty_string());
-        }
-        const JsValue &v = args.args[0];
-        JsNodeType t = js_value_type(v);
-        if (t == JsNodeType::Null || t == JsNodeType::Undefined) {
-            return make_string_result(&frame.runtime, std::string_view("null", 4));
-        }
-        std::string out;
-        node_json_to_string(v, out);
-        return make_string_result(&frame.runtime, std::string_view(out));
-    });
+    if (!args.args || args.argc < 1) {
+        return AbiResult::success(empty_string());
+    }
+    const JsValue &v = args.args[0];
+    JsNodeType t = js_value_type(v);
+    if (t == JsNodeType::Null || t == JsNodeType::Undefined) {
+        return make_string_result(&frame.runtime, std::string_view("null", 4));
+    }
+    NodeTextScratch scratch;
+    return make_string_result(&frame.runtime, node_json_to_string(v, scratch));
 }
 
 } // namespace

@@ -14,9 +14,9 @@ namespace fiber::script {
 
 using namespace gc_detail;
 
-GcHeap::GcHeap() : pool_(&owned_pool_) {}
+GcHeap::GcHeap() noexcept : pool_(&owned_pool_) {}
 
-GcHeap::GcHeap(fiber::mem::BufPool &pool) : pool_(&pool) {}
+GcHeap::GcHeap(fiber::mem::BufPool &pool) noexcept : pool_(&pool) {}
 
 GcHeapStats GcHeap::stats() const noexcept {
     return {
@@ -40,7 +40,7 @@ GcHeap::~GcHeap() {
     gc_string_intern_free_table(this);
 }
 
-ValueHandle GcHeap::local_value() {
+ValueHandle GcHeap::local_value() noexcept {
     if (!local_current_ || local_top_ == local_end_) {
         ValueBlock *block = acquire_local_block();
         if (!block) {
@@ -60,7 +60,7 @@ ValueHandle GcHeap::local_value() {
     return handle;
 }
 
-ValueHandle GcHeap::global_value() {
+ValueHandle GcHeap::global_value() noexcept {
     if (!global_current_ || global_top_ == global_end_) {
         ValueBlock *block = acquire_global_block();
         if (!block) {
@@ -126,7 +126,7 @@ void gc_mark_protected_new_objects(GcHeap *heap) noexcept {
 
 } // namespace
 
-GcCollectStats GcHeap::collect() {
+GcCollectStats GcHeap::collect() noexcept {
     if (no_gc_depth_ != 0 || collecting_) {
         gc_pending_ = true;
         return {.total = bytes, .freed = 0};
@@ -148,7 +148,7 @@ GcCollectStats GcHeap::collect() {
     return {.total = bytes, .freed = before - bytes};
 }
 
-void GcHeap::maybe_collect_for_alloc(std::size_t alloc_bytes) {
+void GcHeap::maybe_collect_for_alloc(std::size_t alloc_bytes) noexcept {
     if (!threshold || saturating_add(bytes, alloc_bytes) < threshold) {
         return;
     }
@@ -215,7 +215,7 @@ void GcHeap::restore_local(LocalState state) noexcept {
     local_end_ = state.block->slots + kValueBlockSlots;
 }
 
-GcHeap::ValueBlock *GcHeap::alloc_value_block() {
+GcHeap::ValueBlock *GcHeap::alloc_value_block() noexcept {
     if (!pool_) {
         return nullptr;
     }
@@ -228,7 +228,7 @@ GcHeap::ValueBlock *GcHeap::alloc_value_block() {
     return block;
 }
 
-GcHeap::ValueBlock *GcHeap::acquire_local_block() {
+GcHeap::ValueBlock *GcHeap::acquire_local_block() noexcept {
     ValueBlock *block = local_free_;
     if (block) {
         local_free_ = block->next;
@@ -239,7 +239,7 @@ GcHeap::ValueBlock *GcHeap::acquire_local_block() {
     return alloc_value_block();
 }
 
-GcHeap::ValueBlock *GcHeap::acquire_global_block() {
+GcHeap::ValueBlock *GcHeap::acquire_global_block() noexcept {
     ValueBlock *block = alloc_value_block();
     if (block) {
         block->next = nullptr;

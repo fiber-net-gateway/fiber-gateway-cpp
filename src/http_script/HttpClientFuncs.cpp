@@ -51,7 +51,6 @@ using fiber::script::Library;
 using fiber::script::ScriptAbortReason;
 using fiber::script::ValueHandle;
 using fiber::script::std_lib::binary_bytes;
-using fiber::script::std_lib::node_as_text;
 using fiber::script::std_lib::node_json_to_string;
 using fiber::script::std_lib::string_utf8_view;
 using namespace fiber::http::proxy_core;
@@ -193,27 +192,26 @@ void object_pairs_to_form(const JsValue &obj, std::string &out) noexcept {
         return;
     }
     const fiber::script::GcObject *o = fiber::script::js_value_heap_ptr<fiber::script::GcObject>(obj);
-    std::string key, value;
+    fiber::script::std_lib::NodeTextScratch value_scratch;
     for (const fiber::script::GcObjectEntry *e = fiber::script::gc_object_first_entry(o); e != nullptr;
          e = fiber::script::gc_object_next_entry(o, e)) {
         if (!e->occupied || !e->key) {
             continue;
         }
-        fiber::script::gc_string_to_utf8(e->key, key);
+        std::string_view key;
+        (void) fiber::script::gc_string_utf8_view(e->key, key);
         const JsValue &v = e->value;
         if (js_value_type(v) == JsNodeType::Array) {
             const fiber::script::GcArray *a = fiber::script::js_value_heap_ptr<fiber::script::GcArray>(v);
             for (std::size_t i = 0; i < a->size; ++i) {
-                value.clear();
-                fiber::script::std_lib::node_json_to_string(a->elems[i], value);
+                std::string_view value = fiber::script::std_lib::node_json_to_string(a->elems[i], value_scratch);
                 fiber::util::form_encode(key, out);
                 out.push_back('=');
                 fiber::util::form_encode(value, out);
                 out.push_back('&');
             }
         } else {
-            value.clear();
-            fiber::script::std_lib::node_json_to_string(v, value);
+            std::string_view value = fiber::script::std_lib::node_json_to_string(v, value_scratch);
             fiber::util::form_encode(key, out);
             out.push_back('=');
             fiber::util::form_encode(value, out);
@@ -260,20 +258,20 @@ void apply_options_headers(GcHeap &heap, const JsValue &options, fiber::http::Ht
         return;
     }
     const fiber::script::GcObject *o = fiber::script::js_value_heap_ptr<fiber::script::GcObject>(hv);
-    std::string key, value;
+    fiber::script::std_lib::NodeTextScratch value_scratch;
     for (const fiber::script::GcObjectEntry *e = fiber::script::gc_object_first_entry(o); e != nullptr;
          e = fiber::script::gc_object_next_entry(o, e)) {
         if (!e->occupied || !e->key) {
             continue;
         }
-        fiber::script::gc_string_to_utf8(e->key, key);
+        std::string_view key;
+        (void) fiber::script::gc_string_utf8_view(e->key, key);
         const JsValue &v = e->value;
         if (js_value_type(v) == JsNodeType::Null || js_value_type(v) == JsNodeType::Undefined) {
             headers.remove(key);
             continue;
         }
-        value.clear();
-        fiber::script::std_lib::node_json_to_string(v, value);
+        std::string_view value = fiber::script::std_lib::node_json_to_string(v, value_scratch);
         if (value.empty()) {
             continue;
         }
@@ -289,21 +287,20 @@ void apply_options_response_headers(GcHeap &heap, const JsValue &options, fiber:
         return;
     }
     const fiber::script::GcObject *object = fiber::script::js_value_heap_ptr<fiber::script::GcObject>(rhv);
-    std::string key;
-    std::string value;
+    fiber::script::std_lib::NodeTextScratch value_scratch;
     for (const fiber::script::GcObjectEntry *entry = fiber::script::gc_object_first_entry(object); entry != nullptr;
          entry = fiber::script::gc_object_next_entry(object, entry)) {
         if (!entry->occupied || !entry->key) {
             continue;
         }
-        fiber::script::gc_string_to_utf8(entry->key, key);
+        std::string_view key;
+        (void) fiber::script::gc_string_utf8_view(entry->key, key);
         const JsValue &item = entry->value;
         if (js_value_type(item) == JsNodeType::Null || js_value_type(item) == JsNodeType::Undefined) {
             headers.remove(key);
             continue;
         }
-        value.clear();
-        fiber::script::std_lib::node_json_to_string(item, value);
+        std::string_view value = fiber::script::std_lib::node_json_to_string(item, value_scratch);
         if (!value.empty()) {
             headers.set(key, value);
         }
@@ -351,8 +348,6 @@ std::optional<fiber::http::HttpBodySpec> build_request_body(GcHeap &heap, const 
         std::string_view sv;
         if (string_utf8_view(body, sv)) {
             body_bytes.assign(sv);
-        } else {
-            node_as_text(body, body_bytes);
         }
         if (body_bytes.empty()) {
             return fiber::http::HttpBodySpec::None();
@@ -362,7 +357,7 @@ std::optional<fiber::http::HttpBodySpec> build_request_body(GcHeap &heap, const 
         }
     } else if (bt == JsNodeType::Object) {
         const std::string_view ct = headers.get("content-type", kContentTypeHash);
-        if (ct.find("application/x-www-form-urlencoded") != std::string_view::npos) {
+        if (ct.contains("application/x-www-form-urlencoded")) {
             object_pairs_to_form(body, body_bytes);
             if (!has_ct) {
                 headers.set("Content-Type", "application/x-www-form-urlencoded");

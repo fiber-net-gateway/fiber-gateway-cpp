@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <string>
+#include <string_view>
 #include <utility>
 
 namespace fiber::script {
@@ -80,7 +80,8 @@ void set_undefined(ValueHandle out) noexcept {
     }
 }
 
-bool root_inputs(GcHeap *heap, JsValue target, JsValue value, ValueHandle &target_root, ValueHandle &value_root) {
+bool root_inputs(GcHeap *heap, JsValue target, JsValue value, ValueHandle &target_root,
+                 ValueHandle &value_root) noexcept {
     target_root = heap->local_value();
     value_root = heap->local_value();
     if (!target_root || !value_root) {
@@ -187,7 +188,7 @@ bool gc_make_string_utf16_uninit(GcHeap *heap, ValueHandle out, std::size_t len,
     return true;
 }
 
-bool gc_make_binary(GcHeap *heap, ValueHandle out, const std::uint8_t *data, std::size_t len) {
+bool gc_make_binary(GcHeap *heap, ValueHandle out, const std::uint8_t *data, std::size_t len) noexcept {
     if (!heap || !out || (len > 0 && !data)) {
         return false;
     }
@@ -201,7 +202,7 @@ bool gc_make_binary(GcHeap *heap, ValueHandle out, const std::uint8_t *data, std
     return true;
 }
 
-bool gc_make_array(GcHeap *heap, ValueHandle out, std::size_t capacity) {
+bool gc_make_array(GcHeap *heap, ValueHandle out, std::size_t capacity) noexcept {
     if (!heap || !out) {
         return false;
     }
@@ -215,7 +216,7 @@ bool gc_make_array(GcHeap *heap, ValueHandle out, std::size_t capacity) {
     return true;
 }
 
-bool gc_make_object(GcHeap *heap, ValueHandle out, std::size_t capacity) {
+bool gc_make_object(GcHeap *heap, ValueHandle out, std::size_t capacity) noexcept {
     if (!heap || !out) {
         return false;
     }
@@ -230,7 +231,7 @@ bool gc_make_object(GcHeap *heap, ValueHandle out, std::size_t capacity) {
 }
 
 bool gc_make_exception(GcHeap *heap, ValueHandle out, std::int64_t position, const char *name, std::size_t name_len,
-                       const char *message, std::size_t message_len, JsValue meta) {
+                       const char *message, std::size_t message_len, JsValue meta) noexcept {
     if (!heap || !out) {
         return false;
     }
@@ -251,11 +252,11 @@ bool gc_make_exception(GcHeap *heap, ValueHandle out, std::int64_t position, con
 }
 
 bool gc_make_exception(GcHeap *heap, ValueHandle out, std::int64_t position, const char *name, std::size_t name_len,
-                       const char *message, std::size_t message_len) {
+                       const char *message, std::size_t message_len) noexcept {
     return gc_make_exception(heap, out, position, name, name_len, message, message_len, JsValue::make_undefined());
 }
 
-bool gc_make_empty_iterator(GcHeap *heap, ValueHandle out) {
+bool gc_make_empty_iterator(GcHeap *heap, ValueHandle out) noexcept {
     if (!heap || !out) {
         return false;
     }
@@ -269,7 +270,7 @@ bool gc_make_empty_iterator(GcHeap *heap, ValueHandle out) {
     return true;
 }
 
-bool gc_make_array_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle array) {
+bool gc_make_array_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle array) noexcept {
     if (!heap || !out || !array || js_value_type(*array) != JsNodeType::Array) {
         return false;
     }
@@ -293,7 +294,7 @@ bool gc_make_array_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle arra
     return true;
 }
 
-bool gc_make_object_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle object) {
+bool gc_make_object_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle object) noexcept {
     if (!heap || !out || !object || js_value_type(*object) != JsNodeType::Object) {
         return false;
     }
@@ -317,15 +318,15 @@ bool gc_make_object_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle obj
     return true;
 }
 
-bool gc_string_to_utf8(ConstValueHandle value, std::string &out) {
-    out.clear();
+bool gc_string_utf8_view(ConstValueHandle value, std::string_view &out) noexcept {
+    out = {};
     if (!value || js_value_type(*value) != JsNodeType::String || js_value_is_borrowed_string(*value)) {
         return false;
     }
-    return gc_string_to_utf8(js_value_heap_ptr<const GcString>(*value), out);
+    return gc_string_utf8_view(js_value_heap_ptr<const GcString>(*value), out);
 }
 
-bool gc_array_get(ConstValueHandle array, std::size_t index, ValueHandle out) {
+bool gc_array_get(ConstValueHandle array, std::size_t index, ValueHandle out) noexcept {
     if (!array || !out) {
         return false;
     }
@@ -339,7 +340,7 @@ bool gc_array_get(ConstValueHandle array, std::size_t index, ValueHandle out) {
     return true;
 }
 
-bool gc_array_set(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) {
+bool gc_array_set(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) noexcept {
     if (!heap || !array) {
         return false;
     }
@@ -354,7 +355,7 @@ bool gc_array_set(GcHeap *heap, ValueHandle array, std::size_t index, JsValue va
     return arr && gc_array_set(heap, arr, index, *value_root);
 }
 
-bool gc_array_push(GcHeap *heap, ValueHandle array, JsValue value) {
+bool gc_array_push(GcHeap *heap, ValueHandle array, JsValue value) noexcept {
     if (!heap || !array) {
         return false;
     }
@@ -369,7 +370,7 @@ bool gc_array_push(GcHeap *heap, ValueHandle array, JsValue value) {
     return arr && gc_array_push(heap, arr, *value_root);
 }
 
-bool gc_array_pop(ValueHandle array, ValueHandle out) {
+bool gc_array_pop(ValueHandle array, ValueHandle out) noexcept {
     if (!array || !out) {
         return false;
     }
@@ -384,7 +385,7 @@ bool gc_array_pop(ValueHandle array, ValueHandle out) {
     return ok;
 }
 
-bool gc_array_insert(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) {
+bool gc_array_insert(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) noexcept {
     if (!heap || !array) {
         return false;
     }
@@ -399,7 +400,7 @@ bool gc_array_insert(GcHeap *heap, ValueHandle array, std::size_t index, JsValue
     return arr && gc_array_insert(heap, arr, index, *value_root);
 }
 
-bool gc_array_remove(ValueHandle array, std::size_t index, ValueHandle out) {
+bool gc_array_remove(ValueHandle array, std::size_t index, ValueHandle out) noexcept {
     if (!array || !out) {
         return false;
     }
@@ -414,7 +415,7 @@ bool gc_array_remove(ValueHandle array, std::size_t index, ValueHandle out) {
     return ok;
 }
 
-bool gc_object_set(GcHeap *heap, ValueHandle object, JsValue key, JsValue value) {
+bool gc_object_set(GcHeap *heap, ValueHandle object, JsValue key, JsValue value) noexcept {
     if (!heap || !object) {
         return false;
     }
@@ -435,14 +436,14 @@ bool gc_object_set(GcHeap *heap, ValueHandle object, JsValue key, JsValue value)
     return obj && key_str && gc_object_set(heap, obj, key_str, *value_root);
 }
 
-bool gc_object_set_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len, JsValue value) {
+bool gc_object_set_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len, JsValue value) noexcept {
     if (key_len > 0 && !key) {
         return false;
     }
     return gc_object_set(heap, object, JsValue::make_native_string(key, key_len), value);
 }
 
-bool gc_object_set_heap_key(GcHeap *heap, ValueHandle object, const GcString *key, JsValue value) {
+bool gc_object_set_heap_key(GcHeap *heap, ValueHandle object, const GcString *key, JsValue value) noexcept {
     if (!heap || !object || !key) {
         return false;
     }
@@ -460,7 +461,7 @@ bool gc_object_set_heap_key(GcHeap *heap, ValueHandle object, const GcString *ke
     return obj && gc_object_set(heap, obj, const_cast<GcString *>(key), *value_root);
 }
 
-bool gc_object_get(GcHeap *heap, ConstValueHandle object, JsValue key, ValueHandle out) {
+bool gc_object_get(GcHeap *heap, ConstValueHandle object, JsValue key, ValueHandle out) noexcept {
     if (!heap || !object || !out) {
         return false;
     }
@@ -486,14 +487,15 @@ bool gc_object_get(GcHeap *heap, ConstValueHandle object, JsValue key, ValueHand
     return true;
 }
 
-bool gc_object_get_key(GcHeap *heap, ConstValueHandle object, const char *key, std::size_t key_len, ValueHandle out) {
+bool gc_object_get_key(GcHeap *heap, ConstValueHandle object, const char *key, std::size_t key_len,
+                       ValueHandle out) noexcept {
     if (key_len > 0 && !key) {
         return false;
     }
     return gc_object_get(heap, object, JsValue::make_native_string(key, key_len), out);
 }
 
-bool gc_object_remove(GcHeap *heap, ValueHandle object, JsValue key) {
+bool gc_object_remove(GcHeap *heap, ValueHandle object, JsValue key) noexcept {
     if (!heap || !object) {
         return false;
     }
@@ -512,14 +514,14 @@ bool gc_object_remove(GcHeap *heap, ValueHandle object, JsValue key) {
     return obj && key_str && gc_object_remove(obj, key_str);
 }
 
-bool gc_object_remove_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len) {
+bool gc_object_remove_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len) noexcept {
     if (key_len > 0 && !key) {
         return false;
     }
     return gc_object_remove(heap, object, JsValue::make_native_string(key, key_len));
 }
 
-GcIterStep gc_iterator_next(GcHeap *heap, ValueHandle iter) {
+GcIterStep gc_iterator_next(GcHeap *heap, ValueHandle iter) noexcept {
     if (!heap || !iter) {
         return GcIterStep::Done;
     }

@@ -16,7 +16,6 @@
 #include <fiber/script/std/StdLibrary.h>
 
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace fiber::http_script {
@@ -92,12 +91,12 @@ AbiResult set_header_fn(void * /*userdata*/, const Library::HostCallFrame &frame
     if (!string_utf8_view(args.args[0], name)) {
         return error_exn(frame.runtime, "set header require string key value");
     }
-    std::string value_buf;
-    node_as_text(args.args[1], value_buf);
-    if (name.empty() || value_buf.empty()) {
+    fiber::script::std_lib::NodeTextScratch value_scratch;
+    std::string_view value = node_as_text(args.args[1], value_scratch);
+    if (name.empty() || value.empty()) {
         return error_exn(frame.runtime, "set header require string key value");
     }
-    ctx->set_response_header(name, value_buf);
+    ctx->set_response_header(name, value);
     return AbiResult::success(JsValue::make_null());
 }
 
@@ -110,12 +109,12 @@ AbiResult add_header_fn(void * /*userdata*/, const Library::HostCallFrame &frame
     if (!string_utf8_view(args.args[0], name)) {
         return error_exn(frame.runtime, "add header require string key value");
     }
-    std::string value_buf;
-    node_as_text(args.args[1], value_buf);
-    if (name.empty() || value_buf.empty()) {
+    fiber::script::std_lib::NodeTextScratch value_scratch;
+    std::string_view value = node_as_text(args.args[1], value_scratch);
+    if (name.empty() || value.empty()) {
         return error_exn(frame.runtime, "add header require string key value");
     }
-    ctx->add_response_header(name, value_buf);
+    ctx->add_response_header(name, value);
     return AbiResult::success(JsValue::make_null());
 }
 
@@ -178,14 +177,8 @@ AsyncTask send_two_fn(void * /*userdata*/, const Library::HostCallFrame &frame, 
     }
 
     if (kind == JsNodeType::String) {
-        std::string text;
         std::string_view sv;
-        if (string_utf8_view(body, sv)) {
-            // zero-copy into the rooted heap string
-        } else {
-            node_as_text(body, text); // best-effort for strings without a strict UTF-8 view
-            sv = text;
-        }
+        (void) string_utf8_view(body, sv);
         ctx->set_response_header("Content-Type", "text/plain;charset=utf-8");
         auto result =
                 co_await ctx->write_raw_bytes(status, reinterpret_cast<const std::uint8_t *>(sv.data()), sv.size());
@@ -220,8 +213,8 @@ AbiResult add_cookie_fn(void * /*userdata*/, const Library::HostCallFrame &frame
     if (name.empty()) {
         return AbiResult::success(JsValue::make_boolean(false));
     }
-    std::string value_buf;
-    node_as_text(get_field(*heap, node, "value", 5), value_buf);
+    fiber::script::std_lib::NodeTextScratch value_scratch;
+    std::string_view value = node_as_text(get_field(*heap, node, "value", 5), value_scratch);
     std::string_view domain = field_string(*heap, node, "domain", 6);
     std::string_view path = field_string(*heap, node, "path", 4);
     JsValue max_age_v = get_field(*heap, node, "maxAge", 7);
@@ -234,7 +227,7 @@ AbiResult add_cookie_fn(void * /*userdata*/, const Library::HostCallFrame &frame
 
     fiber::util::Cookie cookie{};
     cookie.name = name;
-    cookie.value = value_buf;
+    cookie.value = value;
     cookie.domain = domain;
     cookie.path = path;
     cookie.max_age = max_age;

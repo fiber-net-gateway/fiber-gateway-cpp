@@ -24,14 +24,14 @@ constexpr std::size_t kMaxLoadNumerator = 3;
 constexpr std::size_t kMaxLoadDenominator = 4;
 constexpr std::size_t kMinGcThreshold = 1 << 20;
 
-std::size_t saturating_add(std::size_t lhs, std::size_t rhs) {
+std::size_t saturating_add(std::size_t lhs, std::size_t rhs) noexcept {
     if (rhs > std::numeric_limits<std::size_t>::max() - lhs) {
         return std::numeric_limits<std::size_t>::max();
     }
     return lhs + rhs;
 }
 
-std::size_t next_threshold(std::size_t live_bytes) {
+std::size_t next_threshold(std::size_t live_bytes) noexcept {
     std::size_t grown = live_bytes;
     if (grown <= (std::numeric_limits<std::size_t>::max() >> 1)) {
         grown *= 2;
@@ -41,7 +41,7 @@ std::size_t next_threshold(std::size_t live_bytes) {
     return grown < kMinGcThreshold ? kMinGcThreshold : grown;
 }
 
-GcMark flip_mark(GcMark mark) { return (mark == GcMark::GcMark_0) ? GcMark::GcMark_1 : GcMark::GcMark_0; }
+GcMark flip_mark(GcMark mark) noexcept { return (mark == GcMark::GcMark_0) ? GcMark::GcMark_1 : GcMark::GcMark_0; }
 
 [[nodiscard]] bool intern_eligible(std::size_t len) noexcept { return len <= kMaxInternStringLen; }
 
@@ -138,7 +138,7 @@ std::uint64_t string_hash_wtf8(const char *data, std::size_t len) noexcept {
     return hash;
 }
 
-std::uint64_t string_hash(const GcString *str) {
+std::uint64_t string_hash(const GcString *str) noexcept {
     if (!str) {
         return 0;
     }
@@ -151,7 +151,7 @@ std::uint64_t string_hash(const GcString *str) {
     return mutable_str->hash;
 }
 
-bool string_equals(const GcString *lhs, const GcString *rhs) {
+bool string_equals(const GcString *lhs, const GcString *rhs) noexcept {
     if (lhs == rhs) {
         return true;
     }
@@ -257,7 +257,7 @@ void gc_string_intern_remove(GcHeap *heap, GcString *str) noexcept {
     }
 }
 
-std::size_t next_pow2(std::size_t value) {
+std::size_t next_pow2(std::size_t value) noexcept {
     if (value <= 1) {
         return 1;
     }
@@ -268,20 +268,20 @@ std::size_t next_pow2(std::size_t value) {
     return result;
 }
 
-std::size_t bucket_count_for_entries(std::size_t entry_capacity) {
+std::size_t bucket_count_for_entries(std::size_t entry_capacity) noexcept {
     if (entry_capacity == 0) {
         return 0;
     }
-    std::size_t needed = (entry_capacity * kMaxLoadDenominator + kMaxLoadNumerator - 1) / kMaxLoadNumerator;
+    std::size_t needed = ((entry_capacity * kMaxLoadDenominator) + kMaxLoadNumerator - 1) / kMaxLoadNumerator;
     needed = std::max(needed, kMinBucketCount);
     return next_pow2(needed);
 }
 
-std::size_t array_storage_bytes(std::size_t capacity) { return sizeof(JsValue) * capacity; }
+std::size_t array_storage_bytes(std::size_t capacity) noexcept { return sizeof(JsValue) * capacity; }
 
-std::size_t entry_storage_bytes(std::size_t capacity) { return sizeof(GcObjectEntry) * capacity; }
+std::size_t entry_storage_bytes(std::size_t capacity) noexcept { return sizeof(GcObjectEntry) * capacity; }
 
-std::size_t bucket_storage_bytes(std::size_t bucket_count) { return sizeof(std::int32_t) * bucket_count; }
+std::size_t bucket_storage_bytes(std::size_t bucket_count) noexcept { return sizeof(std::int32_t) * bucket_count; }
 
 void *gc_alloc_storage(GcHeap *heap, std::size_t bytes) noexcept {
     if (bytes == 0) {
@@ -307,7 +307,7 @@ void gc_free_storage(GcHeap *heap, void *ptr, std::size_t bytes) noexcept {
     heap->free_count_ += 1;
 }
 
-void gc_account_add(GcHeap *heap, std::size_t bytes) {
+void gc_account_add(GcHeap *heap, std::size_t bytes) noexcept {
     if (bytes == 0) {
         return;
     }
@@ -315,14 +315,14 @@ void gc_account_add(GcHeap *heap, std::size_t bytes) {
     heap->peak_bytes_ = std::max(heap->peak_bytes_, heap->bytes);
 }
 
-void gc_account_sub(GcHeap *heap, std::size_t bytes) {
+void gc_account_sub(GcHeap *heap, std::size_t bytes) noexcept {
     if (bytes == 0) {
         return;
     }
     heap->bytes = (bytes >= heap->bytes) ? 0 : (heap->bytes - bytes);
 }
 
-void *gc_alloc_extra(GcHeap *heap, std::size_t bytes) {
+void *gc_alloc_extra(GcHeap *heap, std::size_t bytes) noexcept {
     if (bytes == 0) {
         return nullptr;
     }
@@ -336,7 +336,7 @@ void *gc_alloc_extra(GcHeap *heap, std::size_t bytes) {
     return mem;
 }
 
-void gc_free_extra(GcHeap *heap, void *ptr, std::size_t bytes) {
+void gc_free_extra(GcHeap *heap, void *ptr, std::size_t bytes) noexcept {
     if (!ptr) {
         return;
     }
@@ -344,7 +344,7 @@ void gc_free_extra(GcHeap *heap, void *ptr, std::size_t bytes) {
     gc_account_sub(heap, bytes);
 }
 
-int32_t find_entry_index(const GcObject *obj, const GcString *key, std::uint64_t hash) {
+int32_t find_entry_index(const GcObject *obj, const GcString *key, std::uint64_t hash) noexcept {
     if (!obj || obj->bucket_count == 0 || !obj->buckets) {
         return -1;
     }
@@ -360,7 +360,7 @@ int32_t find_entry_index(const GcObject *obj, const GcString *key, std::uint64_t
     return -1;
 }
 
-bool rehash_buckets(GcHeap *heap, GcObject *obj, std::size_t new_bucket_count) {
+bool rehash_buckets(GcHeap *heap, GcObject *obj, std::size_t new_bucket_count) noexcept {
     if (!obj) {
         return false;
     }
@@ -393,7 +393,7 @@ bool rehash_buckets(GcHeap *heap, GcObject *obj, std::size_t new_bucket_count) {
     return true;
 }
 
-bool grow_entries(GcHeap *heap, GcObject *obj, std::size_t new_capacity) {
+bool grow_entries(GcHeap *heap, GcObject *obj, std::size_t new_capacity) noexcept {
     if (!obj || new_capacity == 0) {
         return false;
     }
@@ -432,7 +432,7 @@ bool grow_entries(GcHeap *heap, GcObject *obj, std::size_t new_capacity) {
     return true;
 }
 
-int32_t allocate_entry(GcObject *obj) {
+int32_t allocate_entry(GcObject *obj) noexcept {
     if (!obj) {
         return -1;
     }
@@ -450,11 +450,11 @@ int32_t allocate_entry(GcObject *obj) {
     return idx;
 }
 
-JsValue make_heap_string_value(GcString *str) {
+JsValue make_heap_string_value(GcString *str) noexcept {
     return str ? js_make_heap_ref(&str->hdr, GcHeapKind::String) : JsValue::make_undefined();
 }
 
-GcHeader *gc_alloc_raw(GcHeap *heap, std::size_t size, GcHeapKind kind) {
+GcHeader *gc_alloc_raw(GcHeap *heap, std::size_t size, GcHeapKind kind) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     if (size > std::numeric_limits<std::uint32_t>::max()) {
         return nullptr;
@@ -473,7 +473,7 @@ GcHeader *gc_alloc_raw(GcHeap *heap, std::size_t size, GcHeapKind kind) {
     return hdr;
 }
 
-void gc_link(GcHeap *heap, GcHeader *hdr) {
+void gc_link(GcHeap *heap, GcHeader *hdr) noexcept {
     // Start the first-collect guard only when the object enters the GC list. Pre-link
     // extra allocations can trigger collection, but they cannot spend this protection.
     hdr->mark_ = flip_mark(heap->live_mark);
@@ -484,14 +484,14 @@ void gc_link(GcHeap *heap, GcHeader *hdr) {
 }
 
 
-void gc_mark_value(GcHeap *heap, const JsValue &value) {
+void gc_mark_value(GcHeap *heap, const JsValue &value) noexcept {
     const GcHeader *hdr = js_value_heap_header(value);
     if (hdr) {
         gc_mark_obj(heap, const_cast<GcHeader *>(hdr));
     }
 }
 
-void gc_trace_children(GcHeap *heap, GcHeader *obj) {
+void gc_trace_children(GcHeap *heap, GcHeader *obj) noexcept {
     switch (obj->kind) {
         // Leaf kinds carry no children to trace.
         case GcHeapKind::String:
@@ -546,7 +546,7 @@ void gc_trace_children(GcHeap *heap, GcHeader *obj) {
     }
 }
 
-void gc_mark_obj(GcHeap *heap, GcHeader *obj) {
+void gc_mark_obj(GcHeap *heap, GcHeader *obj) noexcept {
     if (!obj) {
         return;
     }
@@ -559,7 +559,7 @@ void gc_mark_obj(GcHeap *heap, GcHeader *obj) {
     gc_trace_children(heap, obj);
 }
 
-void gc_free_obj(GcHeap *heap, GcHeader *obj) {
+void gc_free_obj(GcHeap *heap, GcHeader *obj) noexcept {
     switch (obj->kind) {
         case GcHeapKind::String: {
             auto *str = reinterpret_cast<GcString *>(obj);
@@ -611,7 +611,7 @@ void gc_free_obj(GcHeap *heap, GcHeader *obj) {
     gc_free_storage(heap, obj, obj->size_);
 }
 
-void gc_sweep_unmarked(GcHeap *heap) {
+void gc_sweep_unmarked(GcHeap *heap) noexcept {
     GcHeader **cursor = &heap->head;
     while (*cursor) {
         GcHeader *obj = *cursor;

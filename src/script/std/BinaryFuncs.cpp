@@ -7,10 +7,8 @@
 #include <fiber/script/JsValue.h>
 #include <fiber/script/Library.h>
 #include <fiber/script/gc/GcInternal.h>
-#include <fiber/script/std/OomGuard.h>
 
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace fiber::script::std_lib {
@@ -225,14 +223,10 @@ AbiResult from_hex_fn(void * /*userdata*/, const Library::HostCallFrame &frame, 
 
 AbiResult get_utf8_bytes_fn(void * /*userdata*/, const Library::HostCallFrame &frame,
                             Library::Arguments args) noexcept {
-    // Staging string throws on OOM; the guard maps it to a graceful abort.
-    return oom_guard([&] {
-        std::string out;
-        if (args.args && args.argc >= 1) {
-            node_json_to_string(args.args[0], out);
-        }
-        return make_binary_result(&frame.runtime, reinterpret_cast<const std::uint8_t *>(out.data()), out.size());
-    });
+    NodeTextScratch scratch;
+    std::string_view out =
+            (args.args && args.argc >= 1) ? node_json_to_string(args.args[0], scratch) : std::string_view{};
+    return make_binary_result(&frame.runtime, reinterpret_cast<const std::uint8_t *>(out.data()), out.size());
 }
 
 } // namespace

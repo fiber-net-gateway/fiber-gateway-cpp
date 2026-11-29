@@ -7,7 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include <string_view>
 
 #include "../common/mem/Allocator.h"
 #include "../common/mem/BufPool.h"
@@ -23,7 +23,7 @@ class GcHeap;
 namespace gc_detail {
 void *gc_alloc_storage(GcHeap *heap, std::size_t bytes) noexcept;
 void gc_free_storage(GcHeap *heap, void *ptr, std::size_t bytes) noexcept;
-void gc_account_add(GcHeap *heap, std::size_t bytes);
+void gc_account_add(GcHeap *heap, std::size_t bytes) noexcept;
 } // namespace gc_detail
 
 enum class GcIterStep : std::uint8_t {
@@ -108,8 +108,8 @@ public:
     class LocalMark;
     class NoGcScope;
 
-    GcHeap();
-    explicit GcHeap(fiber::mem::BufPool &pool);
+    GcHeap() noexcept;
+    explicit GcHeap(fiber::mem::BufPool &pool) noexcept;
     ~GcHeap() override;
     GcHeap(const GcHeap &) = delete;
     GcHeap &operator=(const GcHeap &) = delete;
@@ -121,15 +121,15 @@ public:
     [[nodiscard]] GcRootSet &roots() noexcept { return roots_; }
     [[nodiscard]] const GcRootSet &roots() const noexcept { return roots_; }
 
-    [[nodiscard]] ValueHandle local_value();
-    [[nodiscard]] ValueHandle global_value();
+    [[nodiscard]] ValueHandle local_value() noexcept;
+    [[nodiscard]] ValueHandle global_value() noexcept;
 
     void visit_roots(fiber::script::GcRootVisitor &visitor) noexcept override;
 
-    GcCollectStats collect();
+    GcCollectStats collect() noexcept;
     // Read on the heap's owning thread; returns an independent value snapshot.
     [[nodiscard]] GcHeapStats stats() const noexcept;
-    void maybe_collect_for_alloc(std::size_t bytes);
+    void maybe_collect_for_alloc(std::size_t bytes) noexcept;
     [[nodiscard]] bool no_gc_active() const noexcept { return no_gc_depth_ != 0; }
 
     // Limit on GC-accounted bytes; 0 means unlimited. An allocation past it fails as if the
@@ -166,16 +166,16 @@ private:
     friend class LocalMark;
     friend void *gc_detail::gc_alloc_storage(GcHeap *heap, std::size_t bytes) noexcept;
     friend void gc_detail::gc_free_storage(GcHeap *heap, void *ptr, std::size_t bytes) noexcept;
-    friend void gc_detail::gc_account_add(GcHeap *heap, std::size_t bytes);
+    friend void gc_detail::gc_account_add(GcHeap *heap, std::size_t bytes) noexcept;
 
     void limit_threshold() noexcept;
     [[nodiscard]] LocalState mark_local() const noexcept;
     void restore_local(LocalState state) noexcept;
     void enter_no_gc() noexcept;
     void leave_no_gc(bool defer_collect) noexcept;
-    [[nodiscard]] ValueBlock *alloc_value_block();
-    [[nodiscard]] ValueBlock *acquire_local_block();
-    [[nodiscard]] ValueBlock *acquire_global_block();
+    [[nodiscard]] ValueBlock *alloc_value_block() noexcept;
+    [[nodiscard]] ValueBlock *acquire_local_block() noexcept;
+    [[nodiscard]] ValueBlock *acquire_global_block() noexcept;
     static void reset_block(ValueBlock *block) noexcept;
     void recycle_local_blocks(ValueBlock *first) noexcept;
 
@@ -259,31 +259,33 @@ bool gc_make_string_bytes_uninit(GcHeap *heap, ValueHandle out, std::size_t len,
 bool gc_make_string_utf16(GcHeap *heap, ValueHandle out, const char16_t *data, std::size_t len) noexcept;
 bool gc_make_string_utf16_uninit(GcHeap *heap, ValueHandle out, std::size_t len, GcUtf16StringWriter writer,
                                  void *ctx) noexcept;
-bool gc_make_binary(GcHeap *heap, ValueHandle out, const std::uint8_t *data, std::size_t len);
-bool gc_make_array(GcHeap *heap, ValueHandle out, std::size_t capacity);
-bool gc_make_object(GcHeap *heap, ValueHandle out, std::size_t capacity);
+bool gc_make_binary(GcHeap *heap, ValueHandle out, const std::uint8_t *data, std::size_t len) noexcept;
+bool gc_make_array(GcHeap *heap, ValueHandle out, std::size_t capacity) noexcept;
+bool gc_make_object(GcHeap *heap, ValueHandle out, std::size_t capacity) noexcept;
 bool gc_make_exception(GcHeap *heap, ValueHandle out, std::int64_t position, const char *name, std::size_t name_len,
-                       const char *message, std::size_t message_len, JsValue meta);
+                       const char *message, std::size_t message_len, JsValue meta) noexcept;
 bool gc_make_exception(GcHeap *heap, ValueHandle out, std::int64_t position, const char *name, std::size_t name_len,
-                       const char *message, std::size_t message_len);
-bool gc_make_empty_iterator(GcHeap *heap, ValueHandle out);
-bool gc_make_array_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle array);
-bool gc_make_object_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle object);
+                       const char *message, std::size_t message_len) noexcept;
+bool gc_make_empty_iterator(GcHeap *heap, ValueHandle out) noexcept;
+bool gc_make_array_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle array) noexcept;
+bool gc_make_object_iterator(GcHeap *heap, ValueHandle out, ConstValueHandle object) noexcept;
 
-bool gc_string_to_utf8(ConstValueHandle value, std::string &out);
-bool gc_array_get(ConstValueHandle array, std::size_t index, ValueHandle out);
-bool gc_array_set(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value);
-bool gc_array_push(GcHeap *heap, ValueHandle array, JsValue value);
-bool gc_array_pop(ValueHandle array, ValueHandle out);
-bool gc_array_insert(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value);
-bool gc_array_remove(ValueHandle array, std::size_t index, ValueHandle out);
-bool gc_object_set(GcHeap *heap, ValueHandle object, JsValue key, JsValue value);
-bool gc_object_set_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len, JsValue value);
-bool gc_object_get(GcHeap *heap, ConstValueHandle object, JsValue key, ValueHandle out);
-bool gc_object_get_key(GcHeap *heap, ConstValueHandle object, const char *key, std::size_t key_len, ValueHandle out);
-bool gc_object_remove(GcHeap *heap, ValueHandle object, JsValue key);
-bool gc_object_remove_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len);
-GcIterStep gc_iterator_next(GcHeap *heap, ValueHandle iter);
+// Zero-copy UTF-8 view into a well-formed heap string; remains valid until the string can be collected.
+bool gc_string_utf8_view(ConstValueHandle value, std::string_view &out) noexcept;
+bool gc_array_get(ConstValueHandle array, std::size_t index, ValueHandle out) noexcept;
+bool gc_array_set(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) noexcept;
+bool gc_array_push(GcHeap *heap, ValueHandle array, JsValue value) noexcept;
+bool gc_array_pop(ValueHandle array, ValueHandle out) noexcept;
+bool gc_array_insert(GcHeap *heap, ValueHandle array, std::size_t index, JsValue value) noexcept;
+bool gc_array_remove(ValueHandle array, std::size_t index, ValueHandle out) noexcept;
+bool gc_object_set(GcHeap *heap, ValueHandle object, JsValue key, JsValue value) noexcept;
+bool gc_object_set_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len, JsValue value) noexcept;
+bool gc_object_get(GcHeap *heap, ConstValueHandle object, JsValue key, ValueHandle out) noexcept;
+bool gc_object_get_key(GcHeap *heap, ConstValueHandle object, const char *key, std::size_t key_len,
+                       ValueHandle out) noexcept;
+bool gc_object_remove(GcHeap *heap, ValueHandle object, JsValue key) noexcept;
+bool gc_object_remove_key(GcHeap *heap, ValueHandle object, const char *key, std::size_t key_len) noexcept;
+GcIterStep gc_iterator_next(GcHeap *heap, ValueHandle iter) noexcept;
 
 } // namespace fiber::script
 

@@ -15,7 +15,7 @@ namespace fiber::script {
 
 using namespace gc_detail;
 
-GcBinary *gc_new_binary(GcHeap *heap, const std::uint8_t *data, std::size_t len) {
+GcBinary *gc_new_binary(GcHeap *heap, const std::uint8_t *data, std::size_t len) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcBinary), GcHeapKind::Binary);
     if (!hdr) {
@@ -62,7 +62,7 @@ GcBinary *gc_new_binary_uninit(GcHeap *heap, std::size_t len) noexcept {
     return bin;
 }
 
-GcArray *gc_new_array(GcHeap *heap, std::size_t capacity) {
+GcArray *gc_new_array(GcHeap *heap, std::size_t capacity) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcArray), GcHeapKind::Array);
     if (!hdr) {
@@ -87,7 +87,7 @@ GcArray *gc_new_array(GcHeap *heap, std::size_t capacity) {
     return arr;
 }
 
-bool gc_array_reserve(GcHeap *heap, GcArray *arr, std::size_t expected) {
+bool gc_array_reserve(GcHeap *heap, GcArray *arr, std::size_t expected) noexcept {
     if (!arr) {
         return false;
     }
@@ -120,14 +120,14 @@ bool gc_array_reserve(GcHeap *heap, GcArray *arr, std::size_t expected) {
     return true;
 }
 
-const JsValue *gc_array_get(const GcArray *arr, std::size_t index) {
+const JsValue *gc_array_get(const GcArray *arr, std::size_t index) noexcept {
     if (!arr || index >= arr->size) {
         return nullptr;
     }
     return &arr->elems[index];
 }
 
-bool gc_array_set(GcHeap *heap, GcArray *arr, std::size_t index, JsValue value) {
+bool gc_array_set(GcHeap *heap, GcArray *arr, std::size_t index, JsValue value) noexcept {
     if (!arr) {
         return false;
     }
@@ -149,7 +149,7 @@ bool gc_array_set(GcHeap *heap, GcArray *arr, std::size_t index, JsValue value) 
     return true;
 }
 
-bool gc_array_push(GcHeap *heap, GcArray *arr, JsValue value) {
+bool gc_array_push(GcHeap *heap, GcArray *arr, JsValue value) noexcept {
     if (!arr) {
         return false;
     }
@@ -163,7 +163,7 @@ bool gc_array_push(GcHeap *heap, GcArray *arr, JsValue value) {
     return true;
 }
 
-bool gc_array_pop(GcArray *arr, JsValue *out) {
+bool gc_array_pop(GcArray *arr, JsValue *out) noexcept {
     if (!arr || arr->size == 0) {
         return false;
     }
@@ -178,7 +178,7 @@ bool gc_array_pop(GcArray *arr, JsValue *out) {
     return true;
 }
 
-bool gc_array_insert(GcHeap *heap, GcArray *arr, std::size_t index, JsValue value) {
+bool gc_array_insert(GcHeap *heap, GcArray *arr, std::size_t index, JsValue value) noexcept {
     if (!arr) {
         return false;
     }
@@ -196,7 +196,7 @@ bool gc_array_insert(GcHeap *heap, GcArray *arr, std::size_t index, JsValue valu
     return true;
 }
 
-bool gc_array_remove(GcArray *arr, std::size_t index, JsValue *out) {
+bool gc_array_remove(GcArray *arr, std::size_t index, JsValue *out) noexcept {
     if (!arr || index >= arr->size) {
         return false;
     }

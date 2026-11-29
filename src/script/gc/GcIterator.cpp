@@ -10,7 +10,7 @@ namespace fiber::script {
 
 using namespace gc_detail;
 
-GcIterator *gc_new_array_iterator(GcHeap *heap, GcArray *array) {
+GcIterator *gc_new_array_iterator(GcHeap *heap, GcArray *array) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcIterator), GcHeapKind::Iterator);
     if (!hdr) {
@@ -28,7 +28,7 @@ GcIterator *gc_new_array_iterator(GcHeap *heap, GcArray *array) {
     return iter;
 }
 
-GcIterator *gc_new_object_iterator(GcHeap *heap, GcObject *object) {
+GcIterator *gc_new_object_iterator(GcHeap *heap, GcObject *object) noexcept {
     FIBER_ASSERT(heap->no_gc_active());
     auto *hdr = gc_alloc_raw(heap, sizeof(GcIterator), GcHeapKind::Iterator);
     if (!hdr) {
@@ -46,7 +46,7 @@ GcIterator *gc_new_object_iterator(GcHeap *heap, GcObject *object) {
     return iter;
 }
 
-GcIterStep gc_iterator_next(GcHeap *heap, GcIterator *iter) {
+GcIterStep gc_iterator_next(GcHeap *heap, GcIterator *iter) noexcept {
     if (!iter) {
         return GcIterStep::Done;
     }
