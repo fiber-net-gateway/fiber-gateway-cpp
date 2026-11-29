@@ -1,10 +1,16 @@
 #include <fiber/http_script/HttpClientFuncs.h>
 
+#include "http_script/IoBufChainSink.h"
+
 #include <fiber/http_script/ScriptExchangeCtx.h>
+#include <fiber/http_script/ScriptRequestBody.h>
 
 #include <fiber/async/Task.h>
+#include <fiber/common/Assert.h>
 #include <fiber/common/IoError.h>
 #include <fiber/common/json/JsonEncode.h>
+#include <fiber/common/mem/IoBuf.h>
+#include <fiber/common/mem/IoBufChain.h>
 #include <fiber/common/util/UrlForm.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/ClientHttp1Exchange.h>
@@ -32,10 +38,11 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -67,6 +74,16 @@ constexpr std::chrono::milliseconds kResponseBodyWriteTimeout{30000};
 // informational responses is tolerated before a final status must arrive.
 constexpr std::size_t kDefaultMaxResponseBytes = static_cast<std::size_t>(8) * 1024 * 1024;
 constexpr int kMaxInformationalResponses = 16;
+// Tighter than the pipe's default: a body held for a GC copy can reach
+// maxResponseSize, so what it pins must stay close to what it counts.
+constexpr std::size_t kHeldBodyCoalesceRatio = 2;
+
+constexpr std::string_view kRequestUrlHostError =
+        "http.request: 'url' is the request path?query (e.g. \"/items?q=1\"), not a host; "
+        "bind the upstream host with: directive svc = http \"<host>\";";
+constexpr std::string_view kProxyPassUrlHostError =
+        "http.proxyPass: 'url' is the request path?query (e.g. \"/items?q=1\"), not a host; "
+        "bind the upstream host with: directive svc = http \"<host>\";";
 
 // Pre-hashed header names for per-response lookups.
 constexpr std::uint64_t kContentTypeHash = fiber::http::http_header_name_hash("content-type");
@@ -185,14 +202,81 @@ fiber::http::HttpMethod resolve_http_method(std::string_view name, fiber::http::
     return def;
 }
 
-// Appends "k=v&..." for an Object's fields (arrays expand to repeated keys), mirroring Java's
-// UrlEncoded.encodeInto query/form construction.
-void object_pairs_to_form(const JsValue &obj, std::string &out) noexcept {
+[[nodiscard]] bool checked_add(std::size_t &acc, std::size_t delta) noexcept {
+    if (delta > std::numeric_limits<std::size_t>::max() - acc) {
+        return false;
+    }
+    acc += delta;
+    return true;
+}
+
+// Exact encoded byte length of "k=v&..." for an Object's fields (arrays expand to repeated
+// keys), mirroring Java's UrlEncoded.encodeInto query/form construction. Returns false on
+// size_t overflow.
+[[nodiscard]] bool object_pairs_form_size(const JsValue &obj, std::size_t &out_len) noexcept {
+    out_len = 0;
     if (js_value_type(obj) != JsNodeType::Object) {
-        return;
+        return true;
     }
     const fiber::script::GcObject *o = fiber::script::js_value_heap_ptr<fiber::script::GcObject>(obj);
     fiber::script::std_lib::NodeTextScratch value_scratch;
+    bool first = true;
+    auto add_pair = [&](std::size_t key_enc_len, std::string_view value) noexcept -> bool {
+        if (!first && !checked_add(out_len, 1)) {
+            return false;
+        }
+        first = false;
+        if (!checked_add(out_len, key_enc_len)) {
+            return false;
+        }
+        if (!checked_add(out_len, 1)) {
+            return false;
+        }
+        return checked_add(out_len, fiber::util::form_encoded_size(value));
+    };
+    for (const fiber::script::GcObjectEntry *e = fiber::script::gc_object_first_entry(o); e != nullptr;
+         e = fiber::script::gc_object_next_entry(o, e)) {
+        if (!e->occupied || !e->key) {
+            continue;
+        }
+        std::string_view key;
+        (void) fiber::script::gc_string_utf8_view(e->key, key);
+        const std::size_t key_enc_len = fiber::util::form_encoded_size(key);
+        const JsValue &v = e->value;
+        if (js_value_type(v) == JsNodeType::Array) {
+            const fiber::script::GcArray *a = fiber::script::js_value_heap_ptr<fiber::script::GcArray>(v);
+            for (std::size_t i = 0; i < a->size; ++i) {
+                if (!add_pair(key_enc_len, fiber::script::std_lib::node_json_to_string(a->elems[i], value_scratch))) {
+                    return false;
+                }
+            }
+        } else {
+            if (!add_pair(key_enc_len, fiber::script::std_lib::node_json_to_string(v, value_scratch))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Writes "k=v&..." into dst, which must hold object_pairs_form_size(obj) bytes.
+std::size_t object_pairs_encode_into(const JsValue &obj, char *dst) noexcept {
+    if (js_value_type(obj) != JsNodeType::Object) {
+        return 0;
+    }
+    const fiber::script::GcObject *o = fiber::script::js_value_heap_ptr<fiber::script::GcObject>(obj);
+    fiber::script::std_lib::NodeTextScratch value_scratch;
+    std::size_t pos = 0;
+    bool first = true;
+    auto write_pair = [&](std::string_view key, std::string_view value) noexcept {
+        if (!first) {
+            dst[pos++] = '&';
+        }
+        first = false;
+        pos += fiber::util::form_encode_into(key, dst + pos);
+        dst[pos++] = '=';
+        pos += fiber::util::form_encode_into(value, dst + pos);
+    };
     for (const fiber::script::GcObjectEntry *e = fiber::script::gc_object_first_entry(o); e != nullptr;
          e = fiber::script::gc_object_next_entry(o, e)) {
         if (!e->occupied || !e->key) {
@@ -204,51 +288,99 @@ void object_pairs_to_form(const JsValue &obj, std::string &out) noexcept {
         if (js_value_type(v) == JsNodeType::Array) {
             const fiber::script::GcArray *a = fiber::script::js_value_heap_ptr<fiber::script::GcArray>(v);
             for (std::size_t i = 0; i < a->size; ++i) {
-                std::string_view value = fiber::script::std_lib::node_json_to_string(a->elems[i], value_scratch);
-                fiber::util::form_encode(key, out);
-                out.push_back('=');
-                fiber::util::form_encode(value, out);
-                out.push_back('&');
+                write_pair(key, fiber::script::std_lib::node_json_to_string(a->elems[i], value_scratch));
             }
         } else {
-            std::string_view value = fiber::script::std_lib::node_json_to_string(v, value_scratch);
-            fiber::util::form_encode(key, out);
-            out.push_back('=');
-            fiber::util::form_encode(value, out);
-            out.push_back('&');
+            write_pair(key, fiber::script::std_lib::node_json_to_string(v, value_scratch));
         }
     }
-    if (!out.empty() && out.back() == '&') {
-        out.pop_back();
-    }
+    return pos;
 }
 
-// Builds the request-target (path[?query]) for http.request. `url` (if present) is the full
-// path?query and takes precedence; otherwise `path` + `query` (string or Object) are used.
-std::string build_request_target(GcHeap &heap, const JsValue &options, std::string_view default_path) {
+// Contiguous request-target (path[?query]) for Http1RequestHead::target. When no concatenation
+// is needed, view borrows directly from options or the inbound URI and storage stays empty;
+// otherwise storage holds one exact-sized IoBuf.
+struct RequestTarget {
+    fiber::mem::IoBuf storage;
+    std::string_view view;
+};
+
+[[nodiscard]] bool concat_path_query(std::string_view path, std::string_view query, RequestTarget &out) noexcept {
+    std::size_t total = path.size();
+    if (!checked_add(total, 1) || !checked_add(total, query.size())) {
+        return false;
+    }
+    fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(total);
+    if (!buf) {
+        return false;
+    }
+    char *dst = reinterpret_cast<char *>(buf.writable_data());
+    if (!path.empty()) {
+        std::memcpy(dst, path.data(), path.size());
+    }
+    dst[path.size()] = '?';
+    std::memcpy(dst + path.size() + 1, query.data(), query.size());
+    buf.commit(total);
+    out.view = {reinterpret_cast<const char *>(buf.readable_data()), buf.readable()};
+    out.storage = std::move(buf);
+    return true;
+}
+
+// Builds the request-target (path[?query]). `url` (if present) is the full path?query and
+// takes precedence; otherwise `path` (defaulting to default_path) + `query` (string or Object,
+// or default_query when options.query is neither a non-empty string nor an Object) are used.
+// Returns false on allocation failure.
+[[nodiscard]] bool build_request_target(GcHeap &heap, const JsValue &options, std::string_view default_path,
+                                        std::string_view default_query, RequestTarget &out) noexcept {
+    out.storage = {};
     const std::string_view url_sv = field_string(heap, options, "url", 3);
     if (!url_sv.empty()) {
-        return std::string(url_sv);
+        out.view = url_sv;
+        return true;
     }
-    std::string path(default_path);
-    const std::string_view pv = field_string(heap, options, "path", 4);
-    if (!pv.empty()) {
-        path.assign(pv);
+    std::string_view path = field_string(heap, options, "path", 4);
+    if (path.empty()) {
+        path = default_path;
     }
-    JsValue qv = get_field(heap, options, "query", 5);
+    const JsValue qv = get_field(heap, options, "query", 5);
     std::string_view qsv;
     if (string_utf8_view(qv, qsv) && !qsv.empty()) {
-        path.push_back('?');
-        path.append(qsv);
-    } else if (js_value_type(qv) == JsNodeType::Object) {
-        std::string qs;
-        object_pairs_to_form(qv, qs);
-        if (!qs.empty()) {
-            path.push_back('?');
-            path.append(qs);
-        }
+        return concat_path_query(path, qsv, out);
     }
-    return path;
+    if (js_value_type(qv) == JsNodeType::Object) {
+        std::size_t qs_len = 0;
+        if (!object_pairs_form_size(qv, qs_len)) {
+            return false;
+        }
+        if (qs_len == 0) {
+            out.view = path;
+            return true;
+        }
+        std::size_t total = path.size();
+        if (!checked_add(total, 1) || !checked_add(total, qs_len)) {
+            return false;
+        }
+        fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(total);
+        if (!buf) {
+            return false;
+        }
+        char *dst = reinterpret_cast<char *>(buf.writable_data());
+        if (!path.empty()) {
+            std::memcpy(dst, path.data(), path.size());
+        }
+        dst[path.size()] = '?';
+        const std::size_t written = object_pairs_encode_into(qv, dst + path.size() + 1);
+        FIBER_ASSERT(written == qs_len);
+        buf.commit(total);
+        out.view = {reinterpret_cast<const char *>(buf.readable_data()), buf.readable()};
+        out.storage = std::move(buf);
+        return true;
+    }
+    if (!default_query.empty()) {
+        return concat_path_query(path, default_query, out);
+    }
+    out.view = path;
+    return true;
 }
 
 // Applies options.headers (Object: name -> string|null; null removes) onto the request headers.
@@ -309,22 +441,33 @@ void apply_options_response_headers(GcHeap &heap, const JsValue &options, fiber:
 
 enum class JsonBodyStatus : std::uint8_t { Encoded, Invalid, OutOfMemory };
 
-// Serializes a JsValue body to JSON bytes.
-JsonBodyStatus json_encode_value(const JsValue &body, std::string &out) noexcept {
-    fiber::json::StringSink sink(out);
+// Serializes a JsValue body directly into an IoBufChain (zero staging copy).
+JsonBodyStatus json_encode_value(const JsValue &body, fiber::mem::IoBufChain &out) noexcept {
+    IoBufChainSink sink(out);
     fiber::json::Generator gen(sink);
     const fiber::json::Generator::Result result = fiber::script::json::encode_js_value(gen, body);
+    sink.commit();
     if (result == fiber::json::Generator::Result::OK || result == fiber::json::Generator::Result::GenerateComplete) {
         return JsonBodyStatus::Encoded;
     }
-    return sink.out_of_memory() ? JsonBodyStatus::OutOfMemory : JsonBodyStatus::Invalid;
+    out.clear();
+    return sink.oom() ? JsonBodyStatus::OutOfMemory : JsonBodyStatus::Invalid;
 }
 
-// Resolves options.body to bytes + sets content-type when unset. Returns the body framing;
-// end_stream=true when there is no body (send_header can close the request). nullopt means
-// the JSON body could not be allocated: the request must not go out without it.
+// Prepared request body for http.request: Binary/String bodies borrow directly from the
+// rooted options JsValue; form/JSON bodies own an IoBufChain.
+struct PreparedRequestBody {
+    const std::uint8_t *borrowed_data = nullptr;
+    std::size_t borrowed_len = 0;
+    fiber::mem::IoBufChain owned_chain;
+};
+
+// Resolves options.body to borrowed bytes or an IoBufChain + sets content-type when unset.
+// Returns the body framing; end_stream=true when there is no body (send_header can close the
+// request). nullopt means the encoded body could not be allocated: the request must not go out
+// without it.
 std::optional<fiber::http::HttpBodySpec> build_request_body(GcHeap &heap, const JsValue &options,
-                                                            fiber::http::HttpHeaders &headers, std::string &body_bytes,
+                                                            fiber::http::HttpHeaders &headers, PreparedRequestBody &out,
                                                             bool &end_stream) noexcept {
     JsValue body = get_field(heap, options, "body", 4);
     end_stream = true;
@@ -343,43 +486,63 @@ std::optional<fiber::http::HttpBodySpec> build_request_body(GcHeap &heap, const 
         if (!has_ct) {
             headers.set("Content-Type", "application/octet-stream");
         }
-        body_bytes.assign(reinterpret_cast<const char *>(d), n);
-    } else if (bt == JsNodeType::String) {
+        out.borrowed_data = d;
+        out.borrowed_len = n;
+        end_stream = false;
+        return fiber::http::HttpBodySpec::ContentLength(n);
+    }
+    if (bt == JsNodeType::String) {
         std::string_view sv;
-        if (string_utf8_view(body, sv)) {
-            body_bytes.assign(sv);
-        }
-        if (body_bytes.empty()) {
+        if (!string_utf8_view(body, sv) || sv.empty()) {
             return fiber::http::HttpBodySpec::None();
         }
         if (!has_ct) {
             headers.set("Content-Type", "text/plain;charset=utf-8");
         }
-    } else if (bt == JsNodeType::Object) {
+        out.borrowed_data = reinterpret_cast<const std::uint8_t *>(sv.data());
+        out.borrowed_len = sv.size();
+        end_stream = false;
+        return fiber::http::HttpBodySpec::ContentLength(sv.size());
+    }
+    if (bt == JsNodeType::Object) {
         const std::string_view ct = headers.get("content-type", kContentTypeHash);
         if (ct.contains("application/x-www-form-urlencoded")) {
-            object_pairs_to_form(body, body_bytes);
+            std::size_t form_len = 0;
+            if (!object_pairs_form_size(body, form_len)) {
+                return std::nullopt;
+            }
             if (!has_ct) {
                 headers.set("Content-Type", "application/x-www-form-urlencoded");
             }
-            if (body_bytes.empty()) {
+            if (form_len == 0) {
                 return fiber::http::HttpBodySpec::None();
             }
-        } else {
-            const JsonBodyStatus status = json_encode_value(body, body_bytes);
-            if (status == JsonBodyStatus::OutOfMemory) {
+            fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(form_len);
+            if (!buf) {
                 return std::nullopt;
             }
-            if (status == JsonBodyStatus::Invalid) {
-                return fiber::http::HttpBodySpec::None();
+            const std::size_t written = object_pairs_encode_into(body, reinterpret_cast<char *>(buf.writable_data()));
+            FIBER_ASSERT(written == form_len);
+            buf.commit(form_len);
+            if (!out.owned_chain.append(std::move(buf))) {
+                return std::nullopt;
             }
-            if (!has_ct) {
-                headers.set("Content-Type", "application/json;charset=utf-8");
-            }
+            end_stream = false;
+            return fiber::http::HttpBodySpec::ContentLength(form_len);
+        }
+        const JsonBodyStatus status = json_encode_value(body, out.owned_chain);
+        if (status == JsonBodyStatus::OutOfMemory) {
+            return std::nullopt;
+        }
+        if (status == JsonBodyStatus::Invalid) {
+            return fiber::http::HttpBodySpec::None();
+        }
+        if (!has_ct) {
+            headers.set("Content-Type", "application/json;charset=utf-8");
         }
     } else {
         // number / boolean / array -> JSON
-        const JsonBodyStatus status = json_encode_value(body, body_bytes);
+        const JsonBodyStatus status = json_encode_value(body, out.owned_chain);
         if (status == JsonBodyStatus::OutOfMemory) {
             return std::nullopt;
         }
@@ -392,7 +555,7 @@ std::optional<fiber::http::HttpBodySpec> build_request_body(GcHeap &heap, const 
     }
 
     end_stream = false;
-    return fiber::http::HttpBodySpec::ContentLength(body_bytes.size());
+    return fiber::http::HttpBodySpec::ContentLength(out.owned_chain.readable_bytes());
 }
 
 // The upstream host target is bound once at compile time via `directive <name> = http "<target>";`
@@ -407,21 +570,13 @@ std::optional<HttpTargetSpec> resolve_target(void *userdata) noexcept {
 
 // options.url is the request path?query (e.g. "/items?q=1"), never a host. Reject the common
 // mistake of putting a full http(s)://host URL there -- the host must come from the directive
-// binding. Returns an error message when url is a disallowed host-form URL, otherwise nullopt.
-std::optional<std::string> url_field_error(std::string_view call, GcHeap &heap, const JsValue &options) noexcept {
+// binding.
+bool has_host_form_url(GcHeap &heap, const JsValue &options) noexcept {
     const std::string_view sv = field_string(heap, options, "url", 3);
     if (sv.empty()) {
-        return std::nullopt;
+        return false;
     }
-    if (icase_starts_with(sv, "http://") || icase_starts_with(sv, "https://")) {
-        std::string msg;
-        msg.reserve(call.size() + 128);
-        msg.append(call);
-        msg.append(": 'url' is the request path?query (e.g. \"/items?q=1\"), not a host; "
-                   "bind the upstream host with: directive svc = http \"<host>\";");
-        return msg;
-    }
-    return std::nullopt;
+    return icase_starts_with(sv, "http://") || icase_starts_with(sv, "https://");
 }
 
 // Acquires a connected upstream connection via the app's services. The returned holder owns the
@@ -471,24 +626,42 @@ bool gc_put_string(GcHeap &heap, ValueHandle obj_root, const char *key, std::siz
     return fiber::script::gc_object_set_key(&heap, obj_root, key, key_len, *item);
 }
 
-bool gc_put_binary(GcHeap &heap, ValueHandle obj_root, const char *key, std::size_t key_len, const std::uint8_t *data,
-                   std::size_t len) noexcept {
+bool gc_put_binary_chain(GcHeap &heap, ValueHandle obj_root, const char *key, std::size_t key_len,
+                         fiber::mem::IoBufChain &chain) noexcept {
     GcHeap::LocalMark mark(heap);
     ValueHandle item = heap.local_value();
     if (!item) {
         return false;
     }
-    *item = JsValue::make_binary(heap, data, len);
-    if (js_value_type(*item) != JsNodeType::Binary) {
-        return false;
+    const std::size_t len = chain.readable_bytes();
+    if (len == 0) {
+        *item = JsValue::make_binary(heap, nullptr, 0);
+        if (js_value_type(*item) != JsNodeType::Binary) {
+            return false;
+        }
+    } else {
+        const std::size_t footprint = fiber::script::gc_detail::saturating_add(len, sizeof(fiber::script::GcBinary));
+        if (!heap.ensure_can_alloc(footprint)) {
+            return false;
+        }
+        fiber::script::GcBinary *bin = nullptr;
+        {
+            GcHeap::NoGcScope no_gc(heap);
+            bin = fiber::script::gc_new_binary_uninit(&heap, len);
+            if (bin == nullptr) {
+                return false;
+            }
+            drain_chain_into(chain, bin->data);
+            *item = fiber::script::js_make_heap_ref(&bin->hdr, fiber::script::GcHeapKind::Binary);
+        }
     }
     return fiber::script::gc_object_set_key(&heap, obj_root, key, key_len, *item);
 }
 
-// Reads the full upstream response body into a contiguous string, bounded by
+// Reads the full upstream response body into a coalesced IoBufChain, bounded by
 // max_bytes: an upstream promising an endless body must not balloon host memory.
 fiber::async::Task<fiber::common::IoResult<void>> read_full_response_body(fiber::http::ClientHttp1Exchange &exchange,
-                                                                          std::string &out,
+                                                                          fiber::mem::IoBufChain &out,
                                                                           std::chrono::milliseconds timeout,
                                                                           std::size_t max_bytes) noexcept {
     for (;;) {
@@ -497,21 +670,17 @@ fiber::async::Task<fiber::common::IoResult<void>> read_full_response_body(fiber:
             co_return std::unexpected(read_result.error());
         }
         fiber::mem::IoBufChain &chain = *read_result;
-        while (auto *chunk = chain.front()) {
-            const auto readable = chunk->readable();
-            if (readable == 0) {
-                chain.drop_empty_front();
-                break;
-            }
-            // out.size() <= max_bytes holds before every append, so the
-            // subtraction cannot underflow.
-            if (readable > max_bytes - out.size()) {
-                co_return std::unexpected(fiber::common::IoErr::MessageTooLarge);
-            }
-            out.append(reinterpret_cast<const char *>(chunk->readable_data()), readable);
-            chain.consume_and_compact(readable);
+        const bool complete = chain.complete();
+        // out.readable_bytes() <= max_bytes holds before every append, so the
+        // subtraction cannot underflow.
+        if (chain.readable_bytes() > max_bytes - out.readable_bytes()) {
+            co_return std::unexpected(fiber::common::IoErr::MessageTooLarge);
         }
-        if (chain.complete()) {
+        if (!fiber::http::append_coalescing(out, std::move(chain), fiber::http::kBodyCoalesceCapacity,
+                                            kHeldBodyCoalesceRatio)) {
+            co_return std::unexpected(fiber::common::IoErr::Invalid);
+        }
+        if (complete) {
             break;
         }
     }
@@ -535,8 +704,8 @@ AsyncTask http_request_fn(void *userdata, const Library::HostCallFrame &frame, L
     if (!target_opt) {
         co_return error_exn(*heap, "http.request: missing directive-bound target");
     }
-    if (auto url_err = url_field_error("http.request", *heap, options)) {
-        co_return error_exn(*heap, *url_err);
+    if (has_host_form_url(*heap, options)) {
+        co_return error_exn(*heap, kRequestUrlHostError);
     }
     const std::chrono::milliseconds timeout = resolve_timeout(*heap, options);
 
@@ -558,34 +727,44 @@ AsyncTask http_request_fn(void *userdata, const Library::HostCallFrame &frame, L
         }
     }
 
-    std::string body_bytes;
+    PreparedRequestBody request_body;
     bool end_stream = true;
     const std::optional<fiber::http::HttpBodySpec> body_spec =
-            build_request_body(*heap, options, req_headers, body_bytes, end_stream);
+            build_request_body(*heap, options, req_headers, request_body, end_stream);
     if (!body_spec) {
         co_return AbiResult::abort(ScriptAbortReason::OutOfMemory);
     }
 
-    const std::string method_str = std::string(field_string(*heap, options, "method", 6));
-    const fiber::http::HttpMethod method = method_str.empty()
+    const std::string_view method_sv = field_string(*heap, options, "method", 6);
+    const fiber::http::HttpMethod method = method_sv.empty()
                                                    ? fiber::http::HttpMethod::Get
-                                                   : resolve_http_method(method_str, fiber::http::HttpMethod::Get);
+                                                   : resolve_http_method(method_sv, fiber::http::HttpMethod::Get);
 
-    std::string target = build_request_target(*heap, options, "/");
+    RequestTarget target;
+    if (!build_request_target(*heap, options, "/", {}, target)) {
+        co_return AbiResult::abort(ScriptAbortReason::OutOfMemory);
+    }
 
     fiber::http::Http1RequestHead head;
     head.method = method;
-    head.target = target;
+    head.target = target.view;
     head.headers = &req_headers;
     head.body = *body_spec;
 
     auto send_result = co_await upstream.send_header(head, end_stream, timeout);
+    target.storage = {};
     if (!send_result) {
         co_return error_exn(*heap, "http.request: send header failed");
     }
     if (!end_stream) {
-        auto write_result = co_await upstream.write_all(reinterpret_cast<const std::uint8_t *>(body_bytes.data()),
-                                                        body_bytes.size(), true, timeout);
+        fiber::common::IoResult<std::size_t> write_result = 0;
+        if (request_body.borrowed_len != 0) {
+            write_result =
+                    co_await upstream.write_all(request_body.borrowed_data, request_body.borrowed_len, true, timeout);
+        } else {
+            request_body.owned_chain.mark_complete();
+            write_result = co_await upstream.write_all(std::move(request_body.owned_chain), timeout);
+        }
         if (!write_result) {
             co_return error_exn(*heap, "http.request: write body failed");
         }
@@ -611,7 +790,7 @@ AsyncTask http_request_fn(void *userdata, const Library::HostCallFrame &frame, L
     const bool include_headers = field_bool(*heap, options, "includeHeaders", 14, false);
     const std::size_t max_response_bytes = resolve_max_response_bytes(*heap, options);
 
-    std::string body_out;
+    fiber::mem::IoBufChain body_out;
     auto body_read = co_await read_full_response_body(upstream, body_out, timeout, max_response_bytes);
     if (!body_read) {
         if (body_read.error() == fiber::common::IoErr::MessageTooLarge) {
@@ -656,8 +835,7 @@ AsyncTask http_request_fn(void *userdata, const Library::HostCallFrame &frame, L
         }
     }
 
-    if (!gc_put_binary(*heap, obj_root, "body", 4, reinterpret_cast<const std::uint8_t *>(body_out.data()),
-                       body_out.size())) {
+    if (!gc_put_binary_chain(*heap, obj_root, "body", 4, body_out)) {
         co_return AbiResult::abort(ScriptAbortReason::OutOfMemory);
     }
 
@@ -694,8 +872,8 @@ AsyncTask http_proxy_pass_fn(void *userdata, const Library::HostCallFrame &frame
     if (!target_opt) {
         co_return error_exn(*heap, "http.proxyPass: missing directive-bound target");
     }
-    if (auto url_err = url_field_error("http.proxyPass", *heap, options)) {
-        co_return error_exn(*heap, *url_err);
+    if (has_host_form_url(*heap, options)) {
+        co_return error_exn(*heap, kProxyPassUrlHostError);
     }
     const std::chrono::milliseconds timeout = resolve_timeout(*heap, options);
 
@@ -713,47 +891,21 @@ AsyncTask http_proxy_pass_fn(void *userdata, const Library::HostCallFrame &frame
         co_return error_exn(*heap, "http.proxyPass: invalid websocket handshake headers");
     }
 
-    const std::string method_str = std::string(field_string(*heap, options, "method", 6));
-    if (websocket.active() && !method_str.empty() &&
-        resolve_http_method(method_str, fiber::http::HttpMethod::Unknown) != fiber::http::HttpMethod::Get) {
+    const std::string_view method_sv = field_string(*heap, options, "method", 6);
+    if (websocket.active() && !method_sv.empty() &&
+        resolve_http_method(method_sv, fiber::http::HttpMethod::Unknown) != fiber::http::HttpMethod::Get) {
         co_return error_exn(*heap, "http.proxyPass: websocket method must be GET");
     }
     fiber::http::HttpMethod method = exchange.method();
     if (websocket.active()) {
         method = fiber::http::HttpMethod::Get;
-    } else if (!method_str.empty()) {
-        method = resolve_http_method(method_str, exchange.method());
+    } else if (!method_sv.empty()) {
+        method = resolve_http_method(method_sv, exchange.method());
     }
 
-    std::string target;
-    {
-        std::string_view url_sv = field_string(*heap, options, "url", 3);
-        if (!url_sv.empty()) {
-            // `url` is the full request path?query; it overrides path/query.
-            target.assign(url_sv);
-        } else {
-            std::string_view path = field_string(*heap, options, "path", 4);
-            if (path.empty()) {
-                path = exchange.uri().path;
-            }
-            target.assign(path);
-            JsValue qv = get_field(*heap, options, "query", 5);
-            std::string_view qsv;
-            if (string_utf8_view(qv, qsv) && !qsv.empty()) {
-                target.push_back('?');
-                target.append(qsv);
-            } else if (js_value_type(qv) == JsNodeType::Object) {
-                std::string qs;
-                object_pairs_to_form(qv, qs);
-                if (!qs.empty()) {
-                    target.push_back('?');
-                    target.append(qs);
-                }
-            } else if (!exchange.uri().query.empty()) {
-                target.push_back('?');
-                target.append(exchange.uri().query);
-            }
-        }
+    RequestTarget target;
+    if (!build_request_target(*heap, options, exchange.uri().path, exchange.uri().query, target)) {
+        co_return AbiResult::abort(ScriptAbortReason::OutOfMemory);
     }
 
     bool req_end_stream = true;
@@ -769,7 +921,7 @@ AsyncTask http_proxy_pass_fn(void *userdata, const Library::HostCallFrame &frame
 
     fiber::http::Http1RequestHead head;
     head.method = method;
-    head.target = target;
+    head.target = target.view;
     head.headers = &req_headers;
     head.body = req_body;
 
@@ -781,6 +933,7 @@ AsyncTask http_proxy_pass_fn(void *userdata, const Library::HostCallFrame &frame
     fiber::http::ClientHttp1Exchange upstream(*ac.conn, exchange.pool());
 
     auto send_result = co_await upstream.send_header(head, req_end_stream, timeout);
+    target.storage = {};
     if (!send_result) {
         co_return error_exn(*heap, "http.proxyPass: send request header failed");
     }

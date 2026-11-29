@@ -62,7 +62,7 @@ public:
         InValueString,
         // Between binary_begin() and binary_end(); InBinaryTail once a piece has closed the base64 groups.
         InBinary,
-        InBinaryTail
+        InBinaryTail,
     };
     enum class Result {
         /** no error */
@@ -84,7 +84,7 @@ public:
         /** returned from yajl_gen_string() when the yajl_gen_validate_utf8
          *  option is enabled and an invalid was passed by client code.
          */
-        InvalidString
+        InvalidString,
     };
 
     enum class Option : uint32_t {
@@ -108,7 +108,7 @@ public:
          * iterest of saving bytes.  Setting this flag will cause YAJL to
          * always escape '/' in generated JSON strings.
          */
-        EscapeSolidus = 0x10
+        EscapeSolidus = 0x10,
     };
 
     explicit Generator(OutputSink &sink) noexcept;

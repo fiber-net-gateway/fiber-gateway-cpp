@@ -24,6 +24,8 @@ using fiber::util::form_decode;
 using fiber::util::form_decode_into;
 using fiber::util::form_decode_query;
 using fiber::util::form_encode;
+using fiber::util::form_encode_into;
+using fiber::util::form_encoded_size;
 using fiber::util::form_percent_decode;
 
 using QueryPair = std::pair<std::string, std::string>;
@@ -453,6 +455,31 @@ TEST(UrlFormTest, BuildQueryEncodesKeysAndValues) {
     EXPECT_EQ(build_query({{"a b", "c d"}}), "a+b=c+d");
     EXPECT_EQ(build_query({{"\xc3\xa9", "x"}}), "%C3%A9=x");
     EXPECT_EQ(build_query({{"a&b", "c=d"}}), "a%26b=c%3Dd");
+}
+
+TEST(UrlFormTest, EncodedSizeAndEncodeIntoMatchFormEncodeWithoutAllocating) {
+    static_assert(noexcept(form_encoded_size(std::string_view{})));
+    static_assert(noexcept(form_encode_into(std::string_view{}, static_cast<char *>(nullptr))));
+
+    constexpr std::string_view kCases[] = {
+            "", "abcXYZ019-._*", "a b c", "a&b=c+d%20/path?x=1", "\xc3\xa9\xf0\x9f\x98\x80",
+    };
+    for (std::string_view input: kCases) {
+        const std::string expected = encode(input);
+        const std::size_t exact_len = form_encoded_size(input);
+        ASSERT_EQ(exact_len, expected.size()) << input;
+        char buf[64]{};
+        ASSERT_LE(exact_len, sizeof(buf));
+        std::size_t written = 0;
+        if constexpr (fiber::test::kAllocFailureAvailable) {
+            fiber::test::ScopedAllocFailure no_allocations(0);
+            written = form_encode_into(input, buf);
+        } else {
+            written = form_encode_into(input, buf);
+        }
+        EXPECT_EQ(written, exact_len);
+        EXPECT_EQ(std::string_view(buf, written), expected);
+    }
 }
 
 } // namespace

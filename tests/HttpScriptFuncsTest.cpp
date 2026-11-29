@@ -780,6 +780,166 @@ TEST(HttpScriptFuncsTest, ProxyPassResponseBodyWritesWaitThirtySecondsWhateverTh
     EXPECT_EQ(proxy_pass_body_timeouts("{timeout: 90000}").write, std::chrono::seconds(30));
 }
 
+// Exercises the IoBuf / IoBufChain request-target, form/JSON/string/binary request body,
+// and multi-node response-body paths in http.request.
+TEST(HttpScriptFuncsTest, HttpRequestTargetsBodiesAndMultiNodeResponse) {
+    ServerFixture upstream;
+    auto echo = compile_http_script("let b = req.readBinary();"
+                                    "resp.setHeader(\"X-Seen-Uri\", req.getUri());"
+                                    "resp.setHeader(\"X-Seen-Method\", req.getMethod());"
+                                    "let ct = req.getHeader(\"content-type\");"
+                                    "if (ct != null) { resp.setHeader(\"X-Seen-CT\", ct); }"
+                                    "resp.send(200, b);");
+    ASSERT_NE(echo, nullptr);
+    upstream.start(make_script_handler(echo));
+
+    auto run_script = [&](std::string_view source, ClientRequest req = {}) -> ClientResult {
+        auto compiled = compile_route_script(source, {});
+        EXPECT_TRUE(compiled.ok) << compiled.error;
+        if (!compiled.ok) {
+            return {};
+        }
+        LoopbackServices services(upstream.port);
+        ServerFixture front;
+        front.start([&compiled, &services](fiber::http::HttpExchange &exchange) -> Task<void> {
+            fiber::script::GcHeap heap;
+            fiber::http_script::ScriptExchangeCtx ctx{exchange, heap};
+            ctx.set_services(&services);
+            fiber::script::JsValue root = fiber::script::JsValue::make_undefined();
+            auto result = co_await compiled.script->exec_async(root, &ctx, heap);
+            (void) result;
+            co_return;
+        });
+        if (req.target.empty()) {
+            req.target = "/run";
+        }
+        ClientResult result = front.request(std::move(req));
+        front.stop();
+        return result;
+    };
+
+    // 1. Object query + form-urlencoded body (arrays expand to repeated keys, special chars encoded).
+    {
+        ClientResult res = run_script("directive svc = http \"@backend\";"
+                                      "let r = svc.request({"
+                                      "  method: \"POST\","
+                                      "  path: \"/submit\","
+                                      "  query: {a: \"1 2\", tags: [\"x&y\", \"z\"], empty: []},"
+                                      "  headers: {\"Content-Type\": \"application/x-www-form-urlencoded\"},"
+                                      "  body: {k: \"v=1\", arr: [1, 2]}, "
+                                      "  includeHeaders: true"
+                                      "});"
+                                      "resp.setHeader(\"X-Seen-Uri\", r.headers[\"X-Seen-Uri\"]);"
+                                      "resp.setHeader(\"X-Seen-Method\", r.headers[\"X-Seen-Method\"]);"
+                                      "resp.setHeader(\"X-Seen-CT\", r.headers[\"X-Seen-CT\"]);"
+                                      "resp.send(r.status, r.body);");
+        EXPECT_EQ(res.status_code, 200) << res.body;
+        EXPECT_EQ(res.body, "k=v%3D1&arr=1&arr=2");
+        auto find_header = [&](std::string_view name) -> std::string_view {
+            for (const auto &[k, v]: res.response_headers) {
+                if (k == name) {
+                    return v;
+                }
+            }
+            return {};
+        };
+        EXPECT_EQ(find_header("X-Seen-Uri"), "/submit?a=1+2&tags=x%26y&tags=z");
+        EXPECT_EQ(find_header("X-Seen-Method"), "POST");
+        EXPECT_EQ(find_header("X-Seen-CT"), "application/x-www-form-urlencoded");
+    }
+
+    // 2. Large (>32 KiB) JSON body spans multiple IoBufChain nodes on both send and response receive.
+    {
+        ClientResult res = run_script("directive svc = http \"@backend\";"
+                                      "let big = strings.repeat(\"0123456789abcdef\", 2500);"
+                                      "let r = svc.request({"
+                                      "  method: \"POST\","
+                                      "  url: \"/large?raw=1\","
+                                      "  body: {payload: big},"
+                                      "  includeHeaders: true"
+                                      "});"
+                                      "resp.setHeader(\"X-Seen-Uri\", r.headers[\"X-Seen-Uri\"]);"
+                                      "resp.send(200, r.body);");
+        EXPECT_EQ(res.status_code, 200);
+        std::string expected = R"({"payload":")";
+        for (int i = 0; i < 2500; ++i) {
+            expected += "0123456789abcdef";
+        }
+        expected += "\"}";
+        EXPECT_EQ(res.body.size(), expected.size());
+        EXPECT_EQ(res.body, expected);
+    }
+
+    // 3. String and Binary bodies borrow zero-copy and send exact Content-Length.
+    {
+        ClientResult res1 = run_script(
+                "directive svc = http \"@backend\";"
+                "let r1 = svc.request({method: \"POST\", path: \"/str\", body: \"hello world\", includeHeaders: true});"
+                "resp.setHeader(\"X-Seen-CT\", r1.headers[\"X-Seen-CT\"]);"
+                "resp.send(r1.status, r1.body);");
+        EXPECT_EQ(res1.status_code, 200) << res1.body;
+        EXPECT_EQ(res1.body, "hello world");
+        bool saw_text_ct = false;
+        for (const auto &[k, v]: res1.response_headers) {
+            if (k == "X-Seen-CT" && v == "text/plain;charset=utf-8") {
+                saw_text_ct = true;
+            }
+        }
+        EXPECT_TRUE(saw_text_ct);
+
+        ClientResult res2 = run_script(
+                "directive svc = http \"@backend\";"
+                "let r2 = svc.request({method: \"POST\", path: \"/bin\", body: binary.getUtf8Bytes(\"raw-bytes\"), "
+                "includeHeaders: true});"
+                "resp.setHeader(\"X-Seen-CT\", r2.headers[\"X-Seen-CT\"]);"
+                "resp.send(r2.status, r2.body);");
+        EXPECT_EQ(res2.status_code, 200) << res2.body;
+        EXPECT_EQ(res2.body, "raw-bytes");
+        bool saw_bin_ct = false;
+        for (const auto &[k, v]: res2.response_headers) {
+            if (k == "X-Seen-CT" && v == "application/octet-stream") {
+                saw_bin_ct = true;
+            }
+        }
+        EXPECT_TRUE(saw_bin_ct);
+    }
+
+    // 4. Host-form url rejection and maxResponseSize cap.
+    {
+        ClientResult res = run_script(
+                "directive svc = http \"@backend\";"
+                "let err1 = null;"
+                "try { svc.request({url: \"http://example.com/a\"}); } catch (e) { err1 = e; }"
+                "let err2 = null;"
+                "try { svc.request({method: \"POST\", path: \"/cap\", body: \"0123456789\", maxResponseSize: 4}); } "
+                "catch (e) { err2 = e; }"
+                "resp.sendJson(200, {err1: err1, err2: err2});");
+        EXPECT_EQ(res.status_code, 200) << res.body;
+        EXPECT_TRUE(contains(res.body, "http.request: 'url' is the request path?query")) << res.body;
+        EXPECT_TRUE(contains(res.body, "response body exceeds maxResponseSize")) << res.body;
+    }
+
+    // 5. proxyPass target construction: object query overrides inbound query; empty object clears it.
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/orig?keep=1";
+        ClientResult res = run_script("directive svc = http \"@backend\";"
+                                      "svc.proxyPass({path: \"/rewritten\", query: {k: \"a b\"}});",
+                                      std::move(req));
+        EXPECT_EQ(res.status_code, 200);
+        bool matched_uri = false;
+        for (const auto &[k, v]: res.response_headers) {
+            if (k == "X-Seen-Uri" && v == "/rewritten?k=a+b") {
+                matched_uri = true;
+            }
+        }
+        EXPECT_TRUE(matched_uri);
+    }
+
+    upstream.stop();
+}
+
 std::string json_of(const fiber::script::JsValue &value) {
     std::string out;
     fiber::json::StringSink sink(out);

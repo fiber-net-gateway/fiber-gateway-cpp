@@ -29,6 +29,13 @@ namespace fiber::util {
 //   - malformed UTF-8 in the decoded bytes is replaced with U+FFFD (mirrors Java's
 //     REPLACE decoder), so the result is always valid UTF-8
 
+// Exact byte length form_encode_into() writes for in (between in.size() and 3 * in.size()).
+[[nodiscard]] std::size_t form_encoded_size(std::string_view in) noexcept;
+
+// Encodes a single component into dst, which must hold form_encoded_size(in) bytes.
+// Returns the number of bytes written.
+std::size_t form_encode_into(std::string_view in, char *dst) noexcept;
+
 // Encodes a single component, appending to out. Never fails.
 void form_encode(std::string_view in, std::string &out);
 

@@ -28,19 +28,39 @@ bool is_unreserved(unsigned char b) noexcept {
 
 } // namespace
 
-void form_encode(std::string_view in, std::string &out) {
+std::size_t form_encoded_size(std::string_view in) noexcept {
+    std::size_t len = 0;
+    for (unsigned char b: in) {
+        len += (b == ' ' || is_unreserved(b)) ? 1 : 3;
+    }
+    return len;
+}
+
+std::size_t form_encode_into(std::string_view in, char *dst) noexcept {
     static constexpr char kHex[] = "0123456789ABCDEF"; // uppercase, matching Java caseDiff
+    std::size_t written = 0;
     for (unsigned char b: in) {
         if (b == ' ') {
-            out.push_back('+');
+            dst[written++] = '+';
         } else if (is_unreserved(b)) {
-            out.push_back(static_cast<char>(b));
+            dst[written++] = static_cast<char>(b);
         } else {
-            out.push_back('%');
-            out.push_back(kHex[(b >> 4) & 0x0F]);
-            out.push_back(kHex[b & 0x0F]);
+            dst[written++] = '%';
+            dst[written++] = kHex[(b >> 4) & 0x0F];
+            dst[written++] = kHex[b & 0x0F];
         }
     }
+    return written;
+}
+
+void form_encode(std::string_view in, std::string &out) {
+    const std::size_t added = form_encoded_size(in);
+    if (added == 0) {
+        return;
+    }
+    const std::size_t old_size = out.size();
+    out.resize(old_size + added);
+    (void) form_encode_into(in, out.data() + old_size);
 }
 
 bool form_percent_decode(std::string_view in, char *dst, std::size_t &len) noexcept {
