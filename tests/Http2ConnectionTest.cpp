@@ -1241,7 +1241,8 @@ private:
 
 DetachedTask run_client_request_header_send(std::shared_ptr<std::promise<ClientRequestHeaderRunOutcome>> promise) {
     ClientRequestHeaderRunOutcome outcome;
-    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{});
+    auto fake_transport =
+            std::make_unique<FakeHttpTransport>(std::vector<std::string>{}, std::vector<size_t>{}, false, true);
     auto *fake_transport_ptr = fake_transport.get();
 
     fiber::http::Http2Connection::Options options;
@@ -1325,8 +1326,10 @@ run_client_extended_connect_header_send(std::shared_ptr<std::promise<ClientExten
         settings_payload[1] = '\x08';
         settings_payload[5] = '\x01';
     }
-    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{
-            make_frame(static_cast<std::uint32_t>(settings_payload.size()), 0x4, 0x0, 0, settings_payload)});
+    auto fake_transport = std::make_unique<FakeHttpTransport>(
+            std::vector<std::string>{
+                    make_frame(static_cast<std::uint32_t>(settings_payload.size()), 0x4, 0x0, 0, settings_payload)},
+            std::vector<size_t>{}, false, true);
     auto *fake_transport_ptr = fake_transport.get();
 
     fiber::http::Http2Connection::Options options;
@@ -1358,6 +1361,7 @@ run_client_extended_connect_header_send(std::shared_ptr<std::promise<ClientExten
             false);
     outcome.stream_id = exchange.stream_id();
     if (outcome.header_result) {
+        fake_transport_ptr->release_eof();
         outcome.run_result = co_await connection.close_gate().join();
         outcome.support_after = exchange.extended_connect_support();
     }
@@ -1586,7 +1590,8 @@ DetachedTask run_client_response_body_read(std::shared_ptr<std::promise<ClientRe
     constexpr std::size_t kHeadersFrameHeaderSize = 9;
     const std::size_t split = kSettingsFrameSize + kHeadersFrameHeaderSize + 1;
     auto fake_transport = std::make_unique<FakeHttpTransport>(
-            std::vector<std::string>{response.substr(0, split), response.substr(split)});
+            std::vector<std::string>{response.substr(0, split), response.substr(split)}, std::vector<size_t>{}, false,
+            true);
     auto *fake_transport_ptr = fake_transport.get();
 
     fiber::http::Http2Connection::Options options;
@@ -1605,6 +1610,7 @@ DetachedTask run_client_response_body_read(std::shared_ptr<std::promise<ClientRe
             true);
     outcome.stream_id = exchange.stream_id();
     if (outcome.header_result) {
+        fake_transport_ptr->release_eof();
         outcome.run_result = co_await connection.close_gate().join();
         outcome.body_result = co_await exchange.read_body(64);
     }
@@ -1640,7 +1646,8 @@ run_client_response_headers_and_trailers_read(std::shared_ptr<std::promise<Clien
                                           },
                                           true);
 
-    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(response)});
+    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(response)},
+                                                              std::vector<size_t>{}, false, true);
     auto *fake_transport_ptr = fake_transport.get();
 
     fiber::http::Http2Connection::Options options;
@@ -1659,6 +1666,7 @@ run_client_response_headers_and_trailers_read(std::shared_ptr<std::promise<Clien
             true);
     outcome.stream_id = exchange.stream_id();
     if (outcome.header_result) {
+        fake_transport_ptr->release_eof();
         outcome.run_result = co_await connection.close_gate().join();
     }
     if (outcome.run_result) {
@@ -1697,7 +1705,8 @@ run_client_response_header_end_stream_read(std::shared_ptr<std::promise<ClientRe
                                           },
                                           true);
 
-    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(response)});
+    auto fake_transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(response)},
+                                                              std::vector<size_t>{}, false, true);
     auto *fake_transport_ptr = fake_transport.get();
 
     fiber::http::Http2Connection::Options options;
@@ -1716,6 +1725,7 @@ run_client_response_header_end_stream_read(std::shared_ptr<std::promise<ClientRe
             true);
     outcome.stream_id = exchange.stream_id();
     if (outcome.header_result) {
+        fake_transport_ptr->release_eof();
         outcome.run_result = co_await connection.close_gate().join();
     }
     if (outcome.run_result) {
@@ -8225,5 +8235,215 @@ TEST(Http2ConnectionTest, DestroyingQueuedResponseHeadersStillResetsPeerStream) 
         ASSERT_EQ(frames.size(), 1U) << describe_frames(frames);
         EXPECT_EQ(frames[0].type, kRstStreamFrameType);
         EXPECT_EQ(frames[0].payload, kRstCancelPayload);
+    });
+}
+
+TEST(Http2ConnectionTest, ReadEofWithReadyStreamsAndExhaustedConnectionWindowClosesCleanly) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.initial_connection_send_window = 10;
+        run_client_send_scenario(
+                options,
+                [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw1 = attach_raw_stream(connection);
+                    RawStream raw2 = attach_raw_stream(connection);
+                    RawSendProbe probe1;
+                    RawSendProbe probe2;
+
+                    auto send1 = send_raw_data(raw1.stream, &probe1, 10, 10);
+                    auto send2 = send_raw_data(raw2.stream, &probe2, 5, 5);
+                    auto handle1 = start_task(send1);
+                    auto handle2 = start_task(send2);
+                    EXPECT_EQ(raw1.stream->outbound_hook_.state_, Http2HookState::Ready);
+                    EXPECT_EQ(raw2.stream->outbound_hook_.state_, Http2HookState::Ready);
+
+                    transport.release_eof();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(5));
+
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closed);
+                    EXPECT_TRUE(connection.outbound_ready_queue_.empty());
+                    EXPECT_TRUE(connection.connection_window_waiters_.empty());
+                    EXPECT_EQ(probe1.encode_calls, 0U);
+                    EXPECT_EQ(probe2.encode_calls, 0U);
+                    EXPECT_TRUE(handle1.done());
+                    EXPECT_TRUE(handle2.done());
+                    if (handle1.done()) {
+                        auto result = handle1.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::Canceled);
+                        }
+                    }
+                    if (handle2.done()) {
+                        auto result = handle2.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::Canceled);
+                        }
+                    }
+                    if (connection.state() == fiber::http::Http2Connection::State::Closed) {
+                        auto closed = co_await connection.close_gate().join();
+                        EXPECT_TRUE(closed.has_value());
+                    }
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, ReadEofRejectsNewStreamSendsWhileFlushingClosingConnection) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.initial_connection_send_window = 10;
+        run_client_send_scenario(
+                options,
+                [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw1 = attach_raw_stream(connection);
+                    RawStream raw2 = attach_raw_stream(connection);
+                    RawSendProbe probe1;
+                    RawSendProbe probe2;
+
+                    transport.limit_writes(0);
+                    auto send1 = send_raw_data(raw1.stream, &probe1, 10, 10);
+                    auto handle1 = start_task(send1);
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(raw1.stream->outbound_hook_.state_, Http2HookState::InFlight);
+                    EXPECT_EQ(connection.conn_send_window_, 0);
+
+                    transport.release_eof();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closing);
+
+                    auto late = co_await send_raw_data(raw2.stream, &probe2, 5, 5);
+                    EXPECT_FALSE(late.has_value());
+                    if (!late) {
+                        EXPECT_EQ(late.error(), fiber::common::IoErr::Canceled);
+                    }
+                    EXPECT_EQ(probe2.encode_calls, 0U);
+                    EXPECT_TRUE(connection.connection_window_waiters_.empty());
+                    EXPECT_EQ(raw2.stream->outbound_hook_.state_, Http2HookState::Idle);
+
+                    transport.release_writes();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(5));
+
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closed);
+                    EXPECT_TRUE(handle1.done());
+                    if (handle1.done()) {
+                        auto result = handle1.promise().result();
+                        EXPECT_TRUE(result.has_value());
+                        if (result) {
+                            EXPECT_EQ(*result, 10U);
+                        }
+                    }
+                    if (connection.state() == fiber::http::Http2Connection::State::Closed) {
+                        auto closed = co_await connection.close_gate().join();
+                        EXPECT_TRUE(closed.has_value());
+                    }
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, ReadEofWithInFlightMultiBatchDataStopsRequeueWhenWindowExhausted) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.initial_connection_send_window = 10;
+        run_client_send_scenario(
+                options,
+                [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw = attach_raw_stream(connection);
+                    RawSendProbe probe;
+
+                    transport.limit_writes(0);
+                    auto send = send_raw_data(raw.stream, &probe, 20, 10);
+                    auto handle = start_task(send);
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(raw.stream->outbound_hook_.state_, Http2HookState::InFlight);
+                    EXPECT_EQ(connection.conn_send_window_, 0);
+                    EXPECT_TRUE(connection.outbound_ready_queue_.empty());
+                    EXPECT_TRUE(connection.connection_window_waiters_.empty());
+
+                    transport.release_eof();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closing);
+
+                    transport.release_writes();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(5));
+
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closed);
+                    EXPECT_TRUE(connection.outbound_ready_queue_.empty());
+                    EXPECT_TRUE(connection.connection_window_waiters_.empty());
+                    EXPECT_EQ(probe.encode_calls, 1U);
+                    EXPECT_TRUE(handle.done());
+                    if (handle.done()) {
+                        auto result = handle.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::Canceled);
+                        }
+                    }
+                    if (connection.state() == fiber::http::Http2Connection::State::Closed) {
+                        auto closed = co_await connection.close_gate().join();
+                        EXPECT_TRUE(closed.has_value());
+                    }
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, ConnectionErrorGoawayWithReadyStreamsAndExhaustedWindowClosesCleanly) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        constexpr std::uint8_t kGoawayFrameType = 0x7;
+        constexpr std::uint8_t kContinuationFrameType = 0x9;
+        fiber::http::Http2Connection::Options options;
+        options.initial_connection_send_window = 10;
+        run_client_send_scenario(
+                options,
+                [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw1 = attach_raw_stream(connection);
+                    RawStream raw2 = attach_raw_stream(connection);
+                    RawSendProbe probe1;
+                    RawSendProbe probe2;
+
+                    auto send1 = send_raw_data(raw1.stream, &probe1, 10, 10);
+                    auto send2 = send_raw_data(raw2.stream, &probe2, 5, 5);
+                    auto handle1 = start_task(send1);
+                    auto handle2 = start_task(send2);
+                    EXPECT_EQ(raw1.stream->outbound_hook_.state_, Http2HookState::Ready);
+                    EXPECT_EQ(raw2.stream->outbound_hook_.state_, Http2HookState::Ready);
+
+                    // Unsolicited CONTINUATION triggers raise_connection_error(ProtocolError)
+                    // -> close_after_connection_error(IoErr::Invalid) with GOAWAY flush.
+                    transport.append_read_chunk(make_frame(0, kContinuationFrameType, 0x4, 1, ""));
+                    co_await fiber::async::sleep(std::chrono::milliseconds(5));
+
+                    EXPECT_EQ(connection.state(), fiber::http::Http2Connection::State::Closed);
+                    EXPECT_TRUE(connection.outbound_ready_queue_.empty());
+                    EXPECT_TRUE(connection.connection_window_waiters_.empty());
+                    EXPECT_EQ(probe1.encode_calls, 0U);
+                    EXPECT_EQ(probe2.encode_calls, 0U);
+                    EXPECT_TRUE(handle1.done());
+                    EXPECT_TRUE(handle2.done());
+                    if (handle1.done()) {
+                        auto result = handle1.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
+                        }
+                    }
+                    if (handle2.done()) {
+                        auto result = handle2.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
+                        }
+                    }
+                    const auto frames = parse_frames(strip_client_initial_flight(transport.written()));
+                    EXPECT_EQ(count_frames(frames, kGoawayFrameType), 1U) << describe_frames(frames);
+                    EXPECT_EQ(count_frames(frames, kDataFrameType), 0U) << describe_frames(frames);
+                    if (connection.state() == fiber::http::Http2Connection::State::Closed) {
+                        auto closed = co_await connection.close_gate().join();
+                        EXPECT_FALSE(closed.has_value());
+                        if (!closed) {
+                            EXPECT_EQ(closed.error(), fiber::common::IoErr::Invalid);
+                        }
+                    }
+                });
     });
 }

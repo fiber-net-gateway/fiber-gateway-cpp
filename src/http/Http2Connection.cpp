@@ -421,7 +421,13 @@ void Http2Connection::handle_read_eof() noexcept {
         return;
     }
     inbound_eof_ = true;
+    stop_sending_requested_ = true;
+    stop_sending_reason_ = common::IoErr::Canceled;
+    clear_inbound_stream();
     transition_state(State::Closing);
+    if (state_ == State::Closed || outbound_closed_) {
+        return;
+    }
     close_flush_outbound_ = true;
     close_outbound();
 }
@@ -947,7 +953,7 @@ void Http2Connection::close_after_connection_error(common::IoErr reason) noexcep
     stop_sending_reason_ = reason;
     clear_inbound_stream();
     transition_state(State::Closing);
-    if (state_ == State::Closed) {
+    if (state_ == State::Closed || outbound_closed_) {
         return;
     }
     close_flush_outbound_ = true;
@@ -2018,6 +2024,7 @@ void Http2Connection::queue_stream_send(Http2Stream &stream) noexcept {
     FIBER_ASSERT(stream.outbound_operation_);
     FIBER_ASSERT(stream.outbound_kind_ != Http2OutboundKind::None);
     FIBER_ASSERT(stream.outbound_hook_.state_ == Http2OutboundHook::State::Idle);
+    FIBER_ASSERT(!outbound_closed_);
     if (wait_for_send_window(stream)) {
         return;
     }
@@ -2100,6 +2107,10 @@ void Http2Connection::encode_stream_batch(Http2Stream &stream) noexcept {
 // watermark, so a control frame never waits behind more than the watermark
 // plus one batch.
 void Http2Connection::encode_ready_streams() noexcept {
+    if (outbound_closed_) {
+        FIBER_ASSERT(outbound_ready_queue_.empty());
+        return;
+    }
     while (inflight_outbound_chain_.readable_bytes() < kOutboundEncodeWatermark) {
         Http2OutboundHook *hook = outbound_ready_queue_.front();
         if (!hook) {
@@ -2122,6 +2133,9 @@ common::IoErr Http2Connection::request_stream_send(Http2Stream &stream) noexcept
     }
     if (stop_sending_requested_) {
         return stop_sending_reason_;
+    }
+    if (outbound_closed_ || state_ == State::Closing) {
+        return stop_sending_reason_ != common::IoErr::None ? stop_sending_reason_ : common::IoErr::Canceled;
     }
 
     stream.outbound_kind_ = stream.outbound_operation_.ops->kind;
@@ -2164,6 +2178,9 @@ void Http2Connection::cancel_stream_send(Http2Stream &stream, common::IoErr reas
 }
 
 void Http2Connection::on_stream_send_window_update(Http2Stream &stream) noexcept {
+    if (outbound_closed_ || stop_sending_requested_) {
+        return;
+    }
     Http2OutboundHook &hook = stream.outbound_hook_;
     if (hook.state_ != Http2OutboundHook::State::WaitStreamWindow || stream.send_window_ <= 0 ||
         stream.close_reason_ != common::IoErr::None) {
@@ -2174,7 +2191,7 @@ void Http2Connection::on_stream_send_window_update(Http2Stream &stream) noexcept
 }
 
 void Http2Connection::wake_connection_window_waiters() noexcept {
-    if (conn_send_window_ <= 0) {
+    if (conn_send_window_ <= 0 || outbound_closed_ || stop_sending_requested_) {
         return;
     }
     // Every waiter requeues. Encoding charges the window in queue order, and a
@@ -2197,13 +2214,17 @@ void Http2Connection::clear_window_waits() noexcept {
     while (Http2OutboundHook *hook = connection_window_waiters_.front()) {
         connection_window_waiters_.erase(*hook);
         hook->state_ = Http2OutboundHook::State::Idle;
-        static_cast<Http2Stream *>(hook->ctx_)->outbound_kind_ = Http2OutboundKind::None;
+        auto *stream = static_cast<Http2Stream *>(hook->ctx_);
+        FIBER_ASSERT(stream != nullptr);
+        stream->outbound_kind_ = Http2OutboundKind::None;
+        stream->outbound_pending_flow_controlled_bytes_ = 0;
     }
     for (Http2Stream *stream = owned_stream_list_.front(); stream != nullptr;
          stream = owned_stream_list_.next_of(*stream)) {
         if (stream->outbound_hook_.state_ == Http2OutboundHook::State::WaitStreamWindow) {
             stream->outbound_hook_.state_ = Http2OutboundHook::State::Idle;
             stream->outbound_kind_ = Http2OutboundKind::None;
+            stream->outbound_pending_flow_controlled_bytes_ = 0;
         }
     }
 }
@@ -2298,6 +2319,16 @@ void Http2Connection::close_outbound() noexcept {
     }
     outbound_closed_ = true;
     clear_window_waits();
+    // Withdraw queued sends that have not been encoded yet; closing the
+    // streams reports their operations once the in-flight chain finishes.
+    while (Http2OutboundHook *hook = outbound_ready_queue_.front()) {
+        outbound_ready_queue_.erase(*hook);
+        hook->state_ = Http2OutboundHook::State::Idle;
+        auto *stream = static_cast<Http2Stream *>(hook->ctx_);
+        FIBER_ASSERT(stream != nullptr);
+        stream->outbound_kind_ = Http2OutboundKind::None;
+        stream->outbound_pending_flow_controlled_bytes_ = 0;
+    }
     if (outbound_idle()) {
         outbound_stopped_ = true;
     }
@@ -2349,7 +2380,12 @@ void Http2Connection::drop_outbound_hook(Http2OutboundHook &hook) noexcept {
 
 void Http2Connection::on_stream_outbound_idle(Http2Stream &stream) noexcept {
     if (stream.close_reason_ == common::IoErr::None && stream.outbound_kind_ != Http2OutboundKind::None) {
-        queue_stream_send(stream);
+        if (outbound_closed_ || stop_sending_requested_) {
+            stream.outbound_kind_ = Http2OutboundKind::None;
+            stream.outbound_pending_flow_controlled_bytes_ = 0;
+        } else {
+            queue_stream_send(stream);
+        }
     }
     try_release_stream(stream);
 }
