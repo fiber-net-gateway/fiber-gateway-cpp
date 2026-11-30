@@ -1768,3 +1768,256 @@ TEST(Http3ServerConnectionTest, AcceptsRequestStreamWhileStarting) {
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, HeaderTimeoutClosesStalledEmptyAndPartialRequestStreams) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.header_timeout = 100ms;
+        ctx.options.idle_connection_timeout = 5s;
+        std::atomic<int> invoked{0};
+        auto follow_up_done = std::make_shared<std::promise<void>>();
+        auto follow_up_future = follow_up_done->get_future();
+        ctx.handler = [&invoked, follow_up_done](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            if (invoked.fetch_add(1, std::memory_order_relaxed) == 0) {
+                follow_up_done->set_value();
+            }
+            co_return;
+        };
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            // Stream 0: empty open request stream (no frame bytes, no FIN).
+            const std::vector<std::uint8_t> empty{};
+            feed_stream(h3.quic(), 0, empty, false);
+
+            // Stream 4: truncated HEADERS frame header claiming 32 bytes of payload.
+            const std::vector<std::uint8_t> partial_headers{
+                    static_cast<std::uint8_t>(fiber::http::Http3FrameType::Headers), 0x20, 0x00};
+            feed_stream(h3.quic(), 4, partial_headers, false);
+
+            EXPECT_EQ(h3.active_server_request_count(), 2U);
+            EXPECT_FALSE(h3.idle_timer_armed());
+
+            for (int i = 0; i < 100 && h3.active_server_request_count() != 0; ++i) {
+                co_await fiber::async::sleep(10ms);
+            }
+            EXPECT_EQ(h3.active_server_request_count(), 0U);
+            EXPECT_EQ(invoked.load(), 0);
+            EXPECT_EQ(h3.quic().find_stream(0), nullptr);
+            EXPECT_EQ(h3.quic().find_stream(4), nullptr);
+            EXPECT_TRUE(h3.idle_timer_armed());
+
+            // Connection stays usable after timed-out streams are retired.
+            HeaderList headers{
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/after-timeout"},
+            };
+            auto request = headers_frame(headers);
+            feed_stream(h3.quic(), 8, request, true);
+            done.set_value();
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(follow_up_future.wait_for(2s), std::future_status::ready);
+        EXPECT_EQ(invoked.load(), 1);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, HeaderTimeoutCapsTotalTimeAcrossSlowUnknownAndHeaderFrames) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.header_timeout = 120ms;
+        std::atomic<int> invoked{0};
+        ctx.handler = [&invoked](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            invoked.fetch_add(1, std::memory_order_relaxed);
+            co_return;
+        };
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            std::vector<std::uint8_t> wire;
+            // Preceding unknown frame (type 0x21, 6-byte payload) + valid HEADERS frame.
+            append_varint(wire, 0x21);
+            append_varint(wire, 6);
+            wire.insert(wire.end(), 6, 0x41);
+            append_frame(wire, headers_frame({
+                                       {":method", "GET"},
+                                       {":scheme", "https"},
+                                       {":authority", "example.com"},
+                                       {":path", "/slowloris"},
+                               }));
+
+            // Trickle 1 byte every 30ms: each gap is well below header_timeout (120ms),
+            // so only a total deadline catches this stream.
+            std::size_t sent = 0;
+            while (sent < wire.size()) {
+                const std::vector<std::uint8_t> one{wire[sent]};
+                const bool fin = sent + 1 == wire.size();
+                feed_stream(h3.quic(), 0, one, fin, sent);
+                ++sent;
+                co_await fiber::async::sleep(30ms);
+                if (h3.active_server_request_count() == 0) {
+                    break;
+                }
+            }
+            EXPECT_EQ(h3.active_server_request_count(), 0U);
+            EXPECT_LT(sent, wire.size());
+            EXPECT_EQ(invoked.load(), 0);
+            done.set_value();
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, HeaderTimeoutDisabledAllowsDelayedHeaders) {
+    for (const auto disabled_value: {0ms, std::chrono::milliseconds::max()}) {
+        ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+            fiber::event::EventLoopGroup group(1);
+            group.start();
+            auto options = fiber::test::quic_options();
+            fiber::test::QuicTestEndpoint endpoint(group.at(0));
+            ServerRequestContext ctx;
+            ctx.options.header_timeout = disabled_value;
+            auto invoked = std::make_shared<std::promise<void>>();
+            auto invoked_future = invoked->get_future();
+            ctx.handler = [invoked](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+                invoked->set_value();
+                co_return;
+            };
+            ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+            auto &h3 = fixture.connection();
+            auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+            ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+            std::promise<void> done;
+            auto future = done.get_future();
+            fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+                auto request = headers_frame({
+                        {":method", "GET"},
+                        {":scheme", "https"},
+                        {":authority", "example.com"},
+                        {":path", "/disabled-timeout"},
+                });
+                EXPECT_GT(request.size(), 2U);
+                if (request.size() <= 2U) {
+                    done.set_value();
+                    co_return;
+                }
+                const std::vector<std::uint8_t> first(request.begin(), request.begin() + 2);
+                const std::vector<std::uint8_t> rest(request.begin() + 2, request.end());
+                feed_stream(h3.quic(), 0, first, false, 0);
+                co_await fiber::async::sleep(50ms);
+                EXPECT_EQ(h3.active_server_request_count(), 1U);
+                feed_stream(h3.quic(), 0, rest, true, first.size());
+                done.set_value();
+            });
+
+            ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+            EXPECT_EQ(invoked_future.wait_for(2s), std::future_status::ready);
+
+            fixture.finish();
+            group.stop();
+            group.join();
+        });
+    }
+}
+
+TEST(Http3ServerConnectionTest, TrailerReadRespectsCallerReadBodyTimeout) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.header_timeout = 5s;
+
+        struct TrailerTimeoutOutcome {
+            fiber::common::IoErr first_error = fiber::common::IoErr::None;
+            std::string first_body;
+            fiber::common::IoErr second_error = fiber::common::IoErr::None;
+        };
+        auto outcome_promise = std::make_shared<std::promise<TrailerTimeoutOutcome>>();
+        auto outcome_future = outcome_promise->get_future();
+        ctx.handler = [outcome_promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            TrailerTimeoutOutcome outcome;
+            auto first = co_await exchange.read_body(64, 1s);
+            if (!first) {
+                outcome.first_error = first.error();
+                outcome_promise->set_value(std::move(outcome));
+                co_return;
+            }
+            auto bytes = chain_to_bytes(std::move(*first));
+            outcome.first_body.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+
+            auto second = co_await exchange.read_body(64, 100ms);
+            if (!second) {
+                outcome.second_error = second.error();
+            }
+            outcome_promise->set_value(std::move(outcome));
+            co_return;
+        };
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> fed;
+        auto fed_future = fed.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            std::vector<std::uint8_t> request = headers_frame({
+                    {":method", "POST"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/trailer-timeout"},
+            });
+            append_frame(request, data_frame("abc"));
+            // Start a HEADERS trailer frame claiming 32 bytes, send only 1 byte of payload, no FIN.
+            request.push_back(static_cast<std::uint8_t>(fiber::http::Http3FrameType::Headers));
+            request.push_back(0x20);
+            request.push_back(0x00);
+            feed_stream(h3.quic(), 0, request, false, 0);
+            fed.set_value();
+            co_return;
+        });
+
+        ASSERT_EQ(fed_future.wait_for(2s), std::future_status::ready);
+        ASSERT_EQ(outcome_future.wait_for(2s), std::future_status::ready);
+        auto outcome = outcome_future.get();
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::None);
+        EXPECT_EQ(outcome.first_body, "abc");
+        EXPECT_EQ(outcome.second_error, fiber::common::IoErr::TimedOut);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}

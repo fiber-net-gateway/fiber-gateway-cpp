@@ -1641,4 +1641,165 @@ TEST(Http3EndpointTest, StreamedAutoBodyThroughPipeCompletes) {
     client_group.join();
 }
 
+// Client connects over real HTTP/3, opens a bidirectional request stream with a
+// truncated HEADERS frame, and keeps QUIC alive with keepalive PINGs. The
+// server's header_timeout must abort the incomplete request stream so graceful
+// shutdown (Server::stop_and_wait) completes instead of hanging on drain.
+DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fiber::net::SocketAddress server_addr,
+                                               std::string cert_path, std::shared_ptr<std::promise<void>> stream_opened,
+                                               std::shared_future<void> hold,
+                                               std::promise<fiber::common::IoErr> *promise) {
+    fiber::quic::QuicUdpEndpoint endpoint(*loop);
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    auto endpoint_ready = endpoint.init(endpoint_options);
+    if (!endpoint_ready) {
+        stream_opened->set_value();
+        promise->set_value(endpoint_ready.error());
+        co_return;
+    }
+
+    auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+    if (!trust_store) {
+        co_await endpoint.shutdown();
+        stream_opened->set_value();
+        promise->set_value(trust_store.error());
+        co_return;
+    }
+
+    fiber::http::Http3Client::Options client_options{};
+    client_options.tls.trust_store = trust_store->get();
+    client_options.tls.verify_peer = true;
+    fiber::http::Http3Client client(endpoint, client_options);
+
+    auto started = endpoint.start();
+    if (!started) {
+        co_await endpoint.shutdown();
+        stream_opened->set_value();
+        promise->set_value(started.error());
+        co_return;
+    }
+
+    fiber::http::Http3ClientConnectOptions connect_options{};
+    connect_options.remote_addr = server_addr;
+    connect_options.server_name = "localhost";
+    connect_options.handshake_timeout = 3s;
+    connect_options.keepalive_interval = 50ms;
+    fiber::http::Http3ClientConnection connection(client, connect_options);
+    auto connected = co_await connection.connect();
+    if (!connected) {
+        co_await endpoint.shutdown();
+        stream_opened->set_value();
+        promise->set_value(connected.error().io_error);
+        co_return;
+    }
+
+    fiber::common::IoErr result = fiber::common::IoErr::None;
+    {
+        auto *raw_stream =
+                new fiber::quic::QuicStream(nullptr, [](void *, fiber::quic::QuicStream &s) noexcept { delete &s; });
+        auto lease = fiber::quic::QuicStream::Lease::adopt(raw_stream);
+        auto attached = co_await connection.local_stream_gate().attach(std::move(lease),
+                                                                       fiber::quic::QuicStreamType::Bidirectional, 2s);
+        if (!attached) {
+            result = attached.error();
+            stream_opened->set_value();
+        } else {
+            auto hold_stream = (*attached)->lease();
+            // Send a truncated HEADERS frame header (type=0x01, length=32) with no FIN.
+            constexpr std::uint8_t kPartialHeaders[] = {0x01, 0x20, 0x00};
+            auto written = co_await hold_stream->write(kPartialHeaders, sizeof(kPartialHeaders), false, 2s);
+            if (!written) {
+                result = written.error();
+            }
+            // Give the server loop time to receive and attach the request stream.
+            co_await fiber::async::sleep(50ms);
+            stream_opened->set_value();
+
+            while (hold.wait_for(0ms) != std::future_status::ready) {
+                co_await fiber::async::sleep(10ms);
+            }
+            hold_stream->close();
+        }
+    }
+
+    connection.shutdown(fiber::http::Http3ErrorCode::NoError);
+    co_await endpoint.shutdown();
+    co_await connection.wait_closed();
+    promise->set_value(result);
+    co_return;
+}
+
+TEST(Http3EndpointTest, GracefulShutdownCompletesWhenClientHoldsHalfOpenRequestStream) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(1);
+    fiber::event::EventLoopGroup client_group(1);
+    group.start();
+    client_group.start();
+
+    std::atomic<int> handled{0};
+    fiber::http::Http3ServerOptions http3_options{};
+    http3_options.header_timeout = 200ms;
+
+    RunningServer running;
+    running.server = std::make_unique<Server>(group.at(0), fiber::http::HttpHandler{});
+    running.endpoint = running.server->add_endpoint<Http3Endpoint>(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .http3 = http3_options,
+            .handler =
+                    [&handled](fiber::http::HttpExchange &exchange) {
+                        handled.fetch_add(1, std::memory_order_relaxed);
+                        return write_text(exchange, 200, "unexpected");
+                    },
+    });
+    ASSERT_NE(running.endpoint, nullptr);
+    ASSERT_TRUE(running.server->start().has_value());
+    spawn_serve(running, group.at(0));
+
+    const fiber::net::SocketAddress server_addr = running.endpoint->local_addr();
+    ASSERT_NE(server_addr.port(), 0);
+
+    auto stream_opened = std::make_shared<std::promise<void>>();
+    auto stream_opened_future = stream_opened->get_future();
+    std::promise<void> release_client;
+    auto hold = release_client.get_future().share();
+    std::promise<fiber::common::IoErr> client_promise;
+    auto client_future = client_promise.get_future();
+    const std::string cert_path = tls.cert.path();
+    fiber::async::spawn(client_group.at(0),
+                        [&client_group, server_addr, cert_path, stream_opened, hold, &client_promise]() {
+                            return run_http3_client_half_open_header(&client_group.at(0), server_addr, cert_path,
+                                                                     stream_opened, hold, &client_promise);
+                        });
+
+    ASSERT_EQ(stream_opened_future.wait_for(5s), std::future_status::ready);
+
+    // Trigger stop_and_wait() while the client keeps the QUIC connection alive
+    // and holds the half-open request stream open.
+    std::promise<void> stop_done;
+    auto stop_future = stop_done.get_future();
+    fiber::async::spawn(group.at(0), [&running, &stop_done]() -> DetachedTask {
+        co_await running.server->stop_and_wait();
+        stop_done.set_value();
+        co_return;
+    });
+
+    ASSERT_EQ(stop_future.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(running.serve_done.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(running.server->state(), Server::State::Stopped);
+    EXPECT_EQ(handled.load(), 0);
+
+    release_client.set_value();
+    ASSERT_EQ(client_future.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(client_future.get(), fiber::common::IoErr::None);
+
+    group.stop();
+    group.join();
+    client_group.stop();
+    client_group.join();
+}
+
 } // namespace

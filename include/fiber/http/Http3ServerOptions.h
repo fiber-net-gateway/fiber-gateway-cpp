@@ -40,8 +40,9 @@ struct Http3ServerOptions {
     // streams, so QUIC's own stream count never reaches zero.
     std::chrono::milliseconds idle_connection_timeout{70'000};
     std::chrono::milliseconds max_ack_delay{25};
-    // Budget for reading one request body chunk.
-    std::chrono::seconds body_timeout{60};
+    // Total budget for receiving and decoding one request head (including any
+    // preceding unknown frames). Zero or max() disables it.
+    std::chrono::milliseconds header_timeout{std::chrono::seconds(10)};
     // Request-header arena sizing for the large path.
     std::size_t header_large_size = static_cast<std::size_t>(32 * 1024);
     std::uint64_t ack_delay_exponent = 3;

@@ -81,10 +81,10 @@ private:
 
     async::DetachedTask run_read_loop(quic::QuicStream::Lease lease) noexcept;
     async::Task<common::IoResult<void>> parse_request_header() noexcept;
-    async::Task<common::IoResult<void>> parse_header_block(HeaderBlockTarget target,
-                                                           std::uint64_t payload_length) noexcept;
+    async::Task<common::IoResult<void>> parse_header_block(HeaderBlockTarget target, std::uint64_t payload_length,
+                                                           std::chrono::steady_clock::time_point deadline) noexcept;
     async::Task<common::IoResult<void>> skip_frame_payload(std::uint64_t payload_length,
-                                                           std::chrono::milliseconds timeout) noexcept;
+                                                           std::chrono::steady_clock::time_point deadline) noexcept;
     async::Task<common::IoResult<void>> read_more_input(std::chrono::milliseconds timeout) noexcept;
     [[nodiscard]] Http3ParseStatus parse_frame_header_once() noexcept;
     [[nodiscard]] common::IoErr begin_body_frame(const Http3FrameHeader &header) noexcept;
@@ -106,7 +106,7 @@ private:
     const HttpHandler *handler_ = nullptr;
     std::shared_ptr<const HttpHandler> handler_owner_{};
     std::uint32_t max_qpack_string_size_ = 0;
-    std::chrono::milliseconds body_timeout_{};
+    std::chrono::milliseconds header_timeout_{};
     Http3FrameHeaderParser frame_parser_;
     Http3FrameHeader current_frame_{};
     std::uint64_t frame_payload_remaining_ = 0;
