@@ -632,7 +632,7 @@ Http1ExchangeIo::read_request_trailers(HttpExchange &exchange, std::chrono::mill
                     co_return std::unexpected(trailing_result.error());
                 }
                 mem::IoBuf trailing = std::move(*trailing_result);
-                if (!connection_->inbound_bufs().append(std::move(trailing))) {
+                if (!connection_->inbound_bufs().prepend(std::move(trailing))) {
                     co_return std::unexpected(common::IoErr::NoMem);
                 }
             }

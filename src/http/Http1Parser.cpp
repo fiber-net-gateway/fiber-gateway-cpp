@@ -173,7 +173,7 @@ ParseCode RequestLineParser::replace_buf_ptr(mem::IoBuf *old_chain, mem::IoBuf *
     std::uint8_t *new_buf_start = new_chain->writable_data();
     std::uint8_t *old = line_.request_start;
     auto length = static_cast<std::size_t>(old_chain->readable_data() - old);
-    if (new_chain->writable() < length) {
+    if (new_chain->writable() <= length) {
         return ParseCode::HeaderTooLarge;
     }
     FIBER_ASSERT(length > 0);
@@ -754,7 +754,7 @@ ParseCode ResponseLineParser::replace_buf_ptr(mem::IoBuf *old_buf, mem::IoBuf *n
     std::uint8_t *new_buf_start = new_buf->writable_data();
     std::uint8_t *old = line_.line_start;
     auto length = static_cast<std::size_t>(old_buf->readable_data() - old);
-    if (new_buf->writable() < length) {
+    if (new_buf->writable() <= length) {
         return ParseCode::HeaderTooLarge;
     }
     FIBER_ASSERT(length > 0);
@@ -959,7 +959,7 @@ ParseCode HeaderLineParser::replace_buf_ptr(mem::IoBuf *old_chain, mem::IoBuf *n
     std::uint8_t *new_buf_start = new_chain->writable_data();
     std::uint8_t *old = line_.header_name_start;
     auto length = static_cast<std::size_t>(old_chain->readable_data() - old);
-    if (new_chain->writable() < length) {
+    if (new_chain->writable() <= length) {
         return ParseCode::HeaderTooLarge;
     }
     FIBER_ASSERT(length > 0);

@@ -38,6 +38,9 @@ common::IoResult<void> Http1HeaderParseBuffer::grow() noexcept {
     mem::IoBuf next = std::move(*next_result);
     std::size_t readable = old.readable();
     if (readable > 0) {
+        if (next.writable() < readable) {
+            return std::unexpected(common::IoErr::MessageTooLarge);
+        }
         std::memcpy(next.writable_data(), old.readable_data(), readable);
         next.commit(readable);
         next.consume(readable);
@@ -97,10 +100,7 @@ std::size_t Http1HeaderParseBuffer::next_capacity() const noexcept {
     if (growth_count_ >= options_.large_num) {
         return 0;
     }
-    if (options_.large_size > std::numeric_limits<std::size_t>::max() - buf_.capacity()) {
-        return 0;
-    }
-    return buf_.capacity() + options_.large_size;
+    return options_.large_size;
 }
 
 common::IoResult<mem::IoBuf> Http1HeaderParseBuffer::allocate_next() const noexcept {

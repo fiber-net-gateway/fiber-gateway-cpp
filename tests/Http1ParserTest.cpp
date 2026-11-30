@@ -158,7 +158,7 @@ fiber::http::ParseCode parse_header_with_limit(std::string_view input, std::size
     fiber::http::HeaderLineParser parser;
     fiber::http::Http1HeaderParseBuffer storage({
             .init_size = 16,
-            .large_size = 16,
+            .large_size = 32,
             .large_num = 1,
     });
     EXPECT_TRUE(storage.ensure_init());
@@ -169,7 +169,12 @@ fiber::http::ParseCode parse_header_with_limit(std::string_view input, std::size
             if (!storage.can_grow()) {
                 return fiber::http::ParseCode::HeaderTooLarge;
             }
-            EXPECT_TRUE(storage.grow_and_replace(parser));
+            auto grow_result = storage.grow_and_replace(parser);
+            if (!grow_result) {
+                return grow_result.error() == fiber::common::IoErr::MessageTooLarge
+                               ? fiber::http::ParseCode::HeaderTooLarge
+                               : fiber::http::ParseCode::InvalidHeader;
+            }
         }
 
         const std::size_t count = std::min({chunk_size, input.size() - offset, storage.buf().writable()});

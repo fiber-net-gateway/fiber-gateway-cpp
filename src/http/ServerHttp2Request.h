@@ -111,6 +111,10 @@ private:
                                           bool value_stable) noexcept;
     static common::IoErr handle_protocol(ServerHttp2Request &request, std::string_view value,
                                          bool value_stable) noexcept;
+    [[nodiscard]] common::IoErr account_field(std::size_t name_len, std::size_t value_len) noexcept;
+    [[nodiscard]] common::IoErr handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept;
+    [[nodiscard]] common::IoErr handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
+                                                     Http2HpackDecoder::FieldView *out) noexcept;
     [[nodiscard]] common::IoErr materialize_name_raw(const std::uint8_t *data, std::size_t len, std::string_view &out,
                                                      std::uint64_t &name_hash) noexcept;
     [[nodiscard]] common::IoErr materialize_name_huffman(const std::uint8_t *data, std::size_t len,
@@ -153,7 +157,11 @@ private:
     ResponseConnectionMode response_connection_mode_ = ResponseConnectionMode::Auto;
     std::string_view pending_name_;
     std::uint64_t pending_name_hash_ = 0;
+    std::size_t pending_name_len_ = 0;
+    std::size_t current_header_list_size_ = 0;
     bool pending_name_stable_ = false;
+    bool pending_name_discarded_ = false;
+    bool header_block_too_large_ = false;
 };
 
 } // namespace fiber::http

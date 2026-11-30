@@ -66,6 +66,8 @@ Http2Connection::Options Http2Endpoint::make_connection_options() const noexcept
     options.role = Http2Connection::ConnectionRole::Server;
     options.read_timeout = options_.http2.read_timeout;
     options.write_timeout = options_.http2.write_timeout;
+    options.max_header_field_size = options_.http2.max_header_field_size;
+    options.max_header_list_size = options_.http2.max_header_list_size;
     options.enable_connect_protocol = options_.http2.enable_connect_protocol;
     return options;
 }

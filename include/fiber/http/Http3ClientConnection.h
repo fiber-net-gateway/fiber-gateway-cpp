@@ -165,8 +165,9 @@ private:
                              std::size_t /*token_len*/) noexcept;
     [[nodiscard]] static const Http3ControlStreams::Ops &control_ops() noexcept;
     [[nodiscard]] quic::QuicClientCacheKey cache_key() const noexcept;
+    [[nodiscard]] std::size_t max_header_field_size() const noexcept { return max_header_field_size_; }
+    [[nodiscard]] std::size_t max_header_list_size() const noexcept { return max_header_list_size_; }
     [[nodiscard]] std::uint32_t max_qpack_string_size() const noexcept { return max_qpack_string_size_; }
-    [[nodiscard]] std::size_t max_field_section_size() const noexcept { return max_field_section_size_; }
     // Opens the local control stream and sends SETTINGS; connect() runs it
     // once the QUIC handshake is established.
     [[nodiscard]] async::Task<common::IoResult<void>> start() noexcept;
@@ -203,8 +204,9 @@ private:
     quic::QuicLocalStreamGate local_stream_gate_;
     Http3ControlStreams control_;
     const std::chrono::milliseconds drain_timeout_;
+    const std::size_t max_header_field_size_;
+    const std::size_t max_header_list_size_;
     const std::uint32_t max_qpack_string_size_;
-    const std::size_t max_field_section_size_;
     ClientRequestList client_requests_{};
     async::LocalWaitGroup client_request_group_{};
     async::LocalWaitGroup start_tasks_{};

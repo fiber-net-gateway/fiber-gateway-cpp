@@ -804,7 +804,7 @@ TEST(Http1ConnectionTest, HeaderLineSpanningMultipleGrowsKeepsViewsAlive) {
 
         fiber::http::Http1ServerOptions options;
         options.header_init_size = 256;
-        options.header_large_size = 256;
+        options.header_large_size = 768;
 
         fiber::http::HttpHandler handler = [&obs](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
             ++obs.handler_calls;
@@ -950,7 +950,7 @@ TEST(Http1ConnectionTest, RequestTrailersGrowAtLineBoundaryAndMidLine) {
         auto transport = std::make_unique<RecordingHttp1Transport>(group.at(0), metrics, request);
         fiber::http::Http1ServerOptions options;
         options.header_init_size = 256;
-        options.header_large_size = 256;
+        options.header_large_size = 768;
         fiber::http::HttpHandler handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
             ++metrics.handler_calls;
             auto discarded = co_await exchange.discard_body(1s);
@@ -976,6 +976,60 @@ TEST(Http1ConnectionTest, RequestTrailersGrowAtLineBoundaryAndMidLine) {
     group.join();
     EXPECT_EQ(status, std::future_status::ready);
     EXPECT_EQ(metrics.handler_calls, 1U);
+}
+
+TEST(Http1ConnectionTest, EnforcesPerLineLargeSizeAndTotalHeaderBudgetIndependently) {
+    auto run_case = [](std::string raw_request) -> std::size_t {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        TransportMetrics metrics;
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto transport = std::make_unique<RecordingHttp1Transport>(group.at(0), metrics, std::move(raw_request));
+            fiber::http::Http1ServerOptions options;
+            options.header_init_size = 64;
+            options.header_large_size = 128;
+            options.header_large_num = 4;
+            fiber::http::HttpHandler handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                ++metrics.handler_calls;
+                auto sent = co_await exchange.send_header({
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 204,
+                        .body = fiber::http::ResponseBodySpec::None(),
+                        .end_stream = true,
+                });
+                EXPECT_TRUE(sent);
+            };
+            fiber::http::Http1Connection connection(std::move(transport), handler, options);
+            co_await connection.run();
+            done.set_value();
+        });
+        EXPECT_EQ(future.wait_for(3s), std::future_status::ready);
+        group.stop();
+        group.join();
+        return metrics.handler_calls;
+    };
+
+    // Single header line > header_large_size (128) is rejected even though total
+    // request size is well below 64 + 4 * 128 = 576.
+    EXPECT_EQ(run_case("GET / HTTP/1.1\r\nHost: h\r\nX-Too-Long: " + std::string(120, 'a') + "\r\n\r\n"), 0U);
+
+    // Multiple lines each <= 128 bytes fitting inside 64 + 4 * 128 bytes succeed.
+    std::string ok_req = "GET / HTTP/1.1\r\nHost: h\r\n";
+    for (int i = 0; i < 3; ++i) {
+        ok_req += "X-H" + std::to_string(i) + ": " + std::string(80, 'b') + "\r\n";
+    }
+    ok_req += "\r\n";
+    EXPECT_EQ(run_case(std::move(ok_req)), 1U);
+
+    // Multiple lines each <= 128 bytes but exhausting total budget (64 + 4 * 128) fail.
+    std::string too_many_req = "GET / HTTP/1.1\r\nHost: h\r\n";
+    for (int i = 0; i < 7; ++i) {
+        too_many_req += "X-H" + std::to_string(i) + ": " + std::string(90, 'c') + "\r\n";
+    }
+    too_many_req += "\r\n";
+    EXPECT_EQ(run_case(std::move(too_many_req)), 0U);
 }
 
 } // namespace

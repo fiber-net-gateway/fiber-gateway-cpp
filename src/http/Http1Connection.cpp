@@ -198,6 +198,9 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
                     }
                     auto grow_result = header_buffer.grow_and_replace(req_parser);
                     if (!grow_result) {
+                        if (grow_result.error() == common::IoErr::MessageTooLarge) {
+                            co_return ParseCode::HeaderTooLarge;
+                        }
                         co_return std::unexpected(grow_result.error());
                     }
                 }
@@ -273,6 +276,9 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
                     common::IoResult<void> grow_result =
                             hdr_parser.started() ? header_buffer.grow_and_replace(hdr_parser) : header_buffer.grow();
                     if (!grow_result) {
+                        if (grow_result.error() == common::IoErr::MessageTooLarge) {
+                            co_return ParseCode::HeaderTooLarge;
+                        }
                         co_return std::unexpected(grow_result.error());
                     }
                 }
@@ -337,7 +343,7 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
                         co_return std::unexpected(trailing_result.error());
                     }
                     mem::IoBuf trailing = std::move(*trailing_result);
-                    if (!inbound_bufs_.append(std::move(trailing))) {
+                    if (!inbound_bufs_.prepend(std::move(trailing))) {
                         co_return std::unexpected(common::IoErr::NoMem);
                     }
                 }

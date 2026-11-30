@@ -1051,7 +1051,7 @@ DetachedTask run_read_header_small_buffer_client(fiber::event::EventLoop *loop, 
 
     fiber::http::Http1ClientExchangeOptions exchange_options;
     exchange_options.response_header_init_size = 32;
-    exchange_options.response_header_large_size = 32;
+    exchange_options.response_header_large_size = 256;
     exchange_options.response_header_large_num = 8;
 
     {
@@ -1880,7 +1880,7 @@ fiber::async::Task<BoundaryResponseOutcome> read_boundary_response(fiber::event:
     fiber::mem::BufPool pool;
     fiber::http::Http1ClientExchangeOptions options;
     options.response_header_init_size = 256;
-    options.response_header_large_size = 256;
+    options.response_header_large_size = 768;
     fiber::http::ClientHttp1Exchange exchange(connection, pool, options);
     fiber::http::Http1RequestHead request;
     request.method = fiber::http::HttpMethod::Get;

@@ -3,8 +3,10 @@
 
 #include <chrono>
 #include <cstddef>
+
 #include <cstdint>
 #include <string_view>
+#include "HttpHeaderLimits.h"
 
 #include "HttpBodySpec.h"
 #include "HttpCommon.h"
@@ -13,9 +15,9 @@
 namespace fiber::http {
 
 struct Http1ClientExchangeOptions {
-    std::size_t response_header_init_size = static_cast<std::size_t>(8 * 1024);
-    std::size_t response_header_large_size = static_cast<std::size_t>(32 * 1024);
-    std::size_t response_header_large_num = 4;
+    std::size_t response_header_init_size = kDefaultHttp1HeaderInitSize;
+    std::size_t response_header_large_size = kDefaultMaxHeaderFieldSize;
+    std::size_t response_header_large_num = kDefaultHttp1HeaderLargeNum;
 };
 
 struct Http1RequestHead {

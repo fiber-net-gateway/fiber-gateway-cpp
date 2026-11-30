@@ -42,6 +42,9 @@ quic::QuicConnection::Options Http3ServerConnection::make_quic_options(const qui
 }
 Http3Settings Http3ServerConnection::make_settings(const Http3ServerOptions &options) noexcept {
     auto settings = options.settings;
+    if (settings.max_field_section_size == 0 && options.max_header_list_size != 0) {
+        settings.max_field_section_size = options.max_header_list_size;
+    }
     settings.enable_connect_protocol = settings.enable_connect_protocol || options.enable_connect_protocol;
     return settings;
 }

@@ -80,6 +80,10 @@ private:
     static void destroy_owner(void *owner) noexcept;
     void record_request_write_error(common::IoErr error) noexcept;
     void on_stream_aborted(common::IoErr reason) noexcept;
+    [[nodiscard]] common::IoErr account_field(std::size_t name_len, std::size_t value_len) noexcept;
+    [[nodiscard]] common::IoErr handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept;
+    [[nodiscard]] common::IoErr handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
+                                                     Http2HpackDecoder::FieldView *out) noexcept;
     [[nodiscard]] common::IoErr handle_status(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr commit_field(std::string_view name, std::uint64_t name_hash, std::string_view value,
                                              bool name_stable, bool value_stable) noexcept;
@@ -110,7 +114,11 @@ private:
     detail::Http2HeaderBlockQueue::HeaderNode *current_header_node_ = nullptr;
     std::string_view pending_name_{};
     std::uint64_t pending_name_hash_ = 0;
+    std::size_t pending_name_len_ = 0;
+    std::size_t current_header_list_size_ = 0;
     bool pending_name_stable_ = false;
+    bool pending_name_discarded_ = false;
+    bool header_block_too_large_ = false;
 };
 
 } // namespace fiber::http

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 #include <fiber/http/HttpHeaderHash.h>
+#include <fiber/http/HttpHeaderLimits.h>
 #include "http/Huffman.h"
 
 namespace fiber::http {
@@ -51,9 +53,26 @@ common::IoErr Http2HpackDiscardSink::materialize(mem::IoBuf &buffer, const std::
     return common::IoErr::None;
 }
 
-common::IoErr Http2HpackDiscardSink::indexed_field(void * /*unused*/,
-                                                   Http2HpackDecoder::TableEntryView /*unused*/) noexcept {
+common::IoErr Http2HpackDiscardSink::account_field(std::size_t name_len, std::size_t value_len) noexcept {
+    if (max_list_size_ == 0) {
+        return common::IoErr::None;
+    }
+    if (value_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
+        name_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value_len) {
+        return common::IoErr::MessageTooLarge;
+    }
+    const std::size_t field_size = name_len + value_len + kHttpHeaderFieldOverhead;
+    if (current_list_size_ > std::numeric_limits<std::size_t>::max() - field_size ||
+        current_list_size_ + field_size > max_list_size_) {
+        return common::IoErr::MessageTooLarge;
+    }
+    current_list_size_ += field_size;
     return common::IoErr::None;
+}
+
+common::IoErr Http2HpackDiscardSink::indexed_field(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
+    auto &self = *static_cast<Http2HpackDiscardSink *>(ctx);
+    return self.account_field(entry.name.size(), entry.value.size());
 }
 common::IoErr Http2HpackDiscardSink::indexed_name(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
     return name_raw(ctx, reinterpret_cast<const std::uint8_t *>(entry.name.data()), entry.name.size());
@@ -69,12 +88,21 @@ common::IoErr Http2HpackDiscardSink::name_huffman(void *ctx, const std::uint8_t 
 common::IoErr Http2HpackDiscardSink::value(const std::uint8_t *data, std::size_t len, bool huffman,
                                            Http2HpackDecoder::FieldView *out) noexcept {
     const auto err = materialize(value_, data, len, huffman);
-    if (err == common::IoErr::None && out) {
-        out->name = view_of(name_);
-        out->name_hash = http_header_name_hash(out->name);
-        out->value = view_of(value_);
+    if (err != common::IoErr::None) {
+        return err;
     }
-    return err;
+    const std::string_view name = view_of(name_);
+    const std::string_view val = view_of(value_);
+    const auto limit_err = account_field(name.size(), val.size());
+    if (limit_err != common::IoErr::None) {
+        return limit_err;
+    }
+    if (out) {
+        out->name = name;
+        out->name_hash = http_header_name_hash(out->name);
+        out->value = val;
+    }
+    return common::IoErr::None;
 }
 std::string_view Http2HpackDiscardSink::view_of(const mem::IoBuf &buffer) noexcept {
     // materialize() always backs the buffer, so readable_data() stays non-null
@@ -93,7 +121,9 @@ common::IoErr Http2HpackDiscardSink::value_huffman(void *ctx, const std::uint8_t
                                                    Http2HpackDecoder::FieldView *out) noexcept {
     return static_cast<Http2HpackDiscardSink *>(ctx)->value(data, len, true, out);
 }
+void Http2HpackDiscardSink::begin_block() noexcept { current_list_size_ = 0; }
 void Http2HpackDiscardSink::finish_block() noexcept {
+    current_list_size_ = 0;
     if (name_.capacity() > 4096)
         name_.reset();
     if (value_.capacity() > 4096)

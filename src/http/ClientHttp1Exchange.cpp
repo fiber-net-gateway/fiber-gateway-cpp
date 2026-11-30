@@ -721,7 +721,7 @@ ClientHttp1Exchange::read_response_trailers(mem::IoBufChain &read_buf, std::chro
                 if (!trailing_result) {
                     co_return std::unexpected(trailing_result.error());
                 }
-                if (!pending_bufs_.append(std::move(*trailing_result))) {
+                if (!pending_bufs_.prepend(std::move(*trailing_result))) {
                     co_return std::unexpected(common::IoErr::NoMem);
                 }
             }
@@ -1572,19 +1572,6 @@ ClientHttp1Exchange::read_header(std::chrono::milliseconds timeout) noexcept {
     if (!init_result) {
         co_return fail_exchange(init_result.error());
     }
-    if (pending_bufs_.readable_bytes() > 0) {
-        // Bytes read past the previous response seed this one; grow to fit so
-        // the drain below empties the chain in one pass.
-        while (response_header_buffer.buf().writable() < pending_bufs_.readable_bytes()) {
-            if (!response_header_buffer.can_grow()) {
-                co_return fail_exchange(common::IoErr::Invalid);
-            }
-            auto grow_result = response_header_buffer.grow();
-            if (!grow_result) {
-                co_return fail_exchange(grow_result.error());
-            }
-        }
-    }
 
     auto drain_pending_into_buffer = [&]() -> std::size_t {
         std::size_t copied = 0;
@@ -1739,7 +1726,7 @@ ClientHttp1Exchange::read_header(std::chrono::milliseconds timeout) noexcept {
                 if (!pending_header_result) {
                     co_return fail_exchange(pending_header_result.error());
                 }
-                if (!pending_bufs_.append(std::move(*pending_header_result))) {
+                if (!pending_bufs_.prepend(std::move(*pending_header_result))) {
                     co_return fail_exchange(common::IoErr::NoMem);
                 }
             }
@@ -1780,7 +1767,7 @@ ClientHttp1Exchange::read_header(std::chrono::milliseconds timeout) noexcept {
             if (!pending_body_result) {
                 co_return fail_exchange(pending_body_result.error());
             }
-            if (!pending_bufs_.append(std::move(*pending_body_result))) {
+            if (!pending_bufs_.prepend(std::move(*pending_body_result))) {
                 co_return fail_exchange(common::IoErr::NoMem);
             }
         }

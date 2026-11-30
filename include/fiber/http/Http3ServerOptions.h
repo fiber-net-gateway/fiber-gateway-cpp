@@ -10,6 +10,7 @@
 #include "../quic/QuicConnection.h"
 #include "../quic/QuicSendScheduler.h"
 #include "Http3Protocol.h"
+#include "HttpHeaderLimits.h"
 
 namespace fiber::http {
 
@@ -43,8 +44,12 @@ struct Http3ServerOptions {
     // Total budget for receiving and decoding one request head (including any
     // preceding unknown frames). Zero or max() disables it.
     std::chrono::milliseconds header_timeout{std::chrono::seconds(10)};
-    // Request-header arena sizing for the large path.
-    std::size_t header_large_size = static_cast<std::size_t>(32 * 1024);
+    // Maximum decoded size of a single header field (name + value). Zero disables.
+    std::size_t max_header_field_size = kDefaultMaxHeaderFieldSize;
+    // Maximum uncompressed header list size (RFC 9114 section 4.2.2,
+    // sum(name + value + 32)) advertised via SETTINGS_MAX_FIELD_SECTION_SIZE
+    // when settings.max_field_section_size is 0. Zero disables.
+    std::size_t max_header_list_size = kDefaultMaxHeaderListSize;
     std::uint64_t ack_delay_exponent = 3;
     // Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220).
     bool enable_connect_protocol = false;

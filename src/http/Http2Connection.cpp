@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string_view>
 #include <utility>
@@ -142,6 +143,18 @@ common::IoErr coalesce_chain_head(mem::IoBufChain &chain, std::size_t want) noex
     return common::IoErr::None;
 }
 
+std::uint32_t effective_hpack_string_limit(std::uint32_t max_header_field_size) noexcept {
+    return max_header_field_size == 0 ? std::numeric_limits<std::uint32_t>::max() : max_header_field_size;
+}
+
+std::size_t hard_header_list_discard_limit(std::uint32_t max_header_list_size) noexcept {
+    if (max_header_list_size == 0) {
+        return 0;
+    }
+    const std::size_t limit = static_cast<std::size_t>(max_header_list_size);
+    return limit > std::numeric_limits<std::size_t>::max() / 2 ? std::numeric_limits<std::size_t>::max() : limit * 2;
+}
+
 } // namespace
 
 Http2Connection::Http2Connection(Options options, void *ctx, const Ops &ops) : options_(options), ctx_(ctx), ops_(ops) {
@@ -157,7 +170,8 @@ Http2Connection::Http2Connection(Options options, void *ctx, const Ops &ops) : o
     next_local_stream_id_ = options_.role == ConnectionRole::Client ? 1U : 2U;
     peer_max_outbound_frame_size_ = options_.max_frame_size;
     conn_send_window_ = static_cast<std::int32_t>(options_.initial_connection_send_window);
-    FIBER_ASSERT(inbound_hpack_decoder_.init(kDefaultHeaderTableSize, options_.max_hpack_string_size));
+    FIBER_ASSERT(inbound_hpack_decoder_.init(kDefaultHeaderTableSize,
+                                             effective_hpack_string_limit(options_.max_header_field_size)));
 }
 
 void Http2Connection::set_frame_payload_hook(FramePayloadHook hook, void *ctx) noexcept {
@@ -963,10 +977,13 @@ void Http2Connection::close_after_connection_error(common::IoErr reason) noexcep
 
 common::IoErr Http2Connection::begin_discard_headers() noexcept {
     if (!discard_sink_) {
-        discard_sink_.reset(new (std::nothrow) Http2HpackDiscardSink(options_.max_hpack_string_size));
+        discard_sink_.reset(new (std::nothrow) Http2HpackDiscardSink(
+                effective_hpack_string_limit(options_.max_header_field_size),
+                hard_header_list_discard_limit(options_.max_header_list_size)));
         if (!discard_sink_)
             return common::IoErr::NoMem;
     }
+    discard_sink_->begin_block();
     inbound_hpack_decoder_.begin_block(discard_sink_.get(), &Http2HpackDiscardSink::ops());
     return common::IoErr::None;
 }
@@ -981,9 +998,15 @@ common::IoErr Http2Connection::discard_headers(const FrameHeader &fhr, const mem
         const auto *data = end > begin ? buf.readable_data() + begin - offset : &empty;
         const auto err = inbound_hpack_decoder_.decode(data, end > begin ? end - begin : 0, last);
         if (err != common::IoErr::None) {
-            return raise_connection_error(err == common::IoErr::NoMem ? Http2ErrorCode::InternalError
-                                                                      : Http2ErrorCode::CompressionError,
-                                          err);
+            const bool too_large =
+                    err == common::IoErr::MessageTooLarge || inbound_hpack_decoder_.string_limit_exceeded();
+            Http2ErrorCode code = Http2ErrorCode::CompressionError;
+            if (err == common::IoErr::NoMem) {
+                code = Http2ErrorCode::InternalError;
+            } else if (too_large) {
+                code = Http2ErrorCode::EnhanceYourCalm;
+            }
+            return raise_connection_error(code, too_large ? common::IoErr::MessageTooLarge : err);
         }
     }
     if (last) {
@@ -1122,6 +1145,17 @@ common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, co
         common::IoErr err =
                 stream->on_headers_payload_recv(deliver_len != 0 ? payload : buf, offset == 0, end_headers, end_stream);
         if (err != common::IoErr::None) {
+            if (inbound_hpack_decoder_.string_limit_exceeded()) {
+                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, common::IoErr::MessageTooLarge);
+            }
+            if (err == common::IoErr::MessageTooLarge) {
+                if (end_headers && inbound_hpack_decoder_.block_complete()) {
+                    handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
+                    clear_inbound_stream();
+                    return common::IoErr::None;
+                }
+                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, err);
+            }
             handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
             clear_inbound_stream();
             return common::IoErr::None;
@@ -1177,6 +1211,17 @@ common::IoErr Http2Connection::handle_continuation_payload(const FrameHeader &fh
         common::IoErr err =
                 stream->on_headers_payload_recv(length != 0 ? payload : buf, false, end_headers, end_stream);
         if (err != common::IoErr::None) {
+            if (inbound_hpack_decoder_.string_limit_exceeded()) {
+                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, common::IoErr::MessageTooLarge);
+            }
+            if (err == common::IoErr::MessageTooLarge) {
+                if (end_headers && inbound_hpack_decoder_.block_complete()) {
+                    handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
+                    clear_inbound_stream();
+                    return common::IoErr::None;
+                }
+                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, err);
+            }
             handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
             clear_inbound_stream();
             return common::IoErr::None;
@@ -1466,8 +1511,9 @@ common::IoErr Http2Connection::apply_peer_initial_stream_window(std::uint32_t va
 
 common::IoErr Http2Connection::send_initial_flight() noexcept {
     const bool announce_push_disabled = options_.role == ConnectionRole::Client;
-    const std::size_t settings_count =
-            3 + (options_.enable_connect_protocol ? 1 : 0) + (announce_push_disabled ? 1 : 0);
+    const bool announce_max_header_list_size = options_.max_header_list_size != 0;
+    const std::size_t settings_count = 3 + (announce_max_header_list_size ? 1 : 0) +
+                                       (options_.enable_connect_protocol ? 1 : 0) + (announce_push_disabled ? 1 : 0);
     const std::size_t settings_payload_size = settings_count * kSettingsParameterSize;
     bool send_client_preface = options_.role == ConnectionRole::Client;
     bool send_conn_window_update =
@@ -1499,6 +1545,10 @@ common::IoErr Http2Connection::send_initial_flight() noexcept {
         out = append_u32(out, configured_initial_stream_recv_window());
         out = append_u16(out, kSettingsMaxFrameSize);
         out = append_u32(out, options_.max_frame_size);
+        if (announce_max_header_list_size) {
+            out = append_u16(out, kSettingsMaxHeaderListSize);
+            out = append_u32(out, options_.max_header_list_size);
+        }
         if (options_.enable_connect_protocol) {
             out = append_u16(out, kSettingsEnableConnectProtocol);
             out = append_u32(out, 1);
@@ -2061,7 +2111,7 @@ void Http2Connection::encode_stream_batch(Http2Stream &stream) noexcept {
     Http2OutboundEncodeRequest request;
     request.stream_id = stream.stream_id_;
     request.max_frame_size = peer_max_outbound_frame_size_;
-    request.max_hpack_string_size = options_.max_hpack_string_size;
+    request.max_hpack_string_size = effective_hpack_string_limit(options_.max_header_field_size);
     request.payload_budget = payload_budget;
     Http2OutboundEncodeTarget target(inflight_outbound_chain_);
     Http2OutboundEncodeResult result;

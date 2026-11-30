@@ -2021,3 +2021,88 @@ TEST(Http3ServerConnectionTest, TrailerReadRespectsCallerReadBodyTimeout) {
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, ServerAdvertisesDefaultHeaderLimitAndRejectsOversizedFieldOrList) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        // Default options match unified 32 KiB field / 136 KiB list policy.
+        const fiber::http::Http3ServerOptions defaults{};
+        EXPECT_EQ(defaults.max_header_field_size, fiber::http::kDefaultMaxHeaderFieldSize);
+        EXPECT_EQ(defaults.max_header_list_size, fiber::http::kDefaultMaxHeaderListSize);
+
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.max_header_field_size = 64;
+        ctx.options.max_header_list_size = 256;
+
+        auto ok_paths = std::make_shared<std::vector<std::string>>();
+        auto done_promise = std::make_shared<std::promise<void>>();
+        auto done_future = done_promise->get_future();
+        ctx.handler = [ok_paths, done_promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            ok_paths->emplace_back(exchange.uri().path);
+            auto sent = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 204,
+                    .body = fiber::http::ResponseBodySpec::None(),
+                    .end_stream = true,
+            });
+            EXPECT_TRUE(sent.has_value());
+            done_promise->set_value();
+            co_return;
+        };
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        EXPECT_EQ(h3.local_settings().max_field_section_size, 256U);
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> fed;
+        auto fed_future = fed.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            // Stream 0: single header field name(5) + value(60) = 65 > 64.
+            feed_stream(h3.quic(), 0,
+                        headers_frame({
+                                {":method", "GET"},
+                                {":scheme", "https"},
+                                {":authority", "example.com"},
+                                {":path", "/field-too-large"},
+                                {"x-big", std::string(60, 'a')},
+                        }),
+                        true, 0);
+            // Stream 4: total uncompressed field section > 256.
+            feed_stream(h3.quic(), 4,
+                        headers_frame({
+                                {":method", "GET"},
+                                {":scheme", "https"},
+                                {":authority", "example.com"},
+                                {":path", "/list-too-large"},
+                                {"x-1", std::string(40, 'b')},
+                                {"x-2", std::string(40, 'c')},
+                                {"x-3", std::string(40, 'd')},
+                        }),
+                        true, 0);
+            // Stream 8: valid request on the same connection still succeeds.
+            feed_stream(h3.quic(), 8,
+                        headers_frame({
+                                {":method", "GET"},
+                                {":scheme", "https"},
+                                {":authority", "example.com"},
+                                {":path", "/ok"},
+                        }),
+                        true, 0);
+            fed.set_value();
+            co_return;
+        });
+
+        ASSERT_EQ(fed_future.wait_for(2s), std::future_status::ready);
+        ASSERT_EQ(done_future.wait_for(2s), std::future_status::ready);
+        ASSERT_EQ(ok_paths->size(), 1U);
+        EXPECT_EQ((*ok_paths)[0], "/ok");
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}

@@ -359,15 +359,15 @@ TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {
         std::uint64_t advertised_limit;
         std::uint64_t expected;
     };
-    const Case cases[] = {{.receive_limit = static_cast<std::size_t>(128 * 1024),
+    const Case cases[] = {{.receive_limit = fiber::http::kDefaultMaxHeaderListSize,
                            .advertised_limit = 0,
-                           .expected = static_cast<std::uint64_t>(128 * 1024)},
+                           .expected = static_cast<std::uint64_t>(fiber::http::kDefaultMaxHeaderListSize)},
                           {.receive_limit = 4096, .advertised_limit = 0, .expected = 4096},
                           {.receive_limit = 4096, .advertised_limit = 2048, .expected = 2048},
                           {.receive_limit = 0, .advertised_limit = 0, .expected = 0}};
     for (const auto &test: cases) {
         fiber::http::Http3Client::Options options{};
-        options.max_field_section_size = test.receive_limit;
+        options.max_header_list_size = test.receive_limit;
         options.local_settings.max_field_section_size = test.advertised_limit;
         ClientFixture fixture(endpoint.get(), quic_options, options);
         EXPECT_EQ(fixture.connection().local_settings().max_field_section_size, test.expected);

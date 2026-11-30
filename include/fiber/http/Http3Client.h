@@ -15,6 +15,7 @@
 #include "../quic/QuicClientConnect.h"
 #include "../quic/QuicUdpEndpoint.h"
 #include "Http3ClientConnection.h"
+#include "HttpHeaderLimits.h"
 
 namespace fiber::http {
 
@@ -29,8 +30,12 @@ public:
         quic::QuicClientCacheOps cache{};
         Http3Settings local_settings{};
         std::chrono::milliseconds drain_timeout = std::chrono::seconds(3);
-        std::uint32_t max_qpack_string_size = 64 * 1024;
-        std::size_t max_field_section_size = static_cast<std::size_t>(128 * 1024);
+        // Maximum decoded size of a single header field (name + value). Zero disables.
+        std::size_t max_header_field_size = kDefaultMaxHeaderFieldSize;
+        // Maximum uncompressed header list size (RFC 9114 section 4.2.2,
+        // sum(name + value + 32)) advertised via SETTINGS_MAX_FIELD_SECTION_SIZE
+        // when local_settings.max_field_section_size is 0. Zero disables.
+        std::size_t max_header_list_size = kDefaultMaxHeaderListSize;
     };
 
     // Credential and trust-store pointers are borrowed; their material, the

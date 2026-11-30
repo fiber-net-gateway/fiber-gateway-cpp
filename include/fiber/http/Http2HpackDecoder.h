@@ -12,6 +12,7 @@
 #include "Http2HpackDecodeTable.h"
 #include "Http2HpackStaticTable.h"
 #include "Http2HpackTableEntryView.h"
+#include "HttpHeaderLimits.h"
 
 namespace fiber::http {
 
@@ -23,6 +24,9 @@ public:
         std::string_view name;
         std::uint64_t name_hash = 0;
         std::string_view value;
+        // When set on an incrementally indexed field, clear the dynamic table
+        // instead of inserting (RFC 7541 section 4.4 for oversized entries).
+        bool clear_dynamic_table = false;
     };
 
     struct Ops {
@@ -43,11 +47,15 @@ public:
 
     Http2HpackDecoder() noexcept = default;
 
-    [[nodiscard]] bool init(std::uint32_t max_dynamic_table_size = 4096U,
-                            std::uint32_t max_string_size = 64 * 1024U) noexcept;
+    [[nodiscard]] bool
+    init(std::uint32_t max_dynamic_table_size = 4096U,
+         std::uint32_t max_string_size = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize)) noexcept;
     void release() noexcept;
     void begin_block(void *ctx, const Ops *ops) noexcept;
     [[nodiscard]] common::IoErr decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
+    [[nodiscard]] bool block_complete() const noexcept { return block_complete_; }
+    [[nodiscard]] bool string_limit_exceeded() const noexcept { return string_limit_exceeded_; }
+    [[nodiscard]] std::uint32_t max_dynamic_table_size() const noexcept { return max_dynamic_table_size_; }
 
 private:
     enum class State : std::uint8_t {
@@ -88,7 +96,7 @@ private:
     std::unique_ptr<std::uint8_t[]> scratch_;
     std::uint32_t scratch_cap_ = 0;
     std::uint32_t max_dynamic_table_size_ = 4096U;
-    std::uint32_t max_string_size_ = 64 * 1024U;
+    std::uint32_t max_string_size_ = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize);
     void *ctx_ = nullptr;
     const Ops *ops_ = nullptr;
     State state_ = State::Ready;
@@ -96,6 +104,8 @@ private:
     bool string_huffman_ = false;
     bool allow_table_size_update_ = true;
     bool have_literal_name_ = false;
+    bool block_complete_ = false;
+    bool string_limit_exceeded_ = false;
     std::uint32_t integer_value_ = 0;
     std::uint32_t integer_prefix_max_ = 0;
     std::uint32_t integer_shift_ = 0;

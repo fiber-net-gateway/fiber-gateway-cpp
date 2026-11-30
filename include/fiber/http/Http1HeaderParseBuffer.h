@@ -10,13 +10,14 @@
 #include "../common/mem/IoBuf.h"
 #include "../common/mem/IoBufChain.h"
 #include "Http1Parser.h"
+#include "HttpHeaderLimits.h"
 
 namespace fiber::http {
 
 struct Http1HeaderParseBufferOptions {
-    std::size_t init_size = static_cast<std::size_t>(8 * 1024);
-    std::size_t large_size = static_cast<std::size_t>(32 * 1024);
-    std::size_t large_num = 4;
+    std::size_t init_size = kDefaultHttp1HeaderInitSize;
+    std::size_t large_size = kDefaultMaxHeaderFieldSize;
+    std::size_t large_num = kDefaultHttp1HeaderLargeNum;
 };
 
 class Http1HeaderParseBuffer : public common::NonCopyable, public common::NonMovable {
@@ -75,7 +76,8 @@ common::IoResult<void> Http1HeaderParseBuffer::grow_and_replace(Parser &parser) 
     mem::IoBuf next = std::move(*next_result);
     ParseCode code = parser.replace_buf_ptr(&old, &next);
     if (code != ParseCode::Ok) {
-        return std::unexpected(code == ParseCode::HeaderTooLarge ? common::IoErr::Invalid : common::IoErr::NoMem);
+        return std::unexpected(code == ParseCode::HeaderTooLarge ? common::IoErr::MessageTooLarge
+                                                                 : common::IoErr::NoMem);
     }
 
     buf_ = std::move(next);

@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <coroutine>
 #include <cstring>
+#include <limits>
 #include <new>
 
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/ClientHttp2Exchange.h>
 #include <fiber/http/Http2Connection.h>
+#include <fiber/http/HttpHeaderLimits.h>
 #include "http/Http2HeadersFrameEncoder.h"
+#include "http/Huffman.h"
 #include "http/detail/Http2DataSendOps.h"
 #include "http/detail/Http2HeaderDecodeUtil.h"
 
@@ -267,7 +270,11 @@ common::IoErr ClientHttp2Request::on_header_block_start(void *owner, Http2HpackD
     }
     request->pending_name_ = {};
     request->pending_name_hash_ = 0;
+    request->pending_name_len_ = 0;
     request->pending_name_stable_ = false;
+    request->pending_name_discarded_ = false;
+    request->current_header_list_size_ = 0;
+    request->header_block_too_large_ = false;
     request->current_block_has_status_ = false;
     request->saw_regular_header_in_block_ = false;
     sink.ctx = request;
@@ -280,6 +287,15 @@ common::IoErr ClientHttp2Request::on_header_block_complete(void *owner, bool end
         return common::IoErr::Invalid;
     }
     auto *request = static_cast<ClientHttp2Request *>(owner);
+    if (request->header_block_too_large_) {
+        request->current_header_node_ = nullptr;
+        request->pending_name_ = {};
+        request->pending_name_hash_ = 0;
+        request->pending_name_len_ = 0;
+        request->pending_name_stable_ = false;
+        request->pending_name_discarded_ = false;
+        return common::IoErr::MessageTooLarge;
+    }
     auto *node = request->current_header_node_;
     if (!node) {
         return common::IoErr::Invalid;
@@ -351,11 +367,184 @@ common::IoErr ClientHttp2Request::on_body(void *owner, mem::IoBuf &&buf, bool en
     return common::IoErr::None;
 }
 
+common::IoErr ClientHttp2Request::account_field(std::size_t name_len, std::size_t value_len) noexcept {
+    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
+    const std::size_t max_list = conn_ != nullptr ? conn_->local_max_header_list_size() : 0;
+    if (value_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
+        name_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value_len) {
+        return common::IoErr::MessageTooLarge;
+    }
+    const std::size_t field_bytes = name_len + value_len;
+    const std::size_t field_size = field_bytes + kHttpHeaderFieldOverhead;
+    if (current_header_list_size_ > std::numeric_limits<std::size_t>::max() - field_size) {
+        return common::IoErr::MessageTooLarge;
+    }
+    current_header_list_size_ += field_size;
+
+    if (max_list != 0) {
+        const std::size_t hard_list_limit = max_list > std::numeric_limits<std::size_t>::max() / 2
+                                                    ? std::numeric_limits<std::size_t>::max()
+                                                    : max_list * 2;
+        if (current_header_list_size_ > hard_list_limit) {
+            return common::IoErr::MessageTooLarge;
+        }
+        if (current_header_list_size_ > max_list) {
+            header_block_too_large_ = true;
+        }
+    }
+    if (max_field != 0) {
+        const std::size_t hard_field_limit = max_field > std::numeric_limits<std::size_t>::max() / 2
+                                                     ? std::numeric_limits<std::size_t>::max()
+                                                     : max_field * 2;
+        if (field_bytes > hard_field_limit) {
+            return common::IoErr::MessageTooLarge;
+        }
+        if (field_bytes > max_field) {
+            header_block_too_large_ = true;
+        }
+    }
+    return common::IoErr::None;
+}
+
+common::IoErr ClientHttp2Request::handle_literal_name(const std::uint8_t *data, std::size_t len,
+                                                      bool huffman) noexcept {
+    std::size_t decoded_len = len;
+    if (huffman) {
+        bool ok = false;
+        decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+        if (!ok) {
+            return common::IoErr::Invalid;
+        }
+    }
+    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
+    if (max_field != 0) {
+        const std::size_t hard_field_limit = max_field > std::numeric_limits<std::size_t>::max() / 2
+                                                     ? std::numeric_limits<std::size_t>::max()
+                                                     : max_field * 2;
+        if (decoded_len > hard_field_limit) {
+            return common::IoErr::MessageTooLarge;
+        }
+        if (decoded_len > max_field) {
+            header_block_too_large_ = true;
+        }
+    }
+
+    const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+    if (header_block_too_large_ && decoded_len > max_table) {
+        pending_name_ = {};
+        pending_name_hash_ = 0;
+        pending_name_len_ = decoded_len;
+        pending_name_stable_ = false;
+        pending_name_discarded_ = true;
+        return common::IoErr::None;
+    }
+
+    std::string_view name;
+    std::uint64_t name_hash = 0;
+    common::IoErr err = huffman ? materialize_name_huffman(data, len, name, name_hash)
+                                : materialize_name_raw(data, len, name, name_hash);
+    if (err != common::IoErr::None) {
+        return err;
+    }
+    pending_name_ = name;
+    pending_name_hash_ = name_hash;
+    pending_name_len_ = name.size();
+    pending_name_stable_ = true;
+    pending_name_discarded_ = false;
+    return common::IoErr::None;
+}
+
+common::IoErr ClientHttp2Request::handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
+                                                       Http2HpackDecoder::FieldView *out) noexcept {
+    if (!pending_name_discarded_ && pending_name_.data() == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    std::size_t decoded_len = len;
+    if (huffman) {
+        bool ok = false;
+        decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+        if (!ok) {
+            return common::IoErr::Invalid;
+        }
+    }
+
+    const std::uint64_t pending_name_hash = pending_name_hash_;
+    std::string_view pending_name = pending_name_;
+    const std::size_t pending_name_len = pending_name_len_;
+    bool pending_name_stable = pending_name_stable_;
+    const bool pending_name_discarded = pending_name_discarded_;
+    pending_name_ = {};
+    pending_name_hash_ = 0;
+    pending_name_len_ = 0;
+    pending_name_stable_ = false;
+    pending_name_discarded_ = false;
+
+    const common::IoErr limit_err = account_field(pending_name_len, decoded_len);
+    if (limit_err != common::IoErr::None) {
+        return limit_err;
+    }
+
+    if (header_block_too_large_) {
+        if (out == nullptr) {
+            return common::IoErr::None;
+        }
+        const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+        if (pending_name_discarded || pending_name_len + decoded_len + kHttpHeaderFieldOverhead > max_table) {
+            out->clear_dynamic_table = true;
+            return common::IoErr::None;
+        }
+        std::string_view value;
+        common::IoErr err =
+                huffman ? materialize_value_huffman(data, len, value) : materialize_value_raw(data, len, value);
+        if (err != common::IoErr::None) {
+            return err;
+        }
+        if (!pending_name_stable) {
+            pending_name = copy_to_pool(pending_name);
+            if (!pending_name.data() && pending_name_len != 0) {
+                return common::IoErr::NoMem;
+            }
+        }
+        out->name = pending_name;
+        out->name_hash = pending_name_hash;
+        out->value = value;
+        return common::IoErr::None;
+    }
+
+    std::string_view value;
+    common::IoErr err = huffman ? materialize_value_huffman(data, len, value) : materialize_value_raw(data, len, value);
+    if (err != common::IoErr::None) {
+        return err;
+    }
+    if (out != nullptr && !pending_name_stable) {
+        pending_name = copy_to_pool(pending_name);
+        if (!pending_name.data() && pending_name_len != 0) {
+            return common::IoErr::NoMem;
+        }
+        pending_name_stable = true;
+        out->name = pending_name;
+        out->name_hash = pending_name_hash;
+        out->value = value;
+    } else if (out != nullptr) {
+        out->name = pending_name;
+        out->name_hash = pending_name_hash;
+        out->value = value;
+    }
+    return commit_field(pending_name, pending_name_hash, value, pending_name_stable, true);
+}
+
 common::IoErr ClientHttp2Request::on_indexed_field(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept {
     if (!owner) {
         return common::IoErr::Invalid;
     }
     auto *request = static_cast<ClientHttp2Request *>(owner);
+    const common::IoErr limit_err = request->account_field(entry.name.size(), entry.value.size());
+    if (limit_err != common::IoErr::None) {
+        return limit_err;
+    }
+    if (request->header_block_too_large_) {
+        return common::IoErr::None;
+    }
     const bool stable = entry.stable_for_exchange();
     return request->commit_field(entry.name, entry.name_hash, entry.value, stable, stable);
 }
@@ -367,7 +556,9 @@ common::IoErr ClientHttp2Request::on_indexed_name(void *owner, Http2HpackDecoder
     auto *request = static_cast<ClientHttp2Request *>(owner);
     request->pending_name_ = entry.name;
     request->pending_name_hash_ = entry.name_hash;
+    request->pending_name_len_ = entry.name.size();
     request->pending_name_stable_ = entry.stable_for_exchange();
+    request->pending_name_discarded_ = false;
     return common::IoErr::None;
 }
 
@@ -375,34 +566,14 @@ common::IoErr ClientHttp2Request::on_name_raw(void *owner, const std::uint8_t *d
     if (!owner) {
         return common::IoErr::Invalid;
     }
-    auto *request = static_cast<ClientHttp2Request *>(owner);
-    std::string_view name;
-    std::uint64_t name_hash = 0;
-    common::IoErr err = request->materialize_name_raw(data, len, name, name_hash);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    request->pending_name_ = name;
-    request->pending_name_hash_ = name_hash;
-    request->pending_name_stable_ = true;
-    return common::IoErr::None;
+    return static_cast<ClientHttp2Request *>(owner)->handle_literal_name(data, len, false);
 }
 
 common::IoErr ClientHttp2Request::on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept {
     if (!owner) {
         return common::IoErr::Invalid;
     }
-    auto *request = static_cast<ClientHttp2Request *>(owner);
-    std::string_view name;
-    std::uint64_t name_hash = 0;
-    common::IoErr err = request->materialize_name_huffman(data, len, name, name_hash);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    request->pending_name_ = name;
-    request->pending_name_hash_ = name_hash;
-    request->pending_name_stable_ = true;
-    return common::IoErr::None;
+    return static_cast<ClientHttp2Request *>(owner)->handle_literal_name(data, len, true);
 }
 
 common::IoErr ClientHttp2Request::on_value_raw(void *owner, const std::uint8_t *data, std::size_t len,
@@ -410,36 +581,7 @@ common::IoErr ClientHttp2Request::on_value_raw(void *owner, const std::uint8_t *
     if (!owner) {
         return common::IoErr::Invalid;
     }
-    auto *request = static_cast<ClientHttp2Request *>(owner);
-    std::string_view value;
-    common::IoErr err = request->materialize_value_raw(data, len, value);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    if (request->pending_name_.data() == nullptr) {
-        return common::IoErr::Invalid;
-    }
-    std::uint64_t pending_name_hash = request->pending_name_hash_;
-    std::string_view pending_name = request->pending_name_;
-    bool pending_name_stable = request->pending_name_stable_;
-    if (out != nullptr && !pending_name_stable) {
-        pending_name = request->copy_to_pool(pending_name);
-        if (!pending_name.data() && !request->pending_name_.empty()) {
-            return common::IoErr::NoMem;
-        }
-        pending_name_stable = true;
-        out->name = pending_name;
-        out->name_hash = pending_name_hash;
-        out->value = value;
-    } else if (out != nullptr) {
-        out->name = pending_name;
-        out->name_hash = pending_name_hash;
-        out->value = value;
-    }
-    request->pending_name_ = {};
-    request->pending_name_hash_ = 0;
-    request->pending_name_stable_ = false;
-    return request->commit_field(pending_name, pending_name_hash, value, pending_name_stable, true);
+    return static_cast<ClientHttp2Request *>(owner)->handle_literal_value(data, len, false, out);
 }
 
 common::IoErr ClientHttp2Request::on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len,
@@ -447,36 +589,7 @@ common::IoErr ClientHttp2Request::on_value_huffman(void *owner, const std::uint8
     if (!owner) {
         return common::IoErr::Invalid;
     }
-    auto *request = static_cast<ClientHttp2Request *>(owner);
-    std::string_view value;
-    common::IoErr err = request->materialize_value_huffman(data, len, value);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    if (request->pending_name_.data() == nullptr) {
-        return common::IoErr::Invalid;
-    }
-    std::uint64_t pending_name_hash = request->pending_name_hash_;
-    std::string_view pending_name = request->pending_name_;
-    bool pending_name_stable = request->pending_name_stable_;
-    if (out != nullptr && !pending_name_stable) {
-        pending_name = request->copy_to_pool(pending_name);
-        if (!pending_name.data() && !request->pending_name_.empty()) {
-            return common::IoErr::NoMem;
-        }
-        pending_name_stable = true;
-        out->name = pending_name;
-        out->name_hash = pending_name_hash;
-        out->value = value;
-    } else if (out != nullptr) {
-        out->name = pending_name;
-        out->name_hash = pending_name_hash;
-        out->value = value;
-    }
-    request->pending_name_ = {};
-    request->pending_name_hash_ = 0;
-    request->pending_name_stable_ = false;
-    return request->commit_field(pending_name, pending_name_hash, value, pending_name_stable, true);
+    return static_cast<ClientHttp2Request *>(owner)->handle_literal_value(data, len, true, out);
 }
 
 common::IoErr ClientHttp2Request::SendRequestHeaderOp::on_encode(const Http2OutboundEncodeRequest &req,

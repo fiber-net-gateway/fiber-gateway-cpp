@@ -15,6 +15,7 @@
 #include <fiber/http/Http3Codec.h>
 #include <fiber/http/Http3QpackDecoder.h>
 #include <fiber/http/HttpHeaderHash.h>
+#include <fiber/http/HttpHeaderLimits.h>
 #include <fiber/http/HttpUriParse.h>
 #include "http/Http3FrameWriter.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
@@ -203,8 +204,13 @@ ServerHttp3Request::ServerHttp3Request(Http3ServerConnection &conn, const Http3S
                                        std::shared_ptr<const HttpHandler> handler_owner) noexcept :
     quic_lease_(conn.quic().lease()), stream_(this, &ServerHttp3Request::destroy_owner),
     exchange_(conn.quic().remote_addr()), handler_(&handler), handler_owner_(std::move(handler_owner)),
-    max_qpack_string_size_(static_cast<std::uint32_t>(
-            std::min<std::size_t>(http_options.header_large_size, std::numeric_limits<std::uint32_t>::max()))),
+    max_header_field_size_(http_options.max_header_field_size),
+    max_header_list_size_(http_options.max_header_list_size),
+    max_qpack_string_size_(
+            http_options.max_header_field_size == 0
+                    ? std::numeric_limits<std::uint32_t>::max()
+                    : static_cast<std::uint32_t>(std::min<std::size_t>(http_options.max_header_field_size,
+                                                                       std::numeric_limits<std::uint32_t>::max()))),
     header_timeout_(http_options.header_timeout), body_recv_state_(BodyRecvState::FrameHeader),
     extended_connect_enabled_(conn.local_settings().enable_connect_protocol) {
     // HTTP/3 request bodies are stream-delimited when Content-Length is absent.
@@ -321,6 +327,7 @@ private:
     [[nodiscard]] common::IoErr complete_header_block() noexcept;
     [[nodiscard]] common::IoErr fail(Http3ErrorCode error, common::IoErr reason = common::IoErr::Invalid) noexcept;
     [[nodiscard]] common::IoErr qpack_decode_failed(common::IoErr reason) noexcept;
+    [[nodiscard]] common::IoErr account_field(std::string_view name, std::string_view value) noexcept;
     [[nodiscard]] common::IoErr validate_field(std::string_view name, std::string_view value) noexcept;
     [[nodiscard]] common::IoErr finalize_pseudo_headers() noexcept;
     [[nodiscard]] common::IoErr materialize_name_raw(const std::uint8_t *data, std::size_t len, std::string_view &out,
@@ -355,6 +362,7 @@ private:
     Http3QpackDecoder qpack_decoder_;
     std::string_view pending_name_;
     std::uint64_t pending_name_hash_ = 0;
+    std::size_t current_field_section_size_ = 0;
     bool saw_regular_header_in_block_ = false;
     bool te_seen_ = false;
     std::uint8_t pseudo_seen_ = 0;
@@ -414,6 +422,7 @@ bool ServerHttp3Request::HeaderBlockParser::init() noexcept {
     }
     pending_name_ = {};
     pending_name_hash_ = 0;
+    current_field_section_size_ = 0;
     saw_regular_header_in_block_ = false;
     qpack_decoder_.begin_block(this, &decoder_ops());
     return true;
@@ -458,10 +467,34 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::fail(Http3ErrorCode error, 
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::qpack_decode_failed(common::IoErr reason) noexcept {
+    if (qpack_decoder_.string_limit_exceeded()) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
     if (request_.request_parse_error_ == Http3ErrorCode::GeneralProtocolError) {
         return fail(Http3ErrorCode::QpackDecompressionFailed, reason);
     }
     return reason == common::IoErr::None ? common::IoErr::Invalid : reason;
+}
+
+common::IoErr ServerHttp3Request::HeaderBlockParser::account_field(std::string_view name,
+                                                                   std::string_view value) noexcept {
+    const std::size_t max_field = request_.max_header_field_size_;
+    const std::size_t max_list = request_.max_header_list_size_;
+    if (value.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
+        name.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value.size()) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
+    const std::size_t field_bytes = name.size() + value.size();
+    if (max_field != 0 && field_bytes > max_field) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
+    const std::size_t field_size = field_bytes + kHttpHeaderFieldOverhead;
+    if (current_field_section_size_ > std::numeric_limits<std::size_t>::max() - field_size ||
+        (max_list != 0 && current_field_section_size_ + field_size > max_list)) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
+    current_field_section_size_ += field_size;
+    return common::IoErr::None;
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::validate_field(std::string_view name,
@@ -639,6 +672,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_name_huffman(co
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
     if (decoded_len != 0) {
         auto *mem = static_cast<char *>(request_.exchange_.pool_.alloc(decoded_len));
         if (!mem) {
@@ -675,6 +711,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_huffman(c
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
+        return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
     if (decoded_len == 0) {
         return common::IoErr::None;
     }
@@ -697,7 +736,11 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_huffman(c
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::commit_field(std::string_view name, std::uint64_t name_hash,
                                                                   std::string_view value) noexcept {
-    common::IoErr err = validate_field(name, value);
+    common::IoErr err = account_field(name, value);
+    if (err != common::IoErr::None) {
+        return err;
+    }
+    err = validate_field(name, value);
     if (err != common::IoErr::None) {
         return err;
     }

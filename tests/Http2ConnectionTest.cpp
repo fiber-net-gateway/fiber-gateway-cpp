@@ -3554,12 +3554,15 @@ TEST(Http2ConnectionTest, ClientConnectionPrefaceSendsPrefaceSettingsAndWindowUp
         EXPECT_EQ(frames[0].type, 0x4);
         EXPECT_EQ(frames[0].flags, 0x0);
         EXPECT_EQ(frames[0].stream_id, 0U);
-        // Four parameters: the client's ENABLE_PUSH=0 leads the three shared ones.
-        EXPECT_EQ(frames[0].length, 24U);
+        // Five parameters: the client's ENABLE_PUSH=0 leads the four shared ones
+        // (including SETTINGS_MAX_HEADER_LIST_SIZE).
+        EXPECT_EQ(frames[0].length, 30U);
         ASSERT_TRUE(parse_settings_parameter(frames[0], 0x2).has_value());
         EXPECT_EQ(*parse_settings_parameter(frames[0], 0x2), 0U);
         ASSERT_TRUE(parse_settings_parameter(frames[0], 0x3).has_value());
         EXPECT_EQ(*parse_settings_parameter(frames[0], 0x3), 128U);
+        ASSERT_TRUE(parse_settings_parameter(frames[0], 0x6).has_value());
+        EXPECT_EQ(*parse_settings_parameter(frames[0], 0x6), fiber::http::kDefaultMaxHeaderListSize);
         EXPECT_EQ(frames[1].type, 0x8);
         EXPECT_EQ(frames[1].stream_id, 0U);
         EXPECT_EQ(frames[1].length, 4U);
@@ -3592,9 +3595,11 @@ TEST(Http2ConnectionTest, ServerConnectionPrefaceSendsSettingsAndWindowUpdateAft
         EXPECT_EQ(frames[0].type, 0x4);
         EXPECT_EQ(frames[0].flags, 0x0);
         EXPECT_EQ(frames[0].stream_id, 0U);
-        EXPECT_EQ(frames[0].length, 18U);
+        EXPECT_EQ(frames[0].length, 24U);
         ASSERT_TRUE(parse_settings_parameter(frames[0], 0x3).has_value());
         EXPECT_EQ(*parse_settings_parameter(frames[0], 0x3), 1U);
+        ASSERT_TRUE(parse_settings_parameter(frames[0], 0x6).has_value());
+        EXPECT_EQ(*parse_settings_parameter(frames[0], 0x6), fiber::http::kDefaultMaxHeaderListSize);
         EXPECT_EQ(frames[1].type, 0x8);
         EXPECT_EQ(frames[1].stream_id, 0U);
         EXPECT_EQ(frames[1].length, 4U);
@@ -6791,7 +6796,7 @@ TEST(Http2ConnectionTest, ClientDisablesPushAndStillReceivesNormalResponse) {
         auto frames = disabled_push_frames(outcome);
         const auto *settings = find_frame(frames, 4, 0);
         ASSERT_NE(settings, nullptr);
-        EXPECT_EQ(settings->length, 24U);
+        EXPECT_EQ(settings->length, 30U);
         EXPECT_EQ(settings->payload.substr(0, 6), std::string("\0\2\0\0\0\0", 6));
     });
 }
@@ -6982,8 +6987,9 @@ TEST(Http2ConnectionTest, InitialSettingsAnnounceEnablePushZeroOnClientsOnly) {
         auto server_frames = parse_frames(server.written);
         const auto *server_settings = find_frame(server_frames, 4, 0);
         ASSERT_NE(server_settings, nullptr) << describe_frames(server_frames);
-        EXPECT_EQ(server_settings->length, 18U);
+        EXPECT_EQ(server_settings->length, 24U);
         EXPECT_FALSE(settings_contain_id(*server_settings, 0x2));
+        EXPECT_TRUE(settings_contain_id(*server_settings, 0x6));
 
         fiber::http::Http2Connection::Options client_options;
         client_options.role = fiber::http::Http2Connection::ConnectionRole::Client;
@@ -6991,8 +6997,9 @@ TEST(Http2ConnectionTest, InitialSettingsAnnounceEnablePushZeroOnClientsOnly) {
         auto client_frames = parse_frames(std::string_view(client.written).substr(kClientConnectionPreface.size()));
         const auto *client_settings = find_frame(client_frames, 4, 0);
         ASSERT_NE(client_settings, nullptr) << describe_frames(client_frames);
-        EXPECT_EQ(client_settings->length, 24U);
+        EXPECT_EQ(client_settings->length, 30U);
         EXPECT_TRUE(settings_contain_id(*client_settings, 0x2));
+        EXPECT_TRUE(settings_contain_id(*client_settings, 0x6));
         EXPECT_EQ(client_settings->payload.substr(0, 6), std::string("\0\2\0\0\0\0", 6));
     });
 }
@@ -8445,5 +8452,124 @@ TEST(Http2ConnectionTest, ConnectionErrorGoawayWithReadyStreamsAndExhaustedWindo
                         }
                     }
                 });
+    });
+}
+
+TEST(Http2ConnectionTest, ServerResetsOversizedFieldAndListStreamsWithEnhanceYourCalmAndKeepsConnectionAlive) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        // Stream 1: single header field name(5) + value(60) = 65 > max_header_field_size(64),
+        // while each string <= 64 and total list < 2 * max_header_list_size(256).
+        wire += build_headers_frame_bytes(1,
+                                          {
+                                                  {":method", "GET"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/field-too-large"},
+                                                  {"x-big", std::string(60, 'a')},
+                                          },
+                                          true);
+
+        // Stream 3: each header field <= 64, but uncompressed sum(name + value + 32) > 256
+        // and <= 512 (hard flood cap).
+        wire += build_headers_frame_bytes(3,
+                                          {
+                                                  {":method", "GET"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/list-too-large"},
+                                                  {"x-1", std::string(40, 'b')},
+                                                  {"x-2", std::string(40, 'c')},
+                                                  {"x-3", std::string(40, 'd')},
+                                          },
+                                          true);
+
+        // Stream 5: normal small request on the same connection must still succeed.
+        wire += build_headers_frame_bytes(5,
+                                          {
+                                                  {":method", "GET"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/ok"},
+                                          },
+                                          true);
+
+        auto ok_paths = std::make_shared<std::vector<std::string>>();
+        fiber::http::HttpHandler handler = [ok_paths](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            ok_paths->emplace_back(exchange.uri().path);
+            auto sent = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 204,
+                    .end_stream = true,
+            });
+            EXPECT_TRUE(sent.has_value());
+            co_return;
+        };
+
+        fiber::http::Http2Connection::Options options;
+        options.max_header_field_size = 64;
+        options.max_header_list_size = 256;
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), options);
+
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(ok_paths->size(), 1U);
+        EXPECT_EQ((*ok_paths)[0], "/ok");
+
+        const auto frames = parse_frames(outcome.written);
+        const auto *rst1 = find_frame(frames, kRstStreamFrameType, 1);
+        ASSERT_NE(rst1, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*rst1), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::EnhanceYourCalm));
+
+        const auto *rst3 = find_frame(frames, kRstStreamFrameType, 3);
+        ASSERT_NE(rst3, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*rst3), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::EnhanceYourCalm));
+
+        const auto *headers5 = find_frame(frames, kHeadersFrameType, 5);
+        ASSERT_NE(headers5, nullptr) << describe_frames(frames);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerClosesConnectionWithGoawayWhenHeaderListExceedsHardFloodCap) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        // Exceeds 2 * max_header_list_size (2 * 160 = 320).
+        wire += build_headers_frame_bytes(1,
+                                          {
+                                                  {":method", "GET"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/flood"},
+                                                  {"x-1", std::string(50, 'a')},
+                                                  {"x-2", std::string(50, 'b')},
+                                                  {"x-3", std::string(50, 'c')},
+                                                  {"x-4", std::string(50, 'd')},
+                                          },
+                                          true);
+
+        auto handler_called = std::make_shared<std::atomic<bool>>(false);
+        fiber::http::HttpHandler handler = [handler_called](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            handler_called->store(true, std::memory_order_release);
+            co_return;
+        };
+
+        fiber::http::Http2Connection::Options options;
+        options.max_header_field_size = 64;
+        options.max_header_list_size = 160;
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), options, false);
+
+        EXPECT_FALSE(handler_called->load(std::memory_order_acquire));
+        ASSERT_FALSE(outcome.result.has_value());
+        EXPECT_EQ(outcome.result.error(), fiber::common::IoErr::MessageTooLarge);
+
+        const auto frames = parse_frames(outcome.written);
+        const auto *goaway = find_frame(frames, 0x7, 0);
+        ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                  static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::EnhanceYourCalm));
     });
 }

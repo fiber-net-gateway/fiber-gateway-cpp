@@ -22,6 +22,7 @@
 #include "Http2Protocol.h"
 #include "Http2Stream.h"
 #include "Http2StreamTable.h"
+#include "HttpHeaderLimits.h"
 #include "HttpTransport.h"
 
 namespace fiber::http {
@@ -75,7 +76,12 @@ public:
         std::chrono::milliseconds read_timeout = std::chrono::seconds(75);
         std::chrono::milliseconds write_timeout = std::chrono::seconds(30);
         std::uint32_t max_frame_size = 16384;
-        std::uint32_t max_hpack_string_size = 64 * 1024;
+        // Maximum decoded size of a single header field (name + value). Zero disables.
+        std::uint32_t max_header_field_size = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize);
+        // Maximum uncompressed header list size (RFC 9113 section 6.5.2,
+        // sum(name + value + 32)) advertised via SETTINGS_MAX_HEADER_LIST_SIZE.
+        // Zero disables.
+        std::uint32_t max_header_list_size = static_cast<std::uint32_t>(kDefaultMaxHeaderListSize);
         std::size_t max_free_send_entries = 64;
         // The budget for streams we create, in one knob: it is the assumption
         // before the peer's SETTINGS arrives and the permanent clamp after —
@@ -178,6 +184,8 @@ protected:
     [[nodiscard]] ConnectionRole role() const noexcept { return options_.role; }
     [[nodiscard]] bool peer_enable_push() const noexcept { return peer_enable_push_; }
     [[nodiscard]] bool local_enable_connect_protocol() const noexcept { return options_.enable_connect_protocol; }
+    [[nodiscard]] std::uint32_t local_max_header_field_size() const noexcept { return options_.max_header_field_size; }
+    [[nodiscard]] std::uint32_t local_max_header_list_size() const noexcept { return options_.max_header_list_size; }
     [[nodiscard]] bool has_stream(std::uint32_t stream_id) const noexcept {
         return streams_.find(stream_id) != nullptr;
     }

@@ -105,6 +105,8 @@ private:
     HttpExchange exchange_;
     const HttpHandler *handler_ = nullptr;
     std::shared_ptr<const HttpHandler> handler_owner_{};
+    std::size_t max_header_field_size_ = 0;
+    std::size_t max_header_list_size_ = 0;
     std::uint32_t max_qpack_string_size_ = 0;
     std::chrono::milliseconds header_timeout_{};
     Http3FrameHeaderParser frame_parser_;

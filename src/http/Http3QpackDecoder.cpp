@@ -45,6 +45,7 @@ void Http3QpackDecoder::reset_block_state() noexcept {
     state_ = State::PrefixRequiredInsertCount;
     string_huffman_ = false;
     have_literal_name_ = false;
+    string_limit_exceeded_ = false;
     integer_value_ = 0;
     integer_prefix_max_ = 0;
     integer_shift_ = 0;
@@ -278,6 +279,7 @@ common::IoErr Http3QpackDecoder::handle_indexed_name(std::uint64_t index) noexce
         return common::IoErr::Invalid;
     }
     if (entry.name.size() > max_string_size_) {
+        string_limit_exceeded_ = true;
         return common::IoErr::Invalid;
     }
     have_literal_name_ = true;
@@ -323,6 +325,7 @@ common::IoErr Http3QpackDecoder::handle_literal_value_start() noexcept {
 
 common::IoErr Http3QpackDecoder::prepare_string_accumulator(std::uint64_t string_length, State data_state) noexcept {
     if (string_length > max_string_size_) {
+        string_limit_exceeded_ = true;
         return common::IoErr::Invalid;
     }
     string_length_ = static_cast<std::uint32_t>(string_length);

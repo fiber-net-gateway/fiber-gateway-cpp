@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstddef>
 
+#include "HttpHeaderLimits.h"
+
 namespace fiber::http {
 
 // HTTP/1 session policy. Timeouts and header sizing are independent of the
@@ -15,9 +17,11 @@ struct Http1ServerOptions {
     std::chrono::seconds header_timeout{10};
     std::chrono::seconds write_timeout{30};
     // Request-header arena sizing (see Http1HeaderParseBufferOptions).
-    std::size_t header_init_size = static_cast<std::size_t>(8 * 1024);
-    std::size_t header_large_size = static_cast<std::size_t>(32 * 1024);
-    std::size_t header_large_num = 4;
+    // Defaults bound a single line to 32 KiB and a full head to 136 KiB
+    // (8 KiB initial + 4 * 32 KiB large buffers).
+    std::size_t header_init_size = kDefaultHttp1HeaderInitSize;
+    std::size_t header_large_size = kDefaultMaxHeaderFieldSize;
+    std::size_t header_large_num = kDefaultHttp1HeaderLargeNum;
     // Read and discard an unread request body so the connection can be reused
     // instead of closed.
     bool drain_unread_body = false;

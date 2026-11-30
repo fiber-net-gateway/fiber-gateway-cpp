@@ -48,6 +48,8 @@ void Http2HpackDecoder::reset_block_state() noexcept {
     string_huffman_ = false;
     allow_table_size_update_ = true;
     have_literal_name_ = false;
+    block_complete_ = false;
+    string_limit_exceeded_ = false;
     integer_value_ = 0;
     integer_prefix_max_ = 0;
     integer_shift_ = 0;
@@ -102,8 +104,11 @@ common::IoErr Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t le
         }
     }
 
-    if (end_block && state_ != State::Ready) {
-        return common::IoErr::Invalid;
+    if (end_block) {
+        if (state_ != State::Ready) {
+            return common::IoErr::Invalid;
+        }
+        block_complete_ = true;
     }
     return common::IoErr::None;
 }
@@ -244,6 +249,7 @@ common::IoErr Http2HpackDecoder::handle_indexed_name(std::uint32_t index) noexce
         return common::IoErr::Invalid;
     }
     if (entry.name.size() > max_string_size_) {
+        string_limit_exceeded_ = true;
         return common::IoErr::Invalid;
     }
     have_literal_name_ = true;
@@ -276,12 +282,16 @@ common::IoErr Http2HpackDecoder::handle_string_complete() noexcept {
     if (err != common::IoErr::None) {
         return err;
     }
-    if (field_out != nullptr &&
+    if (field_out != nullptr && !field.clear_dynamic_table &&
         ((!field.name.data() && !field.name.empty()) || (!field.value.data() && !field.value.empty()))) {
         return common::IoErr::Invalid;
     }
     if (field_out != nullptr) {
-        (void) decode_table_.insert(field.name, field.value);
+        if (field.clear_dynamic_table) {
+            decode_table_.clear();
+        } else {
+            (void) decode_table_.insert(field.name, field.value);
+        }
     }
     finish_literal_field();
     return common::IoErr::None;
@@ -306,6 +316,7 @@ common::IoErr Http2HpackDecoder::apply_table_size_update(std::uint32_t size) noe
 
 common::IoErr Http2HpackDecoder::prepare_string_accumulator(std::uint32_t string_length, State data_state) noexcept {
     if (string_length > max_string_size_) {
+        string_limit_exceeded_ = true;
         return common::IoErr::Invalid;
     }
     string_length_ = string_length;

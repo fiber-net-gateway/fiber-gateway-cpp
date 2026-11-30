@@ -11,6 +11,7 @@
 #include "../common/NonMovable.h"
 #include "Http3QpackStaticTable.h"
 #include "Http3QpackTableEntryView.h"
+#include "HttpHeaderLimits.h"
 
 namespace fiber::http {
 
@@ -34,10 +35,12 @@ public:
 
     Http3QpackDecoder() noexcept = default;
 
-    [[nodiscard]] bool init(std::uint32_t max_string_size = 64 * 1024U) noexcept;
+    [[nodiscard]] bool
+    init(std::uint32_t max_string_size = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize)) noexcept;
     void release() noexcept;
     void begin_block(void *ctx, const Ops *ops) noexcept;
     [[nodiscard]] common::IoErr decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
+    [[nodiscard]] bool string_limit_exceeded() const noexcept { return string_limit_exceeded_; }
 
 private:
     enum class State : std::uint8_t {
@@ -74,12 +77,13 @@ private:
 
     std::unique_ptr<std::uint8_t[]> scratch_;
     std::uint32_t scratch_cap_ = 0;
-    std::uint32_t max_string_size_ = 64 * 1024U;
+    std::uint32_t max_string_size_ = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize);
     void *ctx_ = nullptr;
     const Ops *ops_ = nullptr;
     State state_ = State::PrefixRequiredInsertCount;
     bool string_huffman_ = false;
     bool have_literal_name_ = false;
+    bool string_limit_exceeded_ = false;
     std::uint64_t integer_value_ = 0;
     std::uint64_t integer_prefix_max_ = 0;
     std::uint8_t integer_shift_ = 0;

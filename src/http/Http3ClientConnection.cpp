@@ -1,6 +1,7 @@
 #include <fiber/http/Http3ClientConnection.h>
 
 #include <algorithm>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -16,6 +17,14 @@ namespace {
 constexpr std::string_view kHttp3Alpn = "h3";
 constexpr std::uint64_t kHttp3PeerUnidirectionalStreamLimit = 16;
 
+std::uint32_t effective_qpack_string_limit(std::size_t max_header_field_size) noexcept {
+    if (max_header_field_size == 0) {
+        return std::numeric_limits<std::uint32_t>::max();
+    }
+    return static_cast<std::uint32_t>(
+            std::min<std::size_t>(max_header_field_size, std::numeric_limits<std::uint32_t>::max()));
+}
+
 } // namespace
 
 Http3ClientConnection::Http3ClientConnection(Http3Client &client, const Http3ClientConnectOptions &options) noexcept :
@@ -25,8 +34,9 @@ Http3ClientConnection::Http3ClientConnection(Http3Client &client, const Http3Cli
     quic_(client.endpoint(), own_quic_options(make_quic_options(client, options, identity_error_), this)),
     local_stream_gate_(quic_),
     control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
-    drain_timeout_(client.options().drain_timeout), max_qpack_string_size_(client.options().max_qpack_string_size),
-    max_field_section_size_(client.options().max_field_section_size) {}
+    drain_timeout_(client.options().drain_timeout), max_header_field_size_(client.options().max_header_field_size),
+    max_header_list_size_(client.options().max_header_list_size),
+    max_qpack_string_size_(effective_qpack_string_limit(client.options().max_header_field_size)) {}
 
 Http3ClientConnection::Http3ClientConnection(Http3Client &client, const quic::QuicConnection::Options &quic_options,
                                              const Http3ClientConnectOptions &options) noexcept :
@@ -35,8 +45,9 @@ Http3ClientConnection::Http3ClientConnection(Http3Client &client, const quic::Qu
     allow_insecure_(options.allow_insecure), quic_(client.endpoint(), own_quic_options(quic_options, this)),
     local_stream_gate_(quic_),
     control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
-    drain_timeout_(client.options().drain_timeout), max_qpack_string_size_(client.options().max_qpack_string_size),
-    max_field_section_size_(client.options().max_field_section_size) {}
+    drain_timeout_(client.options().drain_timeout), max_header_field_size_(client.options().max_header_field_size),
+    max_header_list_size_(client.options().max_header_list_size),
+    max_qpack_string_size_(effective_qpack_string_limit(client.options().max_header_field_size)) {}
 
 Http3ClientConnection::~Http3ClientConnection() {
     FIBER_ASSERT(!quic_.attached_to_endpoint());

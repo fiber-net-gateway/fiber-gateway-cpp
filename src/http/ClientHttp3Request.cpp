@@ -12,8 +12,10 @@
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/HttpHeaderHash.h>
+#include <fiber/http/HttpHeaderLimits.h>
 #include "http/Http3FrameWriter.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
+#include "http/Huffman.h"
 #include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
@@ -837,7 +839,9 @@ async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool 
         remaining -= take;
     }
     if (err != common::IoErr::None) {
-        if (response_parse_error_ == Http3ErrorCode::GeneralProtocolError) {
+        if (qpack_decoder_.string_limit_exceeded()) {
+            err = fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+        } else if (response_parse_error_ == Http3ErrorCode::GeneralProtocolError) {
             (void) fail_response(Http3ErrorCode::QpackDecompressionFailed, err);
         }
         co_return std::unexpected(err);
@@ -933,6 +937,17 @@ common::IoErr ClientHttp3Request::on_name_huffman(void *owner, const std::uint8_
     if (request == nullptr || request->pool_ == nullptr) {
         return common::IoErr::Invalid;
     }
+    const std::size_t max_field = request->conn_ == nullptr ? 0 : request->conn_->max_header_field_size();
+    if (max_field != 0) {
+        bool ok = false;
+        const std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+        if (!ok) {
+            return common::IoErr::Invalid;
+        }
+        if (decoded_len > max_field) {
+            return request->fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+        }
+    }
     std::string_view name;
     std::uint64_t hash = 0;
     common::IoErr err = detail::materialize_name_huffman(*request->pool_, data, len, name, hash);
@@ -967,6 +982,17 @@ common::IoErr ClientHttp3Request::on_value_huffman(void *owner, const std::uint8
     auto *request = static_cast<ClientHttp3Request *>(owner);
     if (request == nullptr || request->pool_ == nullptr || request->pending_name_.data() == nullptr) {
         return common::IoErr::Invalid;
+    }
+    const std::size_t max_field = request->conn_ == nullptr ? 0 : request->conn_->max_header_field_size();
+    if (max_field != 0) {
+        bool ok = false;
+        const std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+        if (!ok) {
+            return common::IoErr::Invalid;
+        }
+        if (decoded_len > max_field) {
+            return request->fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+        }
     }
     std::string_view value;
     common::IoErr err = detail::materialize_value_huffman(*request->pool_, data, len, value);
@@ -1056,16 +1082,20 @@ common::IoErr ClientHttp3Request::handle_content_length(std::string_view value) 
 }
 
 common::IoErr ClientHttp3Request::account_field(std::string_view name, std::string_view value) noexcept {
-    constexpr std::size_t kFieldOverhead = 32;
-    const std::size_t max_size = conn_ == nullptr ? 0 : conn_->max_field_section_size();
-    if (value.size() > std::numeric_limits<std::size_t>::max() - kFieldOverhead ||
-        name.size() > std::numeric_limits<std::size_t>::max() - kFieldOverhead - value.size()) {
-        return fail_response(Http3ErrorCode::ExcessiveLoad);
+    const std::size_t max_field = conn_ == nullptr ? 0 : conn_->max_header_field_size();
+    const std::size_t max_list = conn_ == nullptr ? 0 : conn_->max_header_list_size();
+    if (value.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
+        name.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value.size()) {
+        return fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
-    const std::size_t field_size = name.size() + value.size() + kFieldOverhead;
+    const std::size_t field_bytes = name.size() + value.size();
+    if (max_field != 0 && field_bytes > max_field) {
+        return fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+    }
+    const std::size_t field_size = field_bytes + kHttpHeaderFieldOverhead;
     if (current_field_section_size_ > std::numeric_limits<std::size_t>::max() - field_size ||
-        (max_size != 0 && current_field_section_size_ + field_size > max_size)) {
-        return fail_response(Http3ErrorCode::ExcessiveLoad);
+        (max_list != 0 && current_field_section_size_ + field_size > max_list)) {
+        return fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
     current_field_section_size_ += field_size;
     return common::IoErr::None;
