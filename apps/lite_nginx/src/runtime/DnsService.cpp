@@ -131,9 +131,6 @@ DnsService::resolve(std::string_view host) noexcept {
     }
 
     fiber::dns::AddressResolveResult result;
-    if (!result.init()) {
-        co_return std::unexpected(fiber::common::IoErr::NoMem);
-    }
     auto resolve_result = co_await resolver->resolve_host(host, result);
     if (!resolve_result) {
         co_return std::unexpected(resolve_result.error());

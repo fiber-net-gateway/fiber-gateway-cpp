@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 
 #include <fiber/async/Spawn.h>
 #include <fiber/async/WaitGroup.h>
@@ -96,52 +97,21 @@ const FamilyQueryState *pick_status_family(AddressPolicy policy, const FamilyQue
 
 } // namespace
 
-bool AddressResolveResult::init(Options options) noexcept {
-    release();
-    options_ = options;
-    if (options.max_name_storage == 0) {
-        return false;
-    }
-    if (options.max_records != 0) {
-        records_ = std::make_unique<net::IpAddress[]>(options.max_records);
-        if (!records_) {
-            release();
-            return false;
-        }
-    }
-    name_storage_ = std::make_unique<char[]>(options.max_name_storage);
-    if (!name_storage_) {
-        release();
-        return false;
-    }
-    clear();
-    return true;
-}
-
-void AddressResolveResult::release() noexcept {
-    records_.reset();
-    name_storage_.reset();
-    options_ = {};
-    clear();
-}
-
 void AddressResolveResult::clear() noexcept {
-    canonical_name_ = {};
+    records_ = {};
+    canonical_name_[0] = '\0';
+    canonical_name_len_ = 0;
     record_count_ = 0;
     v4_count_ = 0;
     v6_count_ = 0;
     expire_at_ = {};
 }
 
-bool AddressResolveResult::valid() const noexcept {
-    return name_storage_ != nullptr && (options_.max_records == 0 || records_ != nullptr);
-}
-
 common::IoErr AddressResolveResult::assign_positive(std::string_view canonical_name, const net::IpAddress *records,
                                                     std::uint16_t count, std::uint16_t v4_count, std::uint16_t v6_count,
                                                     std::chrono::steady_clock::time_point expire_at) noexcept {
-    if ((count != 0 && records == nullptr) || count > options_.max_records || count != v4_count + v6_count) {
-        return count > options_.max_records ? common::IoErr::MessageTooLarge : common::IoErr::Invalid;
+    if ((count != 0 && records == nullptr) || count > kMaxRecords || count != v4_count + v6_count) {
+        return count > kMaxRecords ? common::IoErr::MessageTooLarge : common::IoErr::Invalid;
     }
     common::IoErr err = assign_canonical(canonical_name);
     if (err != common::IoErr::None) {
@@ -158,58 +128,30 @@ common::IoErr AddressResolveResult::assign_positive(std::string_view canonical_n
 }
 
 common::IoErr AddressResolveResult::assign_canonical(std::string_view canonical_name) noexcept {
-    if (canonical_name.size() > options_.max_name_storage) {
+    if (canonical_name.size() >= sizeof(canonical_name_)) {
         return common::IoErr::MessageTooLarge;
     }
-    std::copy(canonical_name.begin(), canonical_name.end(), name_storage_.get());
-    canonical_name_ = std::string_view(name_storage_.get(), canonical_name.size());
+    if (!canonical_name.empty()) {
+        std::memcpy(canonical_name_, canonical_name.data(), canonical_name.size());
+    }
+    canonical_name_[canonical_name.size()] = '\0';
+    canonical_name_len_ = static_cast<std::uint16_t>(canonical_name.size());
     return common::IoErr::None;
 }
 
-bool EndpointResolveResult::init(Options options) noexcept {
-    release();
-    options_ = options;
-    if (options.max_name_storage == 0) {
-        return false;
-    }
-    if (options.max_records != 0) {
-        records_ = std::make_unique<net::SocketAddress[]>(options.max_records);
-        if (!records_) {
-            release();
-            return false;
-        }
-    }
-    name_storage_ = std::make_unique<char[]>(options.max_name_storage);
-    if (!name_storage_) {
-        release();
-        return false;
-    }
-    clear();
-    return true;
-}
-
-void EndpointResolveResult::release() noexcept {
-    records_.reset();
-    name_storage_.reset();
-    options_ = {};
-    clear();
-}
-
 void EndpointResolveResult::clear() noexcept {
-    canonical_name_ = {};
+    records_ = {};
+    canonical_name_[0] = '\0';
+    canonical_name_len_ = 0;
     record_count_ = 0;
     expire_at_ = {};
-}
-
-bool EndpointResolveResult::valid() const noexcept {
-    return name_storage_ != nullptr && (options_.max_records == 0 || records_ != nullptr);
 }
 
 common::IoErr EndpointResolveResult::assign_positive(std::string_view canonical_name, const net::SocketAddress *records,
                                                      std::uint16_t count,
                                                      std::chrono::steady_clock::time_point expire_at) noexcept {
-    if ((count != 0 && records == nullptr) || count > options_.max_records) {
-        return count > options_.max_records ? common::IoErr::MessageTooLarge : common::IoErr::Invalid;
+    if ((count != 0 && records == nullptr) || count > kMaxRecords) {
+        return count > kMaxRecords ? common::IoErr::MessageTooLarge : common::IoErr::Invalid;
     }
     common::IoErr err = assign_canonical(canonical_name);
     if (err != common::IoErr::None) {
@@ -224,11 +166,14 @@ common::IoErr EndpointResolveResult::assign_positive(std::string_view canonical_
 }
 
 common::IoErr EndpointResolveResult::assign_canonical(std::string_view canonical_name) noexcept {
-    if (canonical_name.size() > options_.max_name_storage) {
+    if (canonical_name.size() >= sizeof(canonical_name_)) {
         return common::IoErr::MessageTooLarge;
     }
-    std::copy(canonical_name.begin(), canonical_name.end(), name_storage_.get());
-    canonical_name_ = std::string_view(name_storage_.get(), canonical_name.size());
+    if (!canonical_name.empty()) {
+        std::memcpy(canonical_name_, canonical_name.data(), canonical_name.size());
+    }
+    canonical_name_[canonical_name.size()] = '\0';
+    canonical_name_len_ = static_cast<std::uint16_t>(canonical_name.size());
     return common::IoErr::None;
 }
 
@@ -267,9 +212,6 @@ async::Task<common::IoResult<ResolveStatus>> DnsResolver::resolve_host(std::stri
     out.clear();
     if (!valid()) {
         co_return std::unexpected(common::IoErr::Canceled);
-    }
-    if (!out.valid()) {
-        co_return std::unexpected(common::IoErr::Invalid);
     }
 
     net::IpAddress literal{};
@@ -317,10 +259,7 @@ async::Task<common::IoResult<ResolveStatus>> DnsResolver::resolve_host(std::stri
             return state.status;
         }
 
-        if (out.options_.max_records == 0) {
-            return std::unexpected(common::IoErr::MessageTooLarge);
-        }
-        const std::uint16_t retained_count = std::min(state.result.record_count(), out.options_.max_records);
+        const std::uint16_t retained_count = std::min(state.result.record_count(), AddressResolveResult::kMaxRecords);
         std::uint16_t v4_count = 0;
         std::uint16_t v6_count = 0;
         for (std::uint16_t i = 0; i < retained_count; ++i) {
@@ -379,14 +318,10 @@ async::Task<common::IoResult<ResolveStatus>> DnsResolver::resolve_host(std::stri
             canonical_source = fallback_family(policy, v4, v6);
         }
 
-        if (out.options_.max_records == 0) {
-            co_return std::unexpected(common::IoErr::MessageTooLarge);
-        }
-
-        std::array<net::IpAddress, kDnsMaxAddressCount> merged{};
+        std::array<net::IpAddress, AddressResolveResult::kMaxRecords> merged{};
         const std::uint16_t total_count =
                 (v4_success ? v4.result.record_count() : 0) + (v6_success ? v6.result.record_count() : 0);
-        const std::uint16_t retained_count = std::min(total_count, out.options_.max_records);
+        const std::uint16_t retained_count = std::min(total_count, AddressResolveResult::kMaxRecords);
         std::uint16_t index = 0;
         auto append_records = [&](const FamilyQueryState &state) noexcept {
             for (std::uint16_t i = 0; i < state.result.record_count() && index < retained_count; ++i) {
@@ -461,7 +396,7 @@ async::Task<common::IoResult<ResolveStatus>> DnsResolver::resolve_host(std::stri
 
 bool AddressResolver::init(DnsResolver &resolver, Options options) noexcept {
     release();
-    if (!resolver.valid() || options.address_result_options.max_name_storage == 0) {
+    if (!resolver.valid()) {
         return false;
     }
     resolver_ = &resolver;
@@ -496,15 +431,8 @@ async::Task<common::IoResult<ResolveStatus>> AddressResolver::resolve(std::strin
     if (!valid()) {
         co_return std::unexpected(common::IoErr::Canceled);
     }
-    if (!out.valid()) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
 
     AddressResolveResult addresses;
-    if (!addresses.init(options_.address_result_options)) {
-        co_return std::unexpected(common::IoErr::NoMem);
-    }
-
     auto resolved = co_await resolver_->resolve_host(host, policy, addresses);
     if (!resolved) {
         co_return std::unexpected(resolved.error());
@@ -517,29 +445,14 @@ async::Task<common::IoResult<ResolveStatus>> AddressResolver::resolve(std::strin
         co_return *resolved;
     }
 
-    if (out.options_.max_records == 0) {
-        co_return std::unexpected(common::IoErr::MessageTooLarge);
-    }
-    const std::uint16_t retained_count = std::min(addresses.record_count(), out.options_.max_records);
-
-    std::array<net::SocketAddress, 32> stack_records{};
-    std::unique_ptr<net::SocketAddress[]> heap_records{};
-    net::SocketAddress *records = nullptr;
-    if (retained_count <= stack_records.size()) {
-        records = stack_records.data();
-    } else {
-        heap_records = std::make_unique<net::SocketAddress[]>(retained_count);
-        if (!heap_records) {
-            co_return std::unexpected(common::IoErr::NoMem);
-        }
-        records = heap_records.get();
-    }
-
+    const std::uint16_t retained_count = std::min(addresses.record_count(), EndpointResolveResult::kMaxRecords);
+    std::array<net::SocketAddress, EndpointResolveResult::kMaxRecords> records{};
     for (std::uint16_t i = 0; i < retained_count; ++i) {
         records[i] = net::SocketAddress(addresses.records()[i], port);
     }
 
-    common::IoErr err = out.assign_positive(addresses.canonical_name(), records, retained_count, addresses.expire_at());
+    common::IoErr err =
+            out.assign_positive(addresses.canonical_name(), records.data(), retained_count, addresses.expire_at());
     if (err != common::IoErr::None) {
         co_return std::unexpected(err);
     }

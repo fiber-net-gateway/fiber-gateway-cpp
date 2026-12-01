@@ -1,9 +1,9 @@
 #ifndef FIBER_DNS_DNS_RESOLVER_H
 #define FIBER_DNS_DNS_RESOLVER_H
 
+#include <array>
 #include <chrono>
 #include <cstdint>
-#include <memory>
 #include <string_view>
 
 #include "../async/Task.h"
@@ -24,23 +24,16 @@ enum class AddressPolicy : std::uint8_t {
     V4Only,
 };
 
-class AddressResolveResult : public common::NonCopyable, public common::NonMovable {
+class AddressResolveResult {
 public:
-    struct Options {
-        std::uint16_t max_records = 16;
-        std::uint16_t max_name_storage = 512;
-    };
+    static constexpr std::uint16_t kMaxRecords = kDnsMaxAddressesPerFamily;
 
     AddressResolveResult() noexcept = default;
 
-    [[nodiscard]] bool init() noexcept { return init(Options{}); }
-    [[nodiscard]] bool init(Options options) noexcept;
-    void release() noexcept;
     void clear() noexcept;
 
-    [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] std::string_view canonical_name() const noexcept { return canonical_name_; }
-    [[nodiscard]] const net::IpAddress *records() const noexcept { return records_.get(); }
+    [[nodiscard]] std::string_view canonical_name() const noexcept { return {canonical_name_, canonical_name_len_}; }
+    [[nodiscard]] const net::IpAddress *records() const noexcept { return records_.data(); }
     [[nodiscard]] std::uint16_t record_count() const noexcept { return record_count_; }
     [[nodiscard]] std::uint16_t v4_count() const noexcept { return v4_count_; }
     [[nodiscard]] std::uint16_t v6_count() const noexcept { return v6_count_; }
@@ -54,33 +47,25 @@ private:
                                                 std::chrono::steady_clock::time_point expire_at) noexcept;
     [[nodiscard]] common::IoErr assign_canonical(std::string_view canonical_name) noexcept;
 
-    Options options_{};
-    std::unique_ptr<net::IpAddress[]> records_{};
-    std::unique_ptr<char[]> name_storage_{};
-    std::string_view canonical_name_{};
+    std::array<net::IpAddress, kMaxRecords> records_{};
+    char canonical_name_[256]{};
+    std::uint16_t canonical_name_len_ = 0;
     std::uint16_t record_count_ = 0;
     std::uint16_t v4_count_ = 0;
     std::uint16_t v6_count_ = 0;
     std::chrono::steady_clock::time_point expire_at_{};
 };
 
-class EndpointResolveResult : public common::NonCopyable, public common::NonMovable {
+class EndpointResolveResult {
 public:
-    struct Options {
-        std::uint16_t max_records = 16;
-        std::uint16_t max_name_storage = 512;
-    };
+    static constexpr std::uint16_t kMaxRecords = kDnsMaxAddressesPerFamily;
 
     EndpointResolveResult() noexcept = default;
 
-    [[nodiscard]] bool init() noexcept { return init(Options{}); }
-    [[nodiscard]] bool init(Options options) noexcept;
-    void release() noexcept;
     void clear() noexcept;
 
-    [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] std::string_view canonical_name() const noexcept { return canonical_name_; }
-    [[nodiscard]] const net::SocketAddress *records() const noexcept { return records_.get(); }
+    [[nodiscard]] std::string_view canonical_name() const noexcept { return {canonical_name_, canonical_name_len_}; }
+    [[nodiscard]] const net::SocketAddress *records() const noexcept { return records_.data(); }
     [[nodiscard]] std::uint16_t record_count() const noexcept { return record_count_; }
     [[nodiscard]] std::chrono::steady_clock::time_point expire_at() const noexcept { return expire_at_; }
 
@@ -92,10 +77,9 @@ private:
                                                 std::chrono::steady_clock::time_point expire_at) noexcept;
     [[nodiscard]] common::IoErr assign_canonical(std::string_view canonical_name) noexcept;
 
-    Options options_{};
-    std::unique_ptr<net::SocketAddress[]> records_{};
-    std::unique_ptr<char[]> name_storage_{};
-    std::string_view canonical_name_{};
+    std::array<net::SocketAddress, kMaxRecords> records_{};
+    char canonical_name_[256]{};
+    std::uint16_t canonical_name_len_ = 0;
     std::uint16_t record_count_ = 0;
     std::chrono::steady_clock::time_point expire_at_{};
 };
@@ -129,7 +113,6 @@ class AddressResolver : public common::NonCopyable, public common::NonMovable {
 public:
     struct Options {
         AddressPolicy default_policy = AddressPolicy::V6First;
-        AddressResolveResult::Options address_result_options{};
     };
 
     AddressResolver() noexcept = default;

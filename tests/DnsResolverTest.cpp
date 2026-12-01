@@ -304,14 +304,6 @@ DetachedTask run_policy_resolve(fiber::event::EventLoop *loop, fiber::dns::Share
     }
 
     AddressResolveResult result;
-    if (!result.init()) {
-        outcome.err = IoErr::NoMem;
-        dns_resolver.release();
-        local.release();
-        promise->set_value(std::move(outcome));
-        co_return;
-    }
-
     auto resolved = co_await dns_resolver.resolve_host(host, policy, result);
     outcome.err = resolved ? IoErr::None : resolved.error();
     if (resolved) {
@@ -352,15 +344,6 @@ DetachedTask run_dual_policy_resolve(fiber::event::EventLoop *loop, fiber::dns::
 
     AddressResolveResult first_result;
     AddressResolveResult second_result;
-    if (!first_result.init() || !second_result.init()) {
-        dual_outcome.first.err = IoErr::NoMem;
-        dual_outcome.second.err = IoErr::NoMem;
-        dns_resolver.release();
-        local.release();
-        promise->set_value(std::move(dual_outcome));
-        co_return;
-    }
-
     auto first = co_await dns_resolver.resolve_host(host, AddressPolicy::V6First, first_result);
     dual_outcome.first.err = first ? IoErr::None : first.error();
     if (first) {
@@ -414,15 +397,6 @@ DetachedTask run_literal_endpoint_resolve(fiber::event::EventLoop *loop, fiber::
     }
 
     fiber::dns::EndpointResolveResult result;
-    if (!result.init()) {
-        outcome.err = IoErr::NoMem;
-        address_resolver.release();
-        dns_resolver.release();
-        local.release();
-        promise->set_value(std::move(outcome));
-        co_return;
-    }
-
     auto resolved = co_await address_resolver.resolve("127.0.0.1", 8443, result);
     outcome.err = resolved ? IoErr::None : resolved.error();
     if (resolved) {
@@ -548,13 +522,6 @@ DetachedTask run_cached_many_dual_resolve(fiber::event::EventLoop *loop, fiber::
     }
 
     AddressResolveResult result;
-    if (!result.init()) {
-        outcome.err = IoErr::NoMem;
-        resolver.release();
-        local.release();
-        promise->set_value(std::move(outcome));
-        co_return;
-    }
     auto resolved = co_await resolver.resolve_host(host, AddressPolicy::V6First, result);
     outcome.err = resolved ? IoErr::None : resolved.error();
     if (resolved) {

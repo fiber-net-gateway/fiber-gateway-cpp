@@ -1110,9 +1110,6 @@ CatClientCore::resolve_endpoint(std::string_view host, std::uint16_t port) noexc
         co_return std::optional<std::vector<net::SocketAddress>>{};
     }
     dns::EndpointResolveResult resolved;
-    if (!resolved.init({.max_records = 16, .max_name_storage = 512})) {
-        co_return std::optional<std::vector<net::SocketAddress>>{};
-    }
     auto status = co_await resolver_->resolve(host, port, resolved);
     if (!status || *status != dns::ResolveStatus::Success || resolved.record_count() == 0) {
         co_return std::optional<std::vector<net::SocketAddress>>{};

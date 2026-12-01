@@ -112,12 +112,15 @@ wire codec（`DnsName`/`DnsMessage`）边界检查、指针压缩循环检测（
 
 **结论**：NXDOMAIN 按 `<QNAME,QCLASS>` 表示名字不存在，而 NODATA 才按 `<QNAME,QTYPE,QCLASS>` 表示特定 RRset 不存在。保留 A/AAAA/CNAME 会使单个快照同时包含 positive/CNAME 和 NXDOMAIN；当前清空同名 RRset 的行为是合理策略。实现已补充意图注释，并新增 positive/CNAME -> NXDOMAIN 以及 NXDOMAIN -> positive 的双向回归测试，不添加 `load_entry_state`。
 
-### 7. 每次 resolve 的堆分配 churn
+### 7. ✅ 已修复：每次 resolve 的堆分配 churn
 `DnsResolverLocal.cpp:659`(每响应 `make_unique<IpAddress[]>`) / `DnsResolver.cpp:326-327,389-400,495-498`(FamilyQueryState×2 + merged + AddressResolveResult)
 
 单次 resolve 热路径 3–5 次 malloc，与本仓库"最小化分配 churn"原则相悖。`temp_records` 数量受 `max_records`(默认 16) 上界约束，完全可上栈。
 
-**修复**：`temp_records` 改 `std::array<IpAddress, N>` 上栈；复用 `ResolveResult`（reset 而非 destroy/re-init）；用 `BufPool`。
+**当前实现**：
+- `DnsResolverLocal::handle_response` 的 `temp_records` 已使用栈上定长 `std::array<net::IpAddress, kDnsMaxAddressesPerFamily>`；`ResolveResult` 已改为内联 `DnsAddressSet` + `char[256]`，消除了 `FamilyQueryState×2` 的堆分配。
+- `DnsResolver::resolve_host` 的 `merged` 使用定长 `std::array<net::IpAddress, AddressResolveResult::kMaxRecords>`。
+- `AddressResolveResult` 与 `EndpointResolveResult` 均改为内联定长存储（`kMaxRecords = kDnsMaxAddressesPerFamily`，`canonical_name_[256]`），移除 `init()`/`release()`/`valid()` 与所有 `std::unique_ptr` 成员；`AddressResolver::resolve` 不再为中间 `AddressResolveResult` 或 `SocketAddress` 临时缓冲执行堆分配。
 
 ### 8. ✅ 已修复连接级 racing；双族解析仍并行查 A+AAAA
 `DnsResolver.cpp:373-377`(V6First/V4First 都 spawn 两个 + WaitGroup 等齐)
@@ -158,7 +161,7 @@ V6First 仍会同时发 A 查询并等齐两者才合并，上游查询量更高
 | P0 | ✅ 已修复 | HIGH #2（TCP fallback 取消） | - |
 | P0 | ✅ 已修复 | HIGH #3（随机 ID + 0x20 + 客户端 UDP/TCP question 校验） | - |
 | P1 | ✅ 已修复/确认 | MEDIUM #4/#5/#6（缓存 LRU/清理/tombstone/NXDOMAIN 语义） | - |
-| P1 | ⏳ 待修复 | MEDIUM #7（堆分配 churn） | 中 |
+| P1 | ✅ 已修复 | MEDIUM #7（堆分配 churn） | - |
 | P2 | ✅ 已修复 | MEDIUM #8（连接级 Happy Eyeballs racing） | - |
 | P2 | ⏳ 待修复 | 其余未修复 LOW | 排期 |
 

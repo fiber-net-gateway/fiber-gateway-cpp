@@ -8,9 +8,6 @@ bool NacosServerAddressResolver::init(event::EventLoop &loop, dns::AddressResolv
     if (loop_ != nullptr || (resolver != nullptr && (!resolver->valid() || &resolver->loop() != &loop))) {
         return false;
     }
-    if (resolver != nullptr && !result_.init()) {
-        return false;
-    }
     loop_ = &loop;
     resolver_ = resolver;
     return true;
