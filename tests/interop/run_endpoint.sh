@@ -9,7 +9,7 @@ set -u
 SERVER_BIN=/usr/local/bin/fiber_quic_interop_server
 CLIENT_BIN=/usr/local/bin/fiber_quic_interop_client
 
-SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn"
+SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate"
 
 log() { echo "[fiber-endpoint] $*"; }
 
@@ -83,8 +83,9 @@ if [ "$ROLE" == "server" ]; then
             # The zerortt testcase needs the server to accept 0-RTT.
             ARGS+=(--enable-0rtt)
             ;;
-        handshake|transfer|resumption|ecn)
-            # Plain hq-interop serving; defaults cover it.
+        handshake|transfer|resumption|ecn|chacha20)
+            # Plain hq-interop serving; defaults cover it. chacha20 only
+            # narrows what the CLIENT offers — the server just negotiates it.
             ;;
     esac
 
@@ -135,6 +136,15 @@ case "$TESTCASE_ENV" in
     zerortt)
         # Resumption plus 0-RTT requests on the second connection.
         ARGS+=(--zerortt)
+        ;;
+    chacha20)
+        # Offer only ChaCha20-Poly1305 in the ClientHello.
+        ARGS+=(--cipher chacha20)
+        ;;
+    keyupdate)
+        # Locally-initiated key update, firing mid-transfer (the server side
+        # of this testcase is a plain transfer).
+        ARGS+=(--key-update)
         ;;
     handshake|transfer|retry|ecn)
         # Plain hq-interop downloads; defaults cover it.

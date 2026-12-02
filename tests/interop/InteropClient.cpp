@@ -83,6 +83,14 @@ struct ClientConfig {
     bool insecure = false;
     bool resume = false;
     bool zerortt = false;
+    // --key-update: ask for a locally-initiated key update (RFC 9001 §6) once
+    // the connection is established; the flip rides on the next outbound
+    // 1-RTT packet whose safety gates pass, i.e. mid-transfer.
+    bool key_update = false;
+    // --cipher: TLS 1.3 suite override (empty = engine default). Borrowed by
+    // QuicClientConnectParams, so it must live as long as the connections —
+    // it does: the config is main()-scoped.
+    std::vector<std::uint16_t> cipher_suites;
     std::vector<interop::RequestTarget> targets;
 };
 
@@ -362,6 +370,7 @@ struct HqClientContext {
     params.tls.alpn = kHqInteropAlpn;
     params.tls.server_name = ctx.config.targets.front().host;
     params.tls.verify_name = ctx.config.targets.front().host;
+    params.tls.cipher_suites = ctx.config.cipher_suites;
     params.allow_insecure = ctx.config.insecure;
     if (ctx.keylog.valid()) {
         params.tls.keylog = &interop::KeylogWriter::callback;
@@ -473,7 +482,25 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
         if (!established) {
             error = "connection did not establish: " + std::string(fiber::common::io_err_name(established.error()));
             ok = false;
-        } else {
+        }
+        if (ok && ctx.config.key_update) {
+            // The update needs a confirmed handshake (HANDSHAKE_DONE, ~1 RTT
+            // after establishment) plus one acked 1-RTT generation; the phase
+            // flip then lands mid-transfer with requests in flight.
+            const auto confirmed = co_await connection->wait_confirmed(kConnectTimeout);
+            if (!confirmed) {
+                error = "connection did not confirm: " + std::string(fiber::common::io_err_name(confirmed.error()));
+                ok = false;
+            } else {
+                const auto requested = connection->request_key_update();
+                if (!requested) {
+                    error = "key update request rejected: " +
+                            std::string(fiber::common::io_err_name(requested.error()));
+                    ok = false;
+                }
+            }
+        }
+        if (ok) {
             fiber::async::WaitGroup group;
             group.add(urls.size());
             std::string first_error;
@@ -728,6 +755,11 @@ void print_usage(std::ostream &out) {
            "  --resume          two connections: the second resumes the first's session\n"
            "  --zerortt         with --resume: send the second connection's requests\n"
            "                    as 0-RTT before the handshake completes\n"
+           "  --key-update      ask for a locally-initiated key update (RFC 9001\n"
+           "                    §6) once the handshake is confirmed; the flip lands\n"
+           "                    mid-transfer (keyupdate testcase)\n"
+           "  --cipher NAME     TLS 1.3 suite override: chacha20 | aes128gcm |\n"
+           "                    aes256gcm (default: engine preference order)\n"
            "  --keylog FILE     NSS key log file ($SSLKEYLOGFILE)\n"
            "  --help            show this help\n";
 }
@@ -783,6 +815,27 @@ void print_usage(std::ostream &out) {
         } else if (arg == "--zerortt") {
             config.zerortt = true;
             config.resume = true;
+        } else if (arg == "--key-update") {
+            config.key_update = true;
+        } else if (arg == "--cipher") {
+            const char *value = next_value();
+            if (value == nullptr) {
+                error = "--cipher requires a value";
+                return false;
+            }
+            const std::string_view name(value);
+            std::uint16_t suite = 0;
+            if (name == "chacha20") {
+                suite = 0x1303;
+            } else if (name == "aes128gcm") {
+                suite = 0x1301;
+            } else if (name == "aes256gcm") {
+                suite = 0x1302;
+            } else {
+                error = "unknown cipher: " + std::string(name);
+                return false;
+            }
+            config.cipher_suites.assign(1, suite);
         } else if (arg == "--keylog") {
             const char *value = next_value();
             if (value == nullptr) {
@@ -810,6 +863,12 @@ void print_usage(std::ostream &out) {
     }
     if (config.mode != "hq-interop" && config.mode != "h3") {
         error = "--mode must be hq-interop or h3";
+        return false;
+    }
+    if (config.mode == "h3" && (config.key_update || !config.cipher_suites.empty())) {
+        // The hq-only knobs: the h3 path builds its own TLS/connect options
+        // and the runner never combines these testcases with h3.
+        error = "--key-update and --cipher apply to hq-interop mode only";
         return false;
     }
     // One connection serves every URL (multiplexing): the URLs must all point
