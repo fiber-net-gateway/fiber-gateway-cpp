@@ -1402,7 +1402,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
     const std::uint64_t limit = quic_confidentiality_limit(keys.packet->suite);
     constexpr std::uint64_t kUpdateMargin = 1024;
     const std::uint64_t update_at = limit > kUpdateMargin ? limit - kUpdateMargin : limit;
-    if (epoch.encrypted_packets < update_at) {
+    if (epoch.encrypted_packets < update_at && !epoch.pending_key_update) {
         return {};
     }
 
@@ -1420,6 +1420,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
         epoch.previous_discard_deadline = {};
         epoch.next_update_not_before = {};
         epoch.current_write_acked = false;
+        epoch.pending_key_update = false;
         auto derived = quic_derive_next_key_pair(crypto_, version_spec());
         if (!derived) {
             close(QuicErrorCode::InternalError);
@@ -1440,6 +1441,19 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
         close(QuicErrorCode::AeadLimitReached);
         return std::unexpected(common::IoErr::Busy);
     }
+    return {};
+}
+
+common::IoResult<void> QuicConnection::request_key_update() noexcept {
+    assert_loop_affinity();
+    QuicKeyEpochState &epoch = crypto_.epoch();
+    if (!epoch.handshake_confirmed || terminal_closing()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    epoch.pending_key_update = true;
+    // The phase flip rides on the next outbound 1-RTT packet; nudge the
+    // scheduler so a quiet connection still builds one (an ACK or PTO PING).
+    schedule_send();
     return {};
 }
 

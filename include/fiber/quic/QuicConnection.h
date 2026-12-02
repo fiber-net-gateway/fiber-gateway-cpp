@@ -366,6 +366,11 @@ struct QuicKeyEpochState {
     bool phase = false;
     bool handshake_confirmed = false;
     bool current_write_acked = false;
+    // Set by request_key_update(); the next gate-passing packet build flips
+    // the key phase. Cleared by that promotion. A peer-initiated update does
+    // not cancel a pending local request: it simply waits for the new
+    // generation to be acknowledged.
+    bool pending_key_update = false;
 };
 
 struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
@@ -866,6 +871,13 @@ public:
     void on_application_packet_encrypted(std::uint64_t packet_number) noexcept;
     void on_application_packet_acked(std::uint64_t largest_acked, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] common::IoResult<void> apply_peer_key_update(std::uint64_t packet_number) noexcept;
+    // Asks for a locally-initiated key update (RFC 9001 §6). The switch itself
+    // happens at the next packet build once the safety gates pass: handshake
+    // confirmed, the current key generation acknowledged, next keys derived,
+    // and the 3*PTO backoff honored. Until then the request stays pending and
+    // fires from the ACK that settles the current generation. Invalid when the
+    // handshake is not confirmed yet or the connection is closing.
+    [[nodiscard]] common::IoResult<void> request_key_update() noexcept;
     void on_application_packet_authenticated(QuicReadKeyEpoch epoch, std::uint64_t packet_number) noexcept;
     [[nodiscard]] bool record_application_authentication_failure() noexcept;
     void arm_key_update_discard_timer() noexcept;

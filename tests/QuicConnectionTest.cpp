@@ -26,6 +26,7 @@
 #include "quic/QuicAckHandler.h"
 #include "quic/QuicCrypto.h"
 #include "quic/QuicLossRecovery.h"
+#include "quic/QuicPacketCodec.h"
 #include "quic/QuicTransportCodec.h"
 #include "quic/QuicTransportParamsCodec.h"
 
@@ -3825,5 +3826,218 @@ TEST(QuicConnectionTest, ClosingObserverSeesAbortedStreamsAndCanEnterDraining) {
             co_return;
         });
         loop.run();
+    });
+}
+
+// ---- locally-initiated key update (RFC 9001 §6, request_key_update) ----
+
+namespace {
+
+// Client/server pair with application secrets installed directly, mirroring
+// the processor-test harness: real packet codec and real packet processor,
+// no loop turns between setup and assertions.
+struct KeyUpdateTestContext {
+    KeyUpdateTestContext() :
+        server_cid(cid_from({0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08})),
+        client_cid(cid_from({0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18})),
+        client(fiber::test::quic_endpoint(), client_options(server_cid, client_cid)),
+        server(fiber::test::quic_endpoint(), server_options(server_cid, client_cid)) {
+        for (std::size_t i = 0; i < secret.size(); ++i) {
+            secret[i] = static_cast<std::uint8_t>(i + 1);
+        }
+    }
+
+    [[nodiscard]] bool init_keys() noexcept {
+        constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
+        const auto install = [&](fiber::quic::QuicConnection &conn, bool write) noexcept {
+            return fiber::quic::quic_set_encryption_secret(conn.crypto(), fiber::quic::QuicEncryptionLevel::Application,
+                                                           write, suite, secret.data(), secret.size(),
+                                                           fiber::quic::kQuicV1Spec);
+        };
+        return install(client, false).has_value() && install(client, true).has_value() &&
+               install(server, false).has_value() && install(server, true).has_value();
+    }
+
+    // A 1-RTT PING through the real encode path: prepare_application_packet_
+    // encryption runs per build, so this is where a pending update must fire.
+    [[nodiscard]] fiber::common::IoResult<fiber::quic::QuicPacketEncodeResult> encode_ping() noexcept {
+        static constexpr std::array<std::uint8_t, 1> kPing{0x01};
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        spec.dcid = server_cid;
+        spec.payload = kPing.data();
+        spec.payload_len = kPing.size();
+        spec.payload_frame_count = 1;
+        spec.payload_ack_eliciting = true;
+        return fiber::quic::quic_encode_packet(client, spec, {.data = plaintext.data(), .capacity = plaintext.size()},
+                                               datagram.data(), datagram.size());
+    }
+
+    [[nodiscard]] fiber::quic::QuicReceivedDatagram received_from_client() noexcept {
+        fiber::quic::QuicReceivedDatagram received{};
+        received.data = datagram.data();
+        received.len = last_packet_len;
+        received.peer = loopback(4433);
+        received.local = loopback(8443);
+        received.ecn = fiber::net::UdpEcn::Ect0;
+        received.received_at = std::chrono::steady_clock::now();
+        return received;
+    }
+
+    static fiber::quic::QuicConnection::Options client_options(const fiber::quic::QuicConnectionId &server_cid,
+                                                               const fiber::quic::QuicConnectionId &client_cid) {
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.local_connection_id = client_cid;
+        options.remote_connection_id = server_cid;
+        return options;
+    }
+
+    static fiber::quic::QuicConnection::Options server_options(const fiber::quic::QuicConnectionId &server_cid,
+                                                               const fiber::quic::QuicConnectionId &client_cid) {
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Server;
+        options.local_addr = loopback(8443);
+        options.remote_addr = loopback(4433);
+        options.local_connection_id = server_cid;
+        options.remote_connection_id = client_cid;
+        return options;
+    }
+
+    fiber::quic::QuicConnectionId server_cid{};
+    fiber::quic::QuicConnectionId client_cid{};
+    std::array<std::uint8_t, 32> secret{};
+    fiber::quic::QuicConnection client;
+    fiber::quic::QuicConnection server;
+    std::array<std::uint8_t, 256> datagram{};
+    std::array<std::uint8_t, 256> plaintext{};
+    std::size_t last_packet_len = 0;
+};
+
+} // namespace
+
+TEST(QuicConnectionTest, RequestKeyUpdateRejectsUnconfirmedOrClosingConnection) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        KeyUpdateTestContext context;
+        ASSERT_TRUE(context.init_keys());
+
+        // Handshake not confirmed yet: the request is Invalid and leaves no
+        // pending flag behind.
+        auto early = context.client.request_key_update();
+        ASSERT_FALSE(early.has_value());
+        EXPECT_EQ(early.error(), fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+
+        // Terminal states reject it too (nothing may flip keys again).
+        context.client.close();
+        EXPECT_TRUE(context.client.closing());
+        auto closing = context.client.request_key_update();
+        EXPECT_FALSE(closing.has_value());
+        EXPECT_EQ(closing.error(), fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+    });
+}
+
+TEST(QuicConnectionTest, PendingKeyUpdateFlipsPhaseAtNextPacketBuild) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        KeyUpdateTestContext context;
+        ASSERT_TRUE(context.init_keys());
+        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        context.client.confirm_handshake();
+        context.server.confirm_handshake();
+        // Generation 0 already settled: its first packet was acked and the
+        // 3*PTO backoff has expired — the state request_key_update() waits for.
+        context.client.crypto().epoch().current_write_acked = true;
+
+        ASSERT_TRUE(context.client.request_key_update().has_value());
+        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_FALSE(context.client.key_phase());
+        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
+
+        auto encoded = context.encode_ping();
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        context.last_packet_len = encoded->packet_len;
+
+        // The very packet that carried the request flips the phase.
+        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_TRUE(context.client.key_phase());
+        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.crypto().epoch().encrypted_packets, 1U);
+        EXPECT_EQ(context.client.crypto().epoch().current_write_first_pn, encoded->packet_number);
+        EXPECT_TRUE(context.client.crypto().next_application_keys_ready());
+
+        // And the peer authenticates the flip and promotes in turn.
+        auto processed = fiber::quic::quic_process_datagram(context.server, context.received_from_client(),
+                                                            static_cast<std::uint8_t>(context.server_cid.size()));
+        ASSERT_TRUE(processed.has_value()) << static_cast<int>(processed.error());
+        EXPECT_EQ(context.server.crypto().epoch().generation, 1U);
+        EXPECT_TRUE(context.server.key_phase());
+    });
+}
+
+TEST(QuicConnectionTest, PendingKeyUpdateWaitsForGenerationAckAndBackoff) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        KeyUpdateTestContext context;
+        ASSERT_TRUE(context.init_keys());
+        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        context.client.confirm_handshake();
+
+        // Fresh epoch: generation 0 has no acked packet yet, so the request
+        // must stay pending past one packet build.
+        ASSERT_TRUE(context.client.request_key_update().has_value());
+        auto first = context.encode_ping();
+        ASSERT_TRUE(first.has_value()) << static_cast<int>(first.error());
+        context.last_packet_len = first->packet_len;
+        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
+        EXPECT_FALSE(context.client.key_phase());
+        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.crypto().epoch().current_write_first_pn, first->packet_number);
+
+        // The ACK that settles generation 0 also arms the 3*PTO backoff.
+        context.client.crypto().epoch().current_write_acked = true;
+        context.client.crypto().epoch().next_update_not_before =
+                std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        auto second = context.encode_ping();
+        ASSERT_TRUE(second.has_value()) << static_cast<int>(second.error());
+        context.last_packet_len = second->packet_len;
+        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
+        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+
+        // Once the backoff expires the next packet build flips the phase.
+        context.client.crypto().epoch().next_update_not_before = {};
+        auto third = context.encode_ping();
+        ASSERT_TRUE(third.has_value()) << static_cast<int>(third.error());
+        context.last_packet_len = third->packet_len;
+        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_TRUE(context.client.key_phase());
+        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+    });
+}
+
+TEST(QuicConnectionTest, PeerKeyUpdateDoesNotCancelPendingLocalRequest) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        KeyUpdateTestContext context;
+        ASSERT_TRUE(context.init_keys());
+        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        context.client.confirm_handshake();
+
+        ASSERT_TRUE(context.client.request_key_update().has_value());
+        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+
+        // The peer flips first: the local request simply re-aims at the new
+        // generation instead of being swallowed by the peer's update.
+        ASSERT_TRUE(context.client.apply_peer_key_update(4).has_value());
+        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_TRUE(context.client.key_phase());
+        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+
+        // The peer update reset the ack bookkeeping; settle it and build.
+        context.client.crypto().epoch().current_write_acked = true;
+        auto encoded = context.encode_ping();
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        context.last_packet_len = encoded->packet_len;
+        EXPECT_EQ(context.client.crypto().epoch().generation, 2U);
+        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
     });
 }
