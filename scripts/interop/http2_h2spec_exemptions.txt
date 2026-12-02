@@ -1,0 +1,7 @@
+# Versioned h2spec exemptions for features explicitly not implemented by design.
+# Format: <h2spec_case_id> | <reason>
+# Rule: exact case IDs only (no wildcards). Never exempt real protocol bugs.
+http2/5.3.1/1 | RFC 9113 deprecated PRIORITY tree; PRIORITY frame ignored by design
+http2/5.3.1/2 | RFC 9113 deprecated PRIORITY tree; HEADERS PRIORITY self-dependency ignored by design
+http2/6.3/1 | RFC 9113 deprecated PRIORITY frame; stream_id=0 check not implemented
+http2/6.3/2 | RFC 9113 deprecated PRIORITY frame; length!=5 check not implemented

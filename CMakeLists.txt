@@ -262,6 +262,17 @@ if(FIBER_BUILD_TESTS)
         else()
             message(STATUS "No tests found under tests/*. Tests may be archived under temp/.")
         endif()
+
+        if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/tests/http2_hpack_probe.cpp")
+            add_executable(http2_hpack_probe
+                "${CMAKE_CURRENT_LIST_DIR}/tests/http2_hpack_probe.cpp")
+            target_include_directories(http2_hpack_probe PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
+            target_link_libraries(http2_hpack_probe PRIVATE fiber_lib)
+            fiber_link_runtime_allocator(http2_hpack_probe)
+            if (FIBER_ENABLE_LTO AND FIBER_IPO_SUPPORTED)
+                set_property(TARGET http2_hpack_probe PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+            endif()
+        endif()
     endif()
 endif()
 
