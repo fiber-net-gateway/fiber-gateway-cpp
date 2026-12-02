@@ -15,6 +15,7 @@
 #include <fiber/event/EventLoopGroup.h>
 #include <fiber/quic/QuicPacketProcessor.h>
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicQlog.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include "quic/QuicCrypto.h"
 #include "quic/QuicLossRecovery.h"
@@ -584,6 +585,31 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
         path->validated = options_.initial_path_validated;
         (void) path_manager_.set_active(*path);
     }
+#if FIBER_ENABLE_QLOG
+    const QuicQlogFactory &qlog_factory = endpoint_.qlog_factory();
+    if (qlog_factory.valid()) {
+        QuicQlogSink sink = qlog_factory.open_connection(qlog_factory.ctx, options_.role,
+                                                         options_.original_destination_connection_id,
+                                                         options_.remote_addr, options_.version);
+        if (sink.valid()) {
+            const auto now = loop_.now();
+            qlog_ = new (std::nothrow) QuicQlogTrace(sink, QuicQlogTraceInit{
+                                                                   .role = options_.role,
+                                                                   .odcid = options_.original_destination_connection_id,
+                                                                   .reference_time = now,
+                                                           });
+            if (qlog_ == nullptr) {
+                if (sink.ops->destroy != nullptr) {
+                    sink.ops->destroy(sink.ctx);
+                }
+            } else {
+                (void) qlog_->emit_connection_started(now, options_.local_addr, options_.remote_addr, options_.version,
+                                                      options_.local_connection_id, options_.remote_connection_id);
+                (void) qlog_->emit_parameters_set(now, true, options_.transport);
+            }
+        }
+    }
+#endif
 }
 
 void QuicConnection::assert_loop_affinity() const noexcept {
@@ -636,6 +662,12 @@ QuicConnection::~QuicConnection() {
         FIBER_ASSERT(!slot.reset_token_index.linked);
     }
     FIBER_ASSERT(!closed_.has_waiters());
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        delete qlog_;
+        qlog_ = nullptr;
+    }
+#endif
     if (endpoint_attachment_ == EndpointAttachment::Unattached) {
         return;
     }
@@ -1042,7 +1074,15 @@ void QuicConnection::publish_state(QuicConnectionState next) noexcept {
     if (state_ == next) {
         return;
     }
+#if FIBER_ENABLE_QLOG
+    const QuicConnectionState previous = state_;
+#endif
     state_ = next;
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_connection_state_updated(loop_.now(), previous, next);
+    }
+#endif
     handshake_gate_.notify();
 }
 
@@ -1123,6 +1163,11 @@ void QuicConnection::enter_closing(QuicCloseInfo info, bool immediate) noexcept 
 
     close_info_ = info;
     publish_state(QuicConnectionState::Closing);
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_connection_closed(loop_.now(), close_info_);
+    }
+#endif
 
     enqueue_close_frames_all_levels();
     close_all_streams();
@@ -1151,6 +1196,11 @@ void QuicConnection::enter_draining(QuicCloseInfo info) noexcept {
 
     close_info_ = info;
     publish_state(QuicConnectionState::Draining);
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_connection_closed(loop_.now(), close_info_);
+    }
+#endif
     clear_pending_frames_all_levels();
     close_all_streams();
 
@@ -1247,6 +1297,12 @@ void QuicConnection::mark_closed() noexcept {
         cancel_all_timers();
     }
     publish_state(QuicConnectionState::Closed);
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_connection_closed(loop_.now(), close_info_);
+        qlog_->flush();
+    }
+#endif
     close_all_streams();
     streams_.clear();
     dispatch_state_change();
@@ -1369,6 +1425,14 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
             close(QuicErrorCode::InternalError);
             return std::unexpected(derived.error());
         }
+#if FIBER_ENABLE_QLOG
+        if (qlog_ != nullptr) {
+            (void) qlog_->emit_key_updated(now, QuicQlogKeyType::Client1RttSecret, epoch.generation,
+                                           QuicQlogKeyTrigger::LocalUpdate);
+            (void) qlog_->emit_key_updated(now, QuicQlogKeyType::Server1RttSecret, epoch.generation,
+                                           QuicQlogKeyTrigger::LocalUpdate);
+        }
+#endif
         return {};
     }
 
@@ -1424,6 +1488,15 @@ common::IoResult<void> QuicConnection::apply_peer_key_update(std::uint64_t packe
         close(QuicErrorCode::InternalError);
         return std::unexpected(derived.error());
     }
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        const auto now = loop_.now();
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::Client1RttSecret, epoch.generation,
+                                       QuicQlogKeyTrigger::RemoteUpdate);
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::Server1RttSecret, epoch.generation,
+                                       QuicQlogKeyTrigger::RemoteUpdate);
+    }
+#endif
     arm_key_update_discard_timer();
     return {};
 }
@@ -1605,16 +1678,30 @@ void QuicConnection::arm_loss_detection_timer() noexcept {
 
     loop_.post_at<QuicConnection, &QuicConnection::loss_timer_entry_, &QuicConnection::on_loss_detection_timer>(
             loop_.now() + timer.delay, *this);
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        qlog_->set_last_loss_timer_level(timer.level);
+        (void) qlog_->emit_loss_timer_updated(loop_.now(), QuicQlogLossTimerEvent::Set, timer.mode, timer.level,
+                                              timer.delay);
+    }
+#endif
 }
 
 void QuicConnection::cancel_loss_detection_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (loss_timer_entry_.is_in_heap()) {
+    const bool was_armed = loss_timer_entry_.is_in_heap();
+    if (was_armed) {
         loop_.cancel<QuicConnection, &QuicConnection::loss_timer_entry_>(*this);
     }
     loss_timer_mode_ = QuicLossTimerMode::None;
+#if FIBER_ENABLE_QLOG
+    if (was_armed && qlog_ != nullptr) {
+        (void) qlog_->emit_loss_timer_updated(loop_.now(), QuicQlogLossTimerEvent::Cancelled, QuicLossTimerMode::None,
+                                              qlog_->last_loss_timer_level(), QuicTime{0});
+    }
+#endif
 }
 
 
@@ -1684,7 +1771,21 @@ void QuicConnection::on_key_update_discard_timer(QuicConnection *connection) noe
     if (!connection->loop_.in_loop()) {
         return;
     }
+#if FIBER_ENABLE_QLOG
+    const bool had_previous = connection->crypto_.previous_application_keys_ready();
+#endif
     connection->crypto_.discard_previous_application_read();
+#if FIBER_ENABLE_QLOG
+    if (had_previous && connection->qlog_ != nullptr) {
+        const QuicQlogKeyType peer_key = connection->options_.role == QuicConnectionRole::Server
+                                                 ? QuicQlogKeyType::Client1RttSecret
+                                                 : QuicQlogKeyType::Server1RttSecret;
+        const std::uint64_t discarded_gen =
+                connection->crypto_.epoch().generation > 0 ? connection->crypto_.epoch().generation - 1 : 0;
+        (void) connection->qlog_->emit_key_discarded(connection->loop_.now(), peer_key, discarded_gen,
+                                                     QuicQlogKeyTrigger::RemoteUpdate);
+    }
+#endif
 }
 
 void QuicConnection::on_ack_timer(QuicConnection *connection) noexcept {
@@ -1806,6 +1907,13 @@ void QuicConnection::on_loss_detection_timer(QuicConnection *connection) noexcep
 
     const QuicTime now = quic_time_ms(connection->loop_.now());
     const QuicLossTimerMode mode = connection->loss_timer_mode_;
+#if FIBER_ENABLE_QLOG
+    if (connection->qlog_ != nullptr && mode != QuicLossTimerMode::None) {
+        (void) connection->qlog_->emit_loss_timer_updated(connection->loop_.now(), QuicQlogLossTimerEvent::Expired,
+                                                          mode, connection->qlog_->last_loss_timer_level(),
+                                                          QuicTime{0});
+    }
+#endif
 
     if (mode == QuicLossTimerMode::Lost) {
         auto lost = quic_detect_lost(*connection, now, nullptr);
@@ -1833,6 +1941,13 @@ void QuicConnection::on_loss_detection_timer(QuicConnection *connection) noexcep
         // the backoff advancing makes the next arm's delay grow instead of spinning
         // at delay 0. Mirrors nginx ngx_quic_pto_handler (ngx_event_quic_ack.c).
         ++connection->pto_count_;
+#if FIBER_ENABLE_QLOG
+        if (connection->qlog_ != nullptr) {
+            (void) connection->qlog_->maybe_emit_recovery_metrics(connection->loop_.now(), connection->rtt_,
+                                                                  connection->congestion_, connection->pacer_,
+                                                                  connection->pto_count_);
+        }
+#endif
         if (*queued) {
             connection->schedule_send();
         }
@@ -2394,8 +2509,26 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
         // version. Dropping the early keys stops the send path (pending
         // frames are discarded there); the server's 0-RTT rejection makes
         // the application retransmit at 1-RTT.
+#if FIBER_ENABLE_QLOG
+        const bool had_early = crypto_.early_write_ready();
+#endif
         crypto_.discard_level(QuicEncryptionLevel::EarlyData);
+#if FIBER_ENABLE_QLOG
+        if (had_early && qlog_ != nullptr) {
+            (void) qlog_->emit_key_discarded(loop_.now(), QuicQlogKeyType::Client0RttSecret, 0,
+                                             QuicQlogKeyTrigger::Tls);
+        }
+#endif
     }
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_version_information(
+                loop_.now(), target,
+                options_.role == QuicConnectionRole::Client ? version_preference() : std::span<const std::uint32_t>{},
+                options_.role == QuicConnectionRole::Server ? endpoint_.supported_versions()
+                                                            : std::span<const std::uint32_t>{});
+    }
+#endif
     return {};
 }
 
@@ -2408,11 +2541,27 @@ std::span<const std::uint32_t> QuicConnection::version_preference() const noexce
 }
 
 common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionId &original_dcid) noexcept {
-    return quic_init_initial_crypto(crypto_, options_.role, original_dcid, version_spec());
+    auto res = quic_init_initial_crypto(crypto_, options_.role, original_dcid, version_spec());
+#if FIBER_ENABLE_QLOG
+    if (res && qlog_ != nullptr) {
+        const auto now = loop_.now();
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ClientInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ServerInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+    }
+#endif
+    return res;
 }
 
 common::IoResult<void> QuicConnection::reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept {
-    return quic_reinit_initial_crypto(crypto_, options_.role, destination_cid, version_spec());
+    auto res = quic_reinit_initial_crypto(crypto_, options_.role, destination_cid, version_spec());
+#if FIBER_ENABLE_QLOG
+    if (res && qlog_ != nullptr) {
+        const auto now = loop_.now();
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ClientInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ServerInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+    }
+#endif
+    return res;
 }
 
 common::IoResult<void> QuicConnection::set_initial_token(const std::uint8_t *token, std::size_t token_len) noexcept {
@@ -2612,6 +2761,11 @@ bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) 
     // Longer lists than the stored prefix are truncated: only the
     // intersection with the client's preferences is ever consumed.
     version_negotiation_list_len_ = std::min(entries, version_negotiation_list_.size());
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_version_information(loop_.now(), 0, version_preference(), version_negotiation_list());
+    }
+#endif
 
     fail_client_connect(common::IoErr::NotSupported);
     return true;
@@ -2725,6 +2879,11 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
 
     peer_transport_.params = applied;
     peer_transport_.received = true;
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_parameters_set(loop_.now(), false, applied);
+    }
+#endif
     if (options_.role == QuicConnectionRole::Client && params.has_stateless_reset_token) {
         install_remote_stateless_reset_token(remote_cids_[0], params.stateless_reset_token);
     }

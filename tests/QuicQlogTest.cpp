@@ -5,19 +5,30 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <fiber/async/Spawn.h>
 #include <fiber/common/json/JsonEncode.h>
 #include <fiber/common/json/JsonParser.h>
+#include <fiber/common/mem/IoBufChain.h>
+#include <fiber/event/EventLoopGroup.h>
 #include <fiber/net/IpAddress.h>
 #include <fiber/net/SocketAddress.h>
+#include <fiber/net/TlsCredential.h>
+#include <fiber/net/TlsServerHandshakeConfig.h>
+#include <fiber/net/TrustStore.h>
 #include <fiber/quic/QuicQlog.h>
 #include <fiber/quic/QuicQlogFileSink.h>
+#include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/quic/QuicVersion.h>
+#include "QuicTestTlsCertificate.h"
 
 namespace {
 
@@ -436,6 +447,198 @@ TEST(QuicQlogFileSinkTest, DirectoryFactoryEnforcesNamingLimitsSamplingAndFlushe
             s0.ops->destroy(s0.ctx);
         }
         EXPECT_EQ(sampled.active_traces(), 0U);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+void destroy_e2e_connection(void * /*unused*/, fiber::quic::QuicConnection &connection) noexcept { delete &connection; }
+
+void destroy_e2e_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
+
+fiber::quic::QuicStream::Lease create_e2e_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
+    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
+                                                         fiber::quic::QuicStream(nullptr, destroy_e2e_stream));
+}
+
+fiber::quic::QuicConnection::Lease
+create_e2e_server_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
+                             const fiber::quic::QuicConnection::Options &options) noexcept {
+    fiber::quic::QuicConnection::Options owned = options;
+    owned.on_destroy = destroy_e2e_connection;
+    owned.ops.create_stream = create_e2e_stream;
+    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+}
+
+bool contains_event(const std::vector<std::string> &records, std::string_view event_name) {
+    const std::string needle = R"("name":")" + std::string(event_name) + "\"";
+    for (const std::string &rec: records) {
+        if (rec.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_e2e_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    fiber::test::QuicTestTlsFile cert_file("qlog_cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key_file("qlog_key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert_file.valid());
+    ASSERT_TRUE(key_file.valid());
+
+    fiber::net::TlsCredentialOptions cred_opts{};
+    cred_opts.certificate_chain = fiber::net::TlsPemSource::from_file(cert_file.path());
+    cred_opts.private_key = fiber::net::TlsPemSource::from_file(key_file.path());
+    auto cred = fiber::net::TlsCredential::create(cred_opts);
+    ASSERT_TRUE(cred.has_value());
+
+    constexpr std::string_view kAlpn[] = {"fiber-qlog-test"};
+    fiber::net::TlsServerParam server_tls{};
+    server_tls.configure_callback = &fiber::net::configure_tls_with_credential;
+    server_tls.configure_ctx = &*cred;
+    server_tls.min_version = 0x0304;
+    server_tls.max_version = 0x0304;
+    server_tls.alpn = kAlpn;
+
+    QuicQlogDirectoryFactory server_qlog(QuicQlogDirectoryFactory::Options{
+            .directory = temp_dir.string(),
+            .sample_rate = 1,
+            .max_active_traces = 8,
+            .max_bytes_per_trace = std::size_t{1024} * 1024,
+    });
+    QuicQlogDirectoryFactory client_qlog(QuicQlogDirectoryFactory::Options{
+            .directory = temp_dir.string(),
+            .sample_rate = 1,
+            .max_active_traces = 8,
+            .max_bytes_per_trace = std::size_t{1024} * 1024,
+    });
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::event::EventLoop &loop = group.at(0);
+
+    std::promise<bool> done_promise;
+    auto done_future = done_promise.get_future();
+
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        bool ok = false;
+        fiber::quic::QuicUdpEndpoint server_ep(loop);
+        fiber::quic::QuicUdpEndpoint client_ep(loop);
+
+        fiber::quic::QuicUdpEndpoint::EndpointOptions server_ep_opts{};
+        server_ep_opts.bind_addr = SocketAddress(IpAddress::loopback_v4(), 0);
+        server_ep_opts.qlog = server_qlog.factory();
+
+        fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_adm{};
+        server_adm.tls = &server_tls;
+        server_adm.create_connection = create_e2e_server_connection;
+
+        fiber::quic::QuicUdpEndpoint::EndpointOptions client_ep_opts{};
+        client_ep_opts.bind_addr = SocketAddress(IpAddress::loopback_v4(), 0);
+        client_ep_opts.qlog = client_qlog.factory();
+
+        if (server_ep.init(server_ep_opts, server_adm) && server_ep.start() && client_ep.init(client_ep_opts) &&
+            client_ep.start()) {
+            auto identity = client_ep.allocate_client_identity();
+            if (identity) {
+                fiber::quic::QuicConnection::Options client_opts{};
+                client_opts.role = QuicConnectionRole::Client;
+                client_opts.local_addr = client_ep.local_addr();
+                client_opts.remote_addr = server_ep.local_addr();
+                client_opts.original_destination_connection_id = identity->original_destination_connection_id;
+                client_opts.initial_destination_connection_id = identity->original_destination_connection_id;
+                client_opts.remote_connection_id = identity->original_destination_connection_id;
+                client_opts.local_connection_id = identity->local_connection_id;
+                client_opts.max_local_bidirectional_streams = 0;
+                client_opts.max_local_unidirectional_streams = 0;
+                client_opts.ops.create_stream = create_e2e_stream;
+
+                fiber::quic::QuicConnection conn(client_ep, client_opts);
+                fiber::quic::QuicClientConnectParams connect_params{};
+                connect_params.tls.security.verify_peer = false;
+                connect_params.tls.min_version = 0x0304;
+                connect_params.tls.max_version = 0x0304;
+                connect_params.tls.alpn = kAlpn;
+                connect_params.tls.server_name = "localhost";
+                connect_params.allow_insecure = true;
+
+                if (conn.connect(connect_params)) {
+                    auto confirmed = co_await conn.wait_confirmed(5s);
+                    if (confirmed) {
+                        auto stream = create_e2e_stream(nullptr, 0);
+                        auto attached = conn.try_attach_local_stream(std::move(stream),
+                                                                     fiber::quic::QuicStreamType::Bidirectional);
+                        if (attached) {
+                            constexpr char kPayload[] = "hello-qlog-phase2";
+                            auto written = co_await (*attached)->write(kPayload, sizeof(kPayload) - 1, true, 5s);
+                            ok = written.has_value() && *written == sizeof(kPayload) - 1;
+                        }
+                    }
+                    conn.close_immediately();
+                    co_await conn.wait_closed();
+                }
+            }
+        }
+
+        co_await client_ep.shutdown();
+        co_await server_ep.shutdown();
+        done_promise.set_value(ok);
+        co_return;
+    });
+
+    ASSERT_EQ(done_future.wait_for(10s), std::future_status::ready);
+    EXPECT_TRUE(done_future.get());
+    group.stop();
+    group.join();
+
+    EXPECT_EQ(server_qlog.active_traces(), 0U);
+    EXPECT_EQ(client_qlog.active_traces(), 0U);
+
+    std::vector<std::filesystem::path> client_files;
+    std::vector<std::filesystem::path> server_files;
+    for (const auto &entry: std::filesystem::directory_iterator(temp_dir)) {
+        const std::string name = entry.path().filename().string();
+        if (name.ends_with("_client.sqlog")) {
+            client_files.push_back(entry.path());
+        } else if (name.ends_with("_server.sqlog")) {
+            server_files.push_back(entry.path());
+        }
+    }
+
+    if constexpr (fiber::quic::kQuicQlogCompiled) {
+        EXPECT_EQ(client_qlog.opened_traces(), 1U);
+        EXPECT_EQ(server_qlog.opened_traces(), 1U);
+        ASSERT_EQ(client_files.size(), 1U);
+        ASSERT_EQ(server_files.size(), 1U);
+
+        for (const std::filesystem::path &path: {client_files[0], server_files[0]}) {
+            const auto records = split_json_seq_file(path);
+            ASSERT_GT(records.size(), 8U) << "Too few QLog records in " << path;
+            for (const std::string &rec: records) {
+                assert_valid_json_seq_record(rec);
+            }
+            EXPECT_TRUE(contains_event(records, "quic:connection_started")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:parameters_set")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:connection_state_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:packet_sent")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:packet_received")) << path;
+            EXPECT_TRUE(contains_event(records, "recovery:metrics_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "recovery:loss_timer_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "security:key_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "security:key_discarded")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:connection_closed")) << path;
+        }
+    } else {
+        EXPECT_EQ(client_qlog.opened_traces(), 0U);
+        EXPECT_EQ(server_qlog.opened_traces(), 0U);
+        EXPECT_TRUE(client_files.empty());
+        EXPECT_TRUE(server_files.empty());
     }
 
     std::error_code ec;

@@ -21,6 +21,7 @@ struct QuicLossRecoveryResult {
 
 struct QuicLossDetectionTimer {
     QuicLossTimerMode mode = QuicLossTimerMode::None;
+    QuicEncryptionLevel level = QuicEncryptionLevel::Application;
     QuicTime delay{0};
 };
 

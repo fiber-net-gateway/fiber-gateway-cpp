@@ -450,6 +450,7 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
     options.retained_storage_limit = endpoint_options.retained_storage_limit;
     options.stateless_reset_secret_set = endpoint_options.stateless_reset_secret_set;
     options.stateless_reset_secret = endpoint_options.stateless_reset_secret;
+    options.qlog = endpoint_options.qlog;
     return init(options);
 }
 
@@ -470,6 +471,7 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
     options.retained_storage_limit = endpoint_options.retained_storage_limit;
     options.stateless_reset_secret_set = endpoint_options.stateless_reset_secret_set;
     options.stateless_reset_secret = endpoint_options.stateless_reset_secret;
+    options.qlog = endpoint_options.qlog;
     options.tls = server_options.tls;
     options.supported_versions = server_options.supported_versions;
     options.supported_version_count = server_options.supported_version_count;
@@ -2558,10 +2560,26 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
     for (std::size_t packet_index = 0; packet_index < datagram.packet_count; ++packet_index) {
         const QuicSendPacketRecord &packet = datagram.packets[packet_index];
         QuicPacketNumberSpace &space = connection.packet_number_space(packet.level);
+#if FIBER_ENABLE_QLOG
+        QuicQlogTrace *qlog = connection.qlog();
+        std::array<QuicQlogFrameSummary, 64> qlog_frames{};
+        std::size_t qlog_frame_count = 0;
+        bool qlog_zero_rtt = false;
+        bool qlog_pto_probe = false;
+#endif
         for (std::size_t frame_index = 0; frame_index < packet.frame_count; ++frame_index) {
             QuicOutputFrame *frame = space.sending_frames.pop_front();
             FIBER_ASSERT(frame != nullptr);
             FIBER_ASSERT(frame->packet_number == packet.packet_number);
+#if FIBER_ENABLE_QLOG
+            if (qlog != nullptr) {
+                qlog_zero_rtt = qlog_zero_rtt || frame->zero_rtt;
+                qlog_pto_probe = qlog_pto_probe || frame->pto_probe;
+                if (qlog_frame_count < qlog_frames.size()) {
+                    qlog_frames[qlog_frame_count++] = QuicQlogFrameSummary::from_output(*frame);
+                }
+            }
+#endif
             if (frame == &space.ack_frame) {
                 space.send_ack = false;
                 space.send_ack_count = 0;
@@ -2596,6 +2614,27 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
                 space.release_frame(*frame);
             }
         }
+#if FIBER_ENABLE_QLOG
+        if (qlog != nullptr) {
+            QuicPacketType qlog_type = QuicPacketType::Short;
+            if (packet.level == QuicEncryptionLevel::Initial) {
+                qlog_type = QuicPacketType::Initial;
+            } else if (packet.level == QuicEncryptionLevel::Handshake) {
+                qlog_type = QuicPacketType::Handshake;
+            } else if (packet.level == QuicEncryptionLevel::EarlyData || qlog_zero_rtt) {
+                qlog_type = QuicPacketType::ZeroRtt;
+            }
+            std::string_view trigger{};
+            if (qlog_pto_probe) {
+                trigger = "pto_probe";
+            } else if (datagram.mtu_probe) {
+                trigger = "mtu_probe";
+            }
+            (void) qlog->emit_packet_sent(connection.loop().now(), qlog_type, packet.packet_number, packet.length,
+                                          std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count),
+                                          trigger);
+        }
+#endif
     }
 
     if (datagram.path != nullptr) {
@@ -2605,6 +2644,12 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
         connection.on_ack_eliciting_packet_sent();
         connection.arm_loss_detection_timer();
     }
+#if FIBER_ENABLE_QLOG
+    if (QuicQlogTrace *qlog = connection.qlog()) {
+        (void) qlog->maybe_emit_recovery_metrics(connection.loop().now(), connection.rtt(), connection.congestion(),
+                                                 connection.pacer(), connection.pto_count());
+    }
+#endif
 }
 
 void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept {

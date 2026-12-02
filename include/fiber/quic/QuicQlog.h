@@ -183,6 +183,11 @@ public:
                                  QuicLossTimerMode timer_mode, QuicEncryptionLevel level, QuicTime delta) noexcept;
     bool emit_congestion_state_updated(std::chrono::steady_clock::time_point now, QuicQlogCongestionState old_state,
                                        QuicQlogCongestionState new_state, std::string_view trigger = {}) noexcept;
+    // Emits recovery:congestion_state_updated only when the state transitions.
+    bool maybe_emit_congestion_state(std::chrono::steady_clock::time_point now, QuicQlogCongestionState new_state,
+                                     std::string_view trigger = {}) noexcept;
+    [[nodiscard]] QuicEncryptionLevel last_loss_timer_level() const noexcept { return last_loss_timer_level_; }
+    void set_last_loss_timer_level(QuicEncryptionLevel level) noexcept { last_loss_timer_level_ = level; }
     // Never emits raw key material: records only key type, generation, and trigger.
     bool emit_key_updated(std::chrono::steady_clock::time_point now, QuicQlogKeyType key_type, std::uint64_t generation,
                           QuicQlogKeyTrigger trigger) noexcept;
@@ -246,6 +251,9 @@ private:
     FixedRecordSink record_sink_{};
     json::Generator gen_;
     RecoveryMetricsSnapshot recovery_snapshot_{};
+    QuicQlogCongestionState last_congestion_state_ = QuicQlogCongestionState::SlowStart;
+    QuicEncryptionLevel last_loss_timer_level_ = QuicEncryptionLevel::Initial;
+    bool closed_emitted_ = false;
     std::uint64_t emitted_events_ = 0;
     std::uint64_t dropped_events_ = 0;
 };

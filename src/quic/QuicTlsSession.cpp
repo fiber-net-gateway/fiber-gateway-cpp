@@ -17,6 +17,7 @@
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicFrame.h>
+#include <fiber/quic/QuicQlog.h>
 #include <fiber/tls/TlsTicketService.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>
 #include "quic/QuicCrypto.h"
@@ -536,10 +537,38 @@ bool QuicTlsSession::on_quic_set_secret(tls::TlsQuicLevel level, bool write_secr
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
     auto installed = quic_set_encryption_secret(connection_.crypto(), quic_level, write_secret, *quic_suite,
                                                 secret.data(), secret.size(), connection_.version_spec());
+#if FIBER_ENABLE_QLOG
+    if (installed) {
+        if (QuicQlogTrace *qlog = connection_.qlog()) {
+            const bool is_client_secret =
+                    (connection_.role() == QuicConnectionRole::Client) ? write_secret : !write_secret;
+            QuicQlogKeyType key_type =
+                    is_client_secret ? QuicQlogKeyType::Client1RttSecret : QuicQlogKeyType::Server1RttSecret;
+            if (quic_level == QuicEncryptionLevel::EarlyData) {
+                key_type = is_client_secret ? QuicQlogKeyType::Client0RttSecret : QuicQlogKeyType::Server0RttSecret;
+            } else if (quic_level == QuicEncryptionLevel::Handshake) {
+                key_type = is_client_secret ? QuicQlogKeyType::ClientHandshakeSecret
+                                            : QuicQlogKeyType::ServerHandshakeSecret;
+            }
+            (void) qlog->emit_key_updated(connection_.loop().now(), key_type, 0, QuicQlogKeyTrigger::Tls);
+        }
+    }
+#endif
     if (installed && quic_level == QuicEncryptionLevel::Application &&
         connection_.role() == QuicConnectionRole::Client && connection_.crypto().application_read().ready() &&
         connection_.crypto().application_write().ready()) {
+#if FIBER_ENABLE_QLOG
+        const bool had_early = connection_.crypto().early_write_ready();
+#endif
         connection_.crypto().discard_level(QuicEncryptionLevel::EarlyData);
+#if FIBER_ENABLE_QLOG
+        if (had_early) {
+            if (QuicQlogTrace *qlog = connection_.qlog()) {
+                (void) qlog->emit_key_discarded(connection_.loop().now(), QuicQlogKeyType::Client0RttSecret, 0,
+                                                QuicQlogKeyTrigger::Tls);
+            }
+        }
+#endif
     }
     return installed.has_value();
 }

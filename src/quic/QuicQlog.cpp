@@ -619,6 +619,9 @@ bool QuicQlogTrace::emit_connection_state_updated(std::chrono::steady_clock::tim
 
 bool QuicQlogTrace::emit_connection_closed(std::chrono::steady_clock::time_point now,
                                            const QuicCloseInfo &info) noexcept {
+    if (closed_emitted_) {
+        return false;
+    }
     if (!begin_event(now, "quic:connection_closed")) {
         return false;
     }
@@ -636,7 +639,11 @@ bool QuicQlogTrace::emit_connection_closed(std::chrono::steady_clock::time_point
         ++dropped_events_;
         return false;
     }
-    return finish_event();
+    if (!finish_event()) {
+        return false;
+    }
+    closed_emitted_ = true;
+    return true;
 }
 
 bool QuicQlogTrace::emit_parameters_set(std::chrono::steady_clock::time_point now, bool is_local,
@@ -1017,6 +1024,19 @@ bool QuicQlogTrace::emit_congestion_state_updated(std::chrono::steady_clock::tim
         return false;
     }
     return finish_event();
+}
+
+bool QuicQlogTrace::maybe_emit_congestion_state(std::chrono::steady_clock::time_point now,
+                                                QuicQlogCongestionState new_state, std::string_view trigger) noexcept {
+    if (!sink_.valid() || new_state == last_congestion_state_) {
+        return false;
+    }
+    const QuicQlogCongestionState old_state = last_congestion_state_;
+    if (!emit_congestion_state_updated(now, old_state, new_state, trigger)) {
+        return false;
+    }
+    last_congestion_state_ = new_state;
+    return true;
 }
 
 bool QuicQlogTrace::emit_key_updated(std::chrono::steady_clock::time_point now, QuicQlogKeyType key_type,

@@ -20,6 +20,7 @@
 #include "../net/UdpSocket.h"
 #include "QuicConnection.h"
 #include "QuicPacketProcessor.h"
+#include "QuicQlog.h"
 #include "QuicSendScheduler.h"
 #include "QuicToken.h"
 
@@ -97,6 +98,7 @@ public:
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
+        QuicQlogFactory qlog{};
     };
 
     struct ServerAdmissionOptions {
@@ -172,6 +174,7 @@ public:
         // connection storage when ref_count reaches zero.
         QuicConnection::Lease (*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
                                                    const QuicConnection::Options &options) noexcept = nullptr;
+        QuicQlogFactory qlog{};
     };
 
     // The endpoint, every connection it hosts and the send scheduler all run
@@ -213,6 +216,7 @@ public:
     [[nodiscard]] bool running() const noexcept { return started_ && !closing_; }
     [[nodiscard]] event::EventLoop &loop() const noexcept { return loop_; }
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept;
+    [[nodiscard]] const QuicQlogFactory &qlog_factory() const noexcept { return options_.qlog; }
     [[nodiscard]] std::size_t active_connection_count() const noexcept { return active_connection_count_; }
     [[nodiscard]] std::size_t dropped_datagram_count() const noexcept { return dropped_datagram_count_; }
     [[nodiscard]] std::size_t rejected_connection_count() const noexcept { return rejected_connection_count_; }

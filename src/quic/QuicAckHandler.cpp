@@ -7,6 +7,7 @@
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicPath.h>
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicQlog.h>
 #include "quic/QuicLossRecovery.h"
 #include "quic/QuicTransportCodec.h"
 
@@ -173,8 +174,19 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
             break;
         }
     }
+#if FIBER_ENABLE_QLOG
+    const QuicTime prev_recovery_start = connection.congestion().recovery_start;
+#endif
     result.unblocked = result.unblocked ||
                        quic_congestion_on_ecn_ce(connection.congestion(), stats.newest_ect_send_time, now, path_mtu);
+#if FIBER_ENABLE_QLOG
+    if (connection.congestion().recovery_start != prev_recovery_start) {
+        if (QuicQlogTrace *qlog = connection.qlog()) {
+            (void) qlog->maybe_emit_congestion_state(connection.loop().now(), QuicQlogCongestionState::Recovery,
+                                                     "ecn_ce");
+        }
+    }
+#endif
 }
 
 [[nodiscard]] common::IoResult<void> handle_ack_range(QuicConnection &connection, QuicPacketNumberSpace &space,
@@ -208,6 +220,15 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
                                                          .send_time = frame->send_time},
                                            connection.reset_packet_number(), now, quic_oldest_sent_time(connection));
             result.unblocked = result.unblocked || unblocked;
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = connection.qlog()) {
+                const QuicCongestionState &cg = connection.congestion();
+                if (frame->send_time > cg.recovery_start && cg.window >= cg.ssthresh) {
+                    (void) qlog->maybe_emit_congestion_state(connection.loop().now(),
+                                                             QuicQlogCongestionState::CongestionAvoidance, "ack");
+                }
+            }
+#endif
         }
 
         if (frame->packet_number == max_packet_number && frame->packet_ack_eliciting) {
@@ -334,6 +355,12 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
     result.unblocked = result.unblocked || lost->unblocked;
     result.lost_frames = result.lost_frames || lost->lost_frames;
     result.force_send = result.force_send || lost->force_send;
+#if FIBER_ENABLE_QLOG
+    if (QuicQlogTrace *qlog = connection.qlog()) {
+        (void) qlog->maybe_emit_recovery_metrics(connection.loop().now(), connection.rtt(), connection.congestion(),
+                                                 connection.pacer(), connection.pto_count());
+    }
+#endif
     return result;
 }
 

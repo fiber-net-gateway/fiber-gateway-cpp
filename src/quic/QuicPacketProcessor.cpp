@@ -6,6 +6,7 @@
 
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicPacketNumberSpace.h>
+#include <fiber/quic/QuicQlog.h>
 #include "quic/QuicAckHandler.h"
 #include "quic/QuicCrypto.h"
 #include "quic/QuicPacketCodec.h"
@@ -156,7 +157,28 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     space.pending_ack = kUnsetPacketNumber;
     space.crypto_recv.clear();
 
+#if FIBER_ENABLE_QLOG
+    const bool had_keys = (level == QuicEncryptionLevel::Initial && !conn.crypto().initial_discarded()) ||
+                          (level == QuicEncryptionLevel::Handshake &&
+                           (conn.crypto().handshake_read().ready() || conn.crypto().handshake_write().ready()));
+#endif
     conn.crypto().discard_level(level);
+#if FIBER_ENABLE_QLOG
+    if (had_keys) {
+        if (QuicQlogTrace *qlog = conn.qlog()) {
+            const auto now = conn.loop().now();
+            if (level == QuicEncryptionLevel::Initial) {
+                (void) qlog->emit_key_discarded(now, QuicQlogKeyType::ClientInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+                (void) qlog->emit_key_discarded(now, QuicQlogKeyType::ServerInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+            } else if (level == QuicEncryptionLevel::Handshake) {
+                (void) qlog->emit_key_discarded(now, QuicQlogKeyType::ClientHandshakeSecret, 0,
+                                                QuicQlogKeyTrigger::Tls);
+                (void) qlog->emit_key_discarded(now, QuicQlogKeyType::ServerHandshakeSecret, 0,
+                                                QuicQlogKeyTrigger::Tls);
+            }
+        }
+    }
+#endif
 }
 
 [[nodiscard]] common::IoResult<void> queue_handshake_done(QuicConnection &conn) noexcept {
@@ -299,11 +321,23 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // processed, matching nginx's behaviour. Rate limiting is handled inside
     // requeue_close_frame (1s interval).
     if (conn.state() == QuicConnectionState::Closing) {
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = conn.qlog()) {
+            (void) qlog->emit_packet_received(datagram.received_at, packet.type, packet.packet_number,
+                                              packet.packet_len, {});
+        }
+#endif
         conn.requeue_close_frame(packet.level);
         return result;
     }
     // RFC 9000 §10.2.2: in the Draining state we silently discard packets.
     if (conn.state() == QuicConnectionState::Draining || conn.state() == QuicConnectionState::Closed) {
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = conn.qlog()) {
+            (void) qlog->emit_packet_dropped(datagram.received_at, packet.type, packet.packet_len,
+                                             QuicQlogPacketDropTrigger::UnexpectedPacket);
+        }
+#endif
         return result;
     }
     if (packet.level == QuicEncryptionLevel::Application && decoded.read_epoch == QuicReadKeyEpoch::Next &&
@@ -314,6 +348,11 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 
     const QuicTime now = quic_time_ms(datagram.received_at);
     bool path_challenged = false;
+#if FIBER_ENABLE_QLOG
+    QuicQlogTrace *qlog = conn.qlog();
+    std::array<QuicQlogFrameSummary, 64> qlog_frames{};
+    std::size_t qlog_frame_count = 0;
+#endif
     QuicReadCursor payload(decoded.payload.readable_data(), decoded.payload.readable());
     while (!payload.empty()) {
         const std::uint8_t *frame_data = payload.pos();
@@ -331,6 +370,11 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         }
 
         QuicInputFrame &frame = parsed->frame;
+#if FIBER_ENABLE_QLOG
+        if (qlog != nullptr && qlog_frame_count < qlog_frames.size()) {
+            qlog_frames[qlog_frame_count++] = QuicQlogFrameSummary::from_input(frame);
+        }
+#endif
         ++result.frame_count;
         result.ack_eliciting = result.ack_eliciting || frame.ack_eliciting;
         result.non_probing = result.non_probing || !probing_frame(frame.type);
@@ -353,6 +397,13 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 break;
             case QuicFrameType::ConnectionClose:
             case QuicFrameType::ConnectionCloseApp:
+#if FIBER_ENABLE_QLOG
+                if (qlog != nullptr) {
+                    (void) qlog->emit_packet_received(
+                            datagram.received_at, packet.type, packet.packet_number, packet.packet_len,
+                            std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count));
+                }
+#endif
                 conn.begin_draining(QuicCloseInfo{
                         .source = QuicCloseSource::PeerConnectionClose,
                         .frame_kind = frame.type == QuicFrameType::ConnectionCloseApp ? QuicCloseFrameKind::Application
@@ -523,6 +574,12 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // Track ACK ranges for this received packet.
     // on_packet_received handles forced ACK creation internally when range
     // overflow or too-old conditions occur (mirrors ngx_quic_ack_packet).
+#if FIBER_ENABLE_QLOG
+    if (qlog != nullptr) {
+        (void) qlog->emit_packet_received(datagram.received_at, packet.type, packet.packet_number, packet.packet_len,
+                                          std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count));
+    }
+#endif
     space.on_packet_received(packet.packet_number, now, result.ack_eliciting, datagram.ecn);
 
     auto acked = handle_ack_eliciting_packet(space, packet, datagram, previous_largest_received, result.ack_eliciting);
@@ -576,7 +633,16 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         conn.on_application_packet_authenticated(decoded.read_epoch, packet.packet_number);
     }
     if (packet.level == QuicEncryptionLevel::Application && conn.role() == QuicConnectionRole::Server) {
+#if FIBER_ENABLE_QLOG
+        const bool had_early = conn.crypto().early_read().ready();
+#endif
         conn.crypto().discard_level(QuicEncryptionLevel::EarlyData);
+#if FIBER_ENABLE_QLOG
+        if (had_early && qlog != nullptr) {
+            (void) qlog->emit_key_discarded(datagram.received_at, QuicQlogKeyType::Client0RttSecret, 0,
+                                            QuicQlogKeyTrigger::Tls);
+        }
+#endif
     }
 
     return result;
@@ -750,6 +816,12 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         auto packet = offset == 0 ? common::IoResult<QuicPacketHeader>(first_packet)
                                   : quic_parse_packet_header(packet_data, remaining, short_dcid_len);
         if (!packet) {
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = conn.qlog()) {
+                (void) qlog->emit_packet_dropped(datagram.received_at, QuicPacketType::UnsupportedVersion, remaining,
+                                                 QuicQlogPacketDropTrigger::HeaderParseError);
+            }
+#endif
             if (has_good_packet) {
                 return aggregate;
             }
@@ -767,19 +839,38 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
                     conn.state() == QuicConnectionState::Init || conn.state() == QuicConnectionState::Handshaking;
             if (initial_phase && conn.transition_version(packet->version).has_value()) {
                 // Fall through: this very packet decodes with the new epoch.
-            } else if (has_good_packet) {
-                return aggregate;
             } else {
+#if FIBER_ENABLE_QLOG
+                if (QuicQlogTrace *qlog = conn.qlog()) {
+                    (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, remaining,
+                                                     QuicQlogPacketDropTrigger::UnsupportedVersion);
+                }
+#endif
+                if (has_good_packet) {
+                    return aggregate;
+                }
                 return std::unexpected(common::IoErr::NotSupported);
             }
         }
         if (packet->type == QuicPacketType::Retry || packet->type == QuicPacketType::VersionNegotiation) {
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = conn.qlog()) {
+                (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, remaining,
+                                                 QuicQlogPacketDropTrigger::UnexpectedPacket);
+            }
+#endif
             if (has_good_packet) {
                 return aggregate;
             }
             return std::unexpected(common::IoErr::Invalid);
         }
         if (packet->packet_len == 0 || packet->packet_len > remaining) {
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = conn.qlog()) {
+                (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, remaining,
+                                                 QuicQlogPacketDropTrigger::HeaderParseError);
+            }
+#endif
             if (has_good_packet) {
                 return aggregate;
             }
@@ -788,6 +879,12 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
 
         if (packet->level == QuicEncryptionLevel::Initial && !conn.crypto().initial_ready()) {
             if (conn.crypto().initial_discarded()) {
+#if FIBER_ENABLE_QLOG
+                if (QuicQlogTrace *qlog = conn.qlog()) {
+                    (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
+                                                     QuicQlogPacketDropTrigger::KeyUnavailable);
+                }
+#endif
                 offset += packet->packet_len;
                 continue;
             }
@@ -805,6 +902,12 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         auto decoded = quic_decode_packet(conn, packet_data, *packet);
         if (!decoded) {
             if (decoded.error() == common::IoErr::NotFound) {
+#if FIBER_ENABLE_QLOG
+                if (QuicQlogTrace *qlog = conn.qlog()) {
+                    (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
+                                                     QuicQlogPacketDropTrigger::KeyUnavailable);
+                }
+#endif
                 offset += packet->packet_len;
                 continue;
             }
@@ -828,6 +931,12 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
                 });
                 return aggregate;
             }
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = conn.qlog()) {
+                (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
+                                                 QuicQlogPacketDropTrigger::PayloadDecryptError);
+            }
+#endif
             if (has_good_packet) {
                 return aggregate;
             }
