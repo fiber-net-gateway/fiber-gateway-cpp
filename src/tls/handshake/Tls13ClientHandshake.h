@@ -181,6 +181,17 @@ private:
         return cfg_.quic->set_secret(cfg_.quic->ctx, level, write_secret, suite_, secret.bytes());
     }
 
+    // NSS Key Log export at each derivation point. Unlike quic_secret this
+    // fires on both the TCP and QUIC faces (the log sees the raw TLS secrets
+    // wherever they were derived), and it is fire-and-forget — a logging
+    // failure never fails the handshake. Null callback = free no-op.
+    void keylog_secret(std::string_view label, const TlsSecret &secret) const noexcept {
+        if (cfg_.keylog != nullptr) {
+            cfg_.keylog(cfg_.keylog_ctx, label, {hello_.client_random.data(), hello_.client_random.size()},
+                        secret.bytes());
+        }
+    }
+
     // Negotiated ALPN lands in whichever result the mode hands over (the EE
     // handler is the single fill point).
     void record_alpn(std::string_view alpn) noexcept {

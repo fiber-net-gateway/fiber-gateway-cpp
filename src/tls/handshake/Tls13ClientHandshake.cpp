@@ -148,6 +148,8 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelClientHandshakeTraffic, client_hs_);
+    keylog_secret(kTlsKeylogLabelServerHandshakeTraffic, server_hs_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both handshake secrets export at derivation
         // (BoringSSL parity — the QUIC layer derives packet keys per
@@ -621,6 +623,8 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelClientTraffic0, client_app0_);
+    keylog_secret(kTlsKeylogLabelServerTraffic0, server_app0_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both application secrets export right after the
         // server Fin verifies (the QUIC layer gates usage by stream state);

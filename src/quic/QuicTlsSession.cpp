@@ -377,6 +377,8 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
     server_cfg_.min_version = tls::kTlsVersionTls13; // QUIC is TLS 1.3 only (10 §3.4)
     server_cfg_.max_version = tls::kTlsVersionTls13;
     server_cfg_.enable_early_data = options.enable_early_data;
+    server_cfg_.keylog = options.keylog;
+    server_cfg_.keylog_ctx = options.keylog_ctx;
     server_cfg_.now_unix_ms = system_now_unix_ms();
     server_cfg_.quic = &quic_cb_;
     // The staging spans (transport params + 0-RTT context) are set last:

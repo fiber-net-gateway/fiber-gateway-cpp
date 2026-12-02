@@ -65,6 +65,26 @@ struct TlsQuicCallbacks {
     void *ctx = nullptr;
 };
 
+// ---- NSS Key Log export (feature/quic_interop_runner_plan §3.1) ----
+
+// The five TLS 1.3 labels an NSS Key Log file needs (RFC 8446-era keylog
+// format, understood by tshark/Wireshark and the quic-interop-runner).
+inline constexpr std::string_view kTlsKeylogLabelClientEarlyTraffic{"CLIENT_EARLY_TRAFFIC_SECRET"};
+inline constexpr std::string_view kTlsKeylogLabelClientHandshakeTraffic{"CLIENT_HANDSHAKE_TRAFFIC_SECRET"};
+inline constexpr std::string_view kTlsKeylogLabelServerHandshakeTraffic{"SERVER_HANDSHAKE_TRAFFIC_SECRET"};
+inline constexpr std::string_view kTlsKeylogLabelClientTraffic0{"CLIENT_TRAFFIC_SECRET_0"};
+inline constexpr std::string_view kTlsKeylogLabelServerTraffic0{"SERVER_TRAFFIC_SECRET_0"};
+
+// Fires at every TLS 1.3 traffic-secret derivation point. `secret` is the raw
+// TLS secret as the key schedule derived it — on QUIC this is BEFORE the
+// transport's packet-protection HKDF, which is exactly what a tshark fed the
+// log expects (it re-derives the QUIC keys itself). `client_random` and
+// `secret` are short-lived spans into engine scratch — copy before returning.
+// Fire-and-forget: a logging failure never fails the handshake. Null = zero
+// overhead, the derivation sites compile the null check away.
+using TlsKeylogCallback = void (*)(void *ctx, std::string_view label, std::span<const std::uint8_t> client_random,
+                                   std::span<const std::uint8_t> secret) noexcept;
+
 // All-borrowed views that must outlive the engine (the net glue holds the
 // config). Immutable by contract; groups/suites preferences,
 // record_size_limit and max_early_data policy stay engine-internal registry
@@ -92,6 +112,11 @@ struct TlsClientConfig {
     // that outlives the engine (borrowed here, injected into the CH).
     const TlsQuicCallbacks *quic = nullptr;
     std::span<const std::uint8_t> quic_transport_params; // non-empty (in QUIC mode) => CH extension 0x39
+    // NSS Key Log export: fires at every TLS 1.3 derivation point on both the
+    // TCP and QUIC faces (unlike `quic`, which selects the mode). Borrowed
+    // like the rest — the callback and ctx must outlive the engine.
+    TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
 };
 
 // Resumption attempt: a borrowed projection of 08's future TlsSessionState
@@ -165,6 +190,11 @@ struct TlsServerConfig {
     // resumption lookup; the implementer's comparison is the 0-RTT
     // consistency gate. Empty on the TCP face (the gate is QUIC-only).
     std::span<const std::uint8_t> quic_early_data_context;
+    // NSS Key Log export: fires at every TLS 1.3 derivation point on both the
+    // TCP and QUIC faces (unlike `quic`, which selects the mode). Borrowed
+    // like the rest — the callback and ctx must outlive the engine.
+    TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
 };
 
 // Per-ClientHello config selection (09 §4.1): the fork calls `select` right

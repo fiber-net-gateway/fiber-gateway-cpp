@@ -173,10 +173,11 @@ struct TlsClientHandshakeOutcome {
 [[nodiscard]] common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
                                                                   const TlsClientHelloState &hello) noexcept;
 
-// Derives the early-traffic cipher from Hash(CH) — the pre-fork 0-RTT write
-// instance (both CH1-attached early data and the window the fork inherits).
-[[nodiscard]] bool tls_client_init_early_write(TlsKeySchedule13 &sched, const TlsSessionOffer &session,
-                                               const TlsClientHelloState &hello, TlsRecordCipher &write) noexcept;
+// Builds the early-traffic record cipher from the pre-derived early secret
+// (tls_client_early_secret) — the pre-fork 0-RTT write instance (both
+// CH1-attached early data and the window the fork inherits).
+[[nodiscard]] bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret &early_secret,
+                                               TlsRecordCipher &write) noexcept;
 
 } // namespace fiber::tls
 

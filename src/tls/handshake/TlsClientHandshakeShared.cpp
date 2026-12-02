@@ -134,14 +134,10 @@ common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
     return sched.client_early_traffic_secret({digest.data(), tls_hash_len(sched.hash())});
 }
 
-bool tls_client_init_early_write(TlsKeySchedule13 &sched, const TlsSessionOffer &session,
-                                 const TlsClientHelloState &hello, TlsRecordCipher &write) noexcept {
-    auto early_secret = tls_client_early_secret(sched, hello);
-    if (!early_secret.has_value()) {
-        return false;
-    }
+bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret &early_secret,
+                                 TlsRecordCipher &write) noexcept {
     TlsRecordCipher fresh;
-    auto derived = tls13_traffic_keys(*early_secret, session.suite);
+    auto derived = tls13_traffic_keys(early_secret, session.suite);
     if (!derived.has_value()) {
         return false;
     }
