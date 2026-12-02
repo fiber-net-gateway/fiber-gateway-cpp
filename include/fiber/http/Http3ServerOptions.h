@@ -8,7 +8,9 @@
 
 #include "../net/UdpSocket.h"
 #include "../quic/QuicConnection.h"
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include "../quic/QuicQlog.h"
+#endif
 #include "../quic/QuicSendScheduler.h"
 #include "Http3Protocol.h"
 #include "HttpHeaderLimits.h"
@@ -30,7 +32,9 @@ struct Http3ServerOptions {
     quic::QuicSendScheduler::Options send{};
     quic::QuicTransportSettings transport{};
     quic::QuicRecvFlowControlSettings recv_flow{};
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     quic::QuicQlogFactory qlog{};
+#endif
     Http3Settings settings{};
     std::chrono::milliseconds keepalive_interval{0};
     // How long a session may sit with no request running before the server

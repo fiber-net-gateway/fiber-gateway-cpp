@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <filesystem>
+#endif
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -43,7 +45,9 @@
 #include <fiber/net/TrustStore.h>
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicProtocol.h>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlogFileSink.h>
+#endif
 #include <fiber/quic/QuicUdpEndpoint.h>
 
 namespace {
@@ -873,11 +877,18 @@ struct RequestResult {
 
 class BenchmarkWorker {
 public:
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     BenchmarkWorker(std::size_t index, std::size_t connection_count, fiber::event::EventLoop &loop,
                     const BenchmarkOptions &options, RunCoordinator &coordinator,
                     fiber::quic::QuicQlogFactory qlog = {}) noexcept :
         index_(index), connection_count_(connection_count), loop_(loop), options_(options), coordinator_(coordinator),
         qlog_(qlog), endpoint_(loop) {}
+#else
+    BenchmarkWorker(std::size_t index, std::size_t connection_count, fiber::event::EventLoop &loop,
+                    const BenchmarkOptions &options, RunCoordinator &coordinator) noexcept :
+        index_(index), connection_count_(connection_count), loop_(loop), options_(options), coordinator_(coordinator),
+        endpoint_(loop) {}
+#endif
 
     [[nodiscard]] fiber::async::DetachedTask run() {
         if (!co_await setup()) {
@@ -945,7 +956,9 @@ private:
         endpoint_options.udp.reuse_addr = false;
         endpoint_options.max_connections = connection_count_ + 4;
         endpoint_options.send.pacing.enabled = options_.pacing_enabled;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
         endpoint_options.qlog = qlog_;
+#endif
         auto endpoint_initialized = endpoint_.init(endpoint_options);
         if (!endpoint_initialized) {
             co_return fail_setup(SetupPhase::EndpointInit, endpoint_initialized.error());
@@ -1362,7 +1375,9 @@ private:
     fiber::event::EventLoop &loop_;
     const BenchmarkOptions &options_;
     RunCoordinator &coordinator_;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     fiber::quic::QuicQlogFactory qlog_{};
+#endif
     fiber::quic::QuicUdpEndpoint endpoint_;
     std::unique_ptr<fiber::net::TrustStore> trust_store_;
     std::unique_ptr<fiber::http::Http3Client> client_;
@@ -1691,26 +1706,28 @@ int main(int argc, char **argv) {
                                                                        std::memory_order_relaxed);
         coordinator.stop.store(true, std::memory_order_release);
     };
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
     fiber::quic::QuicQlogFactory qlog{};
+#endif
     if (!options.qlog_dir.empty()) {
-        if constexpr (!fiber::quic::kQuicQlogCompiled) {
-            std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
-        } else {
-            std::error_code ec;
-            std::filesystem::create_directories(options.qlog_dir, ec);
-            if (ec) {
-                std::cerr << "error: failed to create qlog directory: " << ec.message() << '\n';
-                return 1;
-            }
-            qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(
-                    fiber::quic::QuicQlogDirectoryFactory::Options{
-                            .directory = options.qlog_dir,
-                            .sample_rate = 1,
-                            .async_writer = true,
-                    });
-            qlog = qlog_factory->factory();
+#if !defined(FIBER_ENABLE_QLOG) || !FIBER_ENABLE_QLOG
+        std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
+#else
+        std::error_code ec;
+        std::filesystem::create_directories(options.qlog_dir, ec);
+        if (ec) {
+            std::cerr << "error: failed to create qlog directory: " << ec.message() << '\n';
+            return 1;
         }
+        qlog_factory =
+                std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(fiber::quic::QuicQlogDirectoryFactory::Options{
+                        .directory = options.qlog_dir,
+                        .sample_rate = 1,
+                        .async_writer = true,
+                });
+        qlog = qlog_factory->factory();
+#endif
     }
 
     fiber::event::EventLoopGroup group(options.threads);
@@ -1722,8 +1739,12 @@ int main(int argc, char **argv) {
     const std::size_t extra_connections = options.connections % options.threads;
     for (std::size_t i = 0; i < options.threads; ++i) {
         const std::size_t worker_connections = base_connections + (i < extra_connections ? 1 : 0);
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
         workers.push_back(
                 std::make_unique<BenchmarkWorker>(i, worker_connections, group.at(i), options, coordinator, qlog));
+#else
+        workers.push_back(std::make_unique<BenchmarkWorker>(i, worker_connections, group.at(i), options, coordinator));
+#endif
         fiber::async::spawn(group.at(i), [worker = workers.back().get()]() { return worker->run(); });
     }
 
@@ -1749,9 +1770,11 @@ int main(int argc, char **argv) {
 
     group.stop();
     group.join();
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     if (qlog_factory) {
         qlog_factory->drain();
     }
+#endif
 
     if (coordinator.setup_failed.load(std::memory_order_acquire)) {
         for (std::size_t i = 0; i < workers.size(); ++i) {

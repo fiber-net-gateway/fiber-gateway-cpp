@@ -20,7 +20,9 @@
 #include "../net/UdpSocket.h"
 #include "QuicConnection.h"
 #include "QuicPacketProcessor.h"
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include "QuicQlog.h"
+#endif
 #include "QuicSendScheduler.h"
 #include "QuicToken.h"
 
@@ -99,7 +101,9 @@ public:
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
         QuicQlogFactory qlog{};
+#endif
     };
 
     struct ServerAdmissionOptions {
@@ -174,7 +178,9 @@ public:
     [[nodiscard]] bool running() const noexcept { return started_ && !closing_; }
     [[nodiscard]] event::EventLoop &loop() const noexcept { return loop_; }
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     [[nodiscard]] const QuicQlogFactory &qlog_factory() const noexcept { return endpoint_options_.qlog; }
+#endif
     [[nodiscard]] std::size_t active_connection_count() const noexcept { return active_connection_count_; }
     [[nodiscard]] std::size_t dropped_datagram_count() const noexcept { return dropped_datagram_count_; }
     [[nodiscard]] std::size_t rejected_connection_count() const noexcept { return rejected_connection_count_; }

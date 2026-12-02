@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <filesystem>
+#endif
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -25,7 +27,9 @@
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlogFileSink.h>
+#endif
 
 namespace {
 
@@ -217,24 +221,26 @@ int main(int argc, char **argv) {
 
     (void) ::signal(SIGPIPE, SIG_IGN);
 
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+#endif
     if (!qlog_dir.empty()) {
-        if constexpr (!fiber::quic::kQuicQlogCompiled) {
-            std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
-        } else {
-            std::error_code ec;
-            std::filesystem::create_directories(qlog_dir, ec);
-            if (ec) {
-                std::cerr << "failed to create qlog directory: " << ec.message() << '\n';
-                return 1;
-            }
-            qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(
-                    fiber::quic::QuicQlogDirectoryFactory::Options{
-                            .directory = qlog_dir,
-                            .sample_rate = 1,
-                            .async_writer = true,
-                    });
+#if !defined(FIBER_ENABLE_QLOG) || !FIBER_ENABLE_QLOG
+        std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
+#else
+        std::error_code ec;
+        std::filesystem::create_directories(qlog_dir, ec);
+        if (ec) {
+            std::cerr << "failed to create qlog directory: " << ec.message() << '\n';
+            return 1;
         }
+        qlog_factory =
+                std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(fiber::quic::QuicQlogDirectoryFactory::Options{
+                        .directory = qlog_dir,
+                        .sample_rate = 1,
+                        .async_writer = true,
+                });
+#endif
     }
 
     fiber::event::EventLoop accept_loop;
@@ -267,9 +273,11 @@ int main(int argc, char **argv) {
     h3_options.tls = server_options.tls;
     h3_options.inherit_port_from = endpoint;
     h3_options.http3.send.pacing.enabled = pacing_enabled;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     if (qlog_factory) {
         h3_options.http3.qlog = qlog_factory->factory();
     }
+#endif
     if (!server.add_endpoint<fiber::http::Http3Endpoint>(std::move(h3_options))) {
         return 1;
     }
@@ -297,8 +305,10 @@ int main(int argc, char **argv) {
     accept_loop.run();
     worker_group.stop();
     worker_group.join();
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     if (qlog_factory) {
         qlog_factory->drain();
     }
+#endif
     return 0;
 }

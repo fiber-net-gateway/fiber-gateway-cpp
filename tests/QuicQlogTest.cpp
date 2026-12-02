@@ -546,7 +546,9 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
 
         fiber::quic::QuicUdpEndpoint::EndpointOptions server_ep_opts{};
         server_ep_opts.bind_addr = SocketAddress(IpAddress::loopback_v4(), 0);
+#if FIBER_ENABLE_QLOG
         server_ep_opts.qlog = server_qlog.factory();
+#endif
 
         fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_adm{};
         server_adm.tls = &server_tls;
@@ -554,7 +556,9 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
 
         fiber::quic::QuicUdpEndpoint::EndpointOptions client_ep_opts{};
         client_ep_opts.bind_addr = SocketAddress(IpAddress::loopback_v4(), 0);
+#if FIBER_ENABLE_QLOG
         client_ep_opts.qlog = client_qlog.factory();
+#endif
 
         if (server_ep.init(server_ep_opts, server_adm) && server_ep.start() && client_ep.init(client_ep_opts) &&
             client_ep.start()) {
@@ -776,7 +780,9 @@ TEST(QuicQlogE2ETest, CapturesLiveHttp3RequestAndPhase3Events) {
     fiber::http::Http3Endpoint::Options ep_opts{};
     ep_opts.address = {IpAddress::loopback_v4(), 0};
     ep_opts.tls = tls_opts;
+#if FIBER_ENABLE_QLOG
     ep_opts.http3.qlog = server_qlog.factory();
+#endif
     ep_opts.handler = [kSecretRespBody](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
         bool complete = false;
         while (!complete) {
@@ -826,7 +832,9 @@ TEST(QuicQlogE2ETest, CapturesLiveHttp3RequestAndPhase3Events) {
         fiber::quic::QuicUdpEndpoint client_ep(client_group.at(0));
         fiber::quic::QuicUdpEndpoint::EndpointOptions c_opts{};
         c_opts.bind_addr = {IpAddress::loopback_v4(), 0};
+#if FIBER_ENABLE_QLOG
         c_opts.qlog = client_qlog.factory();
+#endif
         auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
         if (client_ep.init(c_opts).has_value() && trust_store.has_value() && client_ep.start().has_value()) {
             fiber::http::Http3Client::Options client_options{};
@@ -1037,7 +1045,13 @@ TEST(QuicQlogFileSinkTest, AsyncDirectoryFactoryDrainsValidRecordsAndCountsBackp
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+template<typename T>
+concept HasQlogMember = requires(T t) { t.qlog; };
+
 TEST(QuicQlogObjectSizeTest, ConnectionAndStreamOverheadStaysBounded) {
+    static_assert(HasQlogMember<fiber::http::Http3ServerOptions> == fiber::quic::kQuicQlogCompiled);
+    static_assert(HasQlogMember<fiber::quic::QuicUdpEndpoint::EndpointOptions> == fiber::quic::kQuicQlogCompiled);
+
     // QuicConnection carries at most one raw pointer (+8 B) under FIBER_ENABLE_QLOG=ON
     // and +0 B under FIBER_ENABLE_QLOG=OFF. QuicStream adds +0 B (its 1-byte send-state
     // tracker fits inside existing alignment padding).

@@ -4,7 +4,9 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <filesystem>
+#endif
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -29,7 +31,9 @@
 #include <fiber/net/TcpListener.h>
 #include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlogFileSink.h>
+#endif
 #include <fiber/script/JsGc.h>
 #include <fiber/script/JsValue.h>
 #include <fiber/script/ScriptResult.h>
@@ -491,23 +495,23 @@ std::expected<void, RuntimeError> ServerLauncher::start(const RuntimeConfig &run
     auto dispatcher = std::make_shared<RequestDispatcher>(runtime_, upstreams_, *connection_pool_, *dns_,
                                                           script_services_.get(), std::move(access_logger));
 
-    if constexpr (fiber::quic::kQuicQlogCompiled) {
-        if (!runtime_->quic_qlog_dir.empty() && runtime_->quic_qlog_sample_rate != 0) {
-            std::error_code ec;
-            std::filesystem::create_directories(runtime_->quic_qlog_dir, ec);
-            if (ec) {
-                close();
-                return std::unexpected(make_error({}, "failed to create quic_qlog_dir '" + runtime_->quic_qlog_dir +
-                                                              "': " + ec.message()));
-            }
-            qlog_factory_ = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(
-                    fiber::quic::QuicQlogDirectoryFactory::Options{
-                            .directory = runtime_->quic_qlog_dir,
-                            .sample_rate = runtime_->quic_qlog_sample_rate,
-                            .async_writer = true,
-                    });
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    if (!runtime_->quic_qlog_dir.empty() && runtime_->quic_qlog_sample_rate != 0) {
+        std::error_code ec;
+        std::filesystem::create_directories(runtime_->quic_qlog_dir, ec);
+        if (ec) {
+            close();
+            return std::unexpected(make_error({}, "failed to create quic_qlog_dir '" + runtime_->quic_qlog_dir +
+                                                          "': " + ec.message()));
         }
+        qlog_factory_ =
+                std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(fiber::quic::QuicQlogDirectoryFactory::Options{
+                        .directory = runtime_->quic_qlog_dir,
+                        .sample_rate = runtime_->quic_qlog_sample_rate,
+                        .async_writer = true,
+                });
     }
+#endif
 
     server_ = std::make_unique<fiber::http::Server>(accept_loop_, fiber::http::HttpHandler{}, worker_group_.get());
     std::vector<fiber::http::Http2Endpoint *> tcp_endpoints;
@@ -556,9 +560,11 @@ std::expected<void, RuntimeError> ServerLauncher::start(const RuntimeConfig &run
             h3.tls = options.tls;
             h3.handler = options.handler;
             h3.http3.enable_connect_protocol = true;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
             if (qlog_factory_) {
                 h3.http3.qlog = qlog_factory_->factory();
             }
+#endif
             if (!server_->add_endpoint<fiber::http::Http3Endpoint>(std::move(h3))) {
                 close();
                 return std::unexpected(make_error(listener.location, "failed to allocate HTTP/3 endpoint"));
@@ -594,10 +600,12 @@ void ServerLauncher::close() {
     // Server destruction checks that callers have awaited the shutdown barrier.
     // Failed startup remains Created and is safe to release synchronously.
     server_.reset();
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     if (qlog_factory_) {
         qlog_factory_->drain();
         qlog_factory_.reset();
     }
+#endif
     tls_credentials_.clear();
     bound_listeners_.clear();
     started_ = false;
