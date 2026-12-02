@@ -1,5 +1,7 @@
-# syntax=docker/dockerfile:1
 # quic-interop-runner endpoint image (feature/quic_interop_runner_plan.md §1.3).
+# No "# syntax=docker/dockerfile:1" directive on purpose: this file uses no
+# frontend features beyond the legacy ones, and resolving the frontend image
+# from a registry mirror makes the build fail whenever the mirror is down.
 # Stage 1 mirrors the root Dockerfile toolchain (Ubuntu 24.04, g++ + Ninja +
 # CMake >= 4.1) and builds only the interop binaries; stage 2 is the official
 # QNS endpoint image with the binaries and our entrypoint.

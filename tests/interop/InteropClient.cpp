@@ -66,6 +66,10 @@ constexpr std::uint64_t kMaxLocalStreams = 1024;
 
 constexpr auto kConnectTimeout = 10s;
 constexpr auto kStreamIoTimeout = 30s;
+// Fan-out credit poll: how long no stream completion and no launch may pass
+// while requests wait for peer MAX_STREAMS credit before giving up.
+constexpr auto kStreamCreditStall = 30s;
+constexpr auto kCreditPollInterval = 10ms;
 // The resumption session must arrive (as a NewSessionTicket) before the first
 // connection closes, or the second connection silently degrades to a full
 // handshake and the resumption/zerortt testcases fail.
@@ -244,6 +248,14 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicConnection &connection, const i
         co_return false;
     }
     fiber::quic::QuicStream &stream = **attached;
+    // The lease pins the stream storage across the parked response read.
+    // try_attach_local_stream takes the adopt lease by move, so without this
+    // pin nothing else holds a reference — and the connection retires (and the
+    // destroy callback deletes) a finished stream inside the same receive
+    // callback that posted the reader's resumption. A peer that acks the
+    // request and finishes its response in one datagram then frees the stream
+    // before the reader coroutine runs again (fiber vs nginx multiplexing).
+    fiber::quic::QuicStream::Lease pin = stream.lease();
 
     // QuicStream::write returns after the first payload batch; the fin goes
     // out with the final one. The request line is ~30 bytes against a 16 MiB
@@ -270,40 +282,46 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicConnection &connection, const i
 
 // 0-RTT phase: opens the stream and queues the request BEFORE the handshake
 // completes (QuicStreamEarlyDataMode::ReplaySafe), so the GET line travels as
-// early data — which is what the zerortt testcase measures. The stream stays
-// owned by the connection table; the raw pointer is read later on the same
-// loop, before the connection closes.
-[[nodiscard]] fiber::quic::QuicStream *hq_get_early_write(fiber::quic::QuicConnection &connection,
-                                                          const interop::RequestTarget &target,
-                                                          std::string &error) noexcept {
+// early data — which is what the zerortt testcase measures. Returns the lease
+// pinning the stream storage for the reader coroutine: without it the
+// connection deletes a finished stream inside the receive callback that posted
+// the reader's resumption (see hq_get). An empty lease means failure.
+[[nodiscard]] fiber::quic::QuicStream::Lease hq_get_early_write(fiber::quic::QuicConnection &connection,
+                                                                const interop::RequestTarget &target,
+                                                                std::string &error) noexcept {
     auto lease =
             fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
     if (!lease) {
         error = "stream allocation failed";
-        return nullptr;
+        return {};
     }
     const auto attached =
             connection.try_attach_local_stream(std::move(lease), fiber::quic::QuicStreamType::Bidirectional,
                                                fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
     if (!attached || *attached == nullptr) {
         error = "cannot open 0-RTT stream for " + target.url;
-        return nullptr;
+        return {};
     }
-    fiber::quic::QuicStream *stream = *attached;
+    fiber::quic::QuicStream &stream = **attached;
+    fiber::quic::QuicStream::Lease pin = stream.lease();
 
     const std::string request = "GET " + target.path + "\r\n";
     const auto *data = reinterpret_cast<const std::uint8_t *>(request.data());
-    const auto appended = stream->try_write(data, request.size(), true);
+    const auto appended = stream.try_write(data, request.size(), true);
     if (!appended || *appended != request.size()) {
         error = "0-RTT request write failed for " + target.url;
-        return nullptr;
+        return {};
     }
-    return stream;
+    return pin;
 }
 
-// Reads one already-written 0-RTT stream's response to a file.
-fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream *stream, const interop::RequestTarget &target,
-                                           const std::string &out_dir, std::string &error) noexcept {
+// Reads one already-written 0-RTT stream's response to a file. The stream
+// lease is by value on purpose: the coroutine frame must own it across the
+// parked read, or the connection may delete the stream mid-suspension.
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream::Lease stream_lease,
+                                           const interop::RequestTarget &target, const std::string &out_dir,
+                                           std::string &error) noexcept {
     const std::string out_path = out_dir + "/" + download_file_name(target);
     std::FILE *file = std::fopen(out_path.c_str(), "wb");
     if (file == nullptr) {
@@ -315,7 +333,7 @@ fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream *stream, cons
         ~CloseFile() { std::fclose(file); }
     } close_file{file};
 
-    if (!co_await drain_response(*stream, file)) {
+    if (!co_await drain_response(*stream_lease, file)) {
         error = "response read failed for " + target.url;
         co_return false;
     }
@@ -338,12 +356,19 @@ struct HqClientContext {
     options.local_addr = endpoint.local_addr();
     options.remote_addr = ctx.remote;
     if (ctx.config.versions.count > 0) {
-        // Start on the first listed version; the rest is the preference list
-        // (RFC 9368 §4 / the compatible-negotiation invite: the server may
-        // transition the connection when it prefers another listed version).
+        // Start on the first listed version (the bootstrap every server can
+        // answer); the rest are upgrade targets. RFC 9368 §3 lists Available
+        // Versions in descending preference, and peers read it exactly that
+        // way — picoquic and ngtcp2 only switch a connection to v2 when a
+        // non-original version tops the client's list (`--versions v1,v2`
+        // must therefore advertise [v2, v1], matching both their wire
+        // formats). The bootstrap version stays in the list, advertised last.
         options.version = ctx.config.versions.versions[0];
-        options.version_preference = ctx.config.versions.versions;
         options.version_preference_count = ctx.config.versions.count;
+        for (std::size_t i = 1; i < ctx.config.versions.count; ++i) {
+            options.version_preference[i - 1] = ctx.config.versions.versions[i];
+        }
+        options.version_preference[ctx.config.versions.count - 1] = ctx.config.versions.versions[0];
     } else {
         options.version = fiber::quic::kQuicVersion1;
     }
@@ -432,16 +457,17 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
     if (params.enable_early_data) {
         // 0-RTT two-phase: attach ReplaySafe streams and queue every request
         // BEFORE waiting for the handshake — the GET lines then travel as
-        // early data, which is what the zerortt testcase measures.
-        std::vector<fiber::quic::QuicStream *> early_streams;
+        // early data, which is what the zerortt testcase measures. The vector
+        // holds the pinning leases; each entry is moved into its reader below.
+        std::vector<fiber::quic::QuicStream::Lease> early_streams;
         early_streams.reserve(urls.size());
         for (const interop::RequestTarget *target: urls) {
-            fiber::quic::QuicStream *stream = hq_get_early_write(*connection, *target, error);
-            if (stream == nullptr) {
+            fiber::quic::QuicStream::Lease stream = hq_get_early_write(*connection, *target, error);
+            if (!stream) {
                 ok = false;
                 break;
             }
-            early_streams.push_back(stream);
+            early_streams.push_back(std::move(stream));
         }
         if (ok) {
             const auto established = co_await connection->wait_established(kConnectTimeout);
@@ -463,8 +489,8 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
                         ctx.loop,
                         [&group, &first_error, &urls, &early_streams, &ctx, i]() -> fiber::async::DetachedTask {
                             std::string local_error;
-                            const bool got = co_await hq_get_early_read(early_streams[i], *urls[i], ctx.config.out_dir,
-                                                                        local_error);
+                            const bool got = co_await hq_get_early_read(std::move(early_streams[i]), *urls[i],
+                                                                        ctx.config.out_dir, local_error);
                             if (!got && first_error.empty()) {
                                 first_error = local_error;
                             }
@@ -502,18 +528,56 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
         }
         if (ok) {
             fiber::async::WaitGroup group;
-            group.add(urls.size());
             std::string first_error;
-            for (const interop::RequestTarget *target: urls) {
-                fiber::async::spawn(
-                        ctx.loop, [&group, &first_error, &connection, target, &ctx]() -> fiber::async::DetachedTask {
-                            std::string local_error;
-                            const bool got = co_await hq_get(*connection, *target, ctx.config.out_dir, local_error);
-                            if (!got && first_error.empty()) {
-                                first_error = local_error;
-                            }
-                            group.done();
-                        });
+            // Windowed fan-out: never outrun the peer's bidirectional stream
+            // credit. quiche and friends advertise a small initial budget and
+            // replenish it with MAX_STREAMS only as streams retire, so
+            // attaching every multiplexing request at once fails the ones
+            // beyond the budget outright. available_local_stream_slots() only
+            // drops once a spawned request actually runs and attaches, so the
+            // budget is spent locally per launch and re-read only after the
+            // poll suspension lets launches, completions, and MAX_STREAMS
+            // land.
+            std::size_t launched = 0;
+            std::size_t completed = 0;
+            auto launch = [&group, &first_error, &connection, &urls, &ctx, &completed](std::size_t index) {
+                fiber::async::spawn(ctx.loop,
+                                    [&group, &first_error, &connection, &urls, &ctx, &completed,
+                                     index]() -> fiber::async::DetachedTask {
+                                        std::string local_error;
+                                        const bool got = co_await hq_get(*connection, *urls[index], ctx.config.out_dir,
+                                                                         local_error);
+                                        if (!got && first_error.empty()) {
+                                            first_error = local_error;
+                                        }
+                                        ++completed;
+                                        group.done();
+                                    });
+            };
+            auto last_progress = ctx.loop.now();
+            while (launched < urls.size()) {
+                std::uint64_t budget =
+                        connection->available_local_stream_slots(fiber::quic::QuicStreamType::Bidirectional);
+                if (budget > 0) {
+                    last_progress = ctx.loop.now();
+                }
+                while (budget > 0 && launched < urls.size()) {
+                    group.add(1);
+                    --budget;
+                    launch(launched++);
+                }
+                if (launched >= urls.size()) {
+                    break;
+                }
+                const std::size_t done_before = completed;
+                co_await fiber::async::sleep(kCreditPollInterval);
+                if (completed != done_before) {
+                    last_progress = ctx.loop.now();
+                } else if (ctx.loop.now() - last_progress > kStreamCreditStall) {
+                    error = "peer stream credit stalled after " + std::to_string(launched) + " streams";
+                    ok = false;
+                    break;
+                }
             }
             co_await group.join();
             if (!first_error.empty()) {
@@ -750,8 +814,9 @@ void print_usage(std::ostream &out) {
            "                    application protocol (default hq-interop)\n"
            "  --insecure        skip peer certificate verification\n"
            "  --ca-file FILE    trusted CA bundle or certificate (default system roots)\n"
-           "  --versions v1,v2  wire versions: first = initial, rest = preference\n"
-           "                    (default v1 only)\n"
+           "  --versions v1,v2  wire versions: first = the bootstrap Initial\n"
+           "                    version, the rest = upgrade targets, advertised as\n"
+           "                    preferred ahead of it (default v1 only)\n"
            "  --resume          two connections: the second resumes the first's session\n"
            "  --zerortt         with --resume: send the second connection's requests\n"
            "                    as 0-RTT before the handshake completes\n"

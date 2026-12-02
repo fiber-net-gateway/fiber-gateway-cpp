@@ -56,11 +56,14 @@ using namespace std::chrono_literals;
 constexpr std::string_view kHqInteropAlpn[] = {"hq-interop"};
 
 // Generous flow-control windows (plan §1.2): 64 MiB connection, 16 MiB per
-// stream, >= 1024 peer-initiated streams, so the server is never the
-// multiplexing/goodput bottleneck.
+// stream, 1000 peer-initiated streams, so the server is never the
+// multiplexing/goodput bottleneck. The bidi limit must stay <= 1000: the QIR
+// multiplexing check fails any larger initial advertisement (it wants the
+// server to replenish credit with MAX_STREAMS as streams retire, not
+// pre-authorize the whole 2000-request run).
 constexpr std::uint64_t kInitialMaxData = 64ULL * 1024 * 1024;
 constexpr std::uint64_t kInitialMaxStreamData = 16ULL * 1024 * 1024;
-constexpr std::uint64_t kInitialMaxStreamsBidi = 1024;
+constexpr std::uint64_t kInitialMaxStreamsBidi = 1000;
 constexpr std::uint64_t kInitialMaxStreamsUni = 128;
 
 constexpr std::size_t kMaxRequestLineBytes = 4096;
