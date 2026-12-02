@@ -355,6 +355,23 @@ Generator::Result Generator::integer(int64_t value) noexcept {
     return finish_value();
 }
 
+Generator::Result Generator::uinteger(uint64_t value) noexcept {
+    Result result = prefix_for_value();
+    if (result != Result::OK) {
+        return result;
+    }
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec != std::errc()) {
+        return set_error(Result::InvalidValue);
+    }
+    result = append(buf, static_cast<size_t>(ptr - buf));
+    if (result != Result::OK) {
+        return result;
+    }
+    return finish_value();
+}
+
 Generator::Result Generator::double_value(double value) noexcept {
     if (!std::isfinite(value)) {
         return set_error(Result::InvalidValue);

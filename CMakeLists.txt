@@ -14,6 +14,7 @@ option(FIBER_USE_JEMALLOC "Link final executables against jemalloc" OFF)
 option(FIBER_ENABLE_UDP_GSO "Compile Linux UDP GSO support when available" ON)
 option(FIBER_FORCE_TIMERFD_POLLER "Force the Linux Poller to use timerfd timeouts" OFF)
 option(FIBER_ENABLE_BENCHMARK_TRACE "Enable benchmark-only hot-path trace counters" OFF)
+option(FIBER_ENABLE_QLOG "Enable QUIC/HTTP3 QLog event tracing" OFF)
 option(FIBER_BUILD_APPS "Build multi-file applications under apps/" ON)
 option(FIBER_BUILD_NACOS "Build the reusable fiber::nacos component" ${FIBER_BUILD_APPS})
 option(FIBER_BUILD_CAT "Build the reusable fiber::cat component" ${FIBER_BUILD_APPS})
@@ -77,7 +78,9 @@ target_include_directories(fiber_lib
 # BoringSSL differential peers in tests/ link it below).
 target_link_libraries(fiber_lib PUBLIC boringssl::crypto)
 target_compile_definitions(fiber_lib
-    PUBLIC FIBER_ENABLE_BENCHMARK_TRACE=$<BOOL:${FIBER_ENABLE_BENCHMARK_TRACE}>
+    PUBLIC
+        FIBER_ENABLE_BENCHMARK_TRACE=$<BOOL:${FIBER_ENABLE_BENCHMARK_TRACE}>
+        FIBER_ENABLE_QLOG=$<BOOL:${FIBER_ENABLE_QLOG}>
     PRIVATE
         _GNU_SOURCE
         FIBER_HAVE_UDP_SEGMENT=$<BOOL:${FIBER_HAVE_UDP_SEGMENT}>)

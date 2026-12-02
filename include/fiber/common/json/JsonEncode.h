@@ -147,6 +147,7 @@ public:
     Result binary_append(const std::uint8_t *data, size_t len) noexcept;
     Result binary_end() noexcept;
     Result integer(int64_t value) noexcept;
+    Result uinteger(uint64_t value) noexcept;
     Result double_value(double value) noexcept;
     Result bool_value(bool value) noexcept;
     Result null_value() noexcept;
