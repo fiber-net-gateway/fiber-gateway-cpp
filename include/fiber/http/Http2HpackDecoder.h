@@ -55,6 +55,8 @@ public:
     [[nodiscard]] common::IoErr decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
     [[nodiscard]] bool block_complete() const noexcept { return block_complete_; }
     [[nodiscard]] bool string_limit_exceeded() const noexcept { return string_limit_exceeded_; }
+    [[nodiscard]] bool compression_error() const noexcept { return compression_error_; }
+    void mark_compression_error() noexcept { compression_error_ = true; }
     [[nodiscard]] std::uint32_t max_dynamic_table_size() const noexcept { return max_dynamic_table_size_; }
 
 private:
@@ -106,6 +108,7 @@ private:
     bool have_literal_name_ = false;
     bool block_complete_ = false;
     bool string_limit_exceeded_ = false;
+    bool compression_error_ = false;
     std::uint32_t integer_value_ = 0;
     std::uint32_t integer_prefix_max_ = 0;
     std::uint32_t integer_shift_ = 0;

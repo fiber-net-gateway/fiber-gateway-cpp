@@ -1,11 +1,13 @@
 #include <fiber/http/Http2Connection.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <string_view>
+#include <sys/socket.h>
 #include <utility>
 #include "http/Http2HpackDiscardSink.h"
 
@@ -59,6 +61,17 @@ constexpr std::size_t kStreamOutboundBatchBytes = static_cast<const std::size_t>
 // one stream batch. It covers about one writev's worth (16 iovecs of DATA
 // frames, or one TLS record group); anything more is just lookahead.
 constexpr std::size_t kOutboundEncodeWatermark = static_cast<const std::size_t>(64 * 1024);
+
+constexpr common::IoErr connection_error_io_err(Http2ErrorCode code) noexcept {
+    switch (code) {
+        case Http2ErrorCode::InternalError:
+            return common::IoErr::NoMem;
+        case Http2ErrorCode::EnhanceYourCalm:
+            return common::IoErr::MessageTooLarge;
+        default:
+            return common::IoErr::Invalid;
+    }
+}
 
 using TimePoint = std::chrono::steady_clock::time_point;
 
@@ -247,28 +260,29 @@ Http2Connection::~Http2Connection() {
     close_finished_ = true;
 }
 
-common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget, std::size_t &byte_budget) noexcept {
+Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t &operation_budget,
+                                                                    std::size_t &byte_budget) noexcept {
     mem::IoBufChain &read_buf = inbound_io_.read_buf;
     while (operation_budget != 0 && byte_budget != 0) {
         if (inbound_io_.phase == ParsePhase::Preface) {
             if (read_buf.readable_bytes() < kClientPreface.size()) {
-                return common::IoErr::None;
+                return InboundResult::keep_going();
             }
             if (read_buf.front()->readable() < kClientPreface.size()) {
                 common::IoErr err = coalesce_chain_head(read_buf, kClientPreface.size());
                 if (err != common::IoErr::None) {
-                    return err;
+                    return InboundResult::close_now(err);
                 }
             }
             if (std::memcmp(read_buf.front()->readable_data(), kClientPreface.data(), kClientPreface.size()) != 0) {
-                return common::IoErr::Invalid;
+                return InboundResult::close_now(common::IoErr::Invalid);
             }
             read_buf.consume_and_compact(kClientPreface.size());
             --operation_budget;
             byte_budget -= std::min(byte_budget, kClientPreface.size());
             common::IoErr err = send_initial_flight();
             if (err != common::IoErr::None) {
-                return err;
+                return InboundResult::close_now(err);
             }
             transition_state(State::Running);
             inbound_io_.phase = ParsePhase::FrameHeader;
@@ -277,12 +291,12 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
 
         if (inbound_io_.phase == ParsePhase::FrameHeader) {
             if (read_buf.readable_bytes() < kFrameHeaderSize) {
-                return common::IoErr::None;
+                return InboundResult::keep_going();
             }
             if (read_buf.front()->readable() < kFrameHeaderSize) {
                 common::IoErr coalesce_err = coalesce_chain_head(read_buf, kFrameHeaderSize);
                 if (coalesce_err != common::IoErr::None) {
-                    return coalesce_err;
+                    return InboundResult::close_now(coalesce_err);
                 }
             }
 
@@ -293,7 +307,7 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
             current_header.flags = header[4];
             current_header.stream_id = parse_stream_id(header + 5);
             if (current_header.length > options_.max_frame_size) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
             }
 
             read_buf.consume_and_compact(kFrameHeaderSize);
@@ -306,9 +320,9 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
                 // empty node stands in when the chain happens to be drained.
                 static const mem::IoBuf kEmptyPayload{};
                 const mem::IoBuf &empty_view = read_buf.front() ? *read_buf.front() : kEmptyPayload;
-                common::IoErr err = consume_incoming_frame_payload(current_header, empty_view, 0, 0);
-                if (err != common::IoErr::None || state_ == State::Closing || state_ == State::Closed) {
-                    return err;
+                InboundResult res = consume_incoming_frame_payload(current_header, empty_view, 0, 0);
+                if (!res.ok() || state_ == State::Closing || state_ == State::Closed) {
+                    return res;
                 }
                 continue;
             }
@@ -317,7 +331,7 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
         }
 
         if (read_buf.readable_bytes() == 0) {
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
 
         std::size_t prefix = 0;
@@ -330,26 +344,26 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
             }
             prefix = std::min(prefix, static_cast<std::size_t>(frame.length));
             if (read_buf.readable_bytes() < prefix)
-                return common::IoErr::None;
+                return InboundResult::keep_going();
         }
         // Payload handlers receive one contiguous node per chunk; the prefix
         // fields (pad length, priority, promised id) must not straddle nodes.
         if (prefix > 0 && read_buf.front()->readable() < prefix) {
             common::IoErr coalesce_err = coalesce_chain_head(read_buf, prefix);
             if (coalesce_err != common::IoErr::None) {
-                return coalesce_err;
+                return InboundResult::close_now(coalesce_err);
             }
         }
         mem::IoBuf *front = read_buf.front();
         const std::size_t chunk_len =
                 std::min({front->readable(), static_cast<std::size_t>(inbound_io_.payload_remaining),
                           std::max(byte_budget, prefix)});
-        common::IoErr err = consume_incoming_frame_payload(inbound_io_.current_header, *front,
+        InboundResult res = consume_incoming_frame_payload(inbound_io_.current_header, *front,
                                                            inbound_io_.payload_offset, chunk_len);
         // Processing GOAWAY or the final stream payload can finish a draining
         // connection and release chain nodes. Do not touch that storage afterwards.
-        if (err != common::IoErr::None || state_ == State::Closing || state_ == State::Closed) {
-            return err;
+        if (!res.ok() || state_ == State::Closing || state_ == State::Closed) {
+            return res;
         }
         read_buf.consume_and_compact(chunk_len);
         inbound_io_.payload_remaining -= static_cast<std::uint32_t>(chunk_len);
@@ -360,14 +374,14 @@ common::IoErr Http2Connection::consume_read_buffer(std::size_t &operation_budget
             inbound_io_.phase = ParsePhase::FrameHeader;
         }
         if (state_ == State::Closing || state_ == State::Closed) {
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
     }
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoResult<Http2Connection::ReadPumpResult> Http2Connection::pump_read(std::size_t operation_budget,
-                                                                             std::size_t byte_budget) noexcept {
+Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t operation_budget,
+                                                           std::size_t byte_budget) noexcept {
     operation_budget = std::max<std::size_t>(operation_budget, 1);
     byte_budget = std::max<std::size_t>(byte_budget, 1);
     ReadPumpResult result;
@@ -377,9 +391,10 @@ common::IoResult<Http2Connection::ReadPumpResult> Http2Connection::pump_read(std
     const std::size_t read_size = std::max(options_.read_buffer_size, kClientPreface.size());
 
     while (state_ == State::Start || state_ == State::Running || state_ == State::Draining) {
-        common::IoErr consume_err = consume_read_buffer(operation_budget, byte_budget);
-        if (consume_err != common::IoErr::None) {
-            return std::unexpected(consume_err);
+        InboundResult consume_res = consume_read_buffer(operation_budget, byte_budget);
+        if (!consume_res.ok()) {
+            result.inbound = consume_res;
+            return result;
         }
         if (state_ == State::Closing || state_ == State::Closed) {
             return result;
@@ -405,7 +420,8 @@ common::IoResult<Http2Connection::ReadPumpResult> Http2Connection::pump_read(std
             if (read_result.error() == common::IoErr::WouldBlock) {
                 return result; // the transport now tests not ready
             }
-            return std::unexpected(read_result.error());
+            result.inbound = InboundResult::close_now(read_result.error());
+            return result;
         }
         if (*read_result == 0) {
             handle_read_eof();
@@ -527,16 +543,15 @@ void Http2Connection::drive_io() noexcept {
         if (!inbound_wanted()) {
             return true;
         }
-        auto result = pump_read(kIoPumpOperationBudget, byte_budget);
-        if (!result) {
-            if (pending_error_raised_) {
-                close_after_connection_error(result.error());
+        read_result = pump_read(kIoPumpOperationBudget, byte_budget);
+        if (!read_result.inbound.ok()) {
+            if (read_result.inbound.close_with_goaway()) {
+                close_after_connection_error(read_result.inbound.wire_code);
             } else {
-                enter_closing(result.error());
+                enter_closing(read_result.inbound.io_err);
             }
             return false;
         }
-        read_result = *result;
         return state_ != State::Closed;
     };
 
@@ -734,6 +749,20 @@ void Http2Connection::finish_connection() noexcept {
         clear_transport_callbacks();
         cancel_io_timers();
         if (transport_->valid()) {
+            if (close_flush_outbound_) {
+                const int fd = transport_->fd();
+                if (fd >= 0) {
+                    (void) ::shutdown(fd, SHUT_WR);
+                    std::array<std::uint8_t, 1024> discard{};
+                    for (std::size_t drained = 0; drained < static_cast<std::size_t>(64 * 1024);) {
+                        const ssize_t n = ::recv(fd, discard.data(), discard.size(), MSG_DONTWAIT);
+                        if (n <= 0) {
+                            break;
+                        }
+                        drained += static_cast<std::size_t>(n);
+                    }
+                }
+            }
             transport_->close();
         }
     }
@@ -752,13 +781,15 @@ void Http2Connection::graceful_shutdown() noexcept {
     }
 }
 
-common::IoErr Http2Connection::consume_incoming_frame_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                              std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::consume_incoming_frame_payload(const FrameHeader &fhr,
+                                                                               const mem::IoBuf &buf,
+                                                                               std::size_t offset,
+                                                                               std::size_t length) noexcept {
     if (offset == 0 && inbound_stream_.header_block_open && fhr.type != Http2FrameType::Continuation) {
-        return raise_connection_error(Http2ErrorCode::ProtocolError);
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
     if (offset == 0 && !inbound_stream_.header_block_open && fhr.type == Http2FrameType::Continuation) {
-        return raise_connection_error(Http2ErrorCode::ProtocolError);
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
 
     switch (fhr.type) {
@@ -784,21 +815,21 @@ common::IoErr Http2Connection::consume_incoming_frame_payload(const FrameHeader 
             // RFC 9218 PRIORITY_UPDATE is an optional extension frame. We do
             // not implement reprioritization yet, so ignore it like any other
             // unsupported extension frame.
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         default:
             // Unimplemented frame types are ignored unless a hook observes
             // them (tests record extension frames this way).
-            return frame_payload_hook_ != nullptr
-                           ? frame_payload_hook_(frame_payload_hook_ctx_, fhr, buf, offset, length)
-                           : common::IoErr::None;
+            return frame_payload_hook_ != nullptr ? InboundResult::from_io_err(frame_payload_hook_(
+                                                            frame_payload_hook_ctx_, fhr, buf, offset, length))
+                                                  : InboundResult::keep_going();
     }
 }
 
-common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
-                                                   std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_data_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                    std::size_t offset, std::size_t length) noexcept {
     if (offset == 0) {
         if (fhr.stream_id == 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         Http2Stream *stream = find_stream(fhr.stream_id);
         if (!stream) {
@@ -809,42 +840,61 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
             // the connection window before discarding the frame, otherwise a
             // burst of late DATA could permanently reduce connection credit.
             if (is_idle_stream(fhr.stream_id)) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             if (std::cmp_less(conn_recv_window_remaining_, fhr.length)) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::FlowControlError);
             }
             conn_recv_window_remaining_ -= static_cast<std::int32_t>(fhr.length);
             const common::IoErr conn_err = maybe_replenish_connection_recv_window();
             if (conn_err != common::IoErr::None) {
-                return conn_err;
+                return InboundResult::close_now(conn_err);
             }
             handle_stream_error(fhr.stream_id, Http2ErrorCode::StreamClosed, common::IoErr::Invalid);
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
 
         std::uint8_t pad_length = 0;
         if ((fhr.flags & kFlagPadded) != 0) {
             if (fhr.length == 0) {
                 // A zero-length frame has no room for the pad-length byte.
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             pad_length = buf.readable_data()[0];
             if (std::cmp_less(fhr.length, 1 + pad_length)) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
         }
 
         if (std::cmp_less(conn_recv_window_remaining_, fhr.length)) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::FlowControlError);
         }
         conn_recv_window_remaining_ -= static_cast<std::int32_t>(fhr.length);
 
         if (stream->recv_window_remaining() < static_cast<std::int32_t>(fhr.length)) {
             handle_stream_error(fhr.stream_id, Http2ErrorCode::FlowControlError, common::IoErr::Invalid);
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         stream->consume_recv_window(fhr.length);
+
+        if (stream->remote_end_stream_) {
+            handle_stream_error(fhr.stream_id, Http2ErrorCode::StreamClosed, common::IoErr::Invalid);
+            inbound_stream_.lease.reset();
+            inbound_stream_.stream_id = fhr.stream_id;
+            inbound_stream_.payload_begin = 0;
+            inbound_stream_.payload_end = fhr.length;
+            inbound_stream_.header_block_open = false;
+            inbound_stream_.end_stream_pending = false;
+            inbound_stream_.payload_mode = PayloadMode::Discard;
+            common::IoErr conn_err = maybe_replenish_connection_recv_window();
+            if (conn_err != common::IoErr::None) {
+                return InboundResult::close_now(conn_err);
+            }
+            if (offset + length >= fhr.length) {
+                clear_inbound_stream();
+            }
+            return InboundResult::keep_going();
+        }
 
         inbound_stream_.lease = stream->lease();
         inbound_stream_.stream_id = fhr.stream_id;
@@ -855,18 +905,18 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
 
         common::IoErr conn_err = maybe_replenish_connection_recv_window();
         if (conn_err != common::IoErr::None) {
-            return conn_err;
+            return InboundResult::close_now(conn_err);
         }
     }
 
     if (inbound_stream_.payload_mode == PayloadMode::Discard) {
         if (inbound_stream_.stream_id != fhr.stream_id) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         if (offset + length >= fhr.length) {
             clear_inbound_stream();
         }
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     Http2Stream *stream = inbound_stream_.lease.get();
@@ -875,9 +925,9 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
         // being delivered in chunks. The frame header was already accepted,
         // so discard its remaining payload instead of failing the connection.
         if (offset != 0 && !is_idle_stream(fhr.stream_id)) {
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
-        return common::IoErr::Invalid;
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
 
     std::size_t logical_total = inbound_stream_.payload_end - inbound_stream_.payload_begin;
@@ -900,12 +950,14 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
         if (deliver_len != 0) {
             payload = buf.retain_slice(chunk_begin, deliver_len);
             if (!payload) {
-                return common::IoErr::NoMem;
+                return InboundResult::close_now(common::IoErr::NoMem);
             }
         }
         common::IoErr err = stream->on_data_payload_recv(std::move(payload), data_offset, logical_total, end_stream);
         if (err != common::IoErr::None) {
-            handle_stream_error(fhr.stream_id, Http2ErrorCode::StreamClosed, err);
+            const Http2ErrorCode code =
+                    stream->remote_end_stream_ ? Http2ErrorCode::StreamClosed : Http2ErrorCode::ProtocolError;
+            handle_stream_error(fhr.stream_id, code, err);
             inbound_stream_.lease.reset();
             inbound_stream_.stream_id = fhr.stream_id;
             inbound_stream_.payload_begin = 0;
@@ -916,7 +968,7 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
             if (frame_end >= fhr.length) {
                 clear_inbound_stream();
             }
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         try_release_stream(*stream);
     }
@@ -925,35 +977,19 @@ common::IoErr Http2Connection::handle_data_payload(const FrameHeader &fhr, const
         clear_inbound_stream();
     }
 
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-// Records the wire error code and returns a real error so the frame stack
-// unwinds immediately. Closing is deliberately left to the single unwind point
-// in drive_io(): a handler that kept working after starting the close would go
-// on touching an outbound queue that is already shutting down, and the salvage
-// path there would abort the GOAWAY before it is flushed.
-common::IoErr Http2Connection::raise_connection_error(Http2ErrorCode code, common::IoErr reason) noexcept {
-    FIBER_ASSERT(reason != common::IoErr::None);
-    if (!pending_error_raised_) {
-        pending_error_raised_ = true;
-        pending_error_code_ = code;
-        if (terminal_error_ == common::IoErr::None) {
-            terminal_error_ = reason;
-        }
+// Sends GOAWAY with the wire error code, then finishes through the ordinary
+// flush-and-close path so the frame actually reaches the peer. Invoked only
+// at the single unwind point in drive_io().
+void Http2Connection::close_after_connection_error(Http2ErrorCode code) noexcept {
+    const common::IoErr reason = connection_error_io_err(code);
+    if (terminal_error_ == common::IoErr::None) {
+        terminal_error_ = reason;
     }
-    return reason;
-}
-
-// Sends GOAWAY with the recorded code, then finishes through the ordinary
-// flush-and-close path so the frame actually reaches the peer.
-void Http2Connection::close_after_connection_error(common::IoErr reason) noexcept {
-    FIBER_ASSERT(pending_error_raised_);
-    const Http2ErrorCode code = pending_error_code_;
-    pending_error_raised_ = false;
     if (state_ == State::Closed || state_ == State::Closing) {
-        // Already terminating; a second close would only drop the pending
-        // flush. terminal_error_ is set by raise_connection_error().
+        // Already terminating; a second close would only drop the pending flush.
         return;
     }
     if (state_ == State::Init || !transport_ || local_goaway_sent_ ||
@@ -988,8 +1024,8 @@ common::IoErr Http2Connection::begin_discard_headers() noexcept {
     return common::IoErr::None;
 }
 
-common::IoErr Http2Connection::discard_headers(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
-                                               std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::discard_headers(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                std::size_t offset, std::size_t length) noexcept {
     const auto begin = std::max(offset, inbound_stream_.payload_begin);
     const auto end = std::min(offset + length, inbound_stream_.payload_end);
     const bool last = offset + length == fhr.length && (fhr.flags & kFlagEndHeaders);
@@ -1006,7 +1042,7 @@ common::IoErr Http2Connection::discard_headers(const FrameHeader &fhr, const mem
             } else if (too_large) {
                 code = Http2ErrorCode::EnhanceYourCalm;
             }
-            return raise_connection_error(code, too_large ? common::IoErr::MessageTooLarge : err);
+            return InboundResult::goaway(code);
         }
     }
     if (last) {
@@ -1014,34 +1050,35 @@ common::IoErr Http2Connection::discard_headers(const FrameHeader &fhr, const mem
         discard_sink_->finish_block();
         clear_inbound_stream();
         if (promised)
-            return send_rst_stream(promised, Http2ErrorCode::Cancel);
+            return InboundResult::from_io_err(send_rst_stream(promised, Http2ErrorCode::Cancel));
     }
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_push_promise_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                           std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_push_promise_payload(const FrameHeader &fhr,
+                                                                            const mem::IoBuf &buf, std::size_t offset,
+                                                                            std::size_t length) noexcept {
     // A server never receives PUSH_PROMISE, and a client only tolerates one the
     // peer put in flight before acknowledging our ENABLE_PUSH=0.
     if (options_.role == ConnectionRole::Server || initial_settings_acked_) {
-        return raise_connection_error(Http2ErrorCode::ProtocolError);
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
     if (offset == 0) {
         const std::size_t prefix = 4 + ((fhr.flags & kFlagPadded) ? 1 : 0);
         if (fhr.length < prefix || length < prefix)
-            return raise_connection_error(Http2ErrorCode::FrameSizeError);
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         if (!is_local_stream_id(fhr.stream_id) || is_idle_stream(fhr.stream_id)) {
-            return raise_connection_error(Http2ErrorCode::ProtocolError);
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         auto *associated = find_stream(fhr.stream_id);
         if (associated && associated->remote_end_stream_)
-            return raise_connection_error(Http2ErrorCode::ProtocolError);
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         const auto padding = (fhr.flags & kFlagPadded) ? buf.readable_data()[0] : 0;
         if (fhr.length < prefix + padding)
-            return raise_connection_error(Http2ErrorCode::ProtocolError);
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         const auto promised = parse_stream_id(buf.readable_data() + prefix - 4);
         if (!is_next_peer_stream_id(promised) || find_stream(promised))
-            return raise_connection_error(Http2ErrorCode::ProtocolError);
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         last_peer_stream_id_ = promised;
         clear_inbound_stream();
         inbound_stream_.payload_mode = PayloadMode::Discard;
@@ -1052,32 +1089,42 @@ common::IoErr Http2Connection::handle_push_promise_payload(const FrameHeader &fh
         inbound_stream_.header_block_open = (fhr.flags & kFlagEndHeaders) == 0;
         const auto err = begin_discard_headers();
         if (err != common::IoErr::None)
-            return err;
+            return InboundResult::close_now(err);
     }
     return discard_headers(fhr, buf, offset, length);
 }
 
-common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
-                                                      std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_headers_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                       std::size_t offset,
+                                                                       std::size_t length) noexcept {
     if (offset == 0) {
         if (fhr.stream_id == 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         std::uint8_t pad_length = 0;
         if ((fhr.flags & kFlagPadded) != 0) {
             if (length == 0)
-                return raise_connection_error(Http2ErrorCode::ProtocolError);
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             pad_length = buf.readable_data()[0];
         }
         std::size_t frame_prefix =
                 ((fhr.flags & kFlagPadded) != 0 ? 1U : 0U) + ((fhr.flags & kFlagPriority) != 0 ? 5U : 0U);
         if (fhr.length < frame_prefix + pad_length) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
 
         Http2Stream *stream = find_stream(fhr.stream_id);
         if (!stream) {
             if (!is_idle_stream(fhr.stream_id)) {
+                if (is_peer_stream_id(fhr.stream_id)) {
+                    // RFC 9113 §5.1.1 / §5.1: a peer-initiated stream id below the
+                    // highest seen peer stream id is a PROTOCOL_ERROR connection error;
+                    // a HEADERS frame on an already-closed peer stream is STREAM_CLOSED.
+                    if (fhr.stream_id < last_peer_stream_id_) {
+                        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
+                    }
+                    return InboundResult::goaway(Http2ErrorCode::StreamClosed);
+                }
                 handle_stream_error(fhr.stream_id, Http2ErrorCode::StreamClosed, common::IoErr::Invalid);
                 inbound_stream_.payload_mode = PayloadMode::Discard;
             } else {
@@ -1085,23 +1132,23 @@ common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, co
                 // this is either an unsolicited push or a stream id it should
                 // have opened itself.
                 if (options_.role == ConnectionRole::Client)
-                    return raise_connection_error(Http2ErrorCode::ProtocolError);
+                    return InboundResult::goaway(Http2ErrorCode::ProtocolError);
                 stream = create_peer_stream(fhr.stream_id);
                 if (!stream) {
                     if (!is_peer_stream_id(fhr.stream_id))
-                        return common::IoErr::Invalid;
+                        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
                     last_peer_stream_id_ = fhr.stream_id;
                     handle_stream_error(fhr.stream_id, Http2ErrorCode::RefusedStream, common::IoErr::Canceled);
                     inbound_stream_.payload_mode = PayloadMode::Discard;
                 }
             }
         } else if (stream->remote_end_stream_) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::StreamClosed);
         }
         if (inbound_stream_.payload_mode == PayloadMode::Discard) {
             auto err = begin_discard_headers();
             if (err != common::IoErr::None)
-                return err;
+                return InboundResult::close_now(err);
         }
         inbound_stream_.lease = stream ? stream->lease() : Http2Stream::Lease{};
         inbound_stream_.stream_id = fhr.stream_id;
@@ -1118,7 +1165,7 @@ common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, co
 
     Http2Stream *stream = inbound_stream_.lease.get();
     if (!stream || inbound_stream_.stream_id != fhr.stream_id) {
-        return common::IoErr::Invalid;
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
 
     std::size_t frame_start = offset;
@@ -1139,26 +1186,29 @@ common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, co
         if (deliver_len != 0) {
             payload = buf.retain_slice(chunk_begin, deliver_len);
             if (!payload) {
-                return common::IoErr::NoMem;
+                return InboundResult::close_now(common::IoErr::NoMem);
             }
         }
         common::IoErr err =
                 stream->on_headers_payload_recv(deliver_len != 0 ? payload : buf, offset == 0, end_headers, end_stream);
         if (err != common::IoErr::None) {
+            if (inbound_hpack_decoder_.compression_error()) {
+                return InboundResult::goaway(Http2ErrorCode::CompressionError);
+            }
             if (inbound_hpack_decoder_.string_limit_exceeded()) {
-                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, common::IoErr::MessageTooLarge);
+                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
             }
             if (err == common::IoErr::MessageTooLarge) {
                 if (end_headers && inbound_hpack_decoder_.block_complete()) {
                     handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
                     clear_inbound_stream();
-                    return common::IoErr::None;
+                    return InboundResult::keep_going();
                 }
-                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, err);
+                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
             }
             handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
             clear_inbound_stream();
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         try_release_stream(*stream);
     }
@@ -1172,14 +1222,15 @@ common::IoErr Http2Connection::handle_headers_payload(const FrameHeader &fhr, co
         }
     }
 
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_continuation_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                           std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_continuation_payload(const FrameHeader &fhr,
+                                                                            const mem::IoBuf &buf, std::size_t offset,
+                                                                            std::size_t length) noexcept {
     if (offset == 0) {
         if (!inbound_stream_.header_block_open || fhr.stream_id != inbound_stream_.stream_id) {
-            return raise_connection_error(Http2ErrorCode::ProtocolError);
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         inbound_stream_.payload_begin = 0;
         inbound_stream_.payload_end = fhr.length;
@@ -1191,7 +1242,7 @@ common::IoErr Http2Connection::handle_continuation_payload(const FrameHeader &fh
 
     Http2Stream *stream = inbound_stream_.lease.get();
     if (!stream) {
-        return common::IoErr::Invalid;
+        return InboundResult::goaway(Http2ErrorCode::ProtocolError);
     }
 
     std::size_t frame_start = offset;
@@ -1205,26 +1256,29 @@ common::IoErr Http2Connection::handle_continuation_payload(const FrameHeader &fh
         if (length != 0) {
             payload = buf.retain_slice(0, length);
             if (!payload) {
-                return common::IoErr::NoMem;
+                return InboundResult::close_now(common::IoErr::NoMem);
             }
         }
         common::IoErr err =
                 stream->on_headers_payload_recv(length != 0 ? payload : buf, false, end_headers, end_stream);
         if (err != common::IoErr::None) {
+            if (inbound_hpack_decoder_.compression_error()) {
+                return InboundResult::goaway(Http2ErrorCode::CompressionError);
+            }
             if (inbound_hpack_decoder_.string_limit_exceeded()) {
-                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, common::IoErr::MessageTooLarge);
+                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
             }
             if (err == common::IoErr::MessageTooLarge) {
                 if (end_headers && inbound_hpack_decoder_.block_complete()) {
                     handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
                     clear_inbound_stream();
-                    return common::IoErr::None;
+                    return InboundResult::keep_going();
                 }
-                return raise_connection_error(Http2ErrorCode::EnhanceYourCalm, err);
+                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
             }
             handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
             clear_inbound_stream();
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         try_release_stream(*stream);
     }
@@ -1238,30 +1292,31 @@ common::IoErr Http2Connection::handle_continuation_payload(const FrameHeader &fh
         }
     }
 
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_settings_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                       std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_settings_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                        std::size_t offset,
+                                                                        std::size_t length) noexcept {
     if (offset == 0) {
         settings_scratch_used_ = 0;
         if (fhr.stream_id != 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         if ((fhr.flags & kFlagSettingsAck) != 0) {
             if (fhr.length != 0) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
             }
             initial_settings_acked_ = true;
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         if ((fhr.length % kSettingsParameterSize) != 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
     }
 
     if ((fhr.flags & kFlagSettingsAck) != 0) {
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     const std::uint8_t *pos = buf.readable_data();
@@ -1276,9 +1331,9 @@ common::IoErr Http2Connection::handle_settings_payload(const FrameHeader &fhr, c
         if (settings_scratch_used_ == kSettingsParameterSize) {
             std::uint16_t id = parse_u16(settings_scratch_.data());
             std::uint32_t value = parse_u32(settings_scratch_.data() + 2);
-            common::IoErr err = apply_settings_parameter(id, value);
-            if (err != common::IoErr::None) {
-                return err;
+            InboundResult res = apply_settings_parameter(id, value);
+            if (!res.ok()) {
+                return res;
             }
             settings_scratch_used_ = 0;
         }
@@ -1286,24 +1341,27 @@ common::IoErr Http2Connection::handle_settings_payload(const FrameHeader &fhr, c
 
     if (offset + length == fhr.length) {
         if (settings_scratch_used_ != 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
         // A frame without the MAX_CONCURRENT_STREAMS entry leaves the budget
         // where it was, so the completion itself has nothing to notify about:
         // per-entry diffs in apply_settings_parameter cover every change.
         peer_settings_received_ = true;
-        return send_settings_ack();
+        return InboundResult::from_io_err(send_settings_ack());
     }
 
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_ping_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
-                                                   std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_ping_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                    std::size_t offset, std::size_t length) noexcept {
     if (offset == 0) {
         control_payload_used_ = 0;
-        if (fhr.stream_id != 0 || fhr.length != kPingPayloadSize) {
-            return common::IoErr::Invalid;
+        if (fhr.stream_id != 0) {
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
+        }
+        if (fhr.length != kPingPayloadSize) {
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
     }
 
@@ -1313,7 +1371,7 @@ common::IoErr Http2Connection::handle_ping_payload(const FrameHeader &fhr, const
     }
 
     if (offset + length != fhr.length) {
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     if ((fhr.flags & kFlagAck) != 0) {
@@ -1321,18 +1379,19 @@ common::IoErr Http2Connection::handle_ping_payload(const FrameHeader &fhr, const
                                                        keepalive_ping_payload_.size()) == 0) {
             keepalive_ping_outstanding_ = false;
         }
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
-    return send_ping_ack(control_payload_scratch_.data());
+    return InboundResult::from_io_err(send_ping_ack(control_payload_scratch_.data()));
 }
 
-common::IoErr Http2Connection::handle_window_update_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                            std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_window_update_payload(const FrameHeader &fhr,
+                                                                             const mem::IoBuf &buf, std::size_t offset,
+                                                                             std::size_t length) noexcept {
     if (offset == 0) {
         control_payload_used_ = 0;
         if (fhr.length != kWindowUpdatePayloadSize) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
     }
 
@@ -1342,49 +1401,54 @@ common::IoErr Http2Connection::handle_window_update_payload(const FrameHeader &f
     }
 
     if (offset + length != fhr.length) {
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     std::uint32_t increment = parse_u32(control_payload_scratch_.data()) & 0x7fffffffU;
     if (increment == 0) {
         if (fhr.stream_id == 0) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
         }
         handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, common::IoErr::Invalid);
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     if (fhr.stream_id == 0) {
         const std::int32_t current_window = conn_send_window_;
         std::int64_t next_window = static_cast<std::int64_t>(current_window) + static_cast<std::int64_t>(increment);
         if (next_window > kMaxFlowControlWindow) {
-            return common::IoErr::Invalid;
+            return InboundResult::goaway(Http2ErrorCode::FlowControlError);
         }
         update_connection_send_window(static_cast<std::int32_t>(increment));
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     Http2Stream *stream = streams_.find(fhr.stream_id);
     if (!stream) {
-        return is_idle_stream(fhr.stream_id) ? common::IoErr::Invalid : common::IoErr::None;
+        return is_idle_stream(fhr.stream_id) ? InboundResult::goaway(Http2ErrorCode::ProtocolError)
+                                             : InboundResult::keep_going();
     }
 
     std::int64_t next_window = static_cast<std::int64_t>(stream->send_window_) + static_cast<std::int64_t>(increment);
     if (next_window > kMaxFlowControlWindow) {
         handle_stream_error(fhr.stream_id, Http2ErrorCode::FlowControlError, common::IoErr::Invalid);
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     stream->update_send_window(static_cast<std::int32_t>(increment));
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_rst_stream_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
-                                                         std::size_t offset, std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_rst_stream_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                          std::size_t offset,
+                                                                          std::size_t length) noexcept {
     if (offset == 0) {
         control_payload_used_ = 0;
-        if (fhr.stream_id == 0 || fhr.length != kRstStreamPayloadSize) {
-            return common::IoErr::Invalid;
+        if (fhr.stream_id == 0) {
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
+        }
+        if (fhr.length != kRstStreamPayloadSize) {
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
     }
 
@@ -1394,25 +1458,29 @@ common::IoErr Http2Connection::handle_rst_stream_payload(const FrameHeader &fhr,
     }
 
     if (offset + length != fhr.length) {
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     Http2Stream *stream = streams_.find(fhr.stream_id);
     if (!stream) {
-        return is_idle_stream(fhr.stream_id) ? common::IoErr::Invalid : common::IoErr::None;
+        return is_idle_stream(fhr.stream_id) ? InboundResult::goaway(Http2ErrorCode::ProtocolError)
+                                             : InboundResult::keep_going();
     }
 
     stream->on_rst_recv(static_cast<Http2ErrorCode>(parse_u32(control_payload_scratch_.data())));
     try_release_stream(*stream);
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::handle_goaway_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
-                                                     std::size_t length) noexcept {
+Http2Connection::InboundResult Http2Connection::handle_goaway_payload(const FrameHeader &fhr, const mem::IoBuf &buf,
+                                                                      std::size_t offset, std::size_t length) noexcept {
     if (offset == 0) {
         control_payload_used_ = 0;
-        if (fhr.stream_id != 0 || fhr.length < kGoawayMinimumPayloadSize) {
-            return common::IoErr::Invalid;
+        if (fhr.stream_id != 0) {
+            return InboundResult::goaway(Http2ErrorCode::ProtocolError);
+        }
+        if (fhr.length < kGoawayMinimumPayloadSize) {
+            return InboundResult::goaway(Http2ErrorCode::FrameSizeError);
         }
     }
 
@@ -1423,30 +1491,31 @@ common::IoErr Http2Connection::handle_goaway_payload(const FrameHeader &fhr, con
     }
 
     if (offset + length != fhr.length) {
-        return common::IoErr::None;
+        return InboundResult::keep_going();
     }
 
     std::uint32_t last_stream_id = parse_stream_id(control_payload_scratch_.data());
     Http2ErrorCode error_code = static_cast<Http2ErrorCode>(parse_u32(control_payload_scratch_.data() + 4));
     handle_peer_goaway(last_stream_id, error_code);
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
-common::IoErr Http2Connection::apply_settings_parameter(std::uint16_t id, std::uint32_t value) noexcept {
+Http2Connection::InboundResult Http2Connection::apply_settings_parameter(std::uint16_t id,
+                                                                         std::uint32_t value) noexcept {
     switch (id) {
         case kSettingsHeaderTableSize:
             // Every outbound header block starts by selecting a zero-sized
             // dynamic table, so the peer's upper bound cannot restrict it.
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         case kSettingsEnablePush:
             if (value > 1) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             if (options_.role == ConnectionRole::Client && value == 1) {
-                return raise_connection_error(Http2ErrorCode::ProtocolError);
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             peer_enable_push_ = value != 0;
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         case kSettingsMaxConcurrentStreams: {
             // The stored budget is the advertised value clamped by our own
             // limit, and only a change of that clamped result notifies.
@@ -1455,58 +1524,58 @@ common::IoErr Http2Connection::apply_settings_parameter(std::uint16_t id, std::u
             if (peer_advertised_max_concurrent_streams_ != budget_before) {
                 on_local_stream_attach_capacity_changed();
             }
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         }
         case kSettingsInitialWindowSize:
             return apply_peer_initial_stream_window(value);
         case kSettingsMaxFrameSize:
             if (value < kDefaultMaxFrameSize || value > kMaxFrameSizeLimit) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             peer_max_outbound_frame_size_ = value;
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         case kSettingsMaxHeaderListSize:
             peer_max_header_list_size_ = value;
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         case kSettingsEnableConnectProtocol:
             if (value > 1) {
-                return common::IoErr::Invalid;
+                return InboundResult::goaway(Http2ErrorCode::ProtocolError);
             }
             peer_enable_connect_protocol_ = value != 0;
-            return common::IoErr::None;
+            return InboundResult::keep_going();
         default:
-            return common::IoErr::None;
+            return InboundResult::keep_going();
     }
 }
 
-common::IoErr Http2Connection::apply_peer_initial_stream_window(std::uint32_t value) noexcept {
+Http2Connection::InboundResult Http2Connection::apply_peer_initial_stream_window(std::uint32_t value) noexcept {
     if (value > static_cast<std::uint32_t>(kMaxFlowControlWindow)) {
-        return common::IoErr::Invalid;
+        return InboundResult::goaway(Http2ErrorCode::FlowControlError);
     }
 
     std::int64_t delta = static_cast<std::int64_t>(value) - static_cast<std::int64_t>(peer_initial_stream_send_window_);
     if (delta != 0) {
-        common::IoErr err = common::IoErr::None;
+        bool overflowed = false;
         streams_.for_each([&](Http2Stream &stream) {
-            if (err != common::IoErr::None) {
+            if (overflowed) {
                 return;
             }
             std::int64_t next_window = static_cast<std::int64_t>(stream.send_window()) + delta;
             if (next_window > kMaxFlowControlWindow || next_window < -kMaxFlowControlWindow - 1) {
-                err = common::IoErr::Invalid;
+                overflowed = true;
                 return;
             }
             stream.update_send_window(static_cast<std::int32_t>(delta));
         });
-        if (err != common::IoErr::None) {
+        if (overflowed) {
             // A SETTINGS flow-control error is connection-fatal, so streams already
             // updated during this pass are torn down and do not need rollback.
-            return err;
+            return InboundResult::goaway(Http2ErrorCode::FlowControlError);
         }
     }
 
     peer_initial_stream_send_window_ = static_cast<std::int32_t>(value);
-    return common::IoErr::None;
+    return InboundResult::keep_going();
 }
 
 common::IoErr Http2Connection::send_initial_flight() noexcept {

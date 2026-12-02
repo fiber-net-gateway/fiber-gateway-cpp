@@ -413,6 +413,9 @@ common::IoErr ClientHttp2Request::handle_literal_name(const std::uint8_t *data, 
         bool ok = false;
         decoded_len = hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
+            if (conn_ != nullptr) {
+                conn_->inbound_hpack_decoder().mark_compression_error();
+            }
             return common::IoErr::Invalid;
         }
     }
@@ -464,6 +467,9 @@ common::IoErr ClientHttp2Request::handle_literal_value(const std::uint8_t *data,
         bool ok = false;
         decoded_len = hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
+            if (conn_ != nullptr) {
+                conn_->inbound_hpack_decoder().mark_compression_error();
+            }
             return common::IoErr::Invalid;
         }
     }
@@ -720,7 +726,7 @@ common::IoErr ClientHttp2Request::handle_status(std::string_view value) noexcept
         if (ch < '0' || ch > '9') {
             return common::IoErr::Invalid;
         }
-        status_code = status_code * 10 + (ch - '0');
+        status_code = (status_code * 10) + (ch - '0');
     }
     current_header_node_->head.status_code = status_code;
     current_block_has_status_ = true;
@@ -733,6 +739,9 @@ common::IoErr ClientHttp2Request::commit_field(std::string_view name, std::uint6
         return common::IoErr::Invalid;
     }
     if (!name.empty() && name.front() == ':') {
+        if (saw_regular_header_in_block_) {
+            return common::IoErr::Invalid;
+        }
         if (name == ":status") {
             return handle_status(value);
         }
@@ -745,6 +754,10 @@ common::IoErr ClientHttp2Request::commit_regular_header(std::string_view name, s
                                                         std::string_view value, bool name_stable,
                                                         bool value_stable) noexcept {
     if (!current_header_node_) {
+        return common::IoErr::Invalid;
+    }
+    if (!detail::is_valid_http2_regular_header_name(name) ||
+        detail::is_forbidden_http2_connection_header(name, name_hash, value)) {
         return common::IoErr::Invalid;
     }
     std::string_view name_copy = name_stable ? name : copy_to_pool(name);
@@ -774,7 +787,11 @@ common::IoErr ClientHttp2Request::materialize_name_raw(const std::uint8_t *data,
 common::IoErr ClientHttp2Request::materialize_name_huffman(const std::uint8_t *data, std::size_t len,
                                                            std::string_view &out, std::uint64_t &name_hash) noexcept {
     FIBER_ASSERT(pool_ != nullptr);
-    return detail::materialize_name_huffman(*pool_, data, len, out, name_hash);
+    const common::IoErr err = detail::materialize_name_huffman(*pool_, data, len, out, name_hash);
+    if (err == common::IoErr::Invalid && conn_ != nullptr) {
+        conn_->inbound_hpack_decoder().mark_compression_error();
+    }
+    return err;
 }
 
 common::IoErr ClientHttp2Request::materialize_value_raw(const std::uint8_t *data, std::size_t len,
@@ -786,7 +803,11 @@ common::IoErr ClientHttp2Request::materialize_value_raw(const std::uint8_t *data
 common::IoErr ClientHttp2Request::materialize_value_huffman(const std::uint8_t *data, std::size_t len,
                                                             std::string_view &out) noexcept {
     FIBER_ASSERT(pool_ != nullptr);
-    return detail::materialize_value_huffman(*pool_, data, len, out);
+    const common::IoErr err = detail::materialize_value_huffman(*pool_, data, len, out);
+    if (err == common::IoErr::Invalid && conn_ != nullptr) {
+        conn_->inbound_hpack_decoder().mark_compression_error();
+    }
+    return err;
 }
 
 std::string_view ClientHttp2Request::copy_to_pool(std::string_view value) noexcept {

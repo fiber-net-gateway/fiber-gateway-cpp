@@ -2277,7 +2277,7 @@ DetachedTask run_client_concurrent_limit(std::shared_ptr<std::promise<ClientConc
     ControlHttp2Connection connection(std::move(transport), fake_transport, options);
 
     ClientConcurrentLimitOutcome outcome;
-    EXPECT_EQ(connection.apply_settings_parameter(0x3, 1), fiber::common::IoErr::None);
+    EXPECT_TRUE(connection.apply_settings_parameter(0x3, 1).ok());
 
     auto *owner1 = TestHttp2StreamOwner::create_owner();
     if (!owner1) {
@@ -2402,7 +2402,7 @@ DetachedTask run_local_attach_wake_action(ControlHttp2Connection *connection, fi
             connection->try_release_stream(*first_stream);
             break;
         case LocalAttachWakeAction::IncreaseLimit:
-            FIBER_ASSERT(connection->apply_settings_parameter(0x3, 1) == fiber::common::IoErr::None);
+            FIBER_ASSERT(connection->apply_settings_parameter(0x3, 1).ok());
             break;
         case LocalAttachWakeAction::Shutdown:
             connection->request_stop();
@@ -2425,7 +2425,7 @@ DetachedTask run_local_attach_wait(std::shared_ptr<std::promise<LocalAttachWaitO
             std::make_unique<FakeHttpTransport>(std::vector<std::string>{}, std::vector<size_t>{}, true, false);
     auto *fake_transport = transport.get();
     ControlHttp2Connection connection(std::move(transport), fake_transport, options);
-    FIBER_ASSERT(connection.apply_settings_parameter(0x3, initial_limit) == fiber::common::IoErr::None);
+    FIBER_ASSERT(connection.apply_settings_parameter(0x3, initial_limit).ok());
 
     fiber::http::Http2Stream::Lease first;
     if (open_first_stream) {
@@ -2548,7 +2548,7 @@ DetachedTask run_local_attach_fifo(std::shared_ptr<std::promise<LocalAttachFifoO
             std::make_unique<FakeHttpTransport>(std::vector<std::string>{}, std::vector<size_t>{}, true, false);
     auto *fake_transport = transport.get();
     ControlHttp2Connection connection(std::move(transport), fake_transport, options);
-    FIBER_ASSERT(connection.apply_settings_parameter(0x3, 0) == fiber::common::IoErr::None);
+    FIBER_ASSERT(connection.apply_settings_parameter(0x3, 0).ok());
 
     LocalAttachFifoOutcome outcome;
     std::array<fiber::http::Http2Stream::Lease, 2> leases;
@@ -2564,7 +2564,7 @@ DetachedTask run_local_attach_fifo(std::shared_ptr<std::promise<LocalAttachFifoO
     }
     outcome.both_queued = connection.gate().waiter_count() == 2;
 
-    FIBER_ASSERT(connection.apply_settings_parameter(0x3, 1) == fiber::common::IoErr::None);
+    FIBER_ASSERT(connection.apply_settings_parameter(0x3, 1).ok());
     std::unique_ptr<TestHttp2StreamOwner> barging_owner(TestHttp2StreamOwner::create_owner());
     FIBER_ASSERT(barging_owner != nullptr);
     auto barging = connection.gate().try_attach(barging_owner->stream);
@@ -3511,7 +3511,7 @@ TEST(Http2ConnectionTest, InitialStreamWindowDecreaseUpdatesEveryStream) {
         ASSERT_TRUE(stream3.has_value());
         (*stream3)->send_window_ = 1000;
 
-        EXPECT_EQ(connection.apply_peer_initial_stream_window(32768), fiber::common::IoErr::None);
+        EXPECT_TRUE(connection.apply_peer_initial_stream_window(32768).ok());
         EXPECT_EQ((*stream1)->send_window(), 32768);
         EXPECT_EQ((*stream3)->send_window(), -31767);
         EXPECT_EQ(connection.peer_initial_stream_send_window_, 32768);
@@ -3881,7 +3881,7 @@ TEST(Http2ConnectionTest, TryAttachLocalStreamFollowsClampedBudgetNotTableCapaci
         connection.state_ = fiber::http::Http2Connection::State::Running;
         // The stream table grows on demand, and the peer's advertised budget is
         // clamped by our own limit: 3 usable slots despite the peer offering 5.
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 5), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 5).ok());
 
         auto *owner1 = TestHttp2StreamOwner::create_owner();
         auto *owner3 = TestHttp2StreamOwner::create_owner();
@@ -4087,20 +4087,20 @@ TEST(Http2ConnectionTest, CapacityCallbackFiresWhenPeerSettingsChangeStreamBudge
         connection.state_ = fiber::http::Http2Connection::State::Running;
         connection.observe_capacity(&CapacityObserver::on_capacity, &observer);
 
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 5), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 5).ok());
         EXPECT_EQ(observer.calls, 1U);
         EXPECT_EQ(observer.last_slots, 5U);
         EXPECT_TRUE(observer.last_accepts);
         EXPECT_EQ(connection.peer_max_concurrent_streams(), 5U);
 
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 0), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 0).ok());
         EXPECT_EQ(observer.calls, 2U);
         EXPECT_EQ(observer.last_slots, 0U);
         EXPECT_FALSE(observer.last_accepts);
         EXPECT_FALSE(connection.accepts_new_local_stream());
 
         connection.clear_capacity_observer();
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 3), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 3).ok());
         EXPECT_EQ(observer.calls, 2U);
     });
 }
@@ -4166,7 +4166,7 @@ TEST(Http2ConnectionTest, CapacityCallbackCoalescesChangeRaisedFromInsideTheCall
         connection.state_ = fiber::http::Http2Connection::State::Running;
         connection.observe_capacity(&ReentrantCapacityObserver::on_capacity, &observer);
 
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 5), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 5).ok());
 
         // One extra pass for the nested change, not a recursive dispatch.
         EXPECT_EQ(observer.calls, 2U);
@@ -4181,7 +4181,8 @@ namespace {
 // Delivers a complete non-ACK SETTINGS frame straight to the payload handler.
 // The settings ACK needs a loop and reports Invalid here; state and capacity
 // notifications happen before that, which is all these tests observe.
-fiber::common::IoErr feed_settings_frame(fiber::http::Http2Connection &connection, std::string_view payload) {
+fiber::http::Http2Connection::InboundResult feed_settings_frame(fiber::http::Http2Connection &connection,
+                                                                std::string_view payload) {
     fiber::http::Http2Connection::FrameHeader header{};
     header.length = static_cast<std::uint32_t>(payload.size());
     header.type = fiber::http::Http2FrameType::Settings;
@@ -4189,7 +4190,7 @@ fiber::common::IoErr feed_settings_frame(fiber::http::Http2Connection &connectio
     header.stream_id = 0;
     fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(std::max<std::size_t>(payload.size(), 1));
     if (!buf) {
-        return fiber::common::IoErr::NoMem;
+        return fiber::http::Http2Connection::InboundResult::close_now(fiber::common::IoErr::NoMem);
     }
     if (!payload.empty()) {
         std::memcpy(buf.writable_data(), payload.data(), payload.size());
@@ -4332,7 +4333,7 @@ TEST(Http2ConnectionTest, ReducedPeerLimitWaitsForActiveStreamCountToFallBelowIt
         auto stream3 = connection.try_attach_local_stream(owner3->stream);
         ASSERT_TRUE(stream1.has_value());
         ASSERT_TRUE(stream3.has_value());
-        ASSERT_EQ(connection.apply_settings_parameter(0x3, 1), fiber::common::IoErr::None);
+        ASSERT_TRUE(connection.apply_settings_parameter(0x3, 1).ok());
 
         (*stream1)->close(fiber::common::IoErr::Canceled);
         connection.try_release_stream(**stream1);
@@ -7059,7 +7060,7 @@ void exercise_http2_cancelled_waiter(std::size_t cancelled) {
         auto transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{}, std::vector<size_t>{}, true);
         auto *fake = transport.get();
         ControlHttp2Connection connection(std::move(transport), fake, options);
-        EXPECT_EQ(connection.apply_settings_parameter(0x3, 0), fiber::common::IoErr::None);
+        EXPECT_TRUE(connection.apply_settings_parameter(0x3, 0).ok());
         auto first = attach_owned_for_cancellation(connection);
         auto middle = attach_owned_for_cancellation(connection);
         auto last = attach_owned_for_cancellation(connection);
@@ -7075,7 +7076,7 @@ void exercise_http2_cancelled_waiter(std::size_t cancelled) {
         auto h2 = start(middle);
         auto h3 = start(last);
         EXPECT_EQ(connection.gate().waiter_count(), 3U);
-        EXPECT_EQ(connection.apply_settings_parameter(0x3, 2), fiber::common::IoErr::None);
+        EXPECT_TRUE(connection.apply_settings_parameter(0x3, 2).ok());
         if (cancelled == 0) {
             first = {};
         } else {
@@ -8415,8 +8416,8 @@ TEST(Http2ConnectionTest, ConnectionErrorGoawayWithReadyStreamsAndExhaustedWindo
                     EXPECT_EQ(raw1.stream->outbound_hook_.state_, Http2HookState::Ready);
                     EXPECT_EQ(raw2.stream->outbound_hook_.state_, Http2HookState::Ready);
 
-                    // Unsolicited CONTINUATION triggers raise_connection_error(ProtocolError)
-                    // -> close_after_connection_error(IoErr::Invalid) with GOAWAY flush.
+                    // Unsolicited CONTINUATION returns InboundResult::goaway(ProtocolError)
+                    // -> close_after_connection_error(ProtocolError) with GOAWAY flush.
                     transport.append_read_chunk(make_frame(0, kContinuationFrameType, 0x4, 1, ""));
                     co_await fiber::async::sleep(std::chrono::milliseconds(5));
 
@@ -8571,5 +8572,219 @@ TEST(Http2ConnectionTest, ServerClosesConnectionWithGoawayWhenHeaderListExceedsH
         ASSERT_NE(goaway, nullptr) << describe_frames(frames);
         EXPECT_EQ(frame_payload_u32(*goaway, 4),
                   static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::EnhanceYourCalm));
+    });
+}
+
+TEST(Http2ConnectionTest, ServerSendsCompressionErrorGoawayOnInvalidHpackBlock) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        // Indexed header field with index 0 (0x80) is an HPACK decoding error.
+        wire += make_frame(1, kHeadersFrameType, 0x5, 1, std::string(1, static_cast<char>(0x80)));
+
+        fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; };
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+
+        ASSERT_FALSE(outcome.result.has_value());
+        const auto frames = parse_frames(outcome.written);
+        const auto *goaway = find_frame(frames, 0x7, 0);
+        ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                  static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::CompressionError));
+    });
+}
+
+TEST(Http2ConnectionTest, ServerSendsConnectionErrorsOnRegressedAndClosedStreamHeaders) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::HttpHandler ok_handler = [](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        // Case 1: stream ID 3 after stream ID 5 -> GOAWAY(PROTOCOL_ERROR).
+        {
+            std::string wire = std::string(kClientConnectionPreface);
+            wire += make_frame(0, 0x4, 0x0, 0, {});
+            wire += build_headers_frame_bytes(
+                    5, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/five"}},
+                    true);
+            wire += build_headers_frame_bytes(
+                    3, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/three"}},
+                    true);
+            ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, ok_handler, {}, false);
+            ASSERT_FALSE(outcome.result.has_value());
+            const auto frames = parse_frames(outcome.written);
+            const auto *goaway = find_frame(frames, 0x7, 0);
+            ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                      static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        }
+
+        // Case 2: second HEADERS on already half-closed/closed stream 1 -> GOAWAY(STREAM_CLOSED).
+        {
+            std::string wire = std::string(kClientConnectionPreface);
+            wire += make_frame(0, 0x4, 0x0, 0, {});
+            wire += build_headers_frame_bytes(
+                    1, {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/one"}},
+                    true);
+            wire += build_headers_frame_bytes(
+                    1,
+                    {{":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"}, {":path", "/one-again"}},
+                    true);
+            ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, ok_handler, {}, false);
+            ASSERT_FALSE(outcome.result.has_value());
+            const auto frames = parse_frames(outcome.written);
+            const auto *goaway = find_frame(frames, 0x7, 0);
+            ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                      static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::StreamClosed));
+        }
+    });
+}
+
+TEST(Http2ConnectionTest, ConnectionWindowOverflowAndOversizedFrameSendExactGoaway) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::HttpHandler noop_handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            co_return;
+        };
+
+        // Connection-level WINDOW_UPDATE overflow -> GOAWAY(FLOW_CONTROL_ERROR).
+        {
+            std::string wire = std::string(kClientConnectionPreface);
+            wire += make_frame(0, 0x4, 0x0, 0, {});
+            wire += make_frame(4, 0x8, 0x0, 0, std::string("\x7f\xff\xff\xff", 4));
+            ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, noop_handler, {}, false);
+            ASSERT_FALSE(outcome.result.has_value());
+            const auto frames = parse_frames(outcome.written);
+            const auto *goaway = find_frame(frames, 0x7, 0);
+            ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                      static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::FlowControlError));
+        }
+
+        // Frame exceeding max_frame_size -> GOAWAY(FRAME_SIZE_ERROR).
+        {
+            std::string wire = std::string(kClientConnectionPreface);
+            wire += make_frame(0, 0x4, 0x0, 0, {});
+            wire += make_frame(16385, 0x0, 0x0, 1, std::string(16385, 'x'));
+            ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, noop_handler, {}, false);
+            ASSERT_FALSE(outcome.result.has_value());
+            const auto frames = parse_frames(outcome.written);
+            const auto *goaway = find_frame(frames, 0x7, 0);
+            ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                      static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::FrameSizeError));
+        }
+    });
+}
+
+TEST(Http2ConnectionTest, ServerRejectsUppercaseConnectionSpecificAndInvalidTeHeaders) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        wire += build_headers_frame_bytes(1,
+                                          {{":method", "GET"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/upper"},
+                                           {"X-Upper", "1"}},
+                                          true);
+        wire += build_headers_frame_bytes(3,
+                                          {{":method", "GET"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/conn"},
+                                           {"connection", "keep-alive"}},
+                                          true);
+        wire += build_headers_frame_bytes(5,
+                                          {{":method", "GET"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/bad-te"},
+                                           {"te", "trailers, deflate"}},
+                                          true);
+        wire += build_headers_frame_bytes(7,
+                                          {{":method", "GET"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/good-te"},
+                                           {"te", "trailers"}},
+                                          true);
+
+        auto seen_paths = std::make_shared<std::vector<std::string>>();
+        fiber::http::HttpHandler handler =
+                [seen_paths](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            seen_paths->emplace_back(exchange.uri().path);
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(seen_paths->size(), 1U);
+        EXPECT_EQ((*seen_paths)[0], "/good-te");
+
+        const auto frames = parse_frames(outcome.written);
+        for (std::uint32_t sid: {1U, 3U, 5U}) {
+            const auto *rst = find_frame(frames, kRstStreamFrameType, sid);
+            ASSERT_NE(rst, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*rst), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        }
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 7), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerRejectsRequestBodyDisagreeingWithContentLength) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        // Stream 1: content-length: 10, DATA has 5 bytes + END_STREAM -> RST_STREAM(PROTOCOL_ERROR).
+        wire += build_headers_frame_bytes(1,
+                                          {{":method", "POST"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/short"},
+                                           {"content-length", "10"}},
+                                          false);
+        wire += make_frame(5, 0x0, 0x1, 1, "hello");
+        // Stream 3: content-length: 3, DATA has 5 bytes -> RST_STREAM(PROTOCOL_ERROR).
+        wire += build_headers_frame_bytes(3,
+                                          {{":method", "POST"},
+                                           {":scheme", "https"},
+                                           {":authority", "example.com"},
+                                           {":path", "/long"},
+                                           {"content-length", "3"}},
+                                          false);
+        wire += make_frame(5, 0x0, 0x1, 3, "hello");
+
+        fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            auto drained = co_await exchange.discard_body();
+            if (!drained) {
+                co_return;
+            }
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        const auto frames = parse_frames(outcome.written);
+        for (std::uint32_t sid: {1U, 3U}) {
+            const auto *rst = find_frame(frames, kRstStreamFrameType, sid);
+            ASSERT_NE(rst, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*rst), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        }
     });
 }

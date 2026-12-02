@@ -210,12 +210,54 @@ private:
         ParsePhase phase = ParsePhase::FrameHeader;
     };
 
+    // Outcome of parsing or handling inbound HTTP/2 bytes.
+    // Protocol violations carry only the wire Http2ErrorCode for GOAWAY;
+    // local/transport fatal failures carry only common::IoErr and close
+    // immediately without sending GOAWAY.
+    struct InboundResult {
+        enum class Action : std::uint8_t {
+            Continue,
+            CloseWithGoaway,
+            CloseImmediate,
+        };
+
+        Action action = Action::Continue;
+        union {
+            Http2ErrorCode wire_code;
+            common::IoErr io_err;
+        };
+
+        constexpr InboundResult() noexcept : wire_code(Http2ErrorCode::NoError) {}
+
+        [[nodiscard]] constexpr bool ok() const noexcept { return action == Action::Continue; }
+        [[nodiscard]] constexpr bool close_with_goaway() const noexcept { return action == Action::CloseWithGoaway; }
+        [[nodiscard]] constexpr bool close_immediate() const noexcept { return action == Action::CloseImmediate; }
+
+        [[nodiscard]] static constexpr InboundResult keep_going() noexcept { return {}; }
+        [[nodiscard]] static constexpr InboundResult goaway(Http2ErrorCode code) noexcept {
+            InboundResult result;
+            result.action = Action::CloseWithGoaway;
+            result.wire_code = code;
+            return result;
+        }
+        [[nodiscard]] static constexpr InboundResult close_now(common::IoErr err) noexcept {
+            InboundResult result;
+            result.action = Action::CloseImmediate;
+            result.io_err = err;
+            return result;
+        }
+        [[nodiscard]] static constexpr InboundResult from_io_err(common::IoErr err) noexcept {
+            return err == common::IoErr::None ? keep_going() : close_now(err);
+        }
+    };
+
     // A pump stops when its direction tests not ready (the persistent
     // transport subscription resumes it) or when a budget runs out
     // (needs_reschedule: no edge will announce what is left).
     struct ReadPumpResult {
         std::size_t bytes_read = 0;
         bool needs_reschedule = false;
+        InboundResult inbound{};
     };
 
     struct OutboundPumpResult {
@@ -242,36 +284,32 @@ private:
         std::uint32_t promised_stream_id = 0;
     };
 
-    common::IoErr handle_push_promise_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_push_promise_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                               std::size_t length) noexcept;
     common::IoErr begin_discard_headers() noexcept;
-    common::IoErr discard_headers(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult discard_headers(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                   std::size_t length) noexcept;
-    // Records the wire error code and returns `reason`; drive_io() turns the
-    // unwound error into the GOAWAY-and-close below. Handlers must return the
-    // value straight out instead of continuing on a doomed connection.
-    common::IoErr raise_connection_error(Http2ErrorCode code, common::IoErr reason = common::IoErr::Invalid) noexcept;
-    void close_after_connection_error(common::IoErr reason) noexcept;
-    common::IoErr consume_incoming_frame_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    void close_after_connection_error(Http2ErrorCode code) noexcept;
+    InboundResult consume_incoming_frame_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                                  std::size_t length) noexcept;
-    common::IoErr handle_data_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_data_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                       std::size_t length) noexcept;
-    common::IoErr handle_headers_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_headers_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                          std::size_t length) noexcept;
-    common::IoErr handle_continuation_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_continuation_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                               std::size_t length) noexcept;
-    common::IoErr handle_settings_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_settings_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                           std::size_t length) noexcept;
-    common::IoErr handle_ping_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_ping_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                       std::size_t length) noexcept;
-    common::IoErr handle_window_update_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_window_update_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                                std::size_t length) noexcept;
-    common::IoErr handle_rst_stream_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_rst_stream_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                             std::size_t length) noexcept;
-    common::IoErr handle_goaway_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
+    InboundResult handle_goaway_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                         std::size_t length) noexcept;
-    common::IoErr apply_settings_parameter(std::uint16_t id, std::uint32_t value) noexcept;
-    common::IoErr apply_peer_initial_stream_window(std::uint32_t value) noexcept;
+    InboundResult apply_settings_parameter(std::uint16_t id, std::uint32_t value) noexcept;
+    InboundResult apply_peer_initial_stream_window(std::uint32_t value) noexcept;
     common::IoErr send_initial_flight() noexcept;
     common::IoErr send_settings_ack() noexcept;
     common::IoErr send_ping_ack(const std::uint8_t *opaque_data) noexcept;
@@ -394,9 +432,8 @@ private:
     // The transport's write direction is not ready: blocked, or still holding
     // bytes it accepted (TLS sealed records the socket has not taken).
     [[nodiscard]] bool transport_write_blocked() const noexcept;
-    [[nodiscard]] common::IoResult<ReadPumpResult> pump_read(std::size_t operation_budget,
-                                                             std::size_t byte_budget) noexcept;
-    [[nodiscard]] common::IoErr consume_read_buffer(std::size_t &operation_budget, std::size_t &byte_budget) noexcept;
+    [[nodiscard]] ReadPumpResult pump_read(std::size_t operation_budget, std::size_t byte_budget) noexcept;
+    [[nodiscard]] InboundResult consume_read_buffer(std::size_t &operation_budget, std::size_t &byte_budget) noexcept;
     void handle_read_eof() noexcept;
     [[nodiscard]] std::chrono::milliseconds current_read_timeout() const noexcept;
     common::IoErr handle_read_timeout() noexcept;
@@ -448,8 +485,6 @@ private:
     bool peer_enable_push_ = true;
     bool peer_settings_received_ = false;
     bool initial_settings_acked_ = false;
-    bool pending_error_raised_ = false;
-    Http2ErrorCode pending_error_code_ = Http2ErrorCode::NoError;
     bool peer_enable_connect_protocol_ = false;
     bool local_stream_ids_exhausted_ = false;
     bool local_goaway_sent_ = false;

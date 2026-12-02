@@ -159,6 +159,7 @@ private:
     std::uint64_t pending_name_hash_ = 0;
     std::size_t pending_name_len_ = 0;
     std::size_t current_header_list_size_ = 0;
+    std::size_t request_body_received_ = 0;
     bool pending_name_stable_ = false;
     bool pending_name_discarded_ = false;
     bool header_block_too_large_ = false;

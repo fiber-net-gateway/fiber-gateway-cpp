@@ -17,6 +17,7 @@
 #include "http/Http2HeadersFrameEncoder.h"
 #include "http/Huffman.h"
 #include "http/detail/Http2DataSendOps.h"
+#include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
 
@@ -189,6 +190,10 @@ common::IoErr ServerHttp2Request::on_header_block_complete(void *owner, bool end
         if (err != common::IoErr::None) {
             return err;
         }
+        if (end_stream && request->exchange_.request_body_spec_.is_content_length() &&
+            request->exchange_.request_body_spec_.content_length() != 0) {
+            return common::IoErr::Invalid;
+        }
         request->request_head_received_ = true;
         if (end_stream && request->exchange_.request_body_spec_.is_stream()) {
             request->exchange_.request_body_spec_ = HttpBodySpec::None();
@@ -210,6 +215,10 @@ common::IoErr ServerHttp2Request::on_header_block_complete(void *owner, bool end
     if (!request->reading_trailers_ || !end_stream) {
         return common::IoErr::Invalid;
     }
+    if (request->exchange_.request_body_spec_.is_content_length() &&
+        request->request_body_received_ != request->exchange_.request_body_spec_.content_length()) {
+        return common::IoErr::Invalid;
+    }
 
     request->reading_trailers_ = true;
     request->exchange_.request_trailers_complete_ = true;
@@ -222,6 +231,17 @@ common::IoErr ServerHttp2Request::on_body(void *owner, mem::IoBuf &&buf, bool en
     if (!request->request_head_received_ || request->reading_trailers_ ||
         request->exchange_.request_trailers_complete_) {
         return common::IoErr::Invalid;
+    }
+    if (request->exchange_.request_body_spec_.is_content_length()) {
+        const std::size_t chunk_len = buf.readable();
+        const std::size_t expected = request->exchange_.request_body_spec_.content_length();
+        if (chunk_len > expected || request->request_body_received_ > expected - chunk_len) {
+            return common::IoErr::Invalid;
+        }
+        request->request_body_received_ += chunk_len;
+        if (end_stream && request->request_body_received_ != expected) {
+            return common::IoErr::Invalid;
+        }
     }
     if (request->discard_request_body_) {
         if (end_stream) {
@@ -571,6 +591,9 @@ common::IoErr ServerHttp2Request::handle_literal_name(const std::uint8_t *data, 
         bool ok = false;
         decoded_len = hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
+            if (conn_ != nullptr) {
+                conn_->inbound_hpack_decoder().mark_compression_error();
+            }
             return common::IoErr::Invalid;
         }
     }
@@ -622,6 +645,9 @@ common::IoErr ServerHttp2Request::handle_literal_value(const std::uint8_t *data,
         bool ok = false;
         decoded_len = hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
+            if (conn_ != nullptr) {
+                conn_->inbound_hpack_decoder().mark_compression_error();
+            }
             return common::IoErr::Invalid;
         }
     }
@@ -749,6 +775,9 @@ common::IoErr ServerHttp2Request::materialize_name_huffman(const std::uint8_t *d
     bool ok = false;
     std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
     if (!ok) {
+        if (conn_ != nullptr) {
+            conn_->inbound_hpack_decoder().mark_compression_error();
+        }
         return common::IoErr::Invalid;
     }
     if (decoded_len != 0) {
@@ -761,6 +790,9 @@ common::IoErr ServerHttp2Request::materialize_name_huffman(const std::uint8_t *d
         HpackHuffmanDecodeResult result =
                 hpack_huffman_decode_exact(state, data, len, reinterpret_cast<std::uint8_t *>(mem), true);
         if (result.code != HpackHuffmanCode::Ok || result.written != decoded_len) {
+            if (conn_ != nullptr) {
+                conn_->inbound_hpack_decoder().mark_compression_error();
+            }
             return common::IoErr::Invalid;
         }
 
@@ -785,6 +817,9 @@ common::IoErr ServerHttp2Request::materialize_value_huffman(const std::uint8_t *
     bool ok = false;
     std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
     if (!ok) {
+        if (conn_ != nullptr) {
+            conn_->inbound_hpack_decoder().mark_compression_error();
+        }
         return common::IoErr::Invalid;
     }
     if (decoded_len == 0) {
@@ -855,6 +890,10 @@ common::IoErr ServerHttp2Request::finalize_pseudo_headers() noexcept {
 common::IoErr ServerHttp2Request::commit_regular_header(std::string_view name, std::uint64_t name_hash,
                                                         std::string_view value, bool name_stable,
                                                         bool value_stable) noexcept {
+    if (!detail::is_valid_http2_regular_header_name(name) ||
+        detail::is_forbidden_http2_connection_header(name, name_hash, value)) {
+        return common::IoErr::Invalid;
+    }
     if (!reading_trailers_) {
         common::IoErr err = apply_regular_header_policy(name, name_hash, value);
         if (err != common::IoErr::None) {

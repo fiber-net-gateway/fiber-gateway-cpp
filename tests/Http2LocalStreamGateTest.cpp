@@ -104,7 +104,7 @@ TEST(Http2LocalStreamGateTest, ChainedCapacityCallbackSeesEveryConnectionCapacit
     connection.observe_stream_gate(gate);
     gate.set_capacity_callback(&ChainedCapacityObserver::on_capacity, &observer);
 
-    ASSERT_EQ(connection.apply_settings_parameter(0x3, 2), fiber::common::IoErr::None);
+    ASSERT_TRUE(connection.apply_settings_parameter(0x3, 2).ok());
     EXPECT_EQ(observer.calls, 1U);
     EXPECT_EQ(observer.last_slots, 2U);
 
@@ -123,7 +123,7 @@ TEST(Http2LocalStreamGateTest, ChainedCapacityCallbackSeesEveryConnectionCapacit
     EXPECT_EQ(observer.last_slots, 2U);
 
     gate.clear_capacity_callback();
-    ASSERT_EQ(connection.apply_settings_parameter(0x3, 1), fiber::common::IoErr::None);
+    ASSERT_TRUE(connection.apply_settings_parameter(0x3, 1).ok());
     EXPECT_EQ(observer.calls, 3U);
 
     connection.close_all_streams(fiber::common::IoErr::Canceled);

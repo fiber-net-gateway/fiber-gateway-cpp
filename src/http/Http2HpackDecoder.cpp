@@ -50,6 +50,7 @@ void Http2HpackDecoder::reset_block_state() noexcept {
     have_literal_name_ = false;
     block_complete_ = false;
     string_limit_exceeded_ = false;
+    compression_error_ = false;
     integer_value_ = 0;
     integer_prefix_max_ = 0;
     integer_shift_ = 0;
@@ -106,6 +107,7 @@ common::IoErr Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t le
 
     if (end_block) {
         if (state_ != State::Ready) {
+            compression_error_ = true;
             return common::IoErr::Invalid;
         }
         block_complete_ = true;
@@ -151,6 +153,7 @@ common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std
 
     if ((byte & 0x20U) != 0) {
         if (!allow_table_size_update_) {
+            compression_error_ = true;
             return common::IoErr::Invalid;
         }
         integer_prefix_max_ = 0x1fU;
@@ -187,6 +190,7 @@ common::IoErr Http2HpackDecoder::parse_integer_cont(const std::uint8_t *&pos, co
         // continuation byte would shift by >= 35, which is UB even for a zero
         // payload (shift amount >= 32).
         if (integer_shift_ >= 28U) {
+            compression_error_ = true;
             return common::IoErr::Invalid;
         }
         integer_value_ += static_cast<std::uint32_t>(byte & 0x7fU) << integer_shift_;
@@ -238,6 +242,7 @@ common::IoErr Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos, con
 common::IoErr Http2HpackDecoder::handle_indexed_field(std::uint32_t index) noexcept {
     TableEntryView entry;
     if (!resolve_index(index, entry)) {
+        compression_error_ = true;
         return common::IoErr::Invalid;
     }
     return ops_->on_indexed_field(ctx_, entry);
@@ -246,6 +251,7 @@ common::IoErr Http2HpackDecoder::handle_indexed_field(std::uint32_t index) noexc
 common::IoErr Http2HpackDecoder::handle_indexed_name(std::uint32_t index) noexcept {
     TableEntryView entry;
     if (!resolve_index(index, entry)) {
+        compression_error_ = true;
         return common::IoErr::Invalid;
     }
     if (entry.name.size() > max_string_size_) {
@@ -308,6 +314,7 @@ common::IoErr Http2HpackDecoder::handle_literal_value_start() noexcept {
 
 common::IoErr Http2HpackDecoder::apply_table_size_update(std::uint32_t size) noexcept {
     if (size > max_dynamic_table_size_) {
+        compression_error_ = true;
         return common::IoErr::Invalid;
     }
     decode_table_.set_max_size(size);
