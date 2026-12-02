@@ -29,6 +29,7 @@ enum class IoErr : std::uint16_t {
     MessageTooLarge,
     NotSupported,
     Canceled,
+    Io,
     Unknown,
 };
 

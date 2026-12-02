@@ -131,13 +131,21 @@ struct QuicSendMessageBatch {
     return messages;
 }
 
+// The kernel rejects a UDP_SEGMENT (GSO) batch with EIO, EINVAL or EMSGSIZE for
+// GSO-specific reasons: EIO when the route can't produce CHECKSUM_PARTIAL (tx
+// checksum offload disabled — quic-network-simulator endpoints do exactly that
+// via ethtool), EINVAL for a segment that won't fit the path MTU, EMSGSIZE past
+// the PMTU with DF set. All are per-socket persistent, so the batch falls back
+// to individual datagrams and GSO is switched off. A non-GSO cause behind the
+// same errno is still handled: the fallback send fails again and the error
+// propagates unchanged.
 [[nodiscard]] bool gso_retryable_error(common::IoErr error) noexcept {
     return error == common::IoErr::NotSupported || error == common::IoErr::Invalid ||
-           error == common::IoErr::MessageTooLarge;
+           error == common::IoErr::MessageTooLarge || error == common::IoErr::Io;
 }
 
 [[nodiscard]] bool gso_unavailable_error(common::IoErr error) noexcept {
-    return error == common::IoErr::NotSupported || error == common::IoErr::Invalid;
+    return error == common::IoErr::NotSupported || error == common::IoErr::Invalid || error == common::IoErr::Io;
 }
 
 // FIBER_HAVE_UDP_SEGMENT only proves the build headers know the constant. A pre-4.18 kernel skips the unknown
