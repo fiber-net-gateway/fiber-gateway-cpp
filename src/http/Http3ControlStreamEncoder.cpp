@@ -15,7 +15,22 @@ namespace {
     return quic::quic_varint_len(id) + quic::quic_varint_len(value);
 }
 
-[[nodiscard]] std::size_t settings_payload_len(const Http3Settings &settings) noexcept {
+[[nodiscard]] common::IoResult<void> write_varint(quic::QuicWriteCursor &out, std::uint64_t value) noexcept {
+    return quic::quic_write_varint(out, value);
+}
+
+[[nodiscard]] common::IoResult<void> write_setting(quic::QuicWriteCursor &out, Http3SettingId id,
+                                                   std::uint64_t value) noexcept {
+    auto wrote_id = write_varint(out, static_cast<std::uint64_t>(id));
+    if (!wrote_id) {
+        return std::unexpected(wrote_id.error());
+    }
+    return write_varint(out, value);
+}
+
+} // namespace
+
+std::size_t http3_settings_payload_len(const Http3Settings &settings) noexcept {
     std::size_t len = 0;
     if (settings.qpack_max_table_capacity != 0) {
         len += setting_len(static_cast<std::uint64_t>(Http3SettingId::QpackMaxTableCapacity),
@@ -35,23 +50,8 @@ namespace {
     return len;
 }
 
-[[nodiscard]] common::IoResult<void> write_varint(quic::QuicWriteCursor &out, std::uint64_t value) noexcept {
-    return quic::quic_write_varint(out, value);
-}
-
-[[nodiscard]] common::IoResult<void> write_setting(quic::QuicWriteCursor &out, Http3SettingId id,
-                                                   std::uint64_t value) noexcept {
-    auto wrote_id = write_varint(out, static_cast<std::uint64_t>(id));
-    if (!wrote_id) {
-        return std::unexpected(wrote_id.error());
-    }
-    return write_varint(out, value);
-}
-
-} // namespace
-
 common::IoResult<mem::IoBufChain> encode_http3_control_stream_preface(const Http3Settings &settings) noexcept {
-    const std::size_t payload_len = settings_payload_len(settings);
+    const std::size_t payload_len = http3_settings_payload_len(settings);
     const std::size_t encoded_len = quic::quic_varint_len(static_cast<std::uint64_t>(Http3StreamType::Control)) +
                                     quic::quic_varint_len(static_cast<std::uint64_t>(Http3FrameType::Settings)) +
                                     quic::quic_varint_len(payload_len) + payload_len;

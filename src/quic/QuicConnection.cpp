@@ -2707,6 +2707,9 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
         return std::unexpected(reinitialized.error());
     }
 
+#if FIBER_ENABLE_QLOG
+    const QuicConnectionId prev_remote_cid = options_.remote_connection_id;
+#endif
     options_.retry_source_connection_id = packet.scid;
     options_.has_retry_source_connection_id = true;
     options_.remote_connection_id = packet.scid;
@@ -2719,6 +2722,11 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
         active->remote_connection_id = packet.scid;
         active->remote_connection_id_sequence = 0;
     }
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        (void) qlog_->emit_connection_id_updated(loop_.now(), false, &prev_remote_cid, &packet.scid, 0);
+    }
+#endif
     initial_token_.swap(token);
     retry_processed_ = true;
     reset_after_retry();
@@ -2794,6 +2802,9 @@ common::IoResult<void> QuicConnection::adopt_server_initial_source_connection_id
                                                                               : std::unexpected(common::IoErr::Already);
     }
 
+#if FIBER_ENABLE_QLOG
+    const QuicConnectionId prev_remote_cid = options_.remote_connection_id;
+#endif
     server_initial_source_connection_id_ = cid;
     has_server_initial_source_connection_id_ = true;
     options_.remote_connection_id = cid;
@@ -2805,6 +2816,11 @@ common::IoResult<void> QuicConnection::adopt_server_initial_source_connection_id
         path->remote_connection_id = cid;
         path->remote_connection_id_sequence = 0;
     }
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr && !connection_id_equal(prev_remote_cid, cid)) {
+        (void) qlog_->emit_connection_id_updated(loop_.now(), false, &prev_remote_cid, &cid, 0);
+    }
+#endif
     return {};
 }
 
@@ -2898,6 +2914,11 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
         remote_cids_[1].used = false;
         install_remote_stateless_reset_token(remote_cids_[1], params.preferred_address.stateless_reset_token);
         largest_seen_remote_seq_ = std::max<std::uint64_t>(largest_seen_remote_seq_, 1);
+#if FIBER_ENABLE_QLOG
+        if (qlog_ != nullptr) {
+            (void) qlog_->emit_connection_id_updated(loop_.now(), false, nullptr, &remote_cids_[1].cid, 1);
+        }
+#endif
 
         QuicPath *current = active_path();
         if (current != nullptr) {
@@ -3261,6 +3282,10 @@ common::IoResult<bool> QuicConnection::retire_remote_connection_id(QuicRemoteCon
     }
 
     bool queued = false;
+#if FIBER_ENABLE_QLOG
+    const QuicConnectionId retired_cid = slot.cid;
+    const QuicRemoteConnectionIdSlot *rotated_to = nullptr;
+#endif
     if (slot.used) {
         QuicPath *path = path_manager_.find_path_by_remote_cid_sequence(slot.sequence_number);
         if (path != nullptr) {
@@ -3285,6 +3310,9 @@ common::IoResult<bool> QuicConnection::retire_remote_connection_id(QuicRemoteCon
                 }
                 replacement->used = true;
                 (void) path_manager_.rebind_paths_to_cid(slot.sequence_number, *replacement);
+#if FIBER_ENABLE_QLOG
+                rotated_to = replacement;
+#endif
             } else {
                 path_manager_.free(*path);
             }
@@ -3294,6 +3322,16 @@ common::IoResult<bool> QuicConnection::retire_remote_connection_id(QuicRemoteCon
     const std::uint64_t seq = slot.sequence_number;
     endpoint_.unregister_stateless_reset_token(slot);
     slot = QuicRemoteConnectionIdSlot{};
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        if (rotated_to != nullptr) {
+            (void) qlog_->emit_connection_id_updated(loop_.now(), false, &retired_cid, &rotated_to->cid,
+                                                     rotated_to->sequence_number);
+        } else {
+            (void) qlog_->emit_connection_id_updated(loop_.now(), false, &retired_cid, nullptr, seq);
+        }
+    }
+#endif
     auto enqueued = queue_retire_connection_id_frame(seq);
     if (!enqueued) {
         return std::unexpected(enqueued.error());
@@ -3360,6 +3398,11 @@ common::IoResult<bool> QuicConnection::recv_new_connection_id_frame(const QuicNe
         slot->used = false;
         install_remote_stateless_reset_token(*slot, frame.stateless_reset_token);
         largest_seen_remote_seq_ = std::max(frame.sequence_number, largest_seen_remote_seq_);
+#if FIBER_ENABLE_QLOG
+        if (qlog_ != nullptr) {
+            (void) qlog_->emit_connection_id_updated(loop_.now(), false, nullptr, &slot->cid, slot->sequence_number);
+        }
+#endif
     }
 
     if (frame.retire_prior_to > max_retired_remote_seq_) {

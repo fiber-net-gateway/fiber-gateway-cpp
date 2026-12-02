@@ -1,5 +1,6 @@
 #include <fiber/quic/QuicQlog.h>
 
+#include <charconv>
 #include <cstring>
 
 namespace fiber::quic {
@@ -1102,6 +1103,207 @@ bool QuicQlogTrace::emit_version_information(std::chrono::steady_clock::time_poi
         return false;
     }
     return finish_event();
+}
+
+namespace {
+
+[[nodiscard]] std::string_view stream_side_name(QuicQlogStreamSide side) noexcept {
+    switch (side) {
+        case QuicQlogStreamSide::Sending:
+            return "sending";
+        case QuicQlogStreamSide::Receiving:
+            return "receiving";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string_view stream_state_name(QuicQlogStreamState state) noexcept {
+    switch (state) {
+        case QuicQlogStreamState::Ready:
+            return "ready";
+        case QuicQlogStreamState::Send:
+            return "send";
+        case QuicQlogStreamState::DataSent:
+            return "data_sent";
+        case QuicQlogStreamState::DataReceived:
+            return "data_received";
+        case QuicQlogStreamState::ResetSent:
+            return "reset_sent";
+        case QuicQlogStreamState::ResetReceived:
+            return "reset_received";
+        case QuicQlogStreamState::Receive:
+            return "receive";
+        case QuicQlogStreamState::SizeKnown:
+            return "size_known";
+        case QuicQlogStreamState::DataRead:
+            return "data_read";
+        case QuicQlogStreamState::Stopped:
+            return "stopped";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string_view http3_frame_type_name(std::uint64_t frame_type) noexcept {
+    switch (frame_type) {
+        case 0x00U:
+            return "data";
+        case 0x01U:
+            return "headers";
+        case 0x03U:
+            return "cancel_push";
+        case 0x04U:
+            return "settings";
+        case 0x05U:
+            return "push_promise";
+        case 0x07U:
+            return "goaway";
+        case 0x0dU:
+            return "max_push_id";
+        default:
+            return "unknown";
+    }
+}
+
+} // namespace
+
+bool QuicQlogTrace::write_path_endpoint(std::string_view key, const net::SocketAddress &addr) noexcept {
+    std::array<char, net::IpAddress::kMaxTextLen> ip_buf{};
+    const std::string_view ip = addr.ip().to_string_view(ip_buf);
+    const bool is_v6 = addr.family() == net::IpFamily::V6;
+
+    bool ok = write_key(key) && gen_.map_open() == json::Generator::Result::OK;
+    ok = ok && write_kv_string(is_v6 ? "ip_v6" : "ip_v4", ip);
+    ok = ok && write_kv_uint(is_v6 ? "port_v6" : "port_v4", addr.port());
+    ok = ok && gen_.map_close() == json::Generator::Result::OK;
+    return ok;
+}
+
+bool QuicQlogTrace::emit_connection_id_updated(std::chrono::steady_clock::time_point now, bool is_local,
+                                               const QuicConnectionId *old_cid, const QuicConnectionId *new_cid,
+                                               std::uint64_t sequence_number) noexcept {
+    if (!begin_event(now, "quic:connection_id_updated")) {
+        return false;
+    }
+    bool ok = write_kv_string("owner", is_local ? "local" : "remote");
+    if (old_cid != nullptr) {
+        ok = ok && write_kv_cid("old", *old_cid);
+    }
+    if (new_cid != nullptr) {
+        ok = ok && write_kv_cid("new", *new_cid);
+    }
+    ok = ok && write_kv_uint("sequence_number", sequence_number);
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_mtu_updated(std::chrono::steady_clock::time_point now, std::size_t old_mtu,
+                                     std::size_t new_mtu, bool done) noexcept {
+    if (!begin_event(now, "quic:mtu_updated")) {
+        return false;
+    }
+    bool ok = write_kv_uint("old", old_mtu);
+    ok = ok && write_kv_uint("new", new_mtu);
+    ok = ok && write_kv_bool("done", done);
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_path_assigned(std::chrono::steady_clock::time_point now, std::uint64_t path_id,
+                                       const net::SocketAddress &local_addr, const net::SocketAddress &remote_addr,
+                                       bool validated, std::string_view trigger) noexcept {
+    if (!begin_event(now, "quic:path_assigned")) {
+        return false;
+    }
+    char id_buf[24]{};
+    const auto [ptr, ec] = std::to_chars(id_buf, id_buf + sizeof(id_buf), path_id);
+    const std::string_view id_str = ec == std::errc{} ? std::string_view(id_buf, static_cast<std::size_t>(ptr - id_buf))
+                                                      : std::string_view("0");
+
+    bool ok = write_kv_string("path_id", id_str);
+    ok = ok && write_path_endpoint("path_local", local_addr);
+    ok = ok && write_path_endpoint("path_remote", remote_addr);
+    ok = ok && write_kv_bool("validated", validated);
+    if (!trigger.empty()) {
+        ok = ok && write_kv_string("trigger", trigger);
+    }
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_stream_state_updated(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                              bool bidirectional, QuicQlogStreamSide side,
+                                              QuicQlogStreamState old_state, QuicQlogStreamState new_state) noexcept {
+    if (!begin_event(now, "quic:stream_state_updated")) {
+        return false;
+    }
+    bool ok = write_kv_uint("stream_id", stream_id);
+    ok = ok && write_kv_string("stream_type", bidirectional ? "bidirectional" : "unidirectional");
+    ok = ok && write_kv_string("stream_side", stream_side_name(side));
+    ok = ok && write_kv_string("old", stream_state_name(old_state));
+    ok = ok && write_kv_string("new", stream_state_name(new_state));
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_http_parameters_set(std::chrono::steady_clock::time_point now, bool is_local,
+                                             const QuicQlogHttp3Settings &settings) noexcept {
+    if (!begin_event(now, "http:parameters_set")) {
+        return false;
+    }
+    bool ok = write_kv_string("owner", is_local ? "local" : "remote");
+    ok = ok && write_kv_uint("max_field_section_size", settings.max_field_section_size);
+    ok = ok && write_kv_uint("qpack_max_table_capacity", settings.qpack_max_table_capacity);
+    ok = ok && write_kv_uint("qpack_blocked_streams", settings.qpack_blocked_streams);
+    ok = ok && write_kv_bool("enable_connect_protocol", settings.enable_connect_protocol);
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_http_frame_event(std::chrono::steady_clock::time_point now, std::string_view event_name,
+                                          std::uint64_t stream_id, std::uint64_t frame_type,
+                                          std::uint64_t payload_length) noexcept {
+    if (!begin_event(now, event_name)) {
+        return false;
+    }
+    const std::string_view type_name = http3_frame_type_name(frame_type);
+    bool ok = write_kv_uint("stream_id", stream_id);
+    ok = ok && write_kv_uint("length", payload_length);
+    ok = ok && write_key("frame") && gen_.map_open() == json::Generator::Result::OK;
+    ok = ok && write_kv_string("frame_type", type_name);
+    if (type_name == "unknown") {
+        ok = ok && write_kv_uint("raw_frame_type", frame_type);
+    }
+    ok = ok && gen_.map_close() == json::Generator::Result::OK;
+    if (!ok) {
+        ++dropped_events_;
+        return false;
+    }
+    return finish_event();
+}
+
+bool QuicQlogTrace::emit_http_frame_created(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                            std::uint64_t frame_type, std::uint64_t payload_length) noexcept {
+    return emit_http_frame_event(now, "http:frame_created", stream_id, frame_type, payload_length);
+}
+
+bool QuicQlogTrace::emit_http_frame_parsed(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                           std::uint64_t frame_type, std::uint64_t payload_length) noexcept {
+    return emit_http_frame_event(now, "http:frame_parsed", stream_id, frame_type, payload_length);
 }
 
 } // namespace fiber::quic

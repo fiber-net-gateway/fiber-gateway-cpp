@@ -127,6 +127,7 @@ public:
     [[nodiscard]] bool recv_closed() const noexcept { return recv_queue_.finished(); }
     [[nodiscard]] bool send_aborted() const noexcept { return send_aborted_; }
     [[nodiscard]] bool attached_to_connection() const noexcept { return attached_to_connection_; }
+    [[nodiscard]] QuicConnection *connection() const noexcept { return conn_; }
     [[nodiscard]] std::uint32_t ref_count() const noexcept { return ref_count_; }
     // NOLINTNEXTLINE(readability-make-member-function-const) non-const twin returns a mutable pointer
     [[nodiscard]] void *owner() noexcept { return destroy_owner_; }
@@ -201,12 +202,18 @@ private:
     void mark_send_aborted() noexcept;
     void notify_write_waiter(common::IoErr result = common::IoErr::None) noexcept;
     void cancel_write_waiter(WriteAwaiter *awaiter) noexcept;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    void transition_qlog_send_state(std::uint8_t next_state) noexcept;
+#endif
 
     std::uint64_t stream_id_ = kQuicUnassignedStreamId;
     QuicConnection *conn_ = nullptr;
     QuicStreamRecvQueue recv_queue_;
     QuicStreamSendQueue send_queue_;
     QuicStreamRecvState recv_state_ = QuicStreamRecvState::Open;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    std::uint8_t qlog_send_state_ = 0;
+#endif
     std::uint64_t max_stream_data_ = 0;
     WriteAwaiter *write_waiter_ = nullptr;
     std::uint64_t last_stream_data_blocked_limit_ = 0;

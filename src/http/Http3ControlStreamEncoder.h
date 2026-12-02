@@ -7,6 +7,8 @@
 
 namespace fiber::http {
 
+[[nodiscard]] std::size_t http3_settings_payload_len(const Http3Settings &settings) noexcept;
+
 [[nodiscard]] common::IoResult<mem::IoBufChain>
 encode_http3_control_stream_preface(const Http3Settings &settings) noexcept;
 

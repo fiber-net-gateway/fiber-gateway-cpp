@@ -1541,6 +1541,12 @@ common::IoResult<bool> QuicUdpEndpoint::fill_local_connection_ids(QuicConnection
         }
 
         slot->advertised = true;
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = connection.qlog(); qlog != nullptr) {
+            (void) qlog->emit_connection_id_updated(loop_.now(), true, nullptr, &slot->endpoint_index.cid_key,
+                                                    slot->sequence_number);
+        }
+#endif
         ++connection.next_local_cid_sequence_;
         queued = true;
     }
@@ -1567,10 +1573,18 @@ QuicUdpEndpoint::retire_local_connection_id_and_resend(QuicConnection &connectio
         return true;
     }
 
+#if FIBER_ENABLE_QLOG
+    const QuicConnectionId retired_cid = slot->endpoint_index.cid_key;
+#endif
     unregister_connection_id(slot->endpoint_index);
     slot->sequence_number = 0;
     slot->used = false;
     slot->advertised = false;
+#if FIBER_ENABLE_QLOG
+    if (QuicQlogTrace *qlog = connection.qlog(); qlog != nullptr) {
+        (void) qlog->emit_connection_id_updated(loop_.now(), true, &retired_cid, nullptr, sequence_number);
+    }
+#endif
     auto filled = fill_local_connection_ids(connection);
     if (!filled) {
         connection.close(QuicErrorCode::InternalError);

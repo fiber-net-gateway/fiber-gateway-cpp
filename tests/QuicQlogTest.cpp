@@ -14,11 +14,19 @@
 #include <string_view>
 #include <vector>
 
+#include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/common/json/JsonEncode.h>
 #include <fiber/common/json/JsonParser.h>
+#include <fiber/common/mem/BufPool.h>
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/event/EventLoopGroup.h>
+#include <fiber/http/ClientHttp3Exchange.h>
+#include <fiber/http/Http3Client.h>
+#include <fiber/http/HttpExchange.h>
+#include <fiber/http/HttpHeaders.h>
+#include <fiber/http/Server.h>
+#include <fiber/http/endpoint/Http3Endpoint.h>
 #include <fiber/net/IpAddress.h>
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/TlsCredential.h>
@@ -632,7 +640,296 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
             EXPECT_TRUE(contains_event(records, "recovery:loss_timer_updated")) << path;
             EXPECT_TRUE(contains_event(records, "security:key_updated")) << path;
             EXPECT_TRUE(contains_event(records, "security:key_discarded")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:connection_id_updated")) << path;
+            if (path == client_files[0]) {
+                EXPECT_TRUE(contains_event(records, "quic:stream_state_updated")) << path;
+            }
             EXPECT_TRUE(contains_event(records, "quic:connection_closed")) << path;
+        }
+    } else {
+        EXPECT_EQ(client_qlog.opened_traces(), 0U);
+        EXPECT_EQ(server_qlog.opened_traces(), 0U);
+        EXPECT_TRUE(client_files.empty());
+        EXPECT_TRUE(server_files.empty());
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(QuicQlogTest, EmitsPhase3CidPathMtuStreamAndHttp3Events) {
+    MemoryQlogSink mem;
+    const auto t0 = std::chrono::steady_clock::now();
+    QuicQlogTrace trace(mem.as_sink(), QuicQlogTraceInit{
+                                               .role = QuicConnectionRole::Server,
+                                               .odcid = make_cid({0xaa, 0xbb, 0xcc, 0xdd}),
+                                               .reference_time = t0,
+                                       });
+
+    const QuicConnectionId old_cid = make_cid({0x01, 0x02, 0x03, 0x04});
+    const QuicConnectionId new_cid = make_cid({0x05, 0x06, 0x07, 0x08});
+    const SocketAddress local_addr(IpAddress::loopback_v4(), 4433);
+    const SocketAddress remote_addr(IpAddress::loopback_v4(), 54321);
+
+    EXPECT_TRUE(trace.emit_connection_id_updated(t0 + 1ms, true, &old_cid, &new_cid, 2));
+    EXPECT_TRUE(trace.emit_mtu_updated(t0 + 2ms, 1200, 1452, true));
+    EXPECT_TRUE(trace.emit_path_assigned(t0 + 3ms, 7, local_addr, remote_addr, true, "validated"));
+    EXPECT_TRUE(trace.emit_stream_state_updated(t0 + 4ms, 4, true, fiber::quic::QuicQlogStreamSide::Sending,
+                                                fiber::quic::QuicQlogStreamState::Send,
+                                                fiber::quic::QuicQlogStreamState::DataSent));
+    EXPECT_TRUE(trace.emit_http_parameters_set(t0 + 5ms, true,
+                                               fiber::quic::QuicQlogHttp3Settings{
+                                                       .qpack_max_table_capacity = 4096,
+                                                       .qpack_blocked_streams = 16,
+                                                       .max_field_section_size = 65536,
+                                                       .enable_connect_protocol = true,
+                                               }));
+    EXPECT_TRUE(trace.emit_http_frame_created(t0 + 6ms, 4, 0x01U, 32));
+    EXPECT_TRUE(trace.emit_http_frame_parsed(t0 + 7ms, 4, 0x00U, 128));
+    EXPECT_TRUE(trace.emit_http_frame_parsed(t0 + 8ms, 4, 0x21U, 5));
+
+    ASSERT_EQ(mem.records.size(), 9U);
+    for (const std::string &rec: mem.records) {
+        assert_valid_json_seq_record(rec);
+    }
+
+    EXPECT_NE(mem.records[1].find(R"("name":"quic:connection_id_updated")"), std::string::npos);
+    EXPECT_NE(mem.records[1].find(R"("old":"01020304")"), std::string::npos);
+    EXPECT_NE(mem.records[1].find(R"("new":"05060708")"), std::string::npos);
+    EXPECT_NE(mem.records[1].find(R"("sequence_number":2)"), std::string::npos);
+
+    EXPECT_NE(mem.records[2].find(R"("name":"quic:mtu_updated")"), std::string::npos);
+    EXPECT_NE(mem.records[2].find(R"("old":1200,"new":1452,"done":true)"), std::string::npos);
+
+    EXPECT_NE(mem.records[3].find(R"("name":"quic:path_assigned")"), std::string::npos);
+    EXPECT_NE(mem.records[3].find(R"("path_id":"7")"), std::string::npos);
+    EXPECT_NE(mem.records[3].find(R"("validated":true)"), std::string::npos);
+    EXPECT_NE(mem.records[3].find(R"("trigger":"validated")"), std::string::npos);
+
+    EXPECT_NE(mem.records[4].find(R"("name":"quic:stream_state_updated")"), std::string::npos);
+    EXPECT_NE(mem.records[4].find(R"("stream_id":4,"stream_type":"bidirectional","stream_side":"sending")"),
+              std::string::npos);
+    EXPECT_NE(mem.records[4].find(R"("old":"send","new":"data_sent")"), std::string::npos);
+
+    EXPECT_NE(mem.records[5].find(R"("name":"http:parameters_set")"), std::string::npos);
+    EXPECT_NE(mem.records[5].find(R"("max_field_section_size":65536)"), std::string::npos);
+    EXPECT_NE(mem.records[5].find(R"("enable_connect_protocol":true)"), std::string::npos);
+
+    EXPECT_NE(mem.records[6].find(R"("name":"http:frame_created")"), std::string::npos);
+    EXPECT_NE(mem.records[6].find(R"("frame_type":"headers")"), std::string::npos);
+
+    EXPECT_NE(mem.records[7].find(R"("name":"http:frame_parsed")"), std::string::npos);
+    EXPECT_NE(mem.records[7].find(R"("frame_type":"data")"), std::string::npos);
+
+    EXPECT_NE(mem.records[8].find(R"("frame_type":"unknown","raw_frame_type":33)"), std::string::npos);
+}
+
+TEST(QuicQlogE2ETest, CapturesLiveHttp3RequestAndPhase3Events) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_h3_qlog_e2e_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    fiber::test::QuicTestTlsFile cert_file("h3_qlog_cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key_file("h3_qlog_key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert_file.valid());
+    ASSERT_TRUE(key_file.valid());
+
+    fiber::net::TlsCredentialOptions cred_opts{};
+    cred_opts.certificate_chain = fiber::net::TlsPemSource::from_file(cert_file.path());
+    cred_opts.private_key = fiber::net::TlsPemSource::from_file(key_file.path());
+    auto cred = fiber::net::TlsCredential::create(cred_opts);
+    ASSERT_TRUE(cred.has_value());
+
+    QuicQlogDirectoryFactory server_qlog(QuicQlogDirectoryFactory::Options{
+            .directory = temp_dir.string(),
+            .sample_rate = 1,
+            .max_active_traces = 8,
+            .max_bytes_per_trace = std::size_t{1024} * 1024,
+    });
+    QuicQlogDirectoryFactory client_qlog(QuicQlogDirectoryFactory::Options{
+            .directory = temp_dir.string(),
+            .sample_rate = 1,
+            .max_active_traces = 8,
+            .max_bytes_per_trace = std::size_t{1024} * 1024,
+    });
+
+    fiber::event::EventLoopGroup server_group(1);
+    fiber::event::EventLoopGroup client_group(1);
+    server_group.start();
+    client_group.start();
+
+    constexpr std::string_view kSecretReqBody = "super-secret-body-payload";
+    constexpr std::string_view kSecretHeaderVal = "top-secret-header-value";
+    constexpr std::string_view kSecretRespBody = "h3-qlog-response-body";
+
+    fiber::http::Server server(server_group.at(0), fiber::http::HttpHandler{});
+    fiber::http::HttpServerTlsOptions tls_opts{};
+    tls_opts.configure_callback = &fiber::net::configure_tls_with_credential;
+    tls_opts.configure_ctx = &*cred;
+
+    fiber::http::Http3Endpoint::Options ep_opts{};
+    ep_opts.address = {IpAddress::loopback_v4(), 0};
+    ep_opts.tls = tls_opts;
+    ep_opts.http3.qlog = server_qlog.factory();
+    ep_opts.handler = [kSecretRespBody](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        bool complete = false;
+        while (!complete) {
+            auto chunk = co_await exchange.read_body(static_cast<std::size_t>(16 * 1024), 5s);
+            if (!chunk) {
+                co_return;
+            }
+            complete = chunk->complete();
+        }
+        fiber::http::HttpHeaders headers(exchange.pool());
+        headers.set("content-length", std::to_string(kSecretRespBody.size()));
+        auto sent = co_await exchange.send_header({
+                .kind = fiber::http::OutgoingHeaderKind::Final,
+                .status_code = 200,
+                .headers = &headers,
+                .body = fiber::http::HttpBodySpec::ContentLength(kSecretRespBody.size()),
+                .end_stream = false,
+        });
+        if (!sent) {
+            co_return;
+        }
+        (void) co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(kSecretRespBody.data()),
+                                           kSecretRespBody.size(), true, 5s);
+        co_return;
+    };
+
+    auto *h3_endpoint = server.add_endpoint<fiber::http::Http3Endpoint>(std::move(ep_opts));
+    ASSERT_NE(h3_endpoint, nullptr);
+    ASSERT_TRUE(server.start().has_value());
+
+    std::promise<void> serve_done_promise;
+    auto serve_done_future = serve_done_promise.get_future();
+    fiber::async::spawn(server_group.at(0), [&server, &serve_done_promise]() -> fiber::async::DetachedTask {
+        co_await server.serve();
+        serve_done_promise.set_value();
+        co_return;
+    });
+
+    const SocketAddress server_addr = h3_endpoint->local_addr();
+    ASSERT_NE(server_addr.port(), 0);
+
+    std::promise<bool> client_ok_promise;
+    auto client_ok_future = client_ok_promise.get_future();
+    const std::string &cert_path = cert_file.path();
+    fiber::async::spawn(client_group.at(0), [&]() -> fiber::async::DetachedTask {
+        bool ok = false;
+        fiber::quic::QuicUdpEndpoint client_ep(client_group.at(0));
+        fiber::quic::QuicUdpEndpoint::EndpointOptions c_opts{};
+        c_opts.bind_addr = {IpAddress::loopback_v4(), 0};
+        c_opts.qlog = client_qlog.factory();
+        auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+        if (client_ep.init(c_opts).has_value() && trust_store.has_value() && client_ep.start().has_value()) {
+            fiber::http::Http3Client::Options client_options{};
+            client_options.tls.trust_store = trust_store->get();
+            client_options.tls.verify_peer = true;
+            fiber::http::Http3Client client(client_ep, client_options);
+
+            fiber::http::Http3ClientConnectOptions connect_opts{};
+            connect_opts.remote_addr = server_addr;
+            connect_opts.server_name = "localhost";
+            connect_opts.handshake_timeout = 5s;
+            fiber::http::Http3ClientConnection conn(client, connect_opts);
+            if (auto connected = co_await conn.connect(); connected.has_value()) {
+                {
+                    fiber::mem::BufPool pool;
+                    fiber::http::HttpHeaders req_headers(pool);
+                    req_headers.set("x-secret-token", kSecretHeaderVal);
+                    req_headers.set("content-length", std::to_string(kSecretReqBody.size()));
+                    fiber::http::ClientHttp3Exchange exchange = conn.open_exchange(pool);
+                    auto sent_hdr = co_await exchange.send_request_header(
+                            {
+                                    .method = fiber::http::HttpMethod::Post,
+                                    .scheme = "https",
+                                    .authority = "localhost",
+                                    .path = "/qlog-phase3",
+                                    .headers = &req_headers,
+                            },
+                            false, 5s);
+                    if (sent_hdr.has_value()) {
+                        auto sent_body = co_await exchange.write_all(
+                                reinterpret_cast<const std::uint8_t *>(kSecretReqBody.data()), kSecretReqBody.size(),
+                                true, 5s);
+                        if (sent_body.has_value() && *sent_body == kSecretReqBody.size()) {
+                            auto resp_head = co_await exchange.read_header(5s);
+                            if (resp_head.has_value() && *resp_head != nullptr && (*resp_head)->status_code == 200) {
+                                std::size_t received_bytes = 0;
+                                bool complete = false;
+                                while (!complete) {
+                                    auto chunk = co_await exchange.read_body(static_cast<std::size_t>(16 * 1024), 5s);
+                                    if (!chunk) {
+                                        break;
+                                    }
+                                    received_bytes += chunk->readable_bytes();
+                                    complete = chunk->complete();
+                                }
+                                ok = complete && received_bytes == kSecretRespBody.size();
+                            }
+                        }
+                    }
+                }
+                conn.shutdown(fiber::http::Http3ErrorCode::NoError);
+                co_await fiber::async::sleep(30ms);
+                co_await client_ep.shutdown();
+                co_await conn.wait_closed();
+            } else {
+                co_await client_ep.shutdown();
+            }
+        }
+        client_ok_promise.set_value(ok);
+        co_return;
+    });
+
+    ASSERT_EQ(client_ok_future.wait_for(15s), std::future_status::ready);
+    EXPECT_TRUE(client_ok_future.get());
+
+    server.stop();
+    ASSERT_EQ(serve_done_future.wait_for(10s), std::future_status::ready);
+    serve_done_future.get();
+
+    client_group.stop();
+    client_group.join();
+    server_group.stop();
+    server_group.join();
+
+    EXPECT_EQ(server_qlog.active_traces(), 0U);
+    EXPECT_EQ(client_qlog.active_traces(), 0U);
+
+    std::vector<std::filesystem::path> client_files;
+    std::vector<std::filesystem::path> server_files;
+    for (const auto &entry: std::filesystem::directory_iterator(temp_dir)) {
+        const std::string name = entry.path().filename().string();
+        if (name.ends_with("_client.sqlog")) {
+            client_files.push_back(entry.path());
+        } else if (name.ends_with("_server.sqlog")) {
+            server_files.push_back(entry.path());
+        }
+    }
+
+    if constexpr (fiber::quic::kQuicQlogCompiled) {
+        EXPECT_EQ(client_qlog.opened_traces(), 1U);
+        EXPECT_EQ(server_qlog.opened_traces(), 1U);
+        ASSERT_EQ(client_files.size(), 1U);
+        ASSERT_EQ(server_files.size(), 1U);
+
+        for (const std::filesystem::path &path: {client_files[0], server_files[0]}) {
+            const auto records = split_json_seq_file(path);
+            ASSERT_GT(records.size(), 12U) << "Too few QLog records in " << path;
+            for (const std::string &rec: records) {
+                assert_valid_json_seq_record(rec);
+                EXPECT_EQ(rec.find(kSecretReqBody), std::string::npos) << path;
+                EXPECT_EQ(rec.find(kSecretHeaderVal), std::string::npos) << path;
+                EXPECT_EQ(rec.find(kSecretRespBody), std::string::npos) << path;
+            }
+            EXPECT_TRUE(contains_event(records, "quic:connection_id_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "quic:stream_state_updated")) << path;
+            EXPECT_TRUE(contains_event(records, "http:parameters_set")) << path;
+            EXPECT_TRUE(contains_event(records, "http:frame_created")) << path;
+            EXPECT_TRUE(contains_event(records, "http:frame_parsed")) << path;
         }
     } else {
         EXPECT_EQ(client_qlog.opened_traces(), 0U);

@@ -11,7 +11,7 @@
 namespace fiber::http {
 
 common::IoResult<void> http3_finish_headers_frame(Http3QpackEncoderIoBufWriter &writer, mem::IoBufChain &frame,
-                                                  bool end_stream) noexcept {
+                                                  bool end_stream, std::size_t *payload_len_out) noexcept {
     common::IoErr err = writer.finish(frame);
     if (err != common::IoErr::None) {
         return std::unexpected(err);
@@ -27,6 +27,9 @@ common::IoResult<void> http3_finish_headers_frame(Http3QpackEncoderIoBufWriter &
     const std::size_t payload_len = total_len - kHttp3FrameHeaderReserve;
     if (static_cast<std::uint64_t>(payload_len) > kMaxHttp3FramePayloadLength) {
         return std::unexpected(common::IoErr::Invalid);
+    }
+    if (payload_len_out != nullptr) {
+        *payload_len_out = payload_len;
     }
 
     const std::size_t frame_header_len = quic::quic_varint_len(static_cast<std::uint64_t>(Http3FrameType::Headers)) +

@@ -110,6 +110,31 @@ enum class QuicQlogKeyTrigger : std::uint8_t {
     LocalUpdate,
 };
 
+enum class QuicQlogStreamSide : std::uint8_t {
+    Sending,
+    Receiving,
+};
+
+enum class QuicQlogStreamState : std::uint8_t {
+    Ready,
+    Send,
+    DataSent,
+    DataReceived,
+    ResetSent,
+    ResetReceived,
+    Receive,
+    SizeKnown,
+    DataRead,
+    Stopped,
+};
+
+struct QuicQlogHttp3Settings {
+    std::uint64_t qpack_max_table_capacity = 0;
+    std::uint64_t qpack_blocked_streams = 0;
+    std::uint64_t max_field_section_size = 0;
+    bool enable_connect_protocol = false;
+};
+
 // Zero-allocation summary of one QUIC frame for packet_sent / packet_received.
 struct QuicQlogFrameSummary {
     QuicFrameType type = QuicFrameType::Padding;
@@ -196,6 +221,23 @@ public:
     bool emit_version_information(std::chrono::steady_clock::time_point now, std::uint32_t chosen_version,
                                   std::span<const std::uint32_t> client_versions,
                                   std::span<const std::uint32_t> server_versions) noexcept;
+    bool emit_connection_id_updated(std::chrono::steady_clock::time_point now, bool is_local,
+                                    const QuicConnectionId *old_cid, const QuicConnectionId *new_cid,
+                                    std::uint64_t sequence_number) noexcept;
+    bool emit_mtu_updated(std::chrono::steady_clock::time_point now, std::size_t old_mtu, std::size_t new_mtu,
+                          bool done = false) noexcept;
+    bool emit_path_assigned(std::chrono::steady_clock::time_point now, std::uint64_t path_id,
+                            const net::SocketAddress &local_addr, const net::SocketAddress &remote_addr, bool validated,
+                            std::string_view trigger = {}) noexcept;
+    bool emit_stream_state_updated(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                   bool bidirectional, QuicQlogStreamSide side, QuicQlogStreamState old_state,
+                                   QuicQlogStreamState new_state) noexcept;
+    bool emit_http_parameters_set(std::chrono::steady_clock::time_point now, bool is_local,
+                                  const QuicQlogHttp3Settings &settings) noexcept;
+    bool emit_http_frame_created(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                 std::uint64_t frame_type, std::uint64_t payload_length) noexcept;
+    bool emit_http_frame_parsed(std::chrono::steady_clock::time_point now, std::uint64_t stream_id,
+                                std::uint64_t frame_type, std::uint64_t payload_length) noexcept;
 
 private:
     class FixedRecordSink final : public json::OutputSink {
@@ -245,6 +287,10 @@ private:
                                            std::size_t raw_length, std::span<const QuicQlogFrameSummary> frames,
                                            std::string_view trigger) noexcept;
     [[nodiscard]] bool write_frame_summary(const QuicQlogFrameSummary &frame) noexcept;
+    [[nodiscard]] bool write_path_endpoint(std::string_view key, const net::SocketAddress &addr) noexcept;
+    [[nodiscard]] bool emit_http_frame_event(std::chrono::steady_clock::time_point now, std::string_view event_name,
+                                             std::uint64_t stream_id, std::uint64_t frame_type,
+                                             std::uint64_t payload_length) noexcept;
 
     QuicQlogSink sink_{};
     std::chrono::steady_clock::time_point reference_time_{};
