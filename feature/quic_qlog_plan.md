@@ -48,7 +48,7 @@
 后续事件记录示例：
 
 ```json
-{"time":1.245,"name":"quic:packet_sent","data":{"header":{"packet_type":"1RTT","packet_number":12},"raw":{"length":1232},"frames":[{"frame_type":"stream","stream_id":0,"offset":0,"length":1180,"fin":true}]}}
+{"time":1.245,"name":"quic:packet_sent","data":{"header":{"packet_type":"1RTT","packet_number":12},"raw":{"length":1232},"frames":[{"frame_type":"stream","stream_id":0,"offset":0,"fin":true,"raw":{"length":1180}}]}}
 ```
 
 ---

@@ -269,6 +269,11 @@ TEST(QuicQlogTest, EmitsValidHeaderAndCoreEvents) {
         assert_valid_json_seq_record(record);
     }
 
+    // STREAM frames place their length under raw.length per the QLog StreamFrame schema.
+    EXPECT_NE(mem_sink.records[4].find(
+                      R"("frame_type":"stream","stream_id":4,"offset":128,"fin":true,"raw":{"length":512})"),
+              std::string::npos);
+
     // Security check: key_updated never logs raw key material.
     EXPECT_EQ(mem_sink.records[10].find("\"new\""), std::string::npos);
     EXPECT_NE(mem_sink.records[10].find("\"key_type\":\"server_1rtt_secret\""), std::string::npos);

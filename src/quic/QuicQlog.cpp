@@ -728,10 +728,12 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
             ok = ok && write_kv_string("frame_type", "stream");
             ok = ok && write_kv_uint("stream_id", frame.stream_id);
             ok = ok && write_kv_uint("offset", frame.offset);
-            ok = ok && write_kv_uint("length", frame.length);
             if (frame.fin) {
                 ok = ok && write_kv_bool("fin", true);
             }
+            ok = ok && write_key("raw") && gen_.map_open() == json::Generator::Result::OK;
+            ok = ok && write_kv_uint("length", frame.length);
+            ok = ok && gen_.map_close() == json::Generator::Result::OK;
             break;
         case QuicFrameType::MaxData:
             ok = ok && write_kv_string("frame_type", "max_data");
