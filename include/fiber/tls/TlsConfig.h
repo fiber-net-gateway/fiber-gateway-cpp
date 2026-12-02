@@ -117,6 +117,12 @@ struct TlsClientConfig {
     // like the rest — the callback and ctx must outlive the engine.
     TlsKeylogCallback keylog = nullptr;
     void *keylog_ctx = nullptr;
+    // Cipher suite preference override. Empty = the engine default
+    // (tls_effective_suite_order()). Non-empty = offer exactly these suites,
+    // in this order; every entry must be a registry TLS 1.3 suite — an
+    // unknown or 1.2-only id fails the ClientHello build. The ServerHello
+    // must pick from this list. Borrowed like the rest.
+    std::span<const std::uint16_t> cipher_suites{};
 };
 
 // Resumption attempt: a borrowed projection of 08's future TlsSessionState

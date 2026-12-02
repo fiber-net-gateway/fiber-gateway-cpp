@@ -66,6 +66,10 @@ struct TlsClientParam {
     // co_returns.
     tls::TlsKeylogCallback keylog = nullptr;
     void *keylog_ctx = nullptr;
+    // Cipher suite preference override, forwarded into the engine config:
+    // empty = engine default, non-empty = offer exactly these TLS 1.3
+    // suites. Borrowed — must stay valid until the handshake co_returns.
+    std::span<const std::uint16_t> cipher_suites{};
 };
 
 inline constexpr std::chrono::milliseconds kDefaultTlsHandshakeTimeout{10000};

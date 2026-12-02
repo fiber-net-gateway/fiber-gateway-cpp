@@ -961,6 +961,48 @@ TEST(TlsQuicHandshake, OurClientBoringServerHrr) {
     });
 }
 
+// Cipher-suite narrowing (09 §4.2): offering only 0x1303 forces the
+// negotiation to ChaCha20-Poly1305 even on AES hardware, and every exported
+// secret carries the negotiated suite.
+TEST(TlsQuicHandshake, ClientCipherSuitePreferenceForcesChacha20) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        static constexpr std::array<std::uint16_t, 1> kChachaOnly{
+                static_cast<std::uint16_t>(TlsCipherSuiteId::TlsChacha20Poly1305Sha256)};
+        QuicMaterial material;
+        EngineQuicSink sink;
+        auto peer = BoringQuic::make_server(BoringQuic::ServerOptions{}, kServerParams);
+        ASSERT_NE(nullptr, peer);
+
+        TlsClientConfig cfg = material.client_cfg(sink);
+        cfg.cipher_suites = kChachaOnly;
+        TlsClientHandshakeEngine engine(cfg, nullptr);
+        ASSERT_TRUE(pump_client_engine(sink, engine, *peer));
+        EXPECT_FALSE(engine.failed());
+
+        expect_secrets_match(sink, *peer);
+        for (const EngineQuicSink::SecretRec &rec: sink.secrets) {
+            EXPECT_EQ(TlsCipherSuiteId::TlsChacha20Poly1305Sha256, rec.suite);
+        }
+    });
+}
+
+// A non-1.3 entry in the override fails the ClientHello build instead of
+// silently shrinking the offer — same shape as the ALPN config guard.
+TEST(TlsQuicHandshake, ClientCipherSuitePreferenceRejectsNonTls13Entry) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        static constexpr std::array<std::uint16_t, 1> kAes128Gcm12{0x002F}; // ECDHE-RSA-AES128-GCM, 1.2-only
+        QuicMaterial material;
+        EngineQuicSink sink;
+        TlsClientConfig cfg = material.client_cfg(sink);
+        cfg.cipher_suites = kAes128Gcm12;
+        TlsClientHandshakeEngine engine(cfg, nullptr);
+        EXPECT_TRUE(engine.done());
+        EXPECT_TRUE(engine.failed());
+        EXPECT_EQ(TlsAlertDesc::InternalError, engine.failure_alert());
+        EXPECT_TRUE(sink.out.empty());
+    });
+}
+
 // =====================================================================
 // §2 — our QUIC server ↔ BoringSSL QUIC client: mirror matrix + the NST
 // minted with the 0xffffffff QUIC sentinel, parsed by a real client.

@@ -57,6 +57,7 @@ common::IoResult<void> TlsClientStager::stage(const TlsClientParam &param, tls::
     cfg.alpn = param.alpn;
     cfg.keylog = param.keylog;
     cfg.keylog_ctx = param.keylog_ctx;
+    cfg.cipher_suites = param.cipher_suites;
     cfg.now_unix_ms = system_now_unix_ms();
     return {};
 }
