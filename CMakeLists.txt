@@ -22,6 +22,8 @@ option(FIBER_BUILD_PROMETHEUS "Build the reusable fiber::prometheus component" $
 option(FIBER_BUILD_HTTP_COMPRESSION "Build the reusable HTTP gzip response writer" ${FIBER_BUILD_APPS})
 option(FIBER_BUILD_CAT_DEMO "Build the CAT client demo" OFF)
 option(FIBER_BUILD_PROMETHEUS_BENCHMARK "Build the Prometheus record-path benchmark" OFF)
+option(FIBER_BUILD_QUIC_INTEROP
+    "Build the quic-interop-runner endpoint binaries under tests/interop/" OFF)
 
 include(cmake/Deps.cmake)
 include(cmake/CompilerChecks.cmake)
@@ -274,6 +276,12 @@ if(FIBER_BUILD_TESTS)
             endif()
         endif()
     endif()
+endif()
+
+# quic-interop-runner endpoints: independent of FIBER_BUILD_TESTS (the
+# interop image builds with tests off). Registers plain executables.
+if (FIBER_BUILD_QUIC_INTEROP)
+    add_subdirectory(tests/interop "${CMAKE_BINARY_DIR}/interop")
 endif()
 
 if (FIBER_BUILD_NACOS)
