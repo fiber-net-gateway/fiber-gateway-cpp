@@ -435,6 +435,10 @@ QuicPacketProtectionKeyView QuicCryptoState::handshake_write() noexcept {
     return transient_ != nullptr ? transient_->handshake_write.view() : QuicPacketProtectionKeyView{};
 }
 
+QuicPacketProtectionKeyView QuicCryptoState::handshake_write() const noexcept {
+    return transient_ != nullptr ? transient_->handshake_write.view() : QuicPacketProtectionKeyView{};
+}
+
 QuicPacketProtectionKeyView QuicCryptoState::application_read() noexcept {
     return application_ != nullptr ? application_->current_read() : QuicPacketProtectionKeyView{};
 }

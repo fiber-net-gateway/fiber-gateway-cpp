@@ -3919,9 +3919,18 @@ TEST(QuicUdpEndpointTest, SendsStatelessResetForUnknownShortHeaderDcid) {
     }
     ASSERT_TRUE(endpoint.init(options));
 
-    const auto dcid = cid_from_hex("0102030405060708090a0b0c0d0e0f1011121314"); // 20 bytes, unknown
+    // Unknown DCID of exactly the issued-CID length: the short-header parse
+    // reads kQuicConnectionIdLength bytes as the DCID, so the stateless-reset
+    // token is derived over those bytes — a longer DCID would be truncated
+    // before hashing and the reset could never match.
+    std::array<std::uint8_t, fiber::quic::kQuicConnectionIdLength> unknown_bytes{};
+    for (std::size_t i = 0; i < unknown_bytes.size(); ++i) {
+        unknown_bytes[i] = static_cast<std::uint8_t>(i + 1);
+    }
+    const auto dcid = fiber::quic::QuicConnectionId::from_bytes(unknown_bytes.data(), unknown_bytes.size());
+    ASSERT_TRUE(dcid.has_value());
     std::array<std::uint8_t, 50> datagram{};
-    build_short_header_datagram(datagram, dcid);
+    build_short_header_datagram(datagram, *dcid);
 
     std::array<std::uint8_t, 512> response{};
     std::promise<EndpointResult> recv_promise;
@@ -3957,14 +3966,14 @@ TEST(QuicUdpEndpointTest, SendsStatelessResetForUnknownShortHeaderDcid) {
 
     // Final 16 bytes == HMAC-SHA256(secret, [len|dcid])[:16].
     std::array<std::uint8_t, fiber::quic::kStatelessResetTokenLength> expected_token{};
-    compute_expected_stateless_reset_token(options.stateless_reset_secret, dcid, expected_token.data());
+    compute_expected_stateless_reset_token(options.stateless_reset_secret, *dcid, expected_token.data());
     EXPECT_EQ(std::memcmp(response.data() + len - fiber::quic::kStatelessResetTokenLength, expected_token.data(),
                           fiber::quic::kStatelessResetTokenLength),
               0);
 
     // Fully stateless: no connection was created.
     EXPECT_EQ(endpoint.active_connection_count(), 0U);
-    EXPECT_EQ(endpoint.find_connection(dcid), nullptr);
+    EXPECT_EQ(endpoint.find_connection(*dcid), nullptr);
 
     close_endpoint_on_loop(group, endpoint);
     group.stop();

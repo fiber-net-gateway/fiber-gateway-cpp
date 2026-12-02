@@ -254,6 +254,30 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
     bool has_lost = false;
     bool has_pto = false;
 
+    // Anti-deadlock handshake PTO: a client whose handshake is not confirmed and
+    // that has nothing in flight in the Handshake space (its Finished is blocked
+    // on an incomplete server flight) would otherwise never arm a timer and
+    // never send a probe. An amplification-limited server then has no received
+    // bytes to grow its 3x budget and the handshake deadlocks. Anchor the PTO at
+    // the last packet received in that space: an incoming flight keeps pushing
+    // the probe out, silence lets it fire.
+    if (connection.role() == QuicConnectionRole::Client && !connection.handshake_confirmed() &&
+        connection.crypto().handshake_write().ready() &&
+        connection.packet_number_space(QuicEncryptionLevel::Handshake).sent_frames.empty()) {
+        const QuicPacketNumberSpace &space = connection.packet_number_space(QuicEncryptionLevel::Handshake);
+        if (space.largest_received_time > QuicTime{0}) {
+            QuicTime wait = space.largest_received_time +
+                            pto_backoff(pto_duration(connection, QuicEncryptionLevel::Handshake), pto_count) - now;
+            if (wait < QuicTime{0}) {
+                wait = QuicTime{0};
+            }
+            if (!has_pto || wait < pto_delay) {
+                pto_delay = wait;
+                has_pto = true;
+            }
+        }
+    }
+
     for (QuicEncryptionLevel level: kLossLevels) {
         const QuicPacketNumberSpace &space = connection.packet_number_space(level);
         if (space.sent_frames.empty()) {
@@ -320,19 +344,69 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
 
     for (QuicEncryptionLevel level: kLossLevels) {
         QuicPacketNumberSpace &space = connection.packet_number_space(level);
+
+        QuicTime pto_wait;
         if (space.sent_frames.empty()) {
-            continue;
+            // Anti-deadlock handshake probes, the queueing half of the empty-space
+            // PTO armed in quic_loss_detection_timer. Handshake write keys must
+            // already be installed: has_level_send_work() does not gate the
+            // Handshake level on key readiness, and encoding without keys fails
+            // the datagram build.
+            if (level != QuicEncryptionLevel::Handshake || connection.role() != QuicConnectionRole::Client ||
+                connection.handshake_confirmed() || !connection.crypto().handshake_write().ready() ||
+                space.largest_received_time <= QuicTime{0}) {
+                continue;
+            }
+            pto_wait = space.largest_received_time + pto_backoff(pto_duration(connection, level), pto_count) - now;
+        } else {
+            const QuicOutputFrame *back = space.sent_frames.back();
+            pto_wait = back->send_time + pto_backoff(pto_duration(connection, level), pto_count) - now;
+
+            if (back->packet_number <= space.largest_acked_packet_number &&
+                space.largest_acked_packet_number != kUnsetPacketNumber) {
+                continue;
+            }
+
+            if (level != QuicEncryptionLevel::Application && pto_wait <= QuicTime{0}) {
+                // RFC 9002 §6.2.2: a PTO probe may carry retransmitted data, and a
+                // handshake probe SHOULD. Retransmit the unacknowledged CRYPTO of
+                // the space as the probe — the same pop-and-requeue mechanics loss
+                // detection uses — so a second ClientHello or flight copy goes out
+                // under a long RTT before the first ACK can possibly arrive
+                // (kInitialRtt puts the first PTO below one RTT). The original
+                // packets stay valid: duplicate CRYPTO is deduplicated by the
+                // receiver's reassembler, and the ACK of the old packet number
+                // simply finds nothing left to erase.
+                bool requeued_crypto = false;
+                QuicOutputFrame *frame = space.sent_frames.front();
+                while (frame != nullptr) {
+                    QuicOutputFrame *next = space.sent_frames.next_of(*frame);
+                    if (frame->type == QuicFrameType::Crypto &&
+                        (space.largest_acked_packet_number == kUnsetPacketNumber ||
+                         frame->packet_number > space.largest_acked_packet_number)) {
+                        space.sent_frames.erase(*frame);
+                        frame->packet_number = 0;
+                        frame->packet_len = 0;
+                        frame->send_time = QuicTime{0};
+                        frame->packet_ack_eliciting = false;
+                        frame->ignore_congestion = true;
+                        frame->pto_probe = true;
+                        space.pending_frames.push_back(*frame);
+                        requeued_crypto = true;
+                    }
+                    frame = next;
+                }
+                if (requeued_crypto) {
+                    // The retransmitted CRYPTO is itself ack-eliciting, satisfying
+                    // the "at least one ack-eliciting packet" requirement; a bare
+                    // PING on top would only add bytes.
+                    queued = true;
+                    continue;
+                }
+            }
         }
 
-        const QuicOutputFrame *back = space.sent_frames.back();
-        QuicTime wait = back->send_time + pto_backoff(pto_duration(connection, level), pto_count) - now;
-
-        if (back->packet_number <= space.largest_acked_packet_number &&
-            space.largest_acked_packet_number != kUnsetPacketNumber) {
-            continue;
-        }
-
-        if (wait > QuicTime{0}) {
+        if (pto_wait > QuicTime{0}) {
             continue;
         }
 

@@ -45,10 +45,14 @@ struct QuicPreferredAddress {
     std::uint8_t stateless_reset_token[kStatelessResetTokenLength]{};
 };
 
-// version_information (RFC 9368 §3). Bounded wire list: no legitimate peer
-// needs more than a handful of versions plus grease entries; longer lists
-// are a parsing failure rather than a truncation.
-inline constexpr std::uint8_t kQuicMaxVersionInformationEntries = 8;
+// version_information (RFC 9368 §3). Bounded wire list: real deployments
+// carry their whole supported history — picoquic advertises 14 (v1, v2,
+// v2-draft, nine draft numbers, internal aliases) — so the bound must sit
+// comfortably above the fattest known peer list or a legitimate server
+// turns into a TRANSPORT_PARAMETER_ERROR close on the client. 32 gives
+// picoquic 2x headroom; longer lists are still a parsing failure rather
+// than a truncation.
+inline constexpr std::uint8_t kQuicMaxVersionInformationEntries = 32;
 
 struct QuicVersionInfo {
     bool present = false;

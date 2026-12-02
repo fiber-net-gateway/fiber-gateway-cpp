@@ -97,6 +97,44 @@ struct LateIoErrors {
     fiber::common::IoErr read_err = fiber::common::IoErr::None;
 };
 
+// Factory pair counting destroys, for asserting exactly when the destroy
+// callback runs relative to stream retirement.
+struct DestroyCount {
+    std::uint32_t destroyed = 0;
+};
+
+void destroy_counting_stream(void *owner, fiber::quic::QuicStream &stream) noexcept {
+    ++static_cast<DestroyCount *>(owner)->destroyed;
+    delete &stream;
+}
+
+fiber::quic::QuicStream::Lease create_counting_stream(void *owner, std::uint64_t /*stream_id*/) noexcept {
+    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
+                                                         fiber::quic::QuicStream(owner, destroy_counting_stream));
+}
+
+// Reads a stream to completion (the interop client's drain_response loop)
+// without stopping the loop: the owning test body keeps the loop running and
+// inspects the outcome afterwards.
+struct ParkedReadOutcome {
+    bool finished = false;
+    std::size_t bytes = 0;
+    bool complete = false;
+};
+
+fiber::async::DetachedTask parked_reader(fiber::quic::QuicStream *stream, ParkedReadOutcome *outcome) {
+    fiber::mem::IoBufChain out;
+    for (;;) {
+        const auto result = co_await stream->read(64, out);
+        if (!result || out.complete()) {
+            break;
+        }
+    }
+    outcome->finished = true;
+    outcome->bytes = out.readable_bytes();
+    outcome->complete = out.complete();
+}
+
 } // namespace
 
 // After a local connection teardown (close + mark_closed detaches every
@@ -196,6 +234,94 @@ TEST(QuicStreamTeardownIoError, ParkedReaderWakesCanceledAfterLocalClose) {
         EXPECT_FALSE(result.ok);
         EXPECT_EQ(result.error, fiber::common::IoErr::Canceled);
         group.join();
+    });
+}
+
+// Retirement must not free a stream whose reader is only POSTED, not yet
+// resumed. Distilled from the interop-client crash against nginx
+// (multiplexing over hq-interop): after the response DATA was drained the
+// parked reader waits for more; the server then puts the ACK of the request
+// and the response's FIN into one datagram. Processing that datagram acks the
+// send side (emptying the send queue), then the FIN finishes the recv side
+// and posts the parked reader's resumption — deferred via post_local — and
+// try_release_stream retires the stream inside the same recv_stream_frame
+// callback, before the reader runs again. A caller that parks on read without
+// holding a QuicStream::Lease lets the table's lease be the last reference:
+// the destroy callback then deletes the stream with the recv queue's
+// read_waiter_ still registered (FIBER_ASSERT in ~QuicStreamRecvQueue; a
+// use-after-free on resume without asserts). The lease pin below is the
+// contract every in-tree caller follows. The request's data extents are
+// collapsed to a fin-only write here; queue-level acking of data extents is
+// covered by QuicStreamSendQueueTest.
+TEST(QuicStreamTeardownIoError, AckedFinDatagramRetiresStreamWhileReaderParked) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
+        DestroyCount count{};
+        fiber::quic::QuicConnection::Options options{};
+        options.role = fiber::quic::QuicConnectionRole::Server;
+        options.owner = &count;
+        options.ops.create_stream = create_counting_stream;
+        options.transport.max_idle_timeout = std::chrono::seconds(60);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+
+        // Peer-initiated bidi stream 0 (server role): retirement needs both
+        // directions done — recv by the peer's fin after the data is drained,
+        // send by the local fin being acked.
+        auto stream = conn.get_or_create_peer_stream(0);
+        EXPECT_TRUE(stream.has_value());
+        if (!stream.has_value()) {
+            co_return;
+        }
+        // The lease pin under test: without it the table's lease is the last
+        // reference and the destroy callback fires inside recv_stream_frame.
+        fiber::quic::QuicStream::Lease pin = (*stream)->lease();
+
+        // Local fin queued and on the wire: the send ticket is dropped when
+        // the pending STREAM frame leaves for a datagram.
+        EXPECT_TRUE((*stream)->try_write(fiber::mem::IoBuf{}, true).has_value());
+        conn.drop_stream_send_ticket(0);
+
+        // Park the reader (the interop client's drain_response read loop).
+        ParkedReadOutcome outcome{};
+        fiber::async::spawn(loop, [&]() { return parked_reader(pin.get(), &outcome); });
+        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+        EXPECT_FALSE(outcome.finished);
+
+        // Response data (no fin): the reader wakes, drains it, and parks
+        // again waiting for more.
+        fiber::quic::QuicStreamFrame data{};
+        data.stream_id = 0;
+        data.length = 3;
+        EXPECT_TRUE(conn.recv_stream_frame(data, iobuf_of("req")).has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+        EXPECT_FALSE(outcome.finished);
+
+        // The nginx datagram: ACK first, then the FIN.
+        EXPECT_TRUE(conn.on_stream_send_acked(0, 0, 0, true).has_value());
+        fiber::quic::QuicStreamFrame fin{};
+        fin.stream_id = 0;
+        fin.has_offset = true;
+        fin.offset = 3;
+        fin.fin = true;
+        EXPECT_TRUE(conn.recv_stream_frame(fin, fiber::mem::IoBuf{}).has_value());
+
+        // Retired inside recv_stream_frame, with the reader's resumption still
+        // posted: the pin is all that kept the storage alive.
+        EXPECT_EQ(conn.find_stream(0), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        EXPECT_EQ(count.destroyed, 0U);
+        EXPECT_EQ(pin->ref_count(), 1U);
+
+        // The posted resumption now runs and completes the read.
+        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+        EXPECT_TRUE(outcome.finished);
+        EXPECT_EQ(outcome.bytes, 3U);
+        EXPECT_TRUE(outcome.complete);
+        EXPECT_EQ(count.destroyed, 0U);
+
+        // Releasing the pin is what finally destroys the stream.
+        pin.reset();
+        EXPECT_EQ(count.destroyed, 1U);
+        co_return;
     });
 }
 

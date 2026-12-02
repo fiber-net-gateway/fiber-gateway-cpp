@@ -11,6 +11,18 @@
 
 #include "QuicTestLoop.h"
 
+namespace fiber::quic {
+
+// Private-hook access for the timer callback: on_validation_timer runs off
+// the loop's timer heap, which a synchronous test cannot drive by wall clock.
+struct QuicPathManagerTestAccess {
+    static void fire_validation_timer(QuicPathManager &manager) noexcept {
+        QuicPathManager::on_validation_timer(&manager);
+    }
+};
+
+} // namespace fiber::quic
+
 namespace {
 
 using fiber::quic::QuicConnection;
@@ -149,6 +161,79 @@ TEST(QuicPathManagerTest, ValidationExhaustionWithoutBackupClosesConnection) {
     });
 }
 
+TEST(QuicPathManagerTest, ValidationTimerTreatsExhaustionAsRoutine) {
+    // QIR connectionmigration: the timer callback conflated the IoResult
+    // error channel with the Ok(false) outcome — exhaustion (path freed,
+    // backup promoted) and MTU-descent-to-Idle are routine, but were
+    // escalated to close(InternalError), killing the connection exactly
+    // when path validation was working as designed. Fire the real callback
+    // with an exhausted path and assert the connection carries on.
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5604));
+        QuicPath *active = conn.active_path();
+        ASSERT_NE(active, nullptr);
+
+        QuicPath *backup = conn.create_path(loopback(5605), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                            QuicPathTag::Backup);
+        ASSERT_NE(backup, nullptr);
+
+        ASSERT_TRUE(conn.paths().start_validation(*active, fiber::quic::QuicTime{100}).has_value());
+        // Due now, on the final try: the callback must see exhaustion.
+        active->tries = 2;
+        active->expires = fiber::quic::QuicTime{0};
+
+        fiber::quic::QuicPathManagerTestAccess::fire_validation_timer(conn.paths());
+
+        EXPECT_FALSE(conn.closing());
+        EXPECT_FALSE(active->allocated);
+        EXPECT_EQ(conn.path_count(), 1U);
+        EXPECT_EQ(conn.active_path(), backup);
+        EXPECT_EQ(backup->tag, QuicPathTag::Active);
+    });
+}
+
+TEST(QuicPathManagerTest, PathValidationFramesBypassCongestionControl) {
+    // QIR connectionmigration: with cwnd exhausted by an in-flight transfer
+    // the PATH_CHALLENGE/RESPONSE pair sat behind the congestion gate, never
+    // left, and path validation expired on its timer — RFC 9000 §8.2.1
+    // requires challenges out regardless of cwnd (build_path_control_
+    // datagram tries them first for exactly this reason).
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5606));
+        QuicPath *active = conn.active_path();
+        ASSERT_NE(active, nullptr);
+
+        ASSERT_TRUE(conn.paths().start_validation(*active, fiber::quic::QuicTime{100}).has_value());
+        std::size_t challenges = 0;
+        for (const fiber::quic::QuicOutputFrame *frame = active->pending_frames.front(); frame != nullptr;
+             frame = active->pending_frames.next_of(*frame)) {
+            ASSERT_EQ(frame->type, fiber::quic::QuicFrameType::PathChallenge);
+            EXPECT_TRUE(frame->ignore_congestion);
+            ++challenges;
+        }
+        EXPECT_EQ(challenges, 2U);
+
+        // The response to a peer's challenge carries the same exemption: a
+        // response stalled behind a full cwnd fails validation on a timer.
+        fiber::quic::QuicPathChallengeFrame incoming{};
+        for (std::size_t i = 0; i < sizeof(incoming.data); ++i) {
+            incoming.data[i] = static_cast<std::uint8_t>(0xa5U ^ i);
+        }
+        auto queued = conn.paths().recv_path_challenge_frame(*active, incoming);
+        ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
+
+        const fiber::quic::QuicOutputFrame *response = nullptr;
+        for (const fiber::quic::QuicOutputFrame *frame = active->pending_frames.front(); frame != nullptr;
+             frame = active->pending_frames.next_of(*frame)) {
+            if (frame->type == fiber::quic::QuicFrameType::PathResponse) {
+                response = frame;
+            }
+        }
+        ASSERT_NE(response, nullptr);
+        EXPECT_TRUE(response->ignore_congestion);
+    });
+}
+
 TEST(QuicPathManagerTest, ProbePathValidationCompletesWithoutTouchingActiveState) {
     // A non-active (probe) path validating successfully must only clear its
     // own challenges and flip its own flags: no congestion reset, no options
@@ -182,6 +267,40 @@ TEST(QuicPathManagerTest, ProbePathValidationCompletesWithoutTouchingActiveState
         EXPECT_EQ(conn.active_path(), active);
         EXPECT_EQ(conn.congestion().window, 77777U);
         EXPECT_EQ(conn.remote_addr().port(), 5603U);
+    });
+}
+
+TEST(QuicPathManagerTest, PairedPathChallengesCarryIdenticalPayload) {
+    // QIR connectionmigration vs picoquic: a validation round queues two
+    // PATH_CHALLENGE frames, and they carried two different random payloads.
+    // picoquic keeps a single pending PATH_RESPONSE slot, so it answered only
+    // the second challenge; anything reading the challenge off the first
+    // packet on the new path then saw it go unresponded. The pair now carries
+    // the same 8 bytes, so one PATH_RESPONSE covers both packets.
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5611));
+        QuicPath *probe = conn.create_path(loopback(5612), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                           QuicPathTag::Probe);
+        ASSERT_NE(probe, nullptr);
+        ASSERT_TRUE(conn.paths().start_validation(*probe, fiber::quic::QuicTime{100}).has_value());
+
+        const fiber::quic::QuicOutputFrame *first = probe->pending_frames.front();
+        ASSERT_NE(first, nullptr);
+        const fiber::quic::QuicOutputFrame *second = probe->pending_frames.next_of(*first);
+        ASSERT_NE(second, nullptr);
+        ASSERT_EQ(first->type, fiber::quic::QuicFrameType::PathChallenge);
+        ASSERT_EQ(second->type, fiber::quic::QuicFrameType::PathChallenge);
+        EXPECT_EQ(0, std::memcmp(first->u.path_challenge.data, second->u.path_challenge.data,
+                                 sizeof(first->u.path_challenge.data)));
+
+        // A single response to the shared payload completes validation.
+        fiber::quic::QuicPathChallengeFrame response{};
+        std::memcpy(response.data, first->u.path_challenge.data, sizeof(response.data));
+        auto matched = conn.recv_path_response_frame_with_path(response, fiber::quic::QuicTime{200});
+        ASSERT_TRUE(matched.has_value()) << static_cast<int>(matched.error());
+        EXPECT_EQ(*matched, probe);
+        EXPECT_TRUE(probe->validated);
+        EXPECT_EQ(count_path_frames(*probe, fiber::quic::QuicFrameType::PathChallenge), 0U);
     });
 }
 

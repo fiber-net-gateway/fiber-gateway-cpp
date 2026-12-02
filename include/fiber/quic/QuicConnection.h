@@ -408,6 +408,9 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
     [[nodiscard]] QuicPacketProtectionKeyView early_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView handshake_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView handshake_write() noexcept;
+    // Read-only readiness probe for the loss timer (const connection view);
+    // same view, never used to install or rotate keys.
+    [[nodiscard]] QuicPacketProtectionKeyView handshake_write() const noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView application_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView application_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView next_application_read() noexcept;

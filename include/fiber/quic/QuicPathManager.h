@@ -89,6 +89,8 @@ public:
     [[nodiscard]] QuicTime validation_delay(std::uint32_t tries) const noexcept;
 
 private:
+    friend struct QuicPathManagerTestAccess;
+
     static void on_validation_timer(QuicPathManager *manager) noexcept;
     [[nodiscard]] common::IoResult<bool> queue_mtu_probe_frame(QuicPath &path) noexcept;
 
