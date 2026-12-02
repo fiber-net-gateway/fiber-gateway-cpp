@@ -1431,15 +1431,17 @@ async::Task<common::IoResult<void>> ServerHttp3Request::send_header(HttpExchange
     }
 
     mem::IoBufChain frame;
+#if FIBER_ENABLE_QLOG
     std::size_t payload_len = 0;
     auto finished_frame = http3_finish_headers_frame(writer, frame, header.end_stream, &payload_len);
+#else
+    auto finished_frame = http3_finish_headers_frame(writer, frame, header.end_stream);
+#endif
     if (!finished_frame) {
         co_return std::unexpected(finished_frame.error());
     }
 #if FIBER_ENABLE_QLOG
     emit_h3_qlog_frame(stream_, true, static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
-#else
-    (void) payload_len;
 #endif
 
     while (!frame.empty()) {

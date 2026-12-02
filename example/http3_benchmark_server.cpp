@@ -3,10 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -21,6 +25,7 @@
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
+#include <fiber/quic/QuicQlogFileSink.h>
 
 namespace {
 
@@ -156,30 +161,46 @@ int main(int argc, char **argv) {
     const char *cert_file = "build/http3-demo/cert.pem";
     const char *key_file = "build/http3-demo/key.pem";
     bool pacing_enabled = true;
-    if (argc > 1) {
-        auto parsed = parse_size(argv[1], 65535);
+    std::string qlog_dir;
+
+    std::vector<const char *> positional;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--qlog-dir") {
+            if (i + 1 >= argc) {
+                std::cerr << "--qlog-dir requires a directory path\n";
+                return 1;
+            }
+            qlog_dir = argv[++i];
+            continue;
+        }
+        positional.push_back(argv[i]);
+    }
+
+    if (!positional.empty()) {
+        auto parsed = parse_size(positional[0], 65535);
         if (!parsed) {
             std::cerr << "invalid port\n";
             return 1;
         }
         port = static_cast<std::uint16_t>(*parsed);
     }
-    if (argc > 2) {
-        auto parsed = parse_size(argv[2], 64);
+    if (positional.size() > 1) {
+        auto parsed = parse_size(positional[1], 64);
         if (!parsed) {
             std::cerr << "invalid worker count\n";
             return 1;
         }
         workers = *parsed;
     }
-    if (argc > 3) {
-        cert_file = argv[3];
+    if (positional.size() > 2) {
+        cert_file = positional[2];
     }
-    if (argc > 4) {
-        key_file = argv[4];
+    if (positional.size() > 3) {
+        key_file = positional[3];
     }
-    if (argc > 5) {
-        const std::string_view pacing_mode(argv[5]);
+    if (positional.size() > 4) {
+        const std::string_view pacing_mode(positional[4]);
         if (pacing_mode == "on") {
             pacing_enabled = true;
         } else if (pacing_mode == "off") {
@@ -189,12 +210,32 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (argc > 6) {
-        std::cerr << "usage: http3_benchmark_server [port] [workers] [cert] [key] [pacing]\n";
+    if (positional.size() > 5) {
+        std::cerr << "usage: http3_benchmark_server [port] [workers] [cert] [key] [pacing] [--qlog-dir DIR]\n";
         return 1;
     }
 
     (void) ::signal(SIGPIPE, SIG_IGN);
+
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+    if (!qlog_dir.empty()) {
+        if constexpr (!fiber::quic::kQuicQlogCompiled) {
+            std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
+        } else {
+            std::error_code ec;
+            std::filesystem::create_directories(qlog_dir, ec);
+            if (ec) {
+                std::cerr << "failed to create qlog directory: " << ec.message() << '\n';
+                return 1;
+            }
+            qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(
+                    fiber::quic::QuicQlogDirectoryFactory::Options{
+                            .directory = qlog_dir,
+                            .sample_rate = 1,
+                            .async_writer = true,
+                    });
+        }
+    }
 
     fiber::event::EventLoop accept_loop;
     fiber::event::EventLoopGroup worker_group(workers);
@@ -226,6 +267,9 @@ int main(int argc, char **argv) {
     h3_options.tls = server_options.tls;
     h3_options.inherit_port_from = endpoint;
     h3_options.http3.send.pacing.enabled = pacing_enabled;
+    if (qlog_factory) {
+        h3_options.http3.qlog = qlog_factory->factory();
+    }
     if (!server.add_endpoint<fiber::http::Http3Endpoint>(std::move(h3_options))) {
         return 1;
     }
@@ -238,7 +282,11 @@ int main(int argc, char **argv) {
     }
 
     std::cout << "HTTP/3 benchmark server listening on 127.0.0.1:" << port << " workers=" << workers
-              << " pacing=" << (pacing_enabled ? "on" : "off") << '\n';
+              << " pacing=" << (pacing_enabled ? "on" : "off");
+    if (!qlog_dir.empty()) {
+        std::cout << " qlog_dir=" << qlog_dir;
+    }
+    std::cout << '\n';
     fiber::async::spawn(accept_loop, [&server]() -> fiber::async::DetachedTask { co_await server.serve(); });
     accept_loop.run();
 
@@ -249,5 +297,8 @@ int main(int argc, char **argv) {
     accept_loop.run();
     worker_group.stop();
     worker_group.join();
+    if (qlog_factory) {
+        qlog_factory->drain();
+    }
     return 0;
 }

@@ -1691,10 +1691,16 @@ void QuicConnection::cancel_loss_detection_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
+#if FIBER_ENABLE_QLOG
     const bool was_armed = loss_timer_entry_.is_in_heap();
     if (was_armed) {
         loop_.cancel<QuicConnection, &QuicConnection::loss_timer_entry_>(*this);
     }
+#else
+    if (loss_timer_entry_.is_in_heap()) {
+        loop_.cancel<QuicConnection, &QuicConnection::loss_timer_entry_>(*this);
+    }
+#endif
     loss_timer_mode_ = QuicLossTimerMode::None;
 #if FIBER_ENABLE_QLOG
     if (was_armed && qlog_ != nullptr) {

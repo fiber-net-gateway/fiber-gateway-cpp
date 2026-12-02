@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -42,6 +43,7 @@
 #include <fiber/net/TrustStore.h>
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicQlogFileSink.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 
 namespace {
@@ -101,6 +103,7 @@ struct BenchmarkOptions {
     std::string body_file;
     std::string body_size_text;
     std::string json_file;
+    std::string qlog_dir;
     std::vector<std::uint8_t> body;
     LoadMode mode = LoadMode::Closed;
     fiber::http::HttpMethod method = fiber::http::HttpMethod::Get;
@@ -414,6 +417,7 @@ void print_usage(std::ostream &out) {
            "  --ca-file FILE            trusted CA bundle or certificate\n"
            "  --insecure                disable peer certificate verification\n"
            "  --pacing on|off           QUIC send pacing (default: off)\n"
+           "  --qlog-dir DIR            write async QLog .sqlog traces into DIR\n"
            "\n"
            "output options:\n"
            "  --json FILE               also write a JSON summary\n"
@@ -616,6 +620,12 @@ void print_usage(std::ostream &out) {
                 error = "--pacing must be on or off";
                 return false;
             }
+        } else if (arg == "--qlog-dir") {
+            auto value = take(arg);
+            if (!value) {
+                return false;
+            }
+            options.qlog_dir.assign(*value);
         } else if (arg == "--json") {
             auto value = take(arg);
             if (!value) {
@@ -864,9 +874,10 @@ struct RequestResult {
 class BenchmarkWorker {
 public:
     BenchmarkWorker(std::size_t index, std::size_t connection_count, fiber::event::EventLoop &loop,
-                    const BenchmarkOptions &options, RunCoordinator &coordinator) noexcept :
+                    const BenchmarkOptions &options, RunCoordinator &coordinator,
+                    fiber::quic::QuicQlogFactory qlog = {}) noexcept :
         index_(index), connection_count_(connection_count), loop_(loop), options_(options), coordinator_(coordinator),
-        endpoint_(loop) {}
+        qlog_(qlog), endpoint_(loop) {}
 
     [[nodiscard]] fiber::async::DetachedTask run() {
         if (!co_await setup()) {
@@ -934,6 +945,7 @@ private:
         endpoint_options.udp.reuse_addr = false;
         endpoint_options.max_connections = connection_count_ + 4;
         endpoint_options.send.pacing.enabled = options_.pacing_enabled;
+        endpoint_options.qlog = qlog_;
         auto endpoint_initialized = endpoint_.init(endpoint_options);
         if (!endpoint_initialized) {
             co_return fail_setup(SetupPhase::EndpointInit, endpoint_initialized.error());
@@ -1350,6 +1362,7 @@ private:
     fiber::event::EventLoop &loop_;
     const BenchmarkOptions &options_;
     RunCoordinator &coordinator_;
+    fiber::quic::QuicQlogFactory qlog_{};
     fiber::quic::QuicUdpEndpoint endpoint_;
     std::unique_ptr<fiber::net::TrustStore> trust_store_;
     std::unique_ptr<fiber::http::Http3Client> client_;
@@ -1678,6 +1691,28 @@ int main(int argc, char **argv) {
                                                                        std::memory_order_relaxed);
         coordinator.stop.store(true, std::memory_order_release);
     };
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+    fiber::quic::QuicQlogFactory qlog{};
+    if (!options.qlog_dir.empty()) {
+        if constexpr (!fiber::quic::kQuicQlogCompiled) {
+            std::cerr << "warning: --qlog-dir ignored because FIBER_ENABLE_QLOG=OFF\n";
+        } else {
+            std::error_code ec;
+            std::filesystem::create_directories(options.qlog_dir, ec);
+            if (ec) {
+                std::cerr << "error: failed to create qlog directory: " << ec.message() << '\n';
+                return 1;
+            }
+            qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(
+                    fiber::quic::QuicQlogDirectoryFactory::Options{
+                            .directory = options.qlog_dir,
+                            .sample_rate = 1,
+                            .async_writer = true,
+                    });
+            qlog = qlog_factory->factory();
+        }
+    }
+
     fiber::event::EventLoopGroup group(options.threads);
     group.start();
 
@@ -1687,7 +1722,8 @@ int main(int argc, char **argv) {
     const std::size_t extra_connections = options.connections % options.threads;
     for (std::size_t i = 0; i < options.threads; ++i) {
         const std::size_t worker_connections = base_connections + (i < extra_connections ? 1 : 0);
-        workers.push_back(std::make_unique<BenchmarkWorker>(i, worker_connections, group.at(i), options, coordinator));
+        workers.push_back(
+                std::make_unique<BenchmarkWorker>(i, worker_connections, group.at(i), options, coordinator, qlog));
         fiber::async::spawn(group.at(i), [worker = workers.back().get()]() { return worker->run(); });
     }
 
@@ -1713,6 +1749,9 @@ int main(int argc, char **argv) {
 
     group.stop();
     group.join();
+    if (qlog_factory) {
+        qlog_factory->drain();
+    }
 
     if (coordinator.setup_failed.load(std::memory_order_acquire)) {
         for (std::size_t i = 0; i < workers.size(); ++i) {

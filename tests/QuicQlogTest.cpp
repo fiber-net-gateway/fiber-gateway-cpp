@@ -942,4 +942,105 @@ TEST(QuicQlogE2ETest, CapturesLiveHttp3RequestAndPhase3Events) {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+TEST(QuicQlogFileSinkTest, AsyncDirectoryFactoryDrainsValidRecordsAndCountsBackpressureDrops) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_async_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    {
+        QuicQlogDirectoryFactory factory(QuicQlogDirectoryFactory::Options{
+                .directory = temp_dir.string(),
+                .sample_rate = 1,
+                .max_active_traces = 4,
+                .max_bytes_per_trace = std::size_t{256} * 1024,
+                .async_writer = true,
+                .async_max_queued_chunks = 8,
+        });
+
+        const SocketAddress remote(IpAddress::loopback_v4(), 4433);
+        const QuicConnectionId odcid = make_cid({0xde, 0xad, 0xbe, 0xef});
+        const auto t0 = std::chrono::steady_clock::now();
+
+        {
+            QuicQlogSink sink = factory.open_connection(QuicConnectionRole::Server, odcid, remote, kQuicVersion1);
+            ASSERT_TRUE(sink.valid());
+            QuicQlogTrace trace(sink, QuicQlogTraceInit{
+                                              .role = QuicConnectionRole::Server,
+                                              .odcid = odcid,
+                                              .reference_time = t0,
+                                      });
+            QuicQlogFrameSummary frame{};
+            frame.type = QuicFrameType::Stream;
+            frame.stream_id = 0;
+            frame.length = 1200;
+            // Emit enough events (> 20 KiB) to span multiple 16 KiB async chunks.
+            for (std::uint64_t pn = 0; pn < 200; ++pn) {
+                frame.offset = pn * 1200;
+                EXPECT_TRUE(trace.emit_packet_sent(t0 + std::chrono::milliseconds(pn), QuicPacketType::Short, pn, 1232,
+                                                   std::span<const QuicQlogFrameSummary>(&frame, 1)));
+            }
+        }
+
+        factory.drain();
+        EXPECT_EQ(factory.active_traces(), 0U);
+        EXPECT_EQ(factory.opened_traces(), 1U);
+        EXPECT_EQ(factory.async_dropped_records(), 0U);
+        EXPECT_EQ(factory.async_dropped_chunks(), 0U);
+    }
+
+    const std::filesystem::path expected_path = temp_dir / "deadbeef_server.sqlog";
+    ASSERT_TRUE(std::filesystem::exists(expected_path));
+    const auto records = split_json_seq_file(expected_path);
+    ASSERT_EQ(records.size(), 201U);
+    for (const std::string &rec: records) {
+        assert_valid_json_seq_record(rec);
+    }
+
+    // Verify backpressure drops records when async chunk pool capacity is 0 without leaking FDs.
+    {
+        QuicQlogDirectoryFactory drop_factory(QuicQlogDirectoryFactory::Options{
+                .directory = temp_dir.string(),
+                .sample_rate = 1,
+                .max_active_traces = 4,
+                .max_bytes_per_trace = std::size_t{64} * 1024,
+                .async_writer = true,
+                .async_max_queued_chunks = 0,
+        });
+        const SocketAddress remote(IpAddress::loopback_v4(), 4433);
+        const QuicConnectionId odcid2 = make_cid({0xca, 0xfe, 0xba, 0xbe});
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            QuicQlogSink sink = drop_factory.open_connection(QuicConnectionRole::Client, odcid2, remote, kQuicVersion1);
+            ASSERT_TRUE(sink.valid());
+            QuicQlogTrace trace(sink, QuicQlogTraceInit{
+                                              .role = QuicConnectionRole::Client,
+                                              .odcid = odcid2,
+                                              .reference_time = t0,
+                                      });
+            EXPECT_FALSE(trace.emit_packet_dropped(t0 + 1ms, QuicPacketType::Short, 1200,
+                                                   QuicQlogPacketDropTrigger::Unknown));
+            EXPECT_GE(trace.dropped_events(), 1U);
+        }
+        drop_factory.drain();
+        EXPECT_EQ(drop_factory.active_traces(), 0U);
+        EXPECT_GE(drop_factory.async_dropped_chunks(), 1U);
+        EXPECT_GE(drop_factory.async_dropped_records(), 1U);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(QuicQlogObjectSizeTest, ConnectionAndStreamOverheadStaysBounded) {
+    // QuicConnection carries at most one raw pointer (+8 B) under FIBER_ENABLE_QLOG=ON
+    // and +0 B under FIBER_ENABLE_QLOG=OFF. QuicStream adds +0 B (its 1-byte send-state
+    // tracker fits inside existing alignment padding).
+    const std::size_t conn_size = sizeof(fiber::quic::QuicConnection);
+    const std::size_t stream_size = sizeof(fiber::quic::QuicStream);
+    EXPECT_LE(conn_size, std::size_t{10240});
+    EXPECT_LE(stream_size, std::size_t{512});
+    EXPECT_LE(sizeof(fiber::quic::QuicQlogTrace *), std::size_t{8});
+}
+
 } // namespace

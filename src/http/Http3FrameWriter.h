@@ -15,9 +15,14 @@ class Http3QpackEncoderIoBufWriter;
 inline constexpr std::size_t kHttp3FrameHeaderReserve = 16;
 inline constexpr std::uint64_t kMaxHttp3FramePayloadLength = (1ULL << 62U) - 1U;
 
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 [[nodiscard]] common::IoResult<void> http3_finish_headers_frame(Http3QpackEncoderIoBufWriter &writer,
                                                                 mem::IoBufChain &frame, bool end_stream,
                                                                 std::size_t *payload_len_out = nullptr) noexcept;
+#else
+[[nodiscard]] common::IoResult<void> http3_finish_headers_frame(Http3QpackEncoderIoBufWriter &writer,
+                                                                mem::IoBufChain &frame, bool end_stream) noexcept;
+#endif
 
 [[nodiscard]] common::IoResult<mem::IoBuf> http3_build_data_frame_header(std::size_t payload_len) noexcept;
 

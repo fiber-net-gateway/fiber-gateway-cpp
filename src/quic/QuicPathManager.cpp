@@ -629,7 +629,9 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
                 continue;
             }
 
+#if FIBER_ENABLE_QLOG
             const std::size_t prev_mtu = path.mtu;
+#endif
             path.mtu = path.mtud;
             if (&path == active_) {
                 connection_.congestion().mtu = path.mtu;
@@ -645,8 +647,6 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
                                                   path.state == QuicPathState::Idle);
                 }
             }
-#else
-            (void) prev_mtu;
 #endif
             handled = true;
             break;

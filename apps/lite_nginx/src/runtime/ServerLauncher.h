@@ -13,6 +13,10 @@
 
 #include "RuntimeConfig.h"
 
+namespace fiber::quic {
+class QuicQlogDirectoryFactory;
+} // namespace fiber::quic
+
 namespace fiber::lite_nginx::upstream {
 class ConnectionPool;
 class UpstreamRegistry;
@@ -51,6 +55,7 @@ private:
     std::unique_ptr<DnsService> dns_{};
     std::unique_ptr<HttpScriptServicesImpl> script_services_{};
     std::unique_ptr<fiber::event::EventLoopGroup> worker_group_;
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory_;
     std::unique_ptr<fiber::http::Server> server_;
     std::vector<std::unique_ptr<ListenerTlsCredentials>> tls_credentials_;
     std::vector<BoundListener> bound_listeners_;

@@ -247,8 +247,10 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
                                                  std::uint32_t pto_count) noexcept {
     QuicTime lost_delay = max_time();
     QuicTime pto_delay = max_time();
+#if FIBER_ENABLE_QLOG
     QuicEncryptionLevel lost_level = QuicEncryptionLevel::Application;
     QuicEncryptionLevel pto_level = QuicEncryptionLevel::Application;
+#endif
     bool has_lost = false;
     bool has_pto = false;
 
@@ -273,7 +275,9 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
 
                 if (!has_lost || wait < lost_delay) {
                     lost_delay = wait;
+#if FIBER_ENABLE_QLOG
                     lost_level = level;
+#endif
                     has_lost = true;
                 }
             }
@@ -286,16 +290,26 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
         }
         if (!has_pto || wait < pto_delay) {
             pto_delay = wait;
+#if FIBER_ENABLE_QLOG
             pto_level = level;
+#endif
             has_pto = true;
         }
     }
 
     if (has_lost) {
+#if FIBER_ENABLE_QLOG
         return {.mode = QuicLossTimerMode::Lost, .level = lost_level, .delay = lost_delay};
+#else
+        return {.mode = QuicLossTimerMode::Lost, .delay = lost_delay};
+#endif
     }
     if (has_pto) {
+#if FIBER_ENABLE_QLOG
         return {.mode = QuicLossTimerMode::Pto, .level = pto_level, .delay = pto_delay};
+#else
+        return {.mode = QuicLossTimerMode::Pto, .delay = pto_delay};
+#endif
     }
     return {};
 }
