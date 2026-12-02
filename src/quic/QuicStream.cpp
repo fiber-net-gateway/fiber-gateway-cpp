@@ -12,12 +12,31 @@
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/quic/QuicConnection.h>
+#include <fiber/quic/QuicQlog.h>
 
 namespace fiber::quic {
 
 namespace {
 
 constexpr std::uint64_t kStreamTypeMask = 0x02;
+
+#if FIBER_ENABLE_QLOG
+[[nodiscard]] QuicQlogStreamState map_qlog_recv_state(QuicStreamRecvState state) noexcept {
+    switch (state) {
+        case QuicStreamRecvState::Open:
+            return QuicQlogStreamState::Receive;
+        case QuicStreamRecvState::SizeKnown:
+            return QuicQlogStreamState::SizeKnown;
+        case QuicStreamRecvState::ResetRecvd:
+            return QuicQlogStreamState::ResetReceived;
+        case QuicStreamRecvState::Stopped:
+            return QuicQlogStreamState::Stopped;
+        case QuicStreamRecvState::Closed:
+            return QuicQlogStreamState::DataRead;
+    }
+    return QuicQlogStreamState::Receive;
+}
+#endif
 
 } // namespace
 
@@ -501,6 +520,9 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
     if (!final_size) {
         return std::unexpected(final_size.error());
     }
+#if FIBER_ENABLE_QLOG
+    transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::ResetSent));
+#endif
     mark_send_aborted();
     notify_write_waiter(common::IoErr::BrokenPipe);
     if (conn_ == nullptr) {
@@ -560,6 +582,9 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
             (void) conn_->queue_reset_stream_frame(stream_id_, error_code, *final_size);
         }
         if (final_size) {
+#if FIBER_ENABLE_QLOG
+            transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::ResetSent));
+#endif
             mark_send_aborted();
         }
     }
@@ -644,6 +669,12 @@ common::IoResult<QuicStreamFrameEncodeStatus> QuicStream::encode_stream_frame(Qu
     frame.u.stream.has_length = encoded->has_length;
     frame.u.stream.fin = encoded->fin;
 
+#if FIBER_ENABLE_QLOG
+    if (encoded->fin) {
+        transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::DataSent));
+    }
+#endif
+
     if (has_send_work() && conn_ != nullptr) {
         (void) conn_->queue_stream_frame(*this);
     }
@@ -653,6 +684,11 @@ common::IoResult<QuicStreamFrameEncodeStatus> QuicStream::encode_stream_frame(Qu
 common::IoResult<void> QuicStream::mark_send_acked(std::size_t offset, std::size_t length, bool fin) noexcept {
     auto acked = send_queue_.mark_acked(offset, length, fin);
     if (acked) {
+#if FIBER_ENABLE_QLOG
+        if (send_queue_.fin_acked()) {
+            transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::DataReceived));
+        }
+#endif
         notify_write_waiter();
     }
     return acked;
@@ -725,6 +761,19 @@ void QuicStream::assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id,
     send_queue_.init(conn.recv_extent_pool());
     attached_to_connection_ = true;
     max_stream_data_ = std::max(max_stream_data_, conn.initial_stream_send_limit(stream_id_));
+#if FIBER_ENABLE_QLOG
+    qlog_send_state_ = static_cast<std::uint8_t>(QuicQlogStreamState::Ready);
+    if (bidirectional() || local_initiated_) {
+        transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::Send));
+    }
+    if (bidirectional() || !local_initiated_) {
+        if (QuicQlogTrace *qlog = conn.qlog(); qlog != nullptr) {
+            (void) qlog->emit_stream_state_updated(conn.loop().now(), stream_id_, bidirectional(),
+                                                   QuicQlogStreamSide::Receiving, QuicQlogStreamState::Ready,
+                                                   QuicQlogStreamState::Receive);
+        }
+    }
+#endif
 }
 
 void QuicStream::detach_from_connection() noexcept {
@@ -749,24 +798,47 @@ void QuicStream::release() noexcept {
 }
 
 void QuicStream::sync_recv_state_from_queue() noexcept {
+    QuicStreamRecvState next_state = QuicStreamRecvState::Open;
     if (recv_queue_.reset_received()) {
-        recv_state_ = QuicStreamRecvState::ResetRecvd;
-        return;
+        next_state = QuicStreamRecvState::ResetRecvd;
+    } else if (recv_queue_.stop_sending()) {
+        next_state = QuicStreamRecvState::Stopped;
+    } else if (recv_queue_.finished()) {
+        next_state = QuicStreamRecvState::Closed;
+    } else if (recv_queue_.has_final_size()) {
+        next_state = QuicStreamRecvState::SizeKnown;
     }
-    if (recv_queue_.stop_sending()) {
-        recv_state_ = QuicStreamRecvState::Stopped;
-        return;
+#if FIBER_ENABLE_QLOG
+    const QuicStreamRecvState prev_state = recv_state_;
+#endif
+    recv_state_ = next_state;
+#if FIBER_ENABLE_QLOG
+    if (prev_state != next_state && conn_ != nullptr && stream_id_assigned()) {
+        if (QuicQlogTrace *qlog = conn_->qlog(); qlog != nullptr) {
+            (void) qlog->emit_stream_state_updated(conn_->loop().now(), stream_id_, bidirectional(),
+                                                   QuicQlogStreamSide::Receiving, map_qlog_recv_state(prev_state),
+                                                   map_qlog_recv_state(next_state));
+        }
     }
-    if (recv_queue_.finished()) {
-        recv_state_ = QuicStreamRecvState::Closed;
-        return;
-    }
-    if (recv_queue_.has_final_size()) {
-        recv_state_ = QuicStreamRecvState::SizeKnown;
-        return;
-    }
-    recv_state_ = QuicStreamRecvState::Open;
+#endif
 }
+
+#if FIBER_ENABLE_QLOG
+void QuicStream::transition_qlog_send_state(std::uint8_t next_state) noexcept {
+    if (qlog_send_state_ == next_state) {
+        return;
+    }
+    const auto prev = static_cast<QuicQlogStreamState>(qlog_send_state_);
+    const auto next = static_cast<QuicQlogStreamState>(next_state);
+    qlog_send_state_ = next_state;
+    if (conn_ != nullptr && stream_id_assigned()) {
+        if (QuicQlogTrace *qlog = conn_->qlog(); qlog != nullptr) {
+            (void) qlog->emit_stream_state_updated(conn_->loop().now(), stream_id_, bidirectional(),
+                                                   QuicQlogStreamSide::Sending, prev, next);
+        }
+    }
+}
+#endif
 
 std::uint64_t QuicStream::stream_data_available() const noexcept {
     const std::uint64_t appended = send_queue_.total_appended_bytes();

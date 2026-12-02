@@ -237,6 +237,8 @@ struct HttpConfig {
     GzipSettings gzip;
     std::size_t client_max_body_size = 0;
     std::size_t script_max_heap_size = kDefaultScriptMaxHeapSize;
+    std::string quic_qlog_dir;
+    std::uint32_t quic_qlog_sample_rate = 1;
     // nullopt and Off both resolve to disabled at the root http scope.
     std::optional<AccessLogConfig> access_log;
 };

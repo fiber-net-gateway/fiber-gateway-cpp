@@ -1350,4 +1350,82 @@ http {
     EXPECT_NE(invalid_archive_name.error().message.find("archive_name"), std::string::npos);
 }
 
+TEST(LiteNginxConfigTest, ParsesAndValidatesQuicQlogDirectives) {
+    auto valid = ConfigLoader::load_from_string(R"(
+http {
+    listen 8443 ssl http3;
+    quic_qlog_dir logs/qlog;
+    quic_qlog_sample_rate 10;
+
+    server {
+        server_name localhost;
+        certificate /tmp/localhost.crt;
+        certificate_key /tmp/localhost.key;
+
+        location / {
+            proxy_pass http://127.0.0.1:9001;
+        }
+    }
+}
+)",
+                                                "/etc/lite_nginx/conf/nginx.conf");
+    ASSERT_TRUE(valid.has_value()) << valid.error().message;
+    EXPECT_EQ(valid->http.quic_qlog_dir, "/etc/lite_nginx/conf/logs/qlog");
+    EXPECT_EQ(valid->http.quic_qlog_sample_rate, 10U);
+
+    auto disabled_rate = ConfigLoader::load_from_string(R"(
+http {
+    listen 8080;
+    quic_qlog_dir /tmp/qlog;
+    quic_qlog_sample_rate 0;
+
+    server {
+        server_name localhost;
+        location / {
+            proxy_pass http://127.0.0.1:9001;
+        }
+    }
+}
+)",
+                                                        "qlog_disabled.conf");
+    ASSERT_TRUE(disabled_rate.has_value()) << disabled_rate.error().message;
+    EXPECT_EQ(disabled_rate->http.quic_qlog_dir, "/tmp/qlog");
+    EXPECT_EQ(disabled_rate->http.quic_qlog_sample_rate, 0U);
+
+    auto bad_rate = ConfigLoader::load_from_string(R"(
+http {
+    listen 8080;
+    quic_qlog_sample_rate not_a_number;
+
+    server {
+        server_name localhost;
+        location / {
+            proxy_pass http://127.0.0.1:9001;
+        }
+    }
+}
+)",
+                                                   "bad_qlog_rate.conf");
+    ASSERT_FALSE(bad_rate.has_value());
+    EXPECT_NE(bad_rate.error().message.find("quic_qlog_sample_rate"), std::string::npos);
+
+    auto duplicate_dir = ConfigLoader::load_from_string(R"(
+http {
+    listen 8080;
+    quic_qlog_dir /tmp/qlog1;
+    quic_qlog_dir /tmp/qlog2;
+
+    server {
+        server_name localhost;
+        location / {
+            proxy_pass http://127.0.0.1:9001;
+        }
+    }
+}
+)",
+                                                        "dup_qlog_dir.conf");
+    ASSERT_FALSE(duplicate_dir.has_value());
+    EXPECT_NE(duplicate_dir.error().message.find("must not be repeated"), std::string::npos);
+}
+
 } // namespace

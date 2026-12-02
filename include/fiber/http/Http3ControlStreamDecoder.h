@@ -24,6 +24,7 @@ class Http3ControlStreamDecoder {
 public:
     [[nodiscard]] Http3ParseStatus parse(mem::IoBufChain &in, Http3ControlStreamEvent &event) noexcept;
     [[nodiscard]] Http3ParseError error() const noexcept { return error_; }
+    [[nodiscard]] const Http3FrameHeader &last_frame_header() const noexcept { return header_; }
     void reset() noexcept;
 
 private:

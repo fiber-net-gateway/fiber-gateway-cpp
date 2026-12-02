@@ -257,6 +257,8 @@ std::expected<RuntimeConfig, RuntimeError> RuntimeBuilder::build(const config::M
     runtime.upstreams.reserve(config.http.upstreams.size());
     runtime.servers.reserve(config.http.servers.size());
     runtime.listeners.reserve(config.http.listens.size());
+    runtime.quic_qlog_dir = config.http.quic_qlog_dir;
+    runtime.quic_qlog_sample_rate = config.http.quic_qlog_sample_rate;
 
     std::unordered_map<std::string, std::uint32_t> upstream_indices;
     upstream_indices.reserve((config.http.upstreams.size() * 2) + 4);

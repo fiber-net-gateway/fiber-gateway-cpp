@@ -1732,6 +1732,8 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
     bool seen_access_log = false;
     bool seen_client_max_body_size = false;
     bool seen_script_max_heap_size = false;
+    bool seen_quic_qlog_dir = false;
+    bool seen_quic_qlog_sample_rate = false;
     GzipSettingsBuilder gzip_settings;
 
     for (const auto &child: directive.children) {
@@ -1797,6 +1799,42 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
             }
             http.script_max_heap_size = *size;
             seen_script_max_heap_size = true;
+            continue;
+        }
+        if (child.name == "quic_qlog_dir") {
+            if (seen_quic_qlog_dir) {
+                return std::unexpected(make_error(child, "quic_qlog_dir must not be repeated in http"));
+            }
+            if (child.has_block || child.args.size() != 1 || child.args[0].empty()) {
+                return std::unexpected(make_error(child, "quic_qlog_dir expects exactly one directory path argument"));
+            }
+            if (contains_variable(child.args[0])) {
+                return std::unexpected(make_error(child, "quic_qlog_dir does not support variables"));
+            }
+            http.quic_qlog_dir = resolve_config_path(child.location.source_name, child.args[0]);
+            seen_quic_qlog_dir = true;
+            continue;
+        }
+        if (child.name == "quic_qlog_sample_rate") {
+            if (seen_quic_qlog_sample_rate) {
+                return std::unexpected(make_error(child, "quic_qlog_sample_rate must not be repeated in http"));
+            }
+            if (child.has_block || child.args.size() != 1 || child.args[0].empty()) {
+                return std::unexpected(
+                        make_error(child, "quic_qlog_sample_rate expects exactly one non-negative integer argument"));
+            }
+            if (contains_variable(child.args[0])) {
+                return std::unexpected(make_error(child, "quic_qlog_sample_rate does not support variables"));
+            }
+            std::uint64_t parsed = 0;
+            const std::string_view raw = child.args[0];
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() ||
+                parsed > std::numeric_limits<std::uint32_t>::max()) {
+                return std::unexpected(make_error(child, "quic_qlog_sample_rate must be a 32-bit unsigned integer"));
+            }
+            http.quic_qlog_sample_rate = static_cast<std::uint32_t>(parsed);
+            seen_quic_qlog_sample_rate = true;
             continue;
         }
         if (child.name == "server") {

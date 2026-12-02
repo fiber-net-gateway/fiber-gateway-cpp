@@ -21,6 +21,9 @@ struct QuicLossRecoveryResult {
 
 struct QuicLossDetectionTimer {
     QuicLossTimerMode mode = QuicLossTimerMode::None;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    QuicEncryptionLevel level = QuicEncryptionLevel::Application;
+#endif
     QuicTime delay{0};
 };
 

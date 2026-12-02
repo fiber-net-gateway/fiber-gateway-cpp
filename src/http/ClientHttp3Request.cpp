@@ -13,6 +13,7 @@
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/HttpHeaderLimits.h>
+#include <fiber/quic/QuicQlog.h>
 #include "http/Http3FrameWriter.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
 #include "http/Huffman.h"
@@ -23,6 +24,27 @@ namespace fiber::http {
 namespace {
 
 constexpr std::size_t kHttp3ReadChunkSize = static_cast<const std::size_t>(16 * 1024);
+
+#if FIBER_ENABLE_QLOG
+void emit_h3_qlog_frame(quic::QuicStream &stream, bool created, std::uint64_t frame_type,
+                        std::uint64_t payload_length) noexcept {
+    if (!stream.stream_id_assigned()) {
+        return;
+    }
+    quic::QuicConnection *quic = stream.connection();
+    if (quic == nullptr) {
+        return;
+    }
+    if (quic::QuicQlogTrace *qlog = quic->qlog(); qlog != nullptr) {
+        const auto now = quic->loop().now();
+        if (created) {
+            (void) qlog->emit_http_frame_created(now, stream.stream_id(), frame_type, payload_length);
+        } else {
+            (void) qlog->emit_http_frame_parsed(now, stream.stream_id(), frame_type, payload_length);
+        }
+    }
+}
+#endif
 
 using TimePoint = std::chrono::steady_clock::time_point;
 
@@ -296,6 +318,9 @@ ClientHttp3Request::write_data_frame_header(std::size_t payload_len, std::chrono
     if (!*header) {
         co_return common::IoResult<void>{};
     }
+#if FIBER_ENABLE_QLOG
+    emit_h3_qlog_frame(stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), payload_len);
+#endif
 
     mem::IoBufChain frame;
     if (!frame.append(std::move(*header))) {
@@ -421,10 +446,18 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
     }
 
     mem::IoBufChain frame;
+#if FIBER_ENABLE_QLOG
+    std::size_t payload_len = 0;
+    auto finished = http3_finish_headers_frame(writer, frame, end_stream, &payload_len);
+#else
     auto finished = http3_finish_headers_frame(writer, frame, end_stream);
+#endif
     if (!finished) {
         co_return std::unexpected(finished.error());
     }
+#if FIBER_ENABLE_QLOG
+    emit_h3_qlog_frame(stream_, true, static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
+#endif
 
     request_method_ = head.method;
     request_content_length_seen_ = content_length_seen;
@@ -506,6 +539,11 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(mem::Io
     if (!prepared) {
         co_return std::unexpected(prepared.error());
     }
+#if FIBER_ENABLE_QLOG
+    if (body_len > 0) {
+        emit_h3_qlog_frame(stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
+    }
+#endif
     auto written = co_await write_frame(chunk, remaining_timeout(deadline));
     if (!written) {
         co_return std::unexpected(written.error());
@@ -727,10 +765,18 @@ async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const Http
     }
 
     mem::IoBufChain frame;
+#if FIBER_ENABLE_QLOG
+    std::size_t payload_len = 0;
+    auto finished = http3_finish_headers_frame(writer, frame, true, &payload_len);
+#else
     auto finished = http3_finish_headers_frame(writer, frame, true);
+#endif
     if (!finished) {
         co_return std::unexpected(finished.error());
     }
+#if FIBER_ENABLE_QLOG
+    emit_h3_qlog_frame(stream_, true, static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
+#endif
     auto written = co_await write_frame(frame, timeout);
     if (!written) {
         co_return written;
@@ -749,6 +795,9 @@ Http3ParseStatus ClientHttp3Request::parse_frame_header_once() noexcept {
         current_frame_ = frame_parser_.header();
         frame_parser_.reset();
         frame_header_in_progress_ = false;
+#if FIBER_ENABLE_QLOG
+        emit_h3_qlog_frame(stream_, false, current_frame_.type, current_frame_.length);
+#endif
     }
     return status;
 }

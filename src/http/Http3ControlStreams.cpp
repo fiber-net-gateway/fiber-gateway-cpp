@@ -10,14 +10,27 @@
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/http/Http3Codec.h>
 #include <fiber/http/Http3ControlStreamDecoder.h>
+#include <fiber/quic/QuicQlog.h>
 #include "http/Http3ControlStreamEncoder.h"
 #include "http/Http3QpackControlStreamDecoder.h"
+#include "quic/QuicTransportCodec.h"
 
 namespace fiber::http {
 
 namespace {
 
 constexpr std::size_t kHttp3ReadChunkSize = 4096;
+
+#if FIBER_ENABLE_QLOG
+[[nodiscard]] quic::QuicQlogHttp3Settings to_qlog_settings(const Http3Settings &settings) noexcept {
+    return quic::QuicQlogHttp3Settings{
+            .qpack_max_table_capacity = settings.qpack_max_table_capacity,
+            .qpack_blocked_streams = settings.qpack_blocked_streams,
+            .max_field_section_size = settings.max_field_section_size,
+            .enable_connect_protocol = settings.enable_connect_protocol,
+    };
+}
+#endif
 
 [[nodiscard]] std::uint64_t error_value(Http3ErrorCode error) noexcept { return static_cast<std::uint64_t>(error); }
 
@@ -81,6 +94,15 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
             co_return std::unexpected(common::IoErr::WouldBlock);
         }
     }
+#if FIBER_ENABLE_QLOG
+    if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
+        const auto now = quic_.loop().now();
+        (void) qlog->emit_http_parameters_set(now, true, to_qlog_settings(local_settings_));
+        (void) qlog->emit_http_frame_created(now, local_control_stream_->stream_id(),
+                                             static_cast<std::uint64_t>(Http3FrameType::Settings),
+                                             http3_settings_payload_len(local_settings_));
+    }
+#endif
 
     co_return common::IoResult<void>{};
 }
@@ -94,6 +116,11 @@ common::IoResult<void> Http3ControlStreams::apply_peer_settings(const Http3Setti
     }
     peer_settings_ = settings;
     peer_settings_received_ = true;
+#if FIBER_ENABLE_QLOG
+    if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
+        (void) qlog->emit_http_parameters_set(quic_.loop().now(), false, to_qlog_settings(settings));
+    }
+#endif
     return {};
 }
 
@@ -187,6 +214,13 @@ async::DetachedTask Http3ControlStreams::run_peer_uni_stream(quic::QuicStream::L
                     co_return;
                 }
                 if (status == Http3ParseStatus::Done) {
+#if FIBER_ENABLE_QLOG
+                    if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
+                        const Http3FrameHeader &hdr = decoder.last_frame_header();
+                        (void) qlog->emit_http_frame_parsed(quic_.loop().now(), reader.lease->stream_id(), hdr.type,
+                                                            hdr.length);
+                    }
+#endif
                     if (event.type == Http3ControlStreamEventType::Settings) {
                         auto applied = apply_peer_settings(event.settings);
                         if (!applied) {
@@ -348,6 +382,13 @@ async::Task<common::IoResult<void>> Http3ControlStreams::send_goaway(std::uint64
             co_return std::unexpected(written ? common::IoErr::WouldBlock : written.error());
         }
     }
+#if FIBER_ENABLE_QLOG
+    if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
+        (void) qlog->emit_http_frame_created(quic_.loop().now(), local_control_stream_->stream_id(),
+                                             static_cast<std::uint64_t>(Http3FrameType::Goaway),
+                                             quic::quic_varint_len(id));
+    }
+#endif
     co_return common::IoResult<void>{};
 }
 async::Task<void> Http3ControlStreams::join_readers() noexcept { co_await peer_reader_group_.join(); }

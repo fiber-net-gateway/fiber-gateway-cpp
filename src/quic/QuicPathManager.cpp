@@ -11,6 +11,7 @@
 #include <fiber/quic/QuicFrame.h>
 #include <fiber/quic/QuicPacketNumberSpace.h>
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicQlog.h>
 
 namespace fiber::quic {
 
@@ -208,6 +209,9 @@ bool QuicPathManager::set_active(QuicPath &path) noexcept {
     if (!path.allocated) {
         return false;
     }
+#if FIBER_ENABLE_QLOG
+    const bool switched = active_ != nullptr && active_ != &path;
+#endif
     if (active_ != nullptr && active_ != &path && active_->allocated) {
         active_->tag = QuicPathTag::Backup;
     }
@@ -216,6 +220,12 @@ bool QuicPathManager::set_active(QuicPath &path) noexcept {
     connection_.options_.remote_addr = path.remote;
     connection_.options_.local_addr = path.local;
     connection_.options_.remote_connection_id = path.remote_connection_id;
+#if FIBER_ENABLE_QLOG
+    if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
+        (void) qlog->emit_path_assigned(connection_.loop().now(), path.seqnum, path.local, path.remote, path.validated,
+                                        switched ? "migration" : "active");
+    }
+#endif
     return true;
 }
 
@@ -362,6 +372,9 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         clear_frames(path, QuicFrameType::PathChallenge);
 
         const bool active = &path == active_;
+#if FIBER_ENABLE_QLOG
+        const std::size_t prev_mtu = path.mtu;
+#endif
         if (active) {
             bool reset_congestion = true;
             if (QuicPath *backup = find(QuicPathTag::Backup)) {
@@ -381,6 +394,15 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         path.state = QuicPathState::Idle;
         path.expires = QuicTime{0};
         path.tries = 0;
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
+            const auto event_now = connection_.loop().now();
+            if (path.mtu != prev_mtu) {
+                (void) qlog->emit_mtu_updated(event_now, prev_mtu, path.mtu, false);
+            }
+            (void) qlog->emit_path_assigned(event_now, path.seqnum, path.local, path.remote, true, "validated");
+        }
+#endif
         if (active) {
             connection_.options_.remote_addr = path.remote;
             connection_.options_.local_addr = path.local;
@@ -450,6 +472,12 @@ common::IoResult<bool> QuicPathManager::expire_validation(QuicPath &path, QuicTi
 
     path.validated = false;
     path.state = QuicPathState::Idle;
+#if FIBER_ENABLE_QLOG
+    if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
+        (void) qlog->emit_path_assigned(connection_.loop().now(), path.seqnum, path.local, path.remote, false,
+                                        "validation_failed");
+    }
+#endif
 
     if (&path == active_) {
         QuicPath *backup = find(QuicPathTag::Backup);
@@ -601,6 +629,9 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
                 continue;
             }
 
+#if FIBER_ENABLE_QLOG
+            const std::size_t prev_mtu = path.mtu;
+#endif
             path.mtu = path.mtud;
             if (&path == active_) {
                 connection_.congestion().mtu = path.mtu;
@@ -609,6 +640,14 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
             if (!discovered) {
                 return std::unexpected(discovered.error());
             }
+#if FIBER_ENABLE_QLOG
+            if (prev_mtu != path.mtu) {
+                if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
+                    (void) qlog->emit_mtu_updated(connection_.loop().now(), prev_mtu, path.mtu,
+                                                  path.state == QuicPathState::Idle);
+                }
+            }
+#endif
             handled = true;
             break;
         }

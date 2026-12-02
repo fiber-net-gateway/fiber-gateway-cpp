@@ -191,6 +191,8 @@ struct RuntimeConfig {
     std::vector<ListenerRuntime> listeners;
     ConnectionPoolRuntime connection_pool;
     GzipRuntime gzip;
+    std::string quic_qlog_dir;
+    std::uint32_t quic_qlog_sample_rate = 1;
     // Shared across serial script compilation in this runtime. Dynamic constant userdata is
     // owned by the immutable package attached to each script-bearing runtime object; fixed
     // exchange constant userdata has static storage.

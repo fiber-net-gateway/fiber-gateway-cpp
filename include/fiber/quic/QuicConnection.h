@@ -40,6 +40,7 @@ namespace fiber::quic {
 struct QuicTransportParams;
 struct QuicPacketHeader;
 struct QuicReceivedDatagram;
+class QuicQlogTrace;
 class QuicSendScheduler;
 class QuicUdpEndpoint;
 
@@ -895,6 +896,14 @@ public:
     [[nodiscard]] const QuicCongestionState &congestion() const noexcept { return congestion_; }
     [[nodiscard]] QuicRttState &rtt() noexcept { return rtt_; }
     [[nodiscard]] const QuicRttState &rtt() const noexcept { return rtt_; }
+    [[nodiscard]] const QuicPacerState &pacer() const noexcept { return pacer_; }
+#if FIBER_ENABLE_QLOG
+    [[nodiscard]] QuicQlogTrace *qlog() noexcept { return qlog_; }
+    [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return qlog_; }
+#else
+    [[nodiscard]] QuicQlogTrace *qlog() noexcept { return nullptr; }
+    [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return nullptr; }
+#endif
     [[nodiscard]] std::uint64_t reset_packet_number() const noexcept { return reset_packet_number_; }
     [[nodiscard]] std::uint32_t pto_count() const noexcept { return pto_count_; }
     [[nodiscard]] QuicLossTimerMode loss_timer_mode() const noexcept { return loss_timer_mode_; }
@@ -1255,6 +1264,9 @@ private:
     std::chrono::milliseconds last_cc_msec_{0};
     // Coroutines parked in wait_closed(): counted from attach to detach.
     async::LocalWaitGroup closed_{};
+#if FIBER_ENABLE_QLOG
+    QuicQlogTrace *qlog_ = nullptr;
+#endif
 
     friend class QuicStream;
     friend class QuicStream::WriteAwaiter;

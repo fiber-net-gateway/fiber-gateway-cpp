@@ -4,6 +4,7 @@
 #include <limits>
 
 #include <fiber/quic/QuicProtocol.h>
+#include <fiber/quic/QuicQlog.h>
 
 namespace fiber::quic {
 
@@ -150,6 +151,22 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
 
             if (front->packet_len != 0) {
                 record_ecn_probe_lost(connection, *front);
+#if FIBER_ENABLE_QLOG
+                const QuicTime prev_recovery_start = connection.congestion().recovery_start;
+                if (QuicQlogTrace *qlog = connection.qlog()) {
+                    QuicPacketType pkt_type = QuicPacketType::Short;
+                    if (level == QuicEncryptionLevel::Initial) {
+                        pkt_type = QuicPacketType::Initial;
+                    } else if (level == QuicEncryptionLevel::Handshake) {
+                        pkt_type = QuicPacketType::Handshake;
+                    } else if (front->zero_rtt) {
+                        pkt_type = QuicPacketType::ZeroRtt;
+                    }
+                    (void) qlog->emit_packet_lost(connection.loop().now(), pkt_type, front->packet_number,
+                                                  time_lost ? QuicQlogLossTrigger::TimeThreshold
+                                                            : QuicQlogLossTrigger::ReorderingThreshold);
+                }
+#endif
                 const bool unblocked =
                         quic_congestion_on_loss(connection.congestion(),
                                                 QuicLossSample{.packet_len = front->packet_len,
@@ -158,6 +175,14 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
                                                                .ignore_loss = front->ignore_loss},
                                                 connection.reset_packet_number(), now, connection.congestion().mtu);
                 result.unblocked = result.unblocked || unblocked;
+#if FIBER_ENABLE_QLOG
+                if (connection.congestion().recovery_start != prev_recovery_start) {
+                    if (QuicQlogTrace *qlog = connection.qlog()) {
+                        (void) qlog->maybe_emit_congestion_state(connection.loop().now(),
+                                                                 QuicQlogCongestionState::Recovery, "packet_lost");
+                    }
+                }
+#endif
             }
 
             (void) space.sent_frames.pop_front();
@@ -199,8 +224,22 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
                                             connection.rtt(), connection.peer_transport().params.max_ack_delay)) {
         quic_congestion_on_persistent_congestion(connection.congestion(), quic_oldest_sent_time(connection),
                                                  connection.congestion().mtu);
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = connection.qlog()) {
+            (void) qlog->maybe_emit_congestion_state(
+                    connection.loop().now(), QuicQlogCongestionState::PersistentCongestion, "persistent_congestion");
+        }
+#endif
     }
 
+#if FIBER_ENABLE_QLOG
+    if (result.lost_frames) {
+        if (QuicQlogTrace *qlog = connection.qlog()) {
+            (void) qlog->maybe_emit_recovery_metrics(connection.loop().now(), connection.rtt(), connection.congestion(),
+                                                     connection.pacer(), connection.pto_count());
+        }
+    }
+#endif
     return result;
 }
 
@@ -208,6 +247,10 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
                                                  std::uint32_t pto_count) noexcept {
     QuicTime lost_delay = max_time();
     QuicTime pto_delay = max_time();
+#if FIBER_ENABLE_QLOG
+    QuicEncryptionLevel lost_level = QuicEncryptionLevel::Application;
+    QuicEncryptionLevel pto_level = QuicEncryptionLevel::Application;
+#endif
     bool has_lost = false;
     bool has_pto = false;
 
@@ -232,6 +275,9 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
 
                 if (!has_lost || wait < lost_delay) {
                     lost_delay = wait;
+#if FIBER_ENABLE_QLOG
+                    lost_level = level;
+#endif
                     has_lost = true;
                 }
             }
@@ -244,15 +290,26 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
         }
         if (!has_pto || wait < pto_delay) {
             pto_delay = wait;
+#if FIBER_ENABLE_QLOG
+            pto_level = level;
+#endif
             has_pto = true;
         }
     }
 
     if (has_lost) {
+#if FIBER_ENABLE_QLOG
+        return {.mode = QuicLossTimerMode::Lost, .level = lost_level, .delay = lost_delay};
+#else
         return {.mode = QuicLossTimerMode::Lost, .delay = lost_delay};
+#endif
     }
     if (has_pto) {
+#if FIBER_ENABLE_QLOG
+        return {.mode = QuicLossTimerMode::Pto, .level = pto_level, .delay = pto_delay};
+#else
         return {.mode = QuicLossTimerMode::Pto, .delay = pto_delay};
+#endif
     }
     return {};
 }

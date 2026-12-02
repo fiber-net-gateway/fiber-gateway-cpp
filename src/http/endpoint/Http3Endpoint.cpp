@@ -47,6 +47,7 @@ public:
         endpoint_options.udp.reuse_addr = true;
         endpoint_options.udp.reuse_port = endpoint_options.udp.reuse_port || reuse_port;
         endpoint_options.send = options_->send;
+        endpoint_options.qlog = options_->qlog;
 
         quic::QuicUdpEndpoint::ServerAdmissionOptions admission{};
         if (options_->quic_supported_version_count > 0) {
