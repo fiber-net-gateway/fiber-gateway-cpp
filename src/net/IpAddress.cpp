@@ -75,6 +75,19 @@ bool IpAddress::is_multicast() const noexcept {
     return false;
 }
 
+bool IpAddress::is_v4_mapped() const noexcept {
+    if (!is_v6()) {
+        return false;
+    }
+    // ::ffff:0:0/96: 80 zero bits, 16 one bits, then the embedded IPv4 address.
+    for (std::size_t i = 0; i < 10; ++i) {
+        if (bytes_[i] != 0) {
+            return false;
+        }
+    }
+    return bytes_[10] == 0xFF && bytes_[11] == 0xFF;
+}
+
 bool IpAddress::parse(std::string_view text, IpAddress &out) noexcept {
     if (text.empty()) {
         return false;

@@ -718,6 +718,114 @@ TEST(UdpSocketTest, RecvPacketReportsLocalAddressAndEcn) {
     group.join();
 }
 
+DetachedTask server_recv_packet_v4(fiber::event::EventLoop *loop, std::promise<uint16_t> *port_promise,
+                                   std::promise<PacketMetadataOutcome> *done_promise) {
+    auto *server = new fiber::net::UdpSocket(*loop);
+    fiber::net::UdpBindOptions options{};
+    options.recv_packet_info = true;
+    options.recv_ecn = true;
+
+    auto bind_result = server->bind(fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 0), options);
+    if (!bind_result) {
+        port_promise->set_value(0);
+        done_promise->set_value(PacketMetadataOutcome{.err = bind_result.error()});
+        delete server;
+        co_return;
+    }
+
+    port_promise->set_value(server->local_addr().port());
+
+    std::array<char, 32> buf{};
+    auto recv_result = co_await server->recv_packet(buf.data(), buf.size());
+    PacketMetadataOutcome outcome;
+    if (!recv_result) {
+        outcome.err = recv_result.error();
+    } else {
+        outcome.err = fiber::common::IoErr::None;
+        outcome.peer = recv_result->peer;
+        outcome.local = recv_result->local;
+        outcome.ecn = recv_result->ecn;
+    }
+
+    server->close();
+    delete server;
+    done_promise->set_value(outcome);
+}
+
+DetachedTask client_send_v4_mapped_packet_with_ecn(fiber::event::EventLoop *loop, uint16_t port,
+                                                   std::promise<fiber::common::IoErr> *done_promise) {
+    // Dual-stack AF_INET6 sender addressing an IPv4 peer in v4-mapped form,
+    // with the v4-mapped local a dual-stack listener learns from a received
+    // IPv4 packet -- the address shape of every server-to-IPv4-client reply.
+    auto *client = new fiber::net::UdpSocket(*loop);
+    auto bind_result = client->bind(fiber::net::SocketAddress(fiber::net::IpAddress::any_v6(), 0), {});
+    if (!bind_result) {
+        done_promise->set_value(bind_result.error());
+        delete client;
+        co_return;
+    }
+
+    fiber::net::IpAddress mapped_peer;
+    if (!fiber::net::IpAddress::parse("::ffff:127.0.0.1", mapped_peer)) {
+        done_promise->set_value(fiber::common::IoErr::Invalid);
+        client->close();
+        delete client;
+        co_return;
+    }
+
+    constexpr std::string_view message = "ecn-v4-mapped";
+    fiber::net::UdpPacketSendSpec spec;
+    spec.buf = message.data();
+    spec.len = message.size();
+    spec.peer = fiber::net::SocketAddress(mapped_peer, port);
+    spec.local = fiber::net::SocketAddress(mapped_peer, port);
+    spec.has_local = true;
+    spec.ecn = fiber::net::UdpEcn::Ect0;
+
+    auto send_result = co_await client->send_packet(spec);
+    done_promise->set_value(send_result ? fiber::common::IoErr::None : send_result.error());
+    client->close();
+    delete client;
+}
+
+TEST(UdpSocketTest, DualStackSendToV4MappedPeerMarksEcn) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    std::promise<uint16_t> port_promise;
+    std::promise<PacketMetadataOutcome> server_promise;
+    std::promise<fiber::common::IoErr> client_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    auto client_future = client_promise.get_future();
+
+    fiber::async::spawn(group.at(0),
+                        [&]() { return server_recv_packet_v4(&group.at(0), &port_promise, &server_promise); });
+
+    uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+
+    fiber::async::spawn(group.at(0),
+                        [&]() { return client_send_v4_mapped_packet_with_ecn(&group.at(0), port, &client_promise); });
+
+    ASSERT_EQ(server_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(client_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    PacketMetadataOutcome server_result = server_future.get();
+    EXPECT_EQ(client_future.get(), fiber::common::IoErr::None);
+    EXPECT_EQ(server_result.err, fiber::common::IoErr::None);
+    // The kernel hands a v4-mapped destination to the IPv4 send path, which
+    // parses only SOL_IP control messages: cmsg forms keyed by the sockaddr
+    // family (IPV6_PKTINFO/IPV6_TCLASS) would silently drop both the source
+    // address and the ECT marking.
+    EXPECT_EQ(server_result.ecn, fiber::net::UdpEcn::Ect0);
+    EXPECT_EQ(server_result.peer.ip(), fiber::net::IpAddress::loopback_v4());
+    EXPECT_EQ(server_result.local.ip(), fiber::net::IpAddress::loopback_v4());
+
+    group.stop();
+    group.join();
+}
+
 TEST(UdpSocketTest, TrySendPacketsSendsWholeBatch) {
     fiber::event::EventLoopGroup group(1);
     group.start();
