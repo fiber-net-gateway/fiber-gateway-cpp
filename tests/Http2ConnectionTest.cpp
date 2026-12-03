@@ -681,48 +681,48 @@ struct DecodedHeaderBlock {
     std::string pending_name;
     std::uint64_t pending_name_hash = 0;
 
-    static fiber::common::IoErr on_indexed_field(void *ctx,
-                                                 fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
+
+    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         self->fields.emplace_back(std::string(entry.name), std::string(entry.value));
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_indexed_name(void *ctx,
-                                                fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         self->pending_name.assign(entry.name.data(), entry.name.size());
         self->pending_name_hash = entry.name_hash;
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         self->pending_name.assign(reinterpret_cast<const char *>(data), len);
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name.assign(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         auto result = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->pending_name.data()), decoded_len, true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
-                                             fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
+                                     fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         std::string value(reinterpret_cast<const char *>(data), len);
         self->fields.emplace_back(self->pending_name, std::move(value));
@@ -733,23 +733,23 @@ struct DecodedHeaderBlock {
         }
         self->pending_name.clear();
         self->pending_name_hash = 0;
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
-                                                 fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
+                                         fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         std::string value(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         auto result = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(value.data()), decoded_len, true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->fields.emplace_back(self->pending_name, std::move(value));
         if (out) {
@@ -759,7 +759,7 @@ struct DecodedHeaderBlock {
         }
         self->pending_name.clear();
         self->pending_name_hash = 0;
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     static const fiber::http::Http2HpackDecoder::Ops &ops() noexcept {
@@ -834,7 +834,8 @@ std::vector<std::pair<std::string, std::string>> decode_header_block(const std::
 
     DecodedHeaderBlock decoded;
     decoder.begin_block(&decoded, &DecodedHeaderBlock::ops());
-    EXPECT_EQ(decoder.decode(header_block.data(), header_block.size(), true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(header_block.data(), header_block.size(), true),
+              fiber::http::Http2HpackDecoder::DecodeStatus::Ok);
     return decoded.fields;
 }
 
@@ -8785,6 +8786,187 @@ TEST(Http2ConnectionTest, ServerRejectsRequestBodyDisagreeingWithContentLength) 
             const auto *rst = find_frame(frames, kRstStreamFrameType, sid);
             ASSERT_NE(rst, nullptr) << describe_frames(frames);
             EXPECT_EQ(frame_payload_u32(*rst), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        }
+    });
+}
+
+TEST(Http2ConnectionTest, ServerSendsCompressionErrorGoawayOnInvalidHuffmanHeader) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        // Literal without indexing, indexed name :authority (1), Huffman length 1, 0xff (invalid EOS padding).
+        const std::string bad_huffman("\x01\x81\xff", 3);
+        wire += make_frame(static_cast<std::uint32_t>(bad_huffman.size()), kHeadersFrameType, 0x5, 1, bad_huffman);
+
+        fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; };
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+
+        ASSERT_FALSE(outcome.result.has_value());
+        const auto frames = parse_frames(outcome.written);
+        const auto *goaway = find_frame(frames, 0x7, 0);
+        ASSERT_NE(goaway, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*goaway, 4),
+                  static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::CompressionError));
+    });
+}
+
+TEST(Http2ConnectionTest, ServerPreservesHpackDynamicTableAcrossRejectedHeaderBlock) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        // Stream 1 HEADERS (END_STREAM, no END_HEADERS): valid pseudo-headers + invalid uppercase header "X-Upper: 1".
+        std::string stream1_part1;
+        stream1_part1.push_back(static_cast<char>(0x82)); // :method: GET
+        stream1_part1.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream1_part1.append("\x01\x0b"
+                             "example.com",
+                             13); // :authority: example.com
+        stream1_part1.push_back(static_cast<char>(0x84)); // :path: /
+        stream1_part1.append("\x40\x07"
+                             "X-Upper\x01"
+                             "1",
+                             11); // invalid header (incrementally indexed)
+        wire += make_frame(static_cast<std::uint32_t>(stream1_part1.size()), kHeadersFrameType, 0x1, 1, stream1_part1);
+
+        // Stream 1 CONTINUATION (END_HEADERS): incrementally indexed "x-synced: ok-from-table" -> dynamic index 62.
+        const std::string stream1_part2("\x40\x08x-synced\x0dok-from-table", 24);
+        wire += make_frame(static_cast<std::uint32_t>(stream1_part2.size()),
+                           static_cast<std::uint8_t>(fiber::http::Http2FrameType::Continuation), 0x4, 1, stream1_part2);
+
+        // Stream 3 HEADERS (END_STREAM | END_HEADERS): references dynamic index 62 (0xbe) -> "x-synced: ok-from-table".
+        std::string stream3_block;
+        stream3_block.push_back(static_cast<char>(0x82)); // :method: GET
+        stream3_block.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream3_block.append("\x01\x0b"
+                             "example.com",
+                             13); // :authority: example.com
+        stream3_block.push_back(static_cast<char>(0x84)); // :path: /
+        stream3_block.push_back(static_cast<char>(0xbe)); // dynamic index 62: x-synced: ok-from-table
+        wire += make_frame(static_cast<std::uint32_t>(stream3_block.size()), kHeadersFrameType, 0x5, 3, stream3_block);
+
+        auto seen_values = std::make_shared<std::vector<std::string>>();
+        fiber::http::HttpHandler handler =
+                [seen_values](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            seen_values->emplace_back(exchange.request_headers().get("x-synced"));
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(seen_values->size(), 1U);
+        EXPECT_EQ((*seen_values)[0], "ok-from-table");
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *rst1 = find_frame(frames, kRstStreamFrameType, 1);
+        ASSERT_NE(rst1, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*rst1), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 3), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerValidatesIndexedStaticAndDynamicHeaders) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        auto make_req_prefix = []() {
+            std::string block;
+            block.push_back(static_cast<char>(0x82)); // :method: GET
+            block.push_back(static_cast<char>(0x87)); // :scheme: https
+            block.append("\x01\x0b"
+                         "example.com",
+                         13); // :authority: example.com
+            block.push_back(static_cast<char>(0x84)); // :path: /
+            return block;
+        };
+
+        // Stream 1: static indexed field 57 (transfer-encoding: "") -> RST_STREAM(PROTOCOL_ERROR).
+        {
+            std::string block = make_req_prefix();
+            block.push_back(static_cast<char>(0xb9)); // 0x80 | 57
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 1, block);
+        }
+
+        // Stream 3: static indexed name 57 (transfer-encoding) + literal "chunked" -> RST_STREAM(PROTOCOL_ERROR).
+        {
+            std::string block = make_req_prefix();
+            block.append("\x0f\x2a\x07"
+                         "chunked",
+                         10); // 15 + 42 = 57
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 3, block);
+        }
+
+        // Stream 5: incrementally indexed invalid uppercase "X-Upper: 1" -> RST_STREAM(PROTOCOL_ERROR),
+        // inserted at dynamic index 62.
+        {
+            std::string block = make_req_prefix();
+            block.append("\x40\x07"
+                         "X-Upper\x01"
+                         "1",
+                         11);
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 5, block);
+        }
+
+        // Stream 7: references dynamic index 62 ("X-Upper: 1") -> STILL RST_STREAM(PROTOCOL_ERROR).
+        {
+            std::string block = make_req_prefix();
+            block.push_back(static_cast<char>(0xbe)); // 0x80 | 62
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 7, block);
+        }
+
+        // Stream 9: valid incrementally indexed "te: trailers" -> 200 OK, inserted at dynamic index 62.
+        {
+            std::string block = make_req_prefix();
+            block.append("\x40\x02te\x08trailers", 13);
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 9, block);
+        }
+
+        // Stream 11: references dynamic index 62 ("te: trailers") -> 200 OK.
+        {
+            std::string block = make_req_prefix();
+            block.push_back(static_cast<char>(0xbe)); // 0x80 | 62
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 11, block);
+        }
+
+        // Stream 13: dynamic indexed name 62 ("te") + literal "gzip" -> RST_STREAM(PROTOCOL_ERROR).
+        {
+            std::string block = make_req_prefix();
+            block.append("\x0f\x2f\x04gzip", 7); // 15 + 47 = 62
+            wire += make_frame(static_cast<std::uint32_t>(block.size()), kHeadersFrameType, 0x5, 13, block);
+        }
+
+        auto ok_count = std::make_shared<std::size_t>(0);
+        fiber::http::HttpHandler handler = [ok_count](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            ++(*ok_count);
+            EXPECT_EQ(exchange.request_headers().get("te"), "trailers");
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        EXPECT_EQ(*ok_count, 2U);
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        for (std::uint32_t sid: {1U, 3U, 5U, 7U, 13U}) {
+            const auto *rst = find_frame(frames, kRstStreamFrameType, sid);
+            ASSERT_NE(rst, nullptr) << describe_frames(frames);
+            EXPECT_EQ(frame_payload_u32(*rst), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        }
+        for (std::uint32_t sid: {9U, 11U}) {
+            EXPECT_NE(find_frame(frames, kHeadersFrameType, sid), nullptr) << describe_frames(frames);
         }
     });
 }

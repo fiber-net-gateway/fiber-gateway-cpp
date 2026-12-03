@@ -148,29 +148,30 @@ struct TestHttp2StreamOwner {
         }
         return fiber::common::IoErr::None;
     }
+    using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
+
     static void on_abort(void *, fiber::common::IoErr) noexcept {}
-    static fiber::common::IoErr on_indexed_field(void *, fiber::http::Http2HpackDecoder::TableEntryView) noexcept {
-        return fiber::common::IoErr::None;
+    static DecodeStatus on_indexed_field(void *, fiber::http::Http2HpackDecoder::TableEntryView) noexcept {
+        return DecodeStatus::Ok;
     }
-    static fiber::common::IoErr on_indexed_name(void *owner,
-                                                fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *owner, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         self->pending_name_storage.assign(entry.name.data(), entry.name.size());
         self->pending_name_hash = entry.name_hash;
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
-    static fiber::common::IoErr on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         self->pending_name_storage.assign(reinterpret_cast<const char *>(data), len);
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name_storage);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
-    static fiber::common::IoErr on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name_storage.assign(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
@@ -178,13 +179,13 @@ struct TestHttp2StreamOwner {
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->pending_name_storage.data()), decoded_len,
                 true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name_storage);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
-    static fiber::common::IoErr on_value_raw(void *owner, const std::uint8_t *data, std::size_t len,
-                                             fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_raw(void *owner, const std::uint8_t *data, std::size_t len,
+                                     fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         self->pending_value_storage.assign(reinterpret_cast<const char *>(data), len);
         if (out != nullptr) {
@@ -192,15 +193,15 @@ struct TestHttp2StreamOwner {
             out->name_hash = self->pending_name_hash;
             out->value = self->pending_value_storage;
         }
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
-    static fiber::common::IoErr on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len,
-                                                 fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len,
+                                         fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_value_storage.assign(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
@@ -208,14 +209,14 @@ struct TestHttp2StreamOwner {
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->pending_value_storage.data()), decoded_len,
                 true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         if (out != nullptr) {
             out->name = self->pending_name_storage;
             out->name_hash = self->pending_name_hash;
             out->value = self->pending_value_storage;
         }
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
     static const fiber::http::Http2HpackDecoder::Ops &decoder_ops() noexcept {
         static const fiber::http::Http2HpackDecoder::Ops kOps{

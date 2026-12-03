@@ -1032,17 +1032,17 @@ Http2Connection::InboundResult Http2Connection::discard_headers(const FrameHeade
     if (end > begin || last) {
         static const std::uint8_t empty = 0;
         const auto *data = end > begin ? buf.readable_data() + begin - offset : &empty;
-        const auto err = inbound_hpack_decoder_.decode(data, end > begin ? end - begin : 0, last);
-        if (err != common::IoErr::None) {
-            const bool too_large =
-                    err == common::IoErr::MessageTooLarge || inbound_hpack_decoder_.string_limit_exceeded();
-            Http2ErrorCode code = Http2ErrorCode::CompressionError;
-            if (err == common::IoErr::NoMem) {
-                code = Http2ErrorCode::InternalError;
-            } else if (too_large) {
-                code = Http2ErrorCode::EnhanceYourCalm;
+        const auto status = inbound_hpack_decoder_.decode(data, end > begin ? end - begin : 0, last);
+        if (status != Http2HpackDecoder::DecodeStatus::Ok) {
+            switch (status) {
+                case Http2HpackDecoder::DecodeStatus::NoMem:
+                    return InboundResult::goaway(Http2ErrorCode::InternalError);
+                case Http2HpackDecoder::DecodeStatus::LimitExceeded:
+                    return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
+                case Http2HpackDecoder::DecodeStatus::CompressionError:
+                case Http2HpackDecoder::DecodeStatus::Ok:
+                    return InboundResult::goaway(Http2ErrorCode::CompressionError);
             }
-            return InboundResult::goaway(code);
         }
     }
     if (last) {
@@ -1053,6 +1053,42 @@ Http2Connection::InboundResult Http2Connection::discard_headers(const FrameHeade
             return InboundResult::from_io_err(send_rst_stream(promised, Http2ErrorCode::Cancel));
     }
     return InboundResult::keep_going();
+}
+
+Http2Connection::InboundResult Http2Connection::handle_headers_recv_status(Http2Stream::HeadersRecvStatus status,
+                                                                           const FrameHeader &fhr,
+                                                                           const mem::IoBuf &buf, std::size_t offset,
+                                                                           std::size_t length) noexcept {
+    switch (status) {
+        case Http2Stream::HeadersRecvStatus::Ok:
+            return InboundResult::keep_going();
+        case Http2Stream::HeadersRecvStatus::BlockStartRejected: {
+            FIBER_ASSERT(offset == 0 && fhr.type == Http2FrameType::Headers);
+            handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, common::IoErr::Invalid);
+            inbound_stream_.payload_mode = PayloadMode::Discard;
+            inbound_stream_.lease.reset();
+            const common::IoErr discard_err = begin_discard_headers();
+            if (discard_err != common::IoErr::None) {
+                return InboundResult::close_now(discard_err);
+            }
+            return discard_headers(fhr, buf, offset, length);
+        }
+        case Http2Stream::HeadersRecvStatus::StreamProtocolError:
+            handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, common::IoErr::Invalid);
+            clear_inbound_stream();
+            return InboundResult::keep_going();
+        case Http2Stream::HeadersRecvStatus::StreamHeaderTooLarge:
+            handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, common::IoErr::MessageTooLarge);
+            clear_inbound_stream();
+            return InboundResult::keep_going();
+        case Http2Stream::HeadersRecvStatus::CompressionError:
+            return InboundResult::goaway(Http2ErrorCode::CompressionError);
+        case Http2Stream::HeadersRecvStatus::HeaderLimitExceeded:
+            return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
+        case Http2Stream::HeadersRecvStatus::NoMem:
+            return InboundResult::close_now(common::IoErr::NoMem);
+    }
+    return InboundResult::goaway(Http2ErrorCode::InternalError);
 }
 
 Http2Connection::InboundResult Http2Connection::handle_push_promise_payload(const FrameHeader &fhr,
@@ -1189,26 +1225,10 @@ Http2Connection::InboundResult Http2Connection::handle_headers_payload(const Fra
                 return InboundResult::close_now(common::IoErr::NoMem);
             }
         }
-        common::IoErr err =
+        const Http2Stream::HeadersRecvStatus status =
                 stream->on_headers_payload_recv(deliver_len != 0 ? payload : buf, offset == 0, end_headers, end_stream);
-        if (err != common::IoErr::None) {
-            if (inbound_hpack_decoder_.compression_error()) {
-                return InboundResult::goaway(Http2ErrorCode::CompressionError);
-            }
-            if (inbound_hpack_decoder_.string_limit_exceeded()) {
-                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
-            }
-            if (err == common::IoErr::MessageTooLarge) {
-                if (end_headers && inbound_hpack_decoder_.block_complete()) {
-                    handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
-                    clear_inbound_stream();
-                    return InboundResult::keep_going();
-                }
-                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
-            }
-            handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
-            clear_inbound_stream();
-            return InboundResult::keep_going();
+        if (status != Http2Stream::HeadersRecvStatus::Ok) {
+            return handle_headers_recv_status(status, fhr, buf, offset, length);
         }
         try_release_stream(*stream);
     }
@@ -1259,26 +1279,10 @@ Http2Connection::InboundResult Http2Connection::handle_continuation_payload(cons
                 return InboundResult::close_now(common::IoErr::NoMem);
             }
         }
-        common::IoErr err =
+        const Http2Stream::HeadersRecvStatus status =
                 stream->on_headers_payload_recv(length != 0 ? payload : buf, false, end_headers, end_stream);
-        if (err != common::IoErr::None) {
-            if (inbound_hpack_decoder_.compression_error()) {
-                return InboundResult::goaway(Http2ErrorCode::CompressionError);
-            }
-            if (inbound_hpack_decoder_.string_limit_exceeded()) {
-                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
-            }
-            if (err == common::IoErr::MessageTooLarge) {
-                if (end_headers && inbound_hpack_decoder_.block_complete()) {
-                    handle_stream_error(fhr.stream_id, Http2ErrorCode::EnhanceYourCalm, err);
-                    clear_inbound_stream();
-                    return InboundResult::keep_going();
-                }
-                return InboundResult::goaway(Http2ErrorCode::EnhanceYourCalm);
-            }
-            handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, err);
-            clear_inbound_stream();
-            return InboundResult::keep_going();
+        if (status != Http2Stream::HeadersRecvStatus::Ok) {
+            return handle_headers_recv_status(status, fhr, buf, offset, length);
         }
         try_release_stream(*stream);
     }

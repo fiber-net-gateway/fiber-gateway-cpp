@@ -289,6 +289,8 @@ private:
     common::IoErr begin_discard_headers() noexcept;
     InboundResult discard_headers(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                   std::size_t length) noexcept;
+    InboundResult handle_headers_recv_status(Http2Stream::HeadersRecvStatus status, const FrameHeader &fhr,
+                                             const mem::IoBuf &buf, std::size_t offset, std::size_t length) noexcept;
     void close_after_connection_error(Http2ErrorCode code) noexcept;
     InboundResult consume_incoming_frame_payload(const FrameHeader &fhr, const mem::IoBuf &buf, std::size_t offset,
                                                  std::size_t length) noexcept;

@@ -41,6 +41,13 @@ common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *d
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    return materialize_name_huffman(pool, data, len, decoded_len, out, name_hash);
+}
+
+common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                       std::size_t decoded_len, std::string_view &out,
+                                       std::uint64_t &name_hash) noexcept {
+    out = {};
     if (decoded_len != 0) {
         auto *mem = static_cast<char *>(pool.alloc(decoded_len));
         if (!mem) {
@@ -75,6 +82,12 @@ common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    return materialize_value_huffman(pool, data, len, decoded_len, out);
+}
+
+common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                        std::size_t decoded_len, std::string_view &out) noexcept {
+    out = {};
     if (decoded_len == 0) {
         return common::IoErr::None;
     }
@@ -90,53 +103,6 @@ common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *
     }
     out = std::string_view(mem, decoded_len);
     return common::IoErr::None;
-}
-
-bool is_valid_http2_regular_header_name(std::string_view name) noexcept {
-    if (name.empty()) {
-        return false;
-    }
-    for (unsigned char ch: name) {
-        const bool is_lower = (ch >= 'a' && ch <= 'z');
-        const bool is_digit = (ch >= '0' && ch <= '9');
-        if (is_lower || is_digit || ch == '-' || ch == '_' || ch == '.' || ch == '!' || ch == '#' || ch == '$' ||
-            ch == '%' || ch == '&' || ch == '\'' || ch == '*' || ch == '+' || ch == '^' || ch == '`' || ch == '|' ||
-            ch == '~') {
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
-bool is_forbidden_http2_connection_header(std::string_view name, std::uint64_t name_hash,
-                                          std::string_view value) noexcept {
-    static constexpr std::uint64_t kConnectionHash = http_header_name_hash("connection");
-    static constexpr std::uint64_t kKeepAliveHash = http_header_name_hash("keep-alive");
-    static constexpr std::uint64_t kProxyConnectionHash = http_header_name_hash("proxy-connection");
-    static constexpr std::uint64_t kTransferEncodingHash = http_header_name_hash("transfer-encoding");
-    static constexpr std::uint64_t kUpgradeHash = http_header_name_hash("upgrade");
-    static constexpr std::uint64_t kTeHash = http_header_name_hash("te");
-
-    if (name_hash == kConnectionHash && name == "connection") {
-        return true;
-    }
-    if (name_hash == kKeepAliveHash && name == "keep-alive") {
-        return true;
-    }
-    if (name_hash == kProxyConnectionHash && name == "proxy-connection") {
-        return true;
-    }
-    if (name_hash == kTransferEncodingHash && name == "transfer-encoding") {
-        return true;
-    }
-    if (name_hash == kUpgradeHash && name == "upgrade") {
-        return true;
-    }
-    if (name_hash == kTeHash && name == "te" && value != "trailers") {
-        return true;
-    }
-    return false;
 }
 
 } // namespace fiber::http::detail

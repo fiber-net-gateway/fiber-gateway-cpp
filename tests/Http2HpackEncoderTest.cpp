@@ -67,74 +67,76 @@ struct FixedEncoderOutput {
 };
 
 struct DecodeRecorder {
-    static IoErr on_indexed_field(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
+    using DecodeStatus = Http2HpackDecoder::DecodeStatus;
+
+    static DecodeStatus on_indexed_field(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->fields.emplace_back(std::string(entry.name) + "=" + std::string(entry.value));
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static IoErr on_indexed_name(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->pending_name = std::string(entry.name);
         self->pending_name_hash = entry.name_hash;
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->pending_name.assign(reinterpret_cast<const char *>(data), len);
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static IoErr on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name.assign(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         auto result = fiber::http::hpack_huffman_decode_exact(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->pending_name.data()), true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static IoErr on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
-                              Http2HpackDecoder::FieldView * /*unused*/) noexcept {
+    static DecodeStatus on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
+                                     Http2HpackDecoder::FieldView * /*unused*/) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->fields.emplace_back(self->pending_name + "=" + std::string(reinterpret_cast<const char *>(data), len));
         self->pending_name.clear();
         self->pending_name_hash = 0;
         self->raw_value_count++;
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static IoErr on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
-                                  Http2HpackDecoder::FieldView * /*unused*/) noexcept {
+    static DecodeStatus on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
+                                         Http2HpackDecoder::FieldView * /*unused*/) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         std::string value(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         auto result = fiber::http::hpack_huffman_decode_exact(state, data, len,
                                                               reinterpret_cast<std::uint8_t *>(value.data()), true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->fields.emplace_back(self->pending_name + "=" + value);
         self->pending_name.clear();
         self->pending_name_hash = 0;
         self->huff_value_count++;
-        return IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     static const Http2HpackDecoder::Ops &ops() noexcept {
@@ -226,7 +228,7 @@ TEST(Http2HpackEncoderTest, EncodesNonStaticStatusUsingIndexedName) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], ":status=418");
     });
@@ -252,7 +254,7 @@ TEST(Http2HpackEncoderTest, EncodesStaticNameMatchWithoutIndexingAndDecodesBack)
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], "content-type=text/plain");
     });
@@ -332,7 +334,7 @@ TEST(Http2HpackEncoderTest, DoesNotHuffmanEncodeValueThatWouldExpand) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], "content-type=!!!");
         EXPECT_EQ(recorder.huff_value_count, 0U);
@@ -358,7 +360,7 @@ TEST(Http2HpackEncoderTest, UsesNewTailWhenContiguousHuffmanOutputDoesNotFit) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], "x-test=abc");
     });
@@ -386,9 +388,9 @@ TEST(Http2HpackEncoderTest, EmitsTableSizeZeroOnEveryBlock) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(first_bytes.data(), first_bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(first_bytes.data(), first_bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(second_bytes.data(), second_bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(second_bytes.data(), second_bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
     });
 }
 
@@ -431,7 +433,7 @@ TEST(Http2HpackEncoderTest, EncodesSetCookieUsingStaticNameReference) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], "set-cookie=a=b");
     });
@@ -456,7 +458,7 @@ TEST(Http2HpackEncoderTest, EncodesEmptySetCookieAsIndexedStaticField) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 1U);
         EXPECT_EQ(recorder.fields[0], "set-cookie=");
     });
@@ -498,7 +500,7 @@ TEST(Http2HpackEncoderTest, EncodesRepeatedSetCookieAsSeparateFieldLines) {
         ASSERT_TRUE(decoder.init());
         DecodeRecorder recorder;
         decoder.begin_block(&recorder, &DecodeRecorder::ops());
-        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), IoErr::None);
+        ASSERT_EQ(decoder.decode(bytes.data(), bytes.size(), true), Http2HpackDecoder::DecodeStatus::Ok);
         ASSERT_EQ(recorder.fields.size(), 2U);
         EXPECT_EQ(recorder.fields[0], "set-cookie=a=1; Path=/; HttpOnly");
         EXPECT_EQ(recorder.fields[1], "set-cookie=b=2; Path=/; Secure");

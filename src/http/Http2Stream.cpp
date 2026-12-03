@@ -18,49 +18,73 @@ Http2Stream::Http2Stream(void *owner, const Ops &ops) noexcept : owner_(owner), 
     outbound_hook_.send_done_cb_ = &Http2Stream::on_outbound_hook_send_done;
 }
 
-common::IoErr Http2Stream::on_headers_payload_recv(const mem::IoBuf &payload, bool block_start, bool end_headers,
-                                                   bool end_stream) noexcept {
+namespace {
+
+[[nodiscard]] Http2Stream::HeadersRecvStatus map_hpack_decode_status(Http2HpackDecoder::DecodeStatus status) noexcept {
+    switch (status) {
+        case Http2HpackDecoder::DecodeStatus::Ok:
+            return Http2Stream::HeadersRecvStatus::Ok;
+        case Http2HpackDecoder::DecodeStatus::CompressionError:
+            return Http2Stream::HeadersRecvStatus::CompressionError;
+        case Http2HpackDecoder::DecodeStatus::LimitExceeded:
+            return Http2Stream::HeadersRecvStatus::HeaderLimitExceeded;
+        case Http2HpackDecoder::DecodeStatus::NoMem:
+            return Http2Stream::HeadersRecvStatus::NoMem;
+    }
+    return Http2Stream::HeadersRecvStatus::CompressionError;
+}
+
+} // namespace
+
+Http2Stream::HeadersRecvStatus Http2Stream::on_headers_payload_recv(const mem::IoBuf &payload, bool block_start,
+                                                                    bool end_headers, bool end_stream) noexcept {
     if (remote_rst_ || local_rst_ || remote_end_stream_) {
-        return common::IoErr::Invalid;
+        return block_start ? HeadersRecvStatus::BlockStartRejected : HeadersRecvStatus::CompressionError;
     }
     if (!conn_) {
-        return common::IoErr::Invalid;
+        return HeadersRecvStatus::CompressionError;
     }
     if (block_start) {
         Http2HpackDecoder::Sink sink;
         common::IoErr err = ops_->on_header_block_start(owner_, sink);
         if (err != common::IoErr::None) {
-            return err;
+            return err == common::IoErr::NoMem ? HeadersRecvStatus::NoMem : HeadersRecvStatus::BlockStartRejected;
         }
         if (!sink.ops) {
-            return common::IoErr::Invalid;
+            return HeadersRecvStatus::BlockStartRejected;
         }
         conn_->inbound_hpack_decoder().begin_block(sink.ctx, sink.ops);
     }
 
     if (payload.readable() != 0) {
-        common::IoErr err =
+        const Http2HpackDecoder::DecodeStatus status =
                 conn_->inbound_hpack_decoder().decode(payload.readable_data(), payload.readable(), end_headers);
-        if (err != common::IoErr::None) {
-            return err;
+        if (status != Http2HpackDecoder::DecodeStatus::Ok) {
+            return map_hpack_decode_status(status);
         }
     } else if (end_headers) {
-        common::IoErr err = conn_->inbound_hpack_decoder().decode(nullptr, 0, true);
-        if (err != common::IoErr::None) {
-            return err;
+        const Http2HpackDecoder::DecodeStatus status = conn_->inbound_hpack_decoder().decode(nullptr, 0, true);
+        if (status != Http2HpackDecoder::DecodeStatus::Ok) {
+            return map_hpack_decode_status(status);
         }
     }
     if (end_headers) {
         common::IoErr err = ops_->on_header_block_complete(owner_, end_stream);
         if (err != common::IoErr::None) {
-            return err;
+            if (err == common::IoErr::NoMem) {
+                return HeadersRecvStatus::NoMem;
+            }
+            if (err == common::IoErr::MessageTooLarge) {
+                return HeadersRecvStatus::StreamHeaderTooLarge;
+            }
+            return HeadersRecvStatus::StreamProtocolError;
         }
     }
 
     if (end_stream) {
         remote_end_stream_ = true;
     }
-    return common::IoErr::None;
+    return HeadersRecvStatus::Ok;
 }
 
 common::IoErr Http2Stream::on_data_payload_recv(mem::IoBuf payload, std::size_t offset, std::size_t length,

@@ -82,52 +82,66 @@ struct DecodedHeader {
     std::string value;
 };
 
+using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
+
+std::string_view decode_status_name(DecodeStatus status) noexcept {
+    switch (status) {
+        case DecodeStatus::Ok:
+            return "Ok";
+        case DecodeStatus::CompressionError:
+            return "CompressionError";
+        case DecodeStatus::LimitExceeded:
+            return "LimitExceeded";
+        case DecodeStatus::NoMem:
+            return "NoMem";
+    }
+    return "Unknown";
+}
+
 struct ProbeDecoderSink {
-    static fiber::common::IoErr on_indexed_field(void *ctx,
-                                                 fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->headers.push_back({.name = std::string(entry.name), .value = std::string(entry.value)});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_indexed_name(void *ctx,
-                                                fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->names.emplace_back(entry.name);
         self->pending_name = self->names.back();
         self->pending_name_hash = entry.name_hash;
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->names.emplace_back(reinterpret_cast<const char *>(data), len);
         self->pending_name = self->names.back();
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->names.emplace_back(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         const auto res = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->names.back().data()), decoded_len, true);
         if (res.code != fiber::http::HpackHuffmanCode::Ok || res.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->pending_name = self->names.back();
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
-                                             fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
+                                     fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->values.emplace_back(reinterpret_cast<const char *>(data), len);
         std::string_view value = self->values.back();
@@ -137,23 +151,23 @@ struct ProbeDecoderSink {
             out->value = value;
         }
         self->headers.push_back({.name = std::string(self->pending_name), .value = std::string(value)});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
-                                                 fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
+                                         fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         self->values.emplace_back(decoded_len, '\0');
         fiber::http::HpackHuffmanDecodeState state;
         const auto res = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->values.back().data()), decoded_len, true);
         if (res.code != fiber::http::HpackHuffmanCode::Ok || res.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         std::string_view value = self->values.back();
         if (out != nullptr) {
@@ -162,7 +176,7 @@ struct ProbeDecoderSink {
             out->value = value;
         }
         self->headers.push_back({.name = std::string(self->pending_name), .value = std::string(value)});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     static const fiber::http::Http2HpackDecoder::Ops &ops() noexcept {
@@ -266,9 +280,9 @@ bool handle_decode_cmd(std::uint32_t max_table_size, std::size_t block_count) {
         const auto &wire = wire_blocks[i];
         static const std::uint8_t kEmpty = 0;
         const std::uint8_t *ptr = wire.empty() ? &kEmpty : wire.data();
-        const auto err = decoder.decode(ptr, wire.size(), true);
-        if (err != fiber::common::IoErr::None || !decoder.block_complete()) {
-            std::cout << "ERR " << i << ' ' << fiber::common::io_err_name(err) << '\n' << std::flush;
+        const auto status = decoder.decode(ptr, wire.size(), true);
+        if (status != DecodeStatus::Ok || !decoder.block_complete()) {
+            std::cout << "ERR " << i << ' ' << decode_status_name(status) << '\n' << std::flush;
             return true;
         }
         decoded_blocks.push_back(std::move(sink.headers));

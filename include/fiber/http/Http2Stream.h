@@ -27,6 +27,16 @@ class Http2SendAwaiter;
 
 class Http2Stream {
 public:
+    enum class HeadersRecvStatus : std::uint8_t {
+        Ok = 0,
+        BlockStartRejected,
+        StreamProtocolError,
+        StreamHeaderTooLarge,
+        CompressionError,
+        HeaderLimitExceeded,
+        NoMem,
+    };
+
     struct Ops {
         void (*on_destroy)(void *owner) noexcept = nullptr;
         common::IoErr (*on_header_block_start)(void *owner, Http2HpackDecoder::Sink &sink) noexcept = nullptr;
@@ -116,8 +126,8 @@ public:
     [[nodiscard]] bool active() const noexcept { return active_; }
     void set_active(bool active) noexcept { active_ = active; }
 
-    common::IoErr on_headers_payload_recv(const mem::IoBuf &payload, bool block_start, bool end_headers,
-                                          bool end_stream) noexcept;
+    [[nodiscard]] HeadersRecvStatus on_headers_payload_recv(const mem::IoBuf &payload, bool block_start,
+                                                            bool end_headers, bool end_stream) noexcept;
     common::IoErr on_data_payload_recv(mem::IoBuf payload, std::size_t offset, std::size_t length,
                                        bool end_stream) noexcept;
     void on_rst_recv(Http2ErrorCode code, common::IoErr result = common::IoErr::Canceled) noexcept;

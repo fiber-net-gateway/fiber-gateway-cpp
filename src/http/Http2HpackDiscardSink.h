@@ -19,23 +19,25 @@ public:
     void finish_block() noexcept;
 
 private:
-    static common::IoErr indexed_field(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
-    static common::IoErr indexed_name(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
-    static common::IoErr name_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
-    static common::IoErr name_huffman(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
-    static common::IoErr value_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/,
-                                   Http2HpackDecoder::FieldView * /*out*/) noexcept;
-    static common::IoErr value_huffman(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/,
-                                       Http2HpackDecoder::FieldView * /*out*/) noexcept;
+    using DecodeStatus = Http2HpackDecoder::DecodeStatus;
+
+    static DecodeStatus indexed_field(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
+    static DecodeStatus indexed_name(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
+    static DecodeStatus name_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
+    static DecodeStatus name_huffman(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
+    static DecodeStatus value_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/,
+                                  Http2HpackDecoder::FieldView * /*out*/) noexcept;
+    static DecodeStatus value_huffman(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/,
+                                      Http2HpackDecoder::FieldView * /*out*/) noexcept;
     // Smallest backing block, so an empty name/value still owns storage.
     static constexpr std::size_t kMinBufferSize = 64;
 
     static std::string_view view_of(const mem::IoBuf &buffer) noexcept;
-    common::IoErr account_field(std::size_t name_len, std::size_t value_len) noexcept;
-    common::IoErr materialize(mem::IoBuf &buffer, const std::uint8_t *data, std::size_t len,
-                              bool huffman) const noexcept;
-    common::IoErr value(const std::uint8_t *data, std::size_t len, bool huffman,
-                        Http2HpackDecoder::FieldView *out) noexcept;
+    DecodeStatus account_field(std::size_t name_len, std::size_t value_len) noexcept;
+    DecodeStatus materialize(mem::IoBuf &buffer, const std::uint8_t *data, std::size_t len,
+                             bool huffman) const noexcept;
+    DecodeStatus value(const std::uint8_t *data, std::size_t len, bool huffman,
+                       Http2HpackDecoder::FieldView *out) noexcept;
     mem::IoBuf name_;
     mem::IoBuf value_;
     std::size_t max_string_size_;

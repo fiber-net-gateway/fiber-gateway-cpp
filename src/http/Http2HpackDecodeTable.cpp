@@ -5,6 +5,7 @@
 #include <new>
 
 #include <fiber/http/HttpHeaderHash.h>
+#include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
 
@@ -123,6 +124,7 @@ bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value
     entry.value_len = static_cast<std::uint32_t>(value.size());
     entry.entry_size = entry_size;
     entry.name_hash = http_header_name_hash(name);
+    entry.flags = detail::classify_http2_header_field(name, entry.name_hash, value);
     entry.live = true;
 
     bytes_end_ += value_bytes;
@@ -147,6 +149,7 @@ bool Http2HpackDecodeTable::get_by_index(std::uint32_t dynamic_index, TableEntry
     view.name = std::string_view(base, entry.name_len);
     view.value = std::string_view(base + entry.name_len, entry.value_len);
     view.name_hash = entry.name_hash;
+    view.flags = entry.flags;
     return true;
 }
 
