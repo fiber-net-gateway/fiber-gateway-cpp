@@ -341,6 +341,26 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 #endif
         return result;
     }
+    // RFC 9001 §5.7: a server MUST NOT process incoming 1-RTT packets before
+    // the TLS handshake is complete, so it cannot acknowledge them either.
+    // Dropping here (after AEAD authentication and path binding — the bytes
+    // still count toward anti-amplification) is not just conformance: an
+    // early ACK would confirm the client's handshake (§4.1.2: an
+    // acknowledgement for a 1-RTT packet), forcing the client to discard its
+    // Handshake keys (§4.9.2) before this server has the client's Finished.
+    // If the datagram carrying the Finished was lost, the client then has no
+    // way to retransmit it and both sides deadlock — observed against picoquic
+    // under the interop runner's 30% drop scenario. A dropped packet is
+    // simply never acknowledged; the peer re-sends its payload under a new
+    // packet number, which passes once the handshake completes. 0-RTT
+    // (EarlyData) packets are long-header and unaffected. On the server,
+    // handshake_confirmed() flips in the same transition that completes the
+    // TLS handshake (handle_crypto_frame → mark_established → confirm_handshake),
+    // so it is the post-handshake predicate here.
+    if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
+        !conn.handshake_confirmed()) {
+        return result;
+    }
     if (packet.level == QuicEncryptionLevel::Application && decoded.read_epoch == QuicReadKeyEpoch::Next &&
         !conn.handshake_confirmed()) {
         conn.close(QuicErrorCode::KeyUpdateError);

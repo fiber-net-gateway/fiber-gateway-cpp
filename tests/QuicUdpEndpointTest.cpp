@@ -487,6 +487,9 @@ exercise_delayed_application_ack(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(established.error()));
         co_return;
     }
+    // The 1-RTT traffic below only flows once the server's handshake is
+    // complete; a server establishes and confirms in the same transition.
+    connection->confirm_handshake();
 
     co_await fiber::async::sleep(std::chrono::milliseconds(30));
     std::array<std::uint8_t, 1400> response{};
@@ -1077,6 +1080,16 @@ DetachedTask prepare_connection_for_new_token(fiber::quic::QuicConnection *conne
         done_promise->set_value(std::unexpected(fiber::common::IoErr::Invalid));
         co_return;
     }
+
+    // Model the completed handshake this flow presupposes: the PATH_RESPONSE
+    // travels on 1-RTT, which a server only processes once its handshake is
+    // complete. A server establishes and confirms in the same transition.
+    auto established = connection->mark_established();
+    if (!established) {
+        done_promise->set_value(std::unexpected(established.error()));
+        co_return;
+    }
+    connection->confirm_handshake();
 
     const auto now = fiber::quic::quic_time_ms(fiber::event::EventLoop::current().now());
     auto validating = connection->paths().start_validation(*path, now);
