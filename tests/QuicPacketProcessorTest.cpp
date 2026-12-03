@@ -514,6 +514,66 @@ TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletes) {
     });
 }
 
+// RFC 9001 §4.9: when a packet-number space is discarded, the peer stops
+// acknowledging it (it drops the keys), so unacknowledged frames released
+// with the space must also give back their in-flight bytes. Leaving them
+// counted pins in_flight at the pre-discard value while the congestion
+// window only ever shrinks, so eventually in_flight >= window blocks every
+// congestion-controlled frame — stream data, HANDSHAKE_DONE, new-session
+// tickets — for the rest of the connection's life. Observed as a 30 s
+// full-deadlock against picoquic under the interop runner's 30 % corruption
+// scenario: the server finished its handshake with ~2.7 KiB of unacknowledged
+// Initial/Handshake crypto bytes counted forever, then sent nothing but
+// congestion-exempt probes until both endpoints idle-timed out.
+TEST(QuicPacketProcessorTest, DiscardingHandshakeSpaceReleasesInFlightBytes) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ApplicationPacketTestContext context;
+        ASSERT_TRUE(context.init_keys());
+
+        // The client's retransmitted Finished sits unacknowledged in the
+        // Handshake space: the server's ACK for it was lost in flight.
+        auto &handshake = context.client.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        fiber::quic::QuicOutputFrame *finished = handshake.alloc_frame();
+        ASSERT_NE(finished, nullptr);
+        finished->type = fiber::quic::QuicFrameType::Crypto;
+        finished->packet_number = 0;
+        finished->packet_len = 1200;
+        finished->send_time = fiber::quic::QuicTime{10};
+        finished->packet_ack_eliciting = true;
+        handshake.next_packet_number = 1;
+        handshake.sent_frames.push_back(*finished);
+        fiber::quic::quic_congestion_on_packet_sent(context.client.congestion(), 1200, true, false);
+        ASSERT_EQ(context.client.congestion().in_flight, 1200U);
+
+        // The server's HANDSHAKE_DONE confirms the client's handshake and
+        // discards the Handshake space (keys, queues and frames).
+        const std::array<std::uint8_t, 1> handshake_done{
+                static_cast<std::uint8_t>(fiber::quic::QuicFrameType::HandshakeDone)};
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        spec.dcid = context.client_cid;
+        spec.payload = handshake_done.data();
+        spec.payload_len = handshake_done.size();
+        spec.payload_frame_count = 1;
+        spec.payload_ack_eliciting = true;
+        std::array<std::uint8_t, 256> datagram{};
+        std::array<std::uint8_t, 256> encode_plaintext{};
+        auto encoded = fiber::quic::quic_encode_packet(
+                context.server, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()},
+                datagram.data(), datagram.size());
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        auto received = received_datagram(datagram.data(), encoded->packet_len);
+        auto result = fiber::quic::quic_process_datagram(context.client, received,
+                                                         static_cast<std::uint8_t>(context.client_cid.size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+
+        EXPECT_TRUE(context.client.handshake_confirmed());
+        EXPECT_TRUE(handshake.sent_frames.empty());
+        // The released frame's bytes leave in_flight with the space.
+        EXPECT_EQ(context.client.congestion().in_flight, 0U);
+    });
+}
+
 TEST(QuicPacketProcessorTest, ParsesNextPacketAfterSkippingPreparsedHandshakeWithoutKeys) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;

@@ -149,7 +149,16 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     conn.reset_pto_count();
     discard_frame_queue(conn, space, space.pending_frames);
     discard_frame_queue(conn, space, space.sending_frames);
-    discard_frame_queue(conn, space, space.sent_frames);
+    // The peer drops this space's keys with the discard, so the frames still
+    // in sent_frames can never be acknowledged or declared lost. Release
+    // their in-flight bytes here: leaving them counted pins in_flight at the
+    // pre-discard value while the window only shrinks, eventually blocking
+    // every congestion-controlled send for the rest of the connection's life.
+    while (QuicOutputFrame *frame = space.sent_frames.pop_front()) {
+        quic_congestion_on_packet_discarded(conn.congestion(), frame->packet_number, frame->packet_len,
+                                            conn.reset_packet_number());
+        space.release_frame(*frame);
+    }
     if (space.ack_frame.hook.linked()) {
         space.pending_frames.erase(space.ack_frame);
     }

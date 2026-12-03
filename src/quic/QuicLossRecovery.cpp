@@ -385,6 +385,13 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
                         (space.largest_acked_packet_number == kUnsetPacketNumber ||
                          frame->packet_number > space.largest_acked_packet_number)) {
                         space.sent_frames.erase(*frame);
+                        // The erased packet number leaves the tracked
+                        // unacknowledged set — an ACK for it finds nothing
+                        // left to erase — so its in-flight bytes must be
+                        // released here, before the fields are zeroed; the
+                        // retransmission is charged again on commit.
+                        quic_congestion_on_packet_discarded(connection.congestion(), frame->packet_number,
+                                                            frame->packet_len, connection.reset_packet_number());
                         frame->packet_number = 0;
                         frame->packet_len = 0;
                         frame->send_time = QuicTime{0};

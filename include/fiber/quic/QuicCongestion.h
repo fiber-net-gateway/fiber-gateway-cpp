@@ -65,6 +65,16 @@ void quic_congestion_reset_for_path(QuicCongestionState &cg, QuicRttState &rtt, 
 [[nodiscard]] bool quic_congestion_can_send(const QuicCongestionState &cg, bool ignore_congestion) noexcept;
 void quic_congestion_on_packet_sent(QuicCongestionState &cg, std::size_t packet_len, bool ack_eliciting,
                                     bool closing) noexcept;
+// A packet that leaves the tracked unacknowledged set other than by being
+// acknowledged or declared lost: its space is being discarded (RFC 9001 §4.9 —
+// the peer drops the keys, so nothing in the space can ever be ACKed) or its
+// tracking is erased by a handshake-crypto PTO requeue (the retransmission is
+// charged again on commit). Its bytes leave in_flight with no congestion
+// reaction. packet_number is checked against reset_packet_number the same way
+// as quic_congestion_on_ack: packets older than the threshold are not part of
+// the in_flight recounted after a congestion reset.
+void quic_congestion_on_packet_discarded(QuicCongestionState &cg, std::uint64_t packet_number, std::size_t packet_len,
+                                         std::uint64_t reset_packet_number) noexcept;
 [[nodiscard]] bool quic_congestion_on_ack(QuicCongestionState &cg, const QuicAckSample &sample,
                                           std::uint64_t reset_packet_number, QuicTime now,
                                           QuicTime oldest_sent_time) noexcept;

@@ -907,6 +907,42 @@ TEST(QuicLossRecoveryTest, PtoQueuesTwoCongestionIgnoringPingProbes) {
     EXPECT_EQ(count, 3U);
 }
 
+TEST(QuicLossRecoveryTest, HandshakePtoRequeueReleasesInFlightBytes) {
+    // A handshake-crypto PTO requeue erases the original frames from
+    // sent_frames and requeues them for retransmission under a new packet
+    // number; an ACK for the old number then finds nothing left to erase, so
+    // the original's bytes must leave in_flight at erase time. Leaving them
+    // counted orphans the bytes: under the interop runner's 30 % corruption
+    // scenario three requeue rounds each stranded ~1.3 KiB, pinning in_flight
+    // above the collapsed window with no packet left to be acknowledged,
+    // declared lost or probed — a permanent congestion deadlock.
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+
+    fiber::quic::QuicOutputFrame *crypto = space.alloc_frame();
+    ASSERT_NE(crypto, nullptr);
+    crypto->type = fiber::quic::QuicFrameType::Crypto;
+    crypto->packet_number = 0;
+    crypto->packet_len = 1200;
+    crypto->send_time = fiber::quic::QuicTime{0};
+    crypto->packet_ack_eliciting = true;
+    space.next_packet_number = 1;
+    space.sent_frames.push_back(*crypto);
+    fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
+    ASSERT_EQ(connection.congestion().in_flight, 1200U);
+
+    // PTO expired at the un-backed-off deadline (997 ms with the default
+    // RTT state), Initial level, the CRYPTO frame unacknowledged: the
+    // requeue branch runs and requeues the frame for retransmission.
+    auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{997}, 0);
+
+    ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
+    EXPECT_TRUE(*queued);
+    EXPECT_TRUE(space.sent_frames.empty());
+    // The requeued frame is uncommitted, so nothing is charged for it yet.
+    EXPECT_EQ(connection.congestion().in_flight, 0U);
+}
+
 namespace {
 
 // One unacknowledged Initial packet sent at t=0: the PTO arm of the loss
@@ -1001,6 +1037,9 @@ TEST(QuicLossRecoveryTest, PtoRetransmitsUnackedHandshakeCryptoAsTheProbe) {
     hello->packet_ack_eliciting = true;
     space.next_packet_number = 1;
     space.sent_frames.push_back(*hello);
+    // Frames tracked in sent_frames carry their in-flight charge (the commit
+    // path always pairs the two); the requeue releases it on erase.
+    fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{997}, 0);
 
