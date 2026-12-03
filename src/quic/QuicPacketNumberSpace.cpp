@@ -52,6 +52,7 @@ void QuicPacketNumberSpace::reset(QuicEncryptionLevel space_level) noexcept {
     largest_range = kUnsetPacketNumber;
     first_range = 0;
     largest_received_time = QuicTime{0};
+    pto_probe_time = QuicTime{0};
     ack_delay_start = QuicTime{0};
     ack_range_count = 0;
     ack_ranges = {};

@@ -64,7 +64,11 @@ constexpr std::uint64_t kConnRecvLimit = 64ULL * 1024 * 1024;
 constexpr std::size_t kStreamBufferLimit = 16U << 20;
 constexpr std::uint64_t kMaxLocalStreams = 1024;
 
-constexpr auto kConnectTimeout = 10s;
+// 30 s: under the runner's 30 % handshakeloss/corruption scenarios a wedged
+// Initial flight recovers via the client's flat-cadence PTO probes (one per
+// ~1 s), and a serial 50-connection run must fit the 300 s testcase budget —
+// normal connections still establish in one RTT.
+constexpr auto kConnectTimeout = 30s;
 constexpr auto kStreamIoTimeout = 30s;
 // Fan-out credit poll: how long no stream completion and no launch may pass
 // while requests wait for peer MAX_STREAMS credit before giving up.

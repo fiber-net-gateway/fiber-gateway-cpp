@@ -85,6 +85,13 @@ struct QuicPacketNumberSpace {
     std::uint64_t largest_range = 0;
     std::uint64_t first_range = 0;
     QuicTime largest_received_time{0};
+    // Last time a PTO probe event fired for this space (a frame queued or
+    // requeued as a probe). Every PTO arm folds this into its anchor, so each
+    // probe event pushes the next one a full PTO into the future: an anchor
+    // frozen in the past (the last received packet, the oldest in-flight
+    // send) would otherwise re-arm the timer at delay 0 and spin it inside
+    // one run_due_timers batch — the handshakeloss OOM wedge.
+    QuicTime pto_probe_time{0};
     QuicTime ack_delay_start{0};
     std::uint32_t ack_range_count = 0;
     std::array<QuicAckRange, kQuicMaxAckRanges> ack_ranges{};

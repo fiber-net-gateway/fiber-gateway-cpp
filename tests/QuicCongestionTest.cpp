@@ -1085,28 +1085,24 @@ TEST(QuicLossRecoveryTest, EmptyClientHandshakeSpaceArmsAntiDeadlockPto) {
     // incomplete server flight, the Handshake sent-queue was empty, and the
     // loss timer skipped empty spaces — so the client went silent forever
     // and the amplification-limited server had no received bytes to grow
-    // its 3x budget. The PTO anchors at the last packet received in the
-    // space: incoming flights push the probe out, silence fires it.
+    // its 3x budget. RFC 9002 §6.2.2.1 keeps the PTO armed with nothing in
+    // flight; the arm restarts from the current time.
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), client_options());
     install_client_handshake_write_keys(connection);
     auto &handshake = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-    handshake.largest_received_time = fiber::quic::QuicTime{100};
 
     const auto timer = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{100}, 0);
     EXPECT_EQ(timer.mode, fiber::quic::QuicLossTimerMode::Pto);
     EXPECT_EQ(timer.delay, fiber::quic::QuicTime{997});
 
-    // Before the anchor time nothing queues; at the deadline two PING probes
-    // land in the empty Handshake space (the client's only way to feed the
-    // server's amplification budget).
-    auto before = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1096}, 0);
-    ASSERT_TRUE(before.has_value()) << static_cast<int>(before.error());
-    EXPECT_FALSE(*before);
-    EXPECT_TRUE(handshake.pending_frames.empty());
-
-    auto at_deadline = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1097}, 0);
-    ASSERT_TRUE(at_deadline.has_value()) << static_cast<int>(at_deadline.error());
-    EXPECT_TRUE(*at_deadline);
+    // The queueing half follows the timer firing — Appendix A.9 sends the
+    // anti-deadlock probe unconditionally on the timeout, so the queue does
+    // not recompute a deadline. Two PING probes land in the empty Handshake
+    // space without waiting for a recorded receive in it (the client's only
+    // way to feed the server's amplification budget).
+    auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1096}, 0);
+    ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
+    EXPECT_TRUE(*queued);
 
     std::size_t probes = 0;
     for (const fiber::quic::QuicOutputFrame *frame = handshake.pending_frames.front(); frame != nullptr;
@@ -1119,26 +1115,226 @@ TEST(QuicLossRecoveryTest, EmptyClientHandshakeSpaceArmsAntiDeadlockPto) {
     EXPECT_EQ(probes, 2U);
 }
 
-TEST(QuicLossRecoveryTest, EmptyHandshakeSpacePtoRequiresClientKeysAndReceipt) {
-    // The three gates: only a client (a server always has its own flight in
-    // progress or times out at the handshake timeout), only before handshake
-    // confirmation, and only with Handshake write keys already installed —
-    // has_level_send_work() does not gate the Handshake level on key
-    // readiness, so encoding without keys would fail the datagram build.
-    fiber::quic::QuicConnection keyless(fiber::test::quic_endpoint(), client_options());
-    auto &keyless_space = keyless.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-    keyless_space.largest_received_time = fiber::quic::QuicTime{100};
-    const auto keyless_timer = fiber::quic::quic_loss_detection_timer(keyless, fiber::quic::QuicTime{5000}, 0);
-    EXPECT_EQ(keyless_timer.mode, fiber::quic::QuicLossTimerMode::None);
+TEST(QuicLossRecoveryTest, AntiDeadlockProbesInitialSpaceWhileServerHelloMissing) {
+    // QIR handshakeloss/corruption vs quiche and quic-go: the server's flight
+    // is split by loss — an ACK-only Initial packet arrives and acknowledges
+    // the last requeued ClientHello, while the ServerHello itself (and every
+    // Handshake-space packet, undecodable without its keys) is lost or
+    // corrupted. Nothing is in flight anywhere, no Handshake keys exist, and
+    // no packet was ever recorded in the Handshake space, so the former arm
+    // conditions all failed: the timer disarmed and the client waited out
+    // the server's backed-off retransmissions for the whole connect budget.
+    // RFC 9002 §6.2.2.1 keeps the PTO armed in that state too, probing the
+    // Initial space with padded datagrams until Handshake keys arrive.
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), client_options());
+    auto &initial = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    auto &handshake = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    initial.largest_acked_packet_number = 3;
 
+    const auto timer = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{100}, 0);
+    EXPECT_EQ(timer.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(timer.delay, fiber::quic::QuicTime{997});
+
+    auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{100}, 0);
+    ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
+    EXPECT_TRUE(*queued);
+
+    // Probes land in the Initial space — the only one with keys installed.
+    std::size_t probes = 0;
+    for (const fiber::quic::QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
+         frame = initial.pending_frames.next_of(*frame)) {
+        EXPECT_EQ(frame->type, fiber::quic::QuicFrameType::Ping);
+        EXPECT_TRUE(frame->ignore_congestion);
+        EXPECT_TRUE(frame->pto_probe);
+        ++probes;
+    }
+    EXPECT_EQ(probes, 2U);
+    EXPECT_TRUE(handshake.pending_frames.empty());
+
+    // Once the ServerHello is processed the probe level moves to the
+    // Handshake space; the arm keeps the same cadence.
+    install_client_handshake_write_keys(connection);
+    const auto moved = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{1000}, 0);
+    EXPECT_EQ(moved.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(moved.delay, fiber::quic::QuicTime{997});
+
+    auto queued_hs = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1000}, 0);
+    ASSERT_TRUE(queued_hs.has_value()) << static_cast<int>(queued_hs.error());
+    EXPECT_TRUE(*queued_hs);
+
+    probes = 0;
+    for (const fiber::quic::QuicOutputFrame *frame = handshake.pending_frames.front(); frame != nullptr;
+         frame = handshake.pending_frames.next_of(*frame)) {
+        EXPECT_EQ(frame->type, fiber::quic::QuicFrameType::Ping);
+        EXPECT_TRUE(frame->pto_probe);
+        ++probes;
+    }
+    EXPECT_EQ(probes, 2U);
+}
+
+TEST(QuicLossRecoveryTest, ClientHandshakePtoCadenceStaysAtBaseDuration) {
+    // QIR handshakeloss/corruption (L1/C1): the picoquic/quiche/quic-go
+    // servers re-send their handshake flight a handful of times and then go
+    // dormant, so the client's own probes are the only recovery signal left
+    // for a lost initial flight. With the RFC 9002 §6.2.1 doubling (997 ms
+    // base, 2^n) only four probes fit in a 10 s connect budget and a wedge
+    // survived to the timeout in roughly half the runs. A client in the
+    // Initial or Handshake space therefore probes at the base PTO duration
+    // on every round — the cadence class picoquic's own client deploys —
+    // while a server keeps the full exponential backoff.
+    fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options());
+    arm_initial_pto(client);
+
+    for (const std::uint32_t count: {0U, 1U, 2U, 3U, 53U, 100U, 1000U}) {
+        const auto timer = fiber::quic::quic_loss_detection_timer(client, fiber::quic::QuicTime{0}, count);
+        EXPECT_EQ(timer.mode, fiber::quic::QuicLossTimerMode::Pto) << "pto_count " << count;
+        EXPECT_EQ(timer.delay, fiber::quic::QuicTime{997}) << "pto_count " << count;
+    }
+
+    // The queueing half agrees on the flat deadline: a millisecond early
+    // nothing is queued, at the deadline the probes go out — even at a backoff
+    // round that would otherwise sit far in the future.
+    auto early = fiber::quic::quic_queue_pto_probe_frames(client, fiber::quic::QuicTime{996}, 5);
+    ASSERT_TRUE(early.has_value()) << static_cast<int>(early.error());
+    EXPECT_FALSE(*early);
+
+    auto at_deadline = fiber::quic::quic_queue_pto_probe_frames(client, fiber::quic::QuicTime{997}, 5);
+    ASSERT_TRUE(at_deadline.has_value()) << static_cast<int>(at_deadline.error());
+    EXPECT_TRUE(*at_deadline);
+
+    // A server on the same shape still doubles (PtoDelayDoublesWithEachBackoffRound
+    // covers the full curve).
+    fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    arm_initial_pto(server);
+    EXPECT_EQ(fiber::quic::quic_loss_detection_timer(server, fiber::quic::QuicTime{0}, 2).delay,
+              fiber::quic::QuicTime{997LL << 2});
+}
+
+TEST(QuicLossRecoveryTest, AntiDeadlockPtoProbeEventReArmsAFullPtoLater) {
+    // QIR handshakeloss/corruption (L1/C1) OOM wedge: the client's Finished
+    // and request were both dropped, the server went dormant, and the
+    // anti-deadlock PTO — anchored at a largest_received_time frozen in the
+    // past — re-armed at delay 0. run_due_timers walks every due entry
+    // against the batch's frozen now, so the timer re-fired in the same
+    // batch forever: the event loop starved (nothing sent or received, no
+    // timeout ever fired) while each pass allocated two more PING probes
+    // and the frame pool grew until the OOM killer took the process. The
+    // probe event must stamp the space: every PTO arm folds the stamp into
+    // its anchor, so the next probe lands a full PTO out even while its
+    // other anchors are frozen, and a stalled datagram path caps the
+    // pending probes at one batch instead of stacking PINGs.
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), client_options());
     install_client_handshake_write_keys(connection);
     auto &handshake = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-    // Without a received packet in the space there is no anchor either.
-    const auto unanchored = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{5000}, 0);
-    EXPECT_EQ(unanchored.mode, fiber::quic::QuicLossTimerMode::None);
-
     handshake.largest_received_time = fiber::quic::QuicTime{100};
+
+    // Deadline round: two PING probes queue, exactly as before.
+    auto at_deadline = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1097}, 1);
+    ASSERT_TRUE(at_deadline.has_value()) << static_cast<int>(at_deadline.error());
+    EXPECT_TRUE(*at_deadline);
+
+    // The re-arm after the probe event is a full base PTO out, not delay 0.
+    const auto rearmed = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{1097}, 1);
+    ASSERT_EQ(rearmed.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(rearmed.delay, fiber::quic::QuicTime{997});
+
+    // A datagram path stalled from here on: every deadline round is
+    // satisfied by the probes already sitting in pending_frames, so nothing
+    // stacks and every re-arm stays a full PTO out.
+    fiber::quic::QuicTime now{1097};
+    for (int round = 0; round < 5; ++round) {
+        now += fiber::quic::QuicTime{997};
+        auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, now, 1);
+        ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error()) << "round " << round;
+        EXPECT_TRUE(*queued) << "round " << round;
+        const auto timer = fiber::quic::quic_loss_detection_timer(connection, now, 1);
+        ASSERT_EQ(timer.mode, fiber::quic::QuicLossTimerMode::Pto) << "round " << round;
+        EXPECT_EQ(timer.delay, fiber::quic::QuicTime{997}) << "round " << round;
+    }
+
+    std::size_t probes = 0;
+    for (const fiber::quic::QuicOutputFrame *frame = handshake.pending_frames.front(); frame != nullptr;
+         frame = handshake.pending_frames.next_of(*frame)) {
+        EXPECT_EQ(frame->type, fiber::quic::QuicFrameType::Ping);
+        EXPECT_TRUE(frame->pto_probe);
+        ++probes;
+    }
+    EXPECT_EQ(probes, 2U);
+}
+
+TEST(QuicLossRecoveryTest, RequeuedHandshakeCryptoAdvancesTheNextArm) {
+    // The same wedge one step earlier: the first PTO after a lost Finished
+    // requeues the CRYPTO as the probe and empties the Handshake sent-queue,
+    // after which the anti-deadlock arm anchors at the last received packet
+    // — frozen once the server goes dormant. The requeue must stamp the
+    // space so the next arm lands a full PTO out, and the pending CRYPTO
+    // probe must satisfy later rounds so PINGs do not stack behind it.
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), client_options());
+    install_client_handshake_write_keys(connection);
+    auto &handshake = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    handshake.largest_received_time = fiber::quic::QuicTime{100};
+
+    fiber::quic::QuicOutputFrame *fin = handshake.alloc_frame();
+    ASSERT_NE(fin, nullptr);
+    fin->type = fiber::quic::QuicFrameType::Crypto;
+    fin->u.crypto.offset = 0;
+    fin->packet_number = 0;
+    fin->send_time = fiber::quic::QuicTime{101};
+    fin->packet_len = 221;
+    fin->packet_ack_eliciting = true;
+    handshake.next_packet_number = 1;
+    handshake.sent_frames.push_back(*fin);
+    // Frames tracked in sent_frames carry their in-flight charge; the
+    // requeue releases it on erase.
+    fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 221, true, false);
+
+    auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1098}, 1);
+    ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
+    EXPECT_TRUE(*queued);
+    EXPECT_TRUE(handshake.sent_frames.empty());
+    ASSERT_NE(handshake.pending_frames.front(), nullptr);
+    EXPECT_EQ(handshake.pending_frames.front()->type, fiber::quic::QuicFrameType::Crypto);
+
+    // The re-arm lands a full base PTO past the requeue, not at delay 0.
+    const auto rearmed = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{1098}, 1);
+    ASSERT_EQ(rearmed.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(rearmed.delay, fiber::quic::QuicTime{997});
+
+    // Stalled rounds after the requeue: the pending CRYPTO probe satisfies
+    // each deadline, so no PINGs stack behind it.
+    fiber::quic::QuicTime now{1098};
+    for (int round = 0; round < 3; ++round) {
+        now += fiber::quic::QuicTime{997};
+        auto stalled = fiber::quic::quic_queue_pto_probe_frames(connection, now, 1);
+        ASSERT_TRUE(stalled.has_value()) << static_cast<int>(stalled.error()) << "round " << round;
+        EXPECT_TRUE(*stalled) << "round " << round;
+    }
+
+    std::size_t frames = 0;
+    for (const fiber::quic::QuicOutputFrame *frame = handshake.pending_frames.front(); frame != nullptr;
+         frame = handshake.pending_frames.next_of(*frame)) {
+        ++frames;
+    }
+    EXPECT_EQ(frames, 1U);
+}
+
+TEST(QuicLossRecoveryTest, EmptyHandshakeSpaceAntiDeadlockPtoRequiresClientAndUnconfirmed) {
+    // The two gates of the RFC 9002 §6.2.2.1 arm that remain hard: only a
+    // client (a server always has its own flight in progress or times out at
+    // the handshake timeout) and only before handshake confirmation. Key
+    // readiness and a recorded receive in the Handshake space no longer gate
+    // the arm — they select the probe level
+    // (AntiDeadlockProbesInitialSpaceWhileServerHelloMissing): a server gone
+    // dormant after its flight was lost or corrupted cannot be waited out
+    // passively.
+    fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake).largest_received_time =
+            fiber::quic::QuicTime{100};
+    const auto server_timer = fiber::quic::quic_loss_detection_timer(server, fiber::quic::QuicTime{5000}, 0);
+    EXPECT_EQ(server_timer.mode, fiber::quic::QuicLossTimerMode::None);
+
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), client_options());
+    install_client_handshake_write_keys(connection);
     connection.confirm_handshake();
     const auto confirmed = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{5000}, 0);
     EXPECT_EQ(confirmed.mode, fiber::quic::QuicLossTimerMode::None);
