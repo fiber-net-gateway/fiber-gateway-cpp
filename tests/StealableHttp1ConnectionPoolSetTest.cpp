@@ -403,9 +403,10 @@ DetachedTask run_https_home_connect(fiber::http::StealableHttp1ConnectionPoolSet
                                     std::atomic_bool *done) {
     auto lease = co_await set->acquire(*key);
     auto conn_result = co_await ensure_connected(lease, port, https_tls_options(*tls));
-    home_conn->store(conn_result ? *conn_result : nullptr, std::memory_order_release);
-    done->store(true, std::memory_order_release);
+    auto *conn = conn_result ? *conn_result : nullptr;
     lease.reset();
+    home_conn->store(conn, std::memory_order_release);
+    done->store(true, std::memory_order_release);
     co_return;
 }
 
@@ -526,8 +527,9 @@ TEST(StealableHttp1ConnectionPoolSetTest, StealsIdleConnectionFromOtherLoopAndRe
             home_conn_promise.set_value(nullptr);
             co_return;
         }
-        home_conn_promise.set_value(*conn_result);
+        auto *conn = *conn_result;
         lease.reset();
+        home_conn_promise.set_value(conn);
     });
 
     auto *home_conn = home_conn_future.get();
@@ -670,8 +672,9 @@ TEST(StealableHttp1ConnectionPoolSetTest, WhenAnyCancellationKeepsRemoteAcquireS
     fiber::async::spawn(*home_loop, [&]() -> DetachedTask {
         auto lease = co_await set.acquire(key);
         auto conn_result = co_await ensure_connected(lease, port);
-        home_ready_promise.set_value(conn_result ? *conn_result : nullptr);
+        auto *conn = conn_result ? *conn_result : nullptr;
         lease.reset();
+        home_ready_promise.set_value(conn);
     });
 
     auto *home_conn = home_ready_future.get();
@@ -904,8 +907,9 @@ TEST(StealableHttp1ConnectionPoolSetTest, ClearAllowsBorrowedConnectionToReturnH
     fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
         auto lease = co_await set.acquire(key);
         auto conn_result = co_await ensure_connected(lease, port);
-        home_conn_promise.set_value(conn_result ? *conn_result : nullptr);
+        auto *conn = conn_result ? *conn_result : nullptr;
         lease.reset();
+        home_conn_promise.set_value(conn);
     });
 
     auto *home_conn = home_conn_future.get();
@@ -977,9 +981,9 @@ TEST(StealableHttp1ConnectionPoolSetTest, ShutdownWaitsForBorrowedLeaseAndDropsI
                                                                 fiber::http::HttpConnectionGroupKey::Scheme::Http,
                                                                 fiber::net::IpAddress::loopback_v4());
 
-    std::promise<void> home_ready_promise;
+    std::promise<bool> home_ready_promise;
     auto home_ready_future = home_ready_promise.get_future();
-    std::promise<void> borrowed_ready_promise;
+    std::promise<bool> borrowed_ready_promise;
     auto borrowed_ready_future = borrowed_ready_promise.get_future();
     auto allow_reset = std::make_shared<std::atomic_bool>(false);
     std::promise<bool> final_promise;
@@ -989,31 +993,23 @@ TEST(StealableHttp1ConnectionPoolSetTest, ShutdownWaitsForBorrowedLeaseAndDropsI
     fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
         auto lease = co_await set.acquire(key);
         auto conn_result = co_await ensure_connected(lease, port);
-        if (conn_result) {
-            home_ready_promise.set_value();
-            lease.reset();
-        } else {
-            home_ready_promise.set_value();
-        }
+        const bool connected = conn_result.has_value();
+        lease.reset();
+        home_ready_promise.set_value(connected);
     });
 
-    home_ready_future.get();
+    ASSERT_TRUE(home_ready_future.get());
 
     fiber::async::spawn(group.at(1), [&]() -> DetachedTask {
         auto borrowed = co_await set.acquire(key);
-        borrowed_ready_promise.set_value();
+        borrowed_ready_promise.set_value(borrowed.valid() && borrowed.hit() && borrowed.has_connection());
         while (!allow_reset->load(std::memory_order_acquire)) {
             co_await fiber::async::sleep(1ms);
         }
         borrowed.reset();
-        fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
-            co_await fiber::async::sleep(10ms);
-            auto after_shutdown = co_await set.acquire(key);
-            final_promise.set_value(!after_shutdown.valid());
-        });
     });
 
-    borrowed_ready_future.get();
+    EXPECT_TRUE(borrowed_ready_future.get());
     std::promise<void> shutdown_done_promise;
     auto shutdown_done_future = shutdown_done_promise.get_future();
     fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
@@ -1027,6 +1023,11 @@ TEST(StealableHttp1ConnectionPoolSetTest, ShutdownWaitsForBorrowedLeaseAndDropsI
     // Returning the lease walks the in-flight detach/return messages home;
     // shutdown completes only once they have landed.
     shutdown_done_future.get();
+
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        auto after_shutdown = co_await set.acquire(key);
+        final_promise.set_value(!after_shutdown.valid());
+    });
     EXPECT_TRUE(final_future.get());
 
     server_state->stop.store(true, std::memory_order_release);
