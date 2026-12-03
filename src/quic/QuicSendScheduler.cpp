@@ -372,6 +372,12 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
                     return result;
                 }
                 if (*handled) {
+                    // The probe failure was consumed (next smaller MTU armed
+                    // or probing abandoned). Clear the error before retrying:
+                    // pump() treats any non-None error as fatal for the
+                    // connection, and a stale MessageTooLarge from an
+                    // already-handled probe would close a healthy one.
+                    result.error = common::IoErr::None;
                     continue;
                 }
             }
