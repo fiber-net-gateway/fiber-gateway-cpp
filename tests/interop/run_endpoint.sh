@@ -9,7 +9,7 @@ set -u
 SERVER_BIN=/usr/local/bin/fiber_quic_interop_server
 CLIENT_BIN=/usr/local/bin/fiber_quic_interop_client
 
-SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate connectionmigration"
+SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate connectionmigration multiconnect"
 
 log() { echo "[fiber-endpoint] $*"; }
 
@@ -91,7 +91,7 @@ if [ "$ROLE" == "server" ]; then
             # transfer (TESTCASE=transfer).
             ARGS+=(--preferred-address server4:4433 --preferred-address server6:4433)
             ;;
-        handshake|transfer|resumption|ecn|chacha20)
+        handshake|transfer|resumption|ecn|chacha20|multiconnect)
             # Plain hq-interop serving; defaults cover it. chacha20 only
             # narrows what the CLIENT offers — the server just negotiates it.
             ;;
@@ -153,6 +153,10 @@ case "$TESTCASE_ENV" in
         # Locally-initiated key update, firing mid-transfer (the server side
         # of this testcase is a plain transfer).
         ARGS+=(--key-update)
+        ;;
+    multiconnect)
+        # handshakeloss / handshakecorruption: one fresh connection per URL.
+        ARGS+=(--multiconnect)
         ;;
     handshake|transfer|retry|ecn)
         # Plain hq-interop downloads; defaults cover it. connectionmigration

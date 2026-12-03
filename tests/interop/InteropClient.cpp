@@ -91,6 +91,9 @@ struct ClientConfig {
     // the connection is established; the flip rides on the next outbound
     // 1-RTT packet whose safety gates pass, i.e. mid-transfer.
     bool key_update = false;
+    // --multiconnect: one fresh connection per URL, serially (the runner's
+    // multiconnect / handshakeloss / handshakecorruption subtest).
+    bool multiconnect = false;
     // --cipher: TLS 1.3 suite override (empty = engine default). Borrowed by
     // QuicClientConnectParams, so it must live as long as the connections —
     // it does: the config is main()-scoped.
@@ -608,6 +611,21 @@ fiber::async::Task<bool> run_hq_client(HqClientContext &ctx, fiber::quic::QuicUd
         co_return false;
     }
 
+    if (config.multiconnect) {
+        // handshakeloss / handshakecorruption map to the runner's multiconnect
+        // subtest: one fresh connection per URL, serially. Each connection
+        // handshakes under the scenario's loss/corruption profile, which is
+        // what the check counts (exactly as many handshakes as URLs).
+        for (const interop::RequestTarget &target: config.targets) {
+            std::vector<const interop::RequestTarget *> one;
+            one.push_back(&target);
+            if (!co_await hq_connection_run(ctx, endpoint, std::move(one), false, false, error)) {
+                co_return false;
+            }
+        }
+        co_return true;
+    }
+
     if (!config.resume) {
         std::vector<const interop::RequestTarget *> urls;
         urls.reserve(config.targets.size());
@@ -823,6 +841,8 @@ void print_usage(std::ostream &out) {
            "  --key-update      ask for a locally-initiated key update (RFC 9001\n"
            "                    §6) once the handshake is confirmed; the flip lands\n"
            "                    mid-transfer (keyupdate testcase)\n"
+           "  --multiconnect    one fresh connection per URL, serially\n"
+           "                    (multiconnect / handshakeloss / handshakecorruption)\n"
            "  --cipher NAME     TLS 1.3 suite override: chacha20 | aes128gcm |\n"
            "                    aes256gcm (default: engine preference order)\n"
            "  --keylog FILE     NSS key log file ($SSLKEYLOGFILE)\n"
@@ -882,6 +902,8 @@ void print_usage(std::ostream &out) {
             config.resume = true;
         } else if (arg == "--key-update") {
             config.key_update = true;
+        } else if (arg == "--multiconnect") {
+            config.multiconnect = true;
         } else if (arg == "--cipher") {
             const char *value = next_value();
             if (value == nullptr) {
@@ -934,6 +956,12 @@ void print_usage(std::ostream &out) {
         // The hq-only knobs: the h3 path builds its own TLS/connect options
         // and the runner never combines these testcases with h3.
         error = "--key-update and --cipher apply to hq-interop mode only";
+        return false;
+    }
+    if (config.multiconnect && (config.resume || config.key_update || !config.cipher_suites.empty())) {
+        // Multiconnect runs one plain connection per URL; session reuse and
+        // per-connection tweaks belong to the single-connection testcases.
+        error = "--multiconnect cannot be combined with --resume, --zerortt, --key-update or --cipher";
         return false;
     }
     // One connection serves every URL (multiplexing): the URLs must all point
