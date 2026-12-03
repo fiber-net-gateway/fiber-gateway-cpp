@@ -141,6 +141,13 @@ struct PtoProbePacketSummary {
     std::array<bool, 2> ping_only{};
 };
 
+struct PtoCryptoCoalesceSummary {
+    std::size_t datagram_count = 0;
+    std::size_t crypto_frame_count = 0;
+    std::uint64_t crypto_stream_len = 0;
+    bool crypto_stream_contiguous = true;
+};
+
 struct PacingTimerSummary {
     std::size_t sent_before_deadline = 0;
     std::size_t sent_after_deadline = 0;
@@ -668,6 +675,160 @@ exercise_separate_pto_probe_packets(fiber::event::EventLoop *loop, fiber::quic::
             }
         }
         summary.ping_only[i] = only_ping_and_padding && ping_count == 1;
+    }
+
+    client.close();
+    done_promise->set_value(summary);
+}
+
+// A PTO retransmission of the handshake CRYPTO flight: the requeue path marks
+// every unacknowledged CRYPTO frame pto_probe, and the datagram builder must
+// pack them back into one coalesced packet. One frame per packet would split
+// the retransmission across four datagrams — a lossy client then needs all
+// four to deliver one flight, and each probe round drains the
+// anti-amplification budget 1.5x faster (the interop corruption scenario
+// wedged handshakes exactly there).
+DetachedTask
+exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUdpEndpoint *endpoint,
+                              std::promise<fiber::common::IoResult<PtoCryptoCoalesceSummary>> *done_promise) {
+    fiber::net::UdpSocket client(*loop);
+    auto bound = client.bind(loopback(0), {});
+    if (!bound) {
+        done_promise->set_value(std::unexpected(bound.error()));
+        co_return;
+    }
+
+    const auto server_cid = cid_from_hex("8182838485868788");
+    const auto client_cid = cid_from_hex("9192939495969798");
+    fiber::test::QuicTestEndpoint peer_host(*loop);
+    fiber::quic::QuicConnection::Options server_options{};
+    server_options.role = fiber::quic::QuicConnectionRole::Server;
+    server_options.local_addr = endpoint->local_addr();
+    server_options.remote_addr = client.local_addr();
+    server_options.local_connection_id = server_cid;
+    server_options.remote_connection_id = client_cid;
+    fiber::quic::QuicConnection server(peer_host.get(), server_options);
+    server.active_path()->validated = true;
+
+    constexpr fiber::quic::QuicCryptoSuite suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
+    std::array<std::uint8_t, fiber::quic::kQuicMaxSecretLength> secret{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        secret[i] = static_cast<std::uint8_t>(0x60U + i);
+    }
+    auto server_write =
+            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    if (!server_write) {
+        done_promise->set_value(std::unexpected(server_write.error()));
+        co_return;
+    }
+    fiber::quic::QuicConnection::Options peer_options{};
+    peer_options.role = fiber::quic::QuicConnectionRole::Client;
+    fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
+    auto peer_read = fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
+                                                             false, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    if (!peer_read) {
+        done_promise->set_value(std::unexpected(peer_read.error()));
+        co_return;
+    }
+
+    // The already-sent small-certificate server flight: four Handshake CRYPTO
+    // frames (123/407/79/36 bytes) carried by one packet, whose in-flight
+    // charge sits on the first ack-eliciting frame — the shape commit_send_
+    // datagram produces.
+    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    constexpr std::array<std::size_t, 4> chunk_lens{123, 407, 79, 36};
+    std::array<std::uint8_t, chunk_lens[0] + chunk_lens[1] + chunk_lens[2] + chunk_lens[3]> flight{};
+    for (std::size_t i = 0; i < flight.size(); ++i) {
+        flight[i] = static_cast<std::uint8_t>(i);
+    }
+    std::size_t flight_offset = 0;
+    bool charged = false;
+    for (std::size_t chunk_len: chunk_lens) {
+        fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
+        if (frame == nullptr) {
+            done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
+            co_return;
+        }
+        frame->type = fiber::quic::QuicFrameType::Crypto;
+        frame->u.crypto.offset = flight_offset;
+        auto owned = fiber::quic::quic_output_frame_set_owned_data(*frame, flight.data() + flight_offset, chunk_len);
+        if (!owned) {
+            space.release_frame(*frame);
+            done_promise->set_value(std::unexpected(owned.error()));
+            co_return;
+        }
+        frame->packet_number = 0;
+        frame->send_time = fiber::quic::QuicTime{0};
+        frame->packet_ack_eliciting = true;
+        frame->packet_len = charged ? 0 : 1200;
+        charged = true;
+        space.sent_frames.push_back(*frame);
+        flight_offset += chunk_len;
+    }
+    space.next_packet_number = 1;
+    fiber::quic::quic_congestion_on_packet_sent(server.congestion(), 1200, true, false);
+
+    // PTO long expired: the production requeue path moves every
+    // unacknowledged CRYPTO frame back to pending, marked pto_probe, as the
+    // probe itself.
+    auto queued = fiber::quic::quic_queue_pto_probe_frames(server, fiber::quic::QuicTime{100000}, 0);
+    if (!queued) {
+        done_promise->set_value(std::unexpected(queued.error()));
+        co_return;
+    }
+    if (!*queued) {
+        done_promise->set_value(std::unexpected(fiber::common::IoErr::Invalid));
+        co_return;
+    }
+
+    endpoint->schedule_send(server);
+
+    PtoCryptoCoalesceSummary summary{};
+    std::array<std::uint8_t, 1400> response{};
+    std::uint64_t expected_offset = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+        auto readable = co_await client.wait_readable(std::chrono::milliseconds(250));
+        if (!readable) {
+            break; // Quiet window past the retransmission: nothing else is due.
+        }
+        auto received = client.try_recv_from(response.data(), response.size());
+        if (!received) {
+            if (received.error() == fiber::common::IoErr::WouldBlock) {
+                // A successful recv leaves the readiness state Ready, so the
+                // next wait completes immediately and the recv reports the
+                // drained queue — wait again rather than failing.
+                continue;
+            }
+            done_promise->set_value(std::unexpected(received.error()));
+            co_return;
+        }
+        ++summary.datagram_count;
+        if (summary.datagram_count != 1) {
+            continue; // Count the extras; the assertions fail on them.
+        }
+        auto decoded = fiber::quic::quic_decode_packet(peer, response.data(), received->size, client_cid.size());
+        if (!decoded) {
+            done_promise->set_value(std::unexpected(decoded.error()));
+            co_return;
+        }
+        fiber::quic::QuicReadCursor payload(decoded->payload.readable_data(), decoded->payload.readable());
+        while (!payload.empty()) {
+            auto parsed = fiber::quic::quic_parse_frame_for_receiver(
+                    fiber::quic::QuicConnectionRole::Client, fiber::quic::QuicEncryptionLevel::Handshake, payload);
+            if (!parsed) {
+                done_promise->set_value(std::unexpected(parsed.error()));
+                co_return;
+            }
+            if (parsed->frame.type == fiber::quic::QuicFrameType::Crypto) {
+                if (parsed->frame.u.crypto.offset != expected_offset) {
+                    summary.crypto_stream_contiguous = false;
+                }
+                expected_offset = parsed->frame.u.crypto.offset + parsed->frame.u.crypto.length;
+                summary.crypto_stream_len += parsed->frame.u.crypto.length;
+                ++summary.crypto_frame_count;
+            }
+        }
     }
 
     client.close();
@@ -3636,6 +3797,32 @@ TEST(QuicUdpEndpointTest, SendsPtoProbePingsInSeparatePackets) {
     EXPECT_GE(result->frame_counts[1], 1U);
     EXPECT_TRUE(result->ping_only[0]);
     EXPECT_TRUE(result->ping_only[1]);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, PtoRetransmittedCryptoCoalescesIntoOneDatagram) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
+    ASSERT_TRUE(endpoint.init(options));
+
+    std::promise<fiber::common::IoResult<PtoCryptoCoalesceSummary>> promise;
+    auto future = promise.get_future();
+    fiber::async::spawn(group.at(0),
+                        [&]() { return exercise_pto_crypto_coalesces(&group.at(0), &endpoint, &promise); });
+
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto result = future.get();
+    ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+    EXPECT_EQ(result->datagram_count, 1U);
+    EXPECT_EQ(result->crypto_frame_count, 4U);
+    EXPECT_EQ(result->crypto_stream_len, 645U);
+    EXPECT_TRUE(result->crypto_stream_contiguous);
 
     close_endpoint_on_loop(group, endpoint);
     group.stop();

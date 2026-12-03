@@ -2685,7 +2685,14 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             }
             payload_len += *written;
             ++packet.frame_count;
-            if (frame->pto_probe) {
+            if (frame->pto_probe && frame->type == QuicFrameType::Ping) {
+                // A queued PING probe isolates itself into its own packet so a
+                // PTO expiration produces two separate probe packets (RFC 9002
+                // §6.2.2). PTO-retransmitted CRYPTO keeps the coalesced shape
+                // of the original flight instead: one padded datagram carries
+                // the whole retransmission, which matters under loss and the
+                // anti-amplification limit where one frame per packet burns
+                // budget 1.5x faster and needs every small datagram delivered.
                 break;
             }
         }
