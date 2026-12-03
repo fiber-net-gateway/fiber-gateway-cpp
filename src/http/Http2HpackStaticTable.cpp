@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include <fiber/http/HttpHeaderHash.h>
+#include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
 
@@ -13,9 +14,12 @@ struct StaticEntry {
     const char *name = nullptr;
     const char *value = nullptr;
     std::uint32_t name_hash = 0;
-    std::uint16_t name_len = 0;
-    std::uint16_t value_len = 0;
+    std::uint8_t name_len = 0;
+    std::uint8_t value_len = 0;
+    std::uint8_t flags = 0;
 };
+
+static_assert(sizeof(StaticEntry) <= 24);
 
 constexpr std::size_t kNameIndexCapacity = 128;
 constexpr std::uint8_t kEmptyIndex = 0;
@@ -27,8 +31,13 @@ static_assert(kNameIndexCapacity > Http2HpackStaticTable::kEntryCount);
 static_assert(Http2HpackStaticTable::kEntryCount < 0xffU);
 
 #define FIBER_HTTP2_STATIC_ENTRY(name_literal, value_literal)                                                          \
-    {name_literal, value_literal, static_cast<std::uint32_t>(fiber::http::http_header_name_hash(name_literal)),        \
-     static_cast<std::uint16_t>(sizeof(name_literal) - 1), static_cast<std::uint16_t>(sizeof(value_literal) - 1)}
+    {name_literal,                                                                                                     \
+     value_literal,                                                                                                    \
+     static_cast<std::uint32_t>(fiber::http::http_header_name_hash(name_literal)),                                     \
+     static_cast<std::uint8_t>(sizeof(name_literal) - 1),                                                              \
+     static_cast<std::uint8_t>(sizeof(value_literal) - 1),                                                             \
+     fiber::http::detail::classify_http2_header_field(name_literal, fiber::http::http_header_name_hash(name_literal),  \
+                                                      value_literal)}
 
 constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kEntries{{
         FIBER_HTTP2_STATIC_ENTRY(":authority", ""),
@@ -119,6 +128,10 @@ constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kEntries{{
 }
 
 static_assert(names_are_contiguous());
+static_assert((kEntries[0].flags & Http2HpackTableEntryView::kFlagValidRegularName) == 0);
+static_assert((kEntries[30].flags & Http2HpackTableEntryView::kFlagValidRegularField) != 0);
+static_assert((kEntries[56].flags & Http2HpackTableEntryView::kFlagForbiddenConnectionName) != 0);
+static_assert((kEntries[56].flags & Http2HpackTableEntryView::kFlagValidRegularField) == 0);
 
 [[nodiscard]] consteval NameIndex make_name_index() {
     NameIndex slots{};
@@ -173,6 +186,7 @@ bool Http2HpackStaticTable::get_by_index(std::uint32_t index, TableEntryView &vi
     view.value = std::string_view(entry.value, entry.value_len);
     view.name_hash = entry.name_hash;
     view.storage = Http2HpackEntryStorage::Static;
+    view.flags = entry.flags;
     return true;
 }
 

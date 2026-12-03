@@ -49,7 +49,6 @@ void Http2HpackDecoder::reset_block_state() noexcept {
     allow_table_size_update_ = true;
     have_literal_name_ = false;
     block_complete_ = false;
-    string_limit_exceeded_ = false;
     integer_value_ = 0;
     integer_prefix_max_ = 0;
     integer_shift_ = 0;
@@ -57,25 +56,26 @@ void Http2HpackDecoder::reset_block_state() noexcept {
     string_received_ = 0;
 }
 
-common::IoErr Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t len,
+                                                          bool end_block) noexcept {
     if (!ops_) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
 
     const std::uint8_t *pos = data;
     const std::uint8_t *end = data + len;
     while (pos != end) {
-        common::IoErr err = common::IoErr::None;
+        DecodeStatus status = DecodeStatus::Ok;
         switch (state_) {
             case State::Ready:
-                err = parse_ready(pos, end);
+                status = parse_ready(pos, end);
                 break;
             case State::IndexedCont:
             case State::LiteralNameIndexCont:
             case State::LiteralNameLenCont:
             case State::LiteralValueLenCont:
             case State::TableSizeUpdateCont:
-                err = parse_integer_cont(pos, end);
+                status = parse_integer_cont(pos, end);
                 break;
             case State::LiteralNameLenFirst:
             case State::LiteralValueLenFirst: {
@@ -84,9 +84,9 @@ common::IoErr Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t le
                 integer_prefix_max_ = 0x7fU;
                 integer_value_ = byte & integer_prefix_max_;
                 if (integer_value_ != integer_prefix_max_) {
-                    err = prepare_string_accumulator(integer_value_, state_ == State::LiteralNameLenFirst
-                                                                             ? State::LiteralNameData
-                                                                             : State::LiteralValueData);
+                    status = prepare_string_accumulator(integer_value_, state_ == State::LiteralNameLenFirst
+                                                                                ? State::LiteralNameData
+                                                                                : State::LiteralValueData);
                 } else {
                     integer_shift_ = 0;
                     state_ = state_ == State::LiteralNameLenFirst ? State::LiteralNameLenCont
@@ -96,26 +96,27 @@ common::IoErr Http2HpackDecoder::decode(const std::uint8_t *data, std::size_t le
             }
             case State::LiteralNameData:
             case State::LiteralValueData:
-                err = parse_string_data(pos, end);
+                status = parse_string_data(pos, end);
                 break;
         }
-        if (err != common::IoErr::None) {
-            return err;
+        if (status != DecodeStatus::Ok) {
+            return status;
         }
     }
 
     if (end_block) {
         if (state_ != State::Ready) {
-            return common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         block_complete_ = true;
     }
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std::uint8_t *end) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_ready(const std::uint8_t *&pos,
+                                                               const std::uint8_t *end) noexcept {
     if (pos == end) {
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     std::uint8_t byte = *pos++;
@@ -128,7 +129,7 @@ common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std
         }
         integer_shift_ = 0;
         state_ = State::IndexedCont;
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     if ((byte & 0x40U) != 0) {
@@ -142,16 +143,16 @@ common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std
             } else {
                 return handle_indexed_name(integer_value_);
             }
-            return common::IoErr::None;
+            return DecodeStatus::Ok;
         }
         integer_shift_ = 0;
         state_ = State::LiteralNameIndexCont;
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     if ((byte & 0x20U) != 0) {
         if (!allow_table_size_update_) {
-            return common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         integer_prefix_max_ = 0x1fU;
         integer_value_ = byte & integer_prefix_max_;
@@ -160,7 +161,7 @@ common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std
         }
         integer_shift_ = 0;
         state_ = State::TableSizeUpdateCont;
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     allow_table_size_update_ = false;
@@ -173,21 +174,22 @@ common::IoErr Http2HpackDecoder::parse_ready(const std::uint8_t *&pos, const std
         } else {
             return handle_indexed_name(integer_value_);
         }
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
     integer_shift_ = 0;
     state_ = State::LiteralNameIndexCont;
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::parse_integer_cont(const std::uint8_t *&pos, const std::uint8_t *end) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_integer_cont(const std::uint8_t *&pos,
+                                                                      const std::uint8_t *end) noexcept {
     while (pos != end) {
         std::uint8_t byte = *pos++;
         // HPACK integers cap at 28 continuation bits (prefix 7 + 4x7); a fifth
         // continuation byte would shift by >= 35, which is UB even for a zero
         // payload (shift amount >= 32).
         if (integer_shift_ >= 28U) {
-            return common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
         integer_value_ += static_cast<std::uint32_t>(byte & 0x7fU) << integer_shift_;
         if ((byte & 0x80U) == 0) {
@@ -201,7 +203,7 @@ common::IoErr Http2HpackDecoder::parse_integer_cont(const std::uint8_t *&pos, co
                     } else {
                         return handle_indexed_name(integer_value_);
                     }
-                    return common::IoErr::None;
+                    return DecodeStatus::Ok;
                 case State::LiteralNameLenCont:
                     return prepare_string_accumulator(integer_value_, State::LiteralNameData);
                 case State::LiteralValueLenCont:
@@ -210,15 +212,16 @@ common::IoErr Http2HpackDecoder::parse_integer_cont(const std::uint8_t *&pos, co
                     state_ = State::Ready;
                     return apply_table_size_update(integer_value_);
                 default:
-                    return common::IoErr::Invalid;
+                    return DecodeStatus::CompressionError;
             }
         }
         integer_shift_ += 7U;
     }
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos, const std::uint8_t *end) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos,
+                                                                     const std::uint8_t *end) noexcept {
     std::size_t remaining = string_length_ - string_received_;
     std::size_t available = static_cast<std::size_t>(end - pos);
     std::size_t take = remaining < available ? remaining : available;
@@ -227,7 +230,7 @@ common::IoErr Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos, con
     }
 
     if (!ensure_scratch_capacity(string_length_)) {
-        return common::IoErr::NoMem;
+        return DecodeStatus::NoMem;
     }
     std::memcpy(scratch_.get() + string_received_, pos, take);
     pos += take;
@@ -235,41 +238,40 @@ common::IoErr Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos, con
     return handle_string_complete();
 }
 
-common::IoErr Http2HpackDecoder::handle_indexed_field(std::uint32_t index) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_indexed_field(std::uint32_t index) noexcept {
     TableEntryView entry;
     if (!resolve_index(index, entry)) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
     return ops_->on_indexed_field(ctx_, entry);
 }
 
-common::IoErr Http2HpackDecoder::handle_indexed_name(std::uint32_t index) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_indexed_name(std::uint32_t index) noexcept {
     TableEntryView entry;
     if (!resolve_index(index, entry)) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
     if (entry.name.size() > max_string_size_) {
-        string_limit_exceeded_ = true;
-        return common::IoErr::Invalid;
+        return DecodeStatus::LimitExceeded;
     }
     have_literal_name_ = true;
-    common::IoErr err = ops_->on_indexed_name(ctx_, entry);
-    if (err != common::IoErr::None) {
-        return err;
+    DecodeStatus status = ops_->on_indexed_name(ctx_, entry);
+    if (status != DecodeStatus::Ok) {
+        return status;
     }
     return handle_literal_value_start();
 }
 
-common::IoErr Http2HpackDecoder::handle_string_complete() noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noexcept {
     if (string_received_ != string_length_) {
-        return common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     if (state_ == State::LiteralNameData) {
-        common::IoErr err = string_huffman_ ? ops_->on_name_huffman(ctx_, scratch_.get(), string_length_)
-                                            : ops_->on_name_raw(ctx_, scratch_.get(), string_length_);
-        if (err != common::IoErr::None) {
-            return err;
+        DecodeStatus status = string_huffman_ ? ops_->on_name_huffman(ctx_, scratch_.get(), string_length_)
+                                              : ops_->on_name_raw(ctx_, scratch_.get(), string_length_);
+        if (status != DecodeStatus::Ok) {
+            return status;
         }
         have_literal_name_ = true;
         return handle_literal_value_start();
@@ -277,14 +279,14 @@ common::IoErr Http2HpackDecoder::handle_string_complete() noexcept {
 
     FieldView field;
     FieldView *field_out = literal_mode_ == LiteralMode::IncrementalIndexing ? &field : nullptr;
-    common::IoErr err = string_huffman_ ? ops_->on_value_huffman(ctx_, scratch_.get(), string_length_, field_out)
-                                        : ops_->on_value_raw(ctx_, scratch_.get(), string_length_, field_out);
-    if (err != common::IoErr::None) {
-        return err;
+    DecodeStatus status = string_huffman_ ? ops_->on_value_huffman(ctx_, scratch_.get(), string_length_, field_out)
+                                          : ops_->on_value_raw(ctx_, scratch_.get(), string_length_, field_out);
+    if (status != DecodeStatus::Ok) {
+        return status;
     }
     if (field_out != nullptr && !field.clear_dynamic_table &&
         ((!field.name.data() && !field.name.empty()) || (!field.value.data() && !field.value.empty()))) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
     if (field_out != nullptr) {
         if (field.clear_dynamic_table) {
@@ -294,30 +296,30 @@ common::IoErr Http2HpackDecoder::handle_string_complete() noexcept {
         }
     }
     finish_literal_field();
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::handle_literal_value_start() noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_literal_value_start() noexcept {
     if (!have_literal_name_) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
     state_ = State::LiteralValueLenFirst;
     reset_string_accumulator();
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::apply_table_size_update(std::uint32_t size) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::apply_table_size_update(std::uint32_t size) noexcept {
     if (size > max_dynamic_table_size_) {
-        return common::IoErr::Invalid;
+        return DecodeStatus::CompressionError;
     }
     decode_table_.set_max_size(size);
-    return common::IoErr::None;
+    return DecodeStatus::Ok;
 }
 
-common::IoErr Http2HpackDecoder::prepare_string_accumulator(std::uint32_t string_length, State data_state) noexcept {
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::prepare_string_accumulator(std::uint32_t string_length,
+                                                                              State data_state) noexcept {
     if (string_length > max_string_size_) {
-        string_limit_exceeded_ = true;
-        return common::IoErr::Invalid;
+        return DecodeStatus::LimitExceeded;
     }
     string_length_ = string_length;
     string_received_ = 0;
@@ -339,6 +341,7 @@ bool Http2HpackDecoder::resolve_index(std::uint32_t index, TableEntryView &entry
         entry.value = static_entry.value;
         entry.name_hash = static_entry.name_hash;
         entry.storage = Http2HpackEntryStorage::Static;
+        entry.flags = static_entry.flags;
         return true;
     }
 
@@ -350,6 +353,7 @@ bool Http2HpackDecoder::resolve_index(std::uint32_t index, TableEntryView &entry
     entry.value = dynamic_entry.value;
     entry.name_hash = dynamic_entry.name_hash;
     entry.storage = Http2HpackEntryStorage::Dynamic;
+    entry.flags = dynamic_entry.flags;
     return true;
 }
 

@@ -64,6 +64,14 @@ public:
     common::IoResult<void> abort(HttpExchange &exchange, common::IoErr reason) noexcept override;
 
 private:
+    enum class HeaderBlockReject : std::uint8_t {
+        None = 0,
+        ProtocolError,
+        TooLarge,
+    };
+
+    using DecodeStatus = Http2HpackDecoder::DecodeStatus;
+
     enum PseudoHeaderSeen : std::uint8_t {
         MethodSeen = 1U << 0U,
         PathSeen = 1U << 1U,
@@ -96,14 +104,14 @@ private:
     static void on_stream_abort(void *owner, common::IoErr reason) noexcept;
     static void destroy_owner(void *owner) noexcept;
     static fiber::async::DetachedTask run_handler_task(ServerHttp2Request *request, Http2Stream::Lease lease) noexcept;
-    static common::IoErr on_indexed_field(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
-    static common::IoErr on_indexed_name(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
-    static common::IoErr on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
-    static common::IoErr on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
-    static common::IoErr on_value_raw(void *owner, const std::uint8_t *data, std::size_t len,
-                                      Http2HpackDecoder::FieldView *out) noexcept;
-    static common::IoErr on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len,
-                                          Http2HpackDecoder::FieldView *out) noexcept;
+    static DecodeStatus on_indexed_field(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
+    static DecodeStatus on_indexed_name(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
+    static DecodeStatus on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
+    static DecodeStatus on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
+    static DecodeStatus on_value_raw(void *owner, const std::uint8_t *data, std::size_t len,
+                                     Http2HpackDecoder::FieldView *out) noexcept;
+    static DecodeStatus on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len,
+                                         Http2HpackDecoder::FieldView *out) noexcept;
     static common::IoErr handle_method(ServerHttp2Request &request, std::string_view value, bool value_stable) noexcept;
     static common::IoErr handle_path(ServerHttp2Request &request, std::string_view value, bool value_stable) noexcept;
     static common::IoErr handle_scheme(ServerHttp2Request &request, std::string_view value, bool value_stable) noexcept;
@@ -111,26 +119,32 @@ private:
                                           bool value_stable) noexcept;
     static common::IoErr handle_protocol(ServerHttp2Request &request, std::string_view value,
                                          bool value_stable) noexcept;
-    [[nodiscard]] common::IoErr account_field(std::size_t name_len, std::size_t value_len) noexcept;
-    [[nodiscard]] common::IoErr handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept;
-    [[nodiscard]] common::IoErr handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
-                                                     Http2HpackDecoder::FieldView *out) noexcept;
-    [[nodiscard]] common::IoErr materialize_name_raw(const std::uint8_t *data, std::size_t len, std::string_view &out,
-                                                     std::uint64_t &name_hash) noexcept;
-    [[nodiscard]] common::IoErr materialize_name_huffman(const std::uint8_t *data, std::size_t len,
-                                                         std::string_view &out, std::uint64_t &name_hash) noexcept;
-    [[nodiscard]] common::IoErr materialize_value_raw(const std::uint8_t *data, std::size_t len,
-                                                      std::string_view &out) noexcept;
-    [[nodiscard]] common::IoErr materialize_value_huffman(const std::uint8_t *data, std::size_t len,
-                                                          std::string_view &out) noexcept;
+    void reject_header_block(HeaderBlockReject reason) noexcept {
+        if (header_block_reject_ == HeaderBlockReject::None) {
+            header_block_reject_ = reason;
+        }
+    }
+    [[nodiscard]] DecodeStatus account_field(std::size_t name_len, std::size_t value_len) noexcept;
+    [[nodiscard]] DecodeStatus handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept;
+    [[nodiscard]] DecodeStatus handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
+                                                    Http2HpackDecoder::FieldView *out) noexcept;
+    [[nodiscard]] DecodeStatus materialize_name_raw(const std::uint8_t *data, std::size_t len, std::string_view &out,
+                                                    std::uint64_t &name_hash) noexcept;
+    [[nodiscard]] DecodeStatus materialize_name_huffman(const std::uint8_t *data, std::size_t len,
+                                                        std::size_t decoded_len, std::string_view &out,
+                                                        std::uint64_t &name_hash) noexcept;
+    [[nodiscard]] DecodeStatus materialize_value_raw(const std::uint8_t *data, std::size_t len,
+                                                     std::string_view &out) noexcept;
+    [[nodiscard]] DecodeStatus materialize_value_huffman(const std::uint8_t *data, std::size_t len,
+                                                         std::size_t decoded_len, std::string_view &out) noexcept;
     [[nodiscard]] common::IoErr commit_field(std::string_view name, std::uint64_t name_hash, std::string_view value,
-                                             bool name_stable, bool value_stable) noexcept;
+                                             bool name_stable, bool value_stable, bool regular_field_valid) noexcept;
     [[nodiscard]] common::IoErr finalize_pseudo_headers() noexcept;
     [[nodiscard]] common::IoErr apply_regular_header_policy(std::string_view name, std::uint64_t name_hash,
                                                             std::string_view value) noexcept;
     [[nodiscard]] common::IoErr commit_regular_header(std::string_view name, std::uint64_t name_hash,
-                                                      std::string_view value, bool name_stable,
-                                                      bool value_stable) noexcept;
+                                                      std::string_view value, bool name_stable, bool value_stable,
+                                                      bool regular_field_valid) noexcept;
     [[nodiscard]] std::string_view copy_to_pool(const std::uint8_t *data, std::size_t len) noexcept;
     [[nodiscard]] std::string_view copy_to_pool(std::string_view value) noexcept;
     void on_stream_aborted(common::IoErr reason) noexcept;
@@ -159,9 +173,11 @@ private:
     std::uint64_t pending_name_hash_ = 0;
     std::size_t pending_name_len_ = 0;
     std::size_t current_header_list_size_ = 0;
+    std::size_t request_body_received_ = 0;
     bool pending_name_stable_ = false;
     bool pending_name_discarded_ = false;
-    bool header_block_too_large_ = false;
+    std::uint8_t pending_name_flags_ = 0;
+    HeaderBlockReject header_block_reject_ = HeaderBlockReject::None;
 };
 
 } // namespace fiber::http

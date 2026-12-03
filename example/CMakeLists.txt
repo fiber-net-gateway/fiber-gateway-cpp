@@ -3,6 +3,7 @@ set(FIBER_SIMPLE_EXAMPLES
     git_http_repo_server
     http_benchmark_backend
     http2_pool_benchmark
+    http2_probe
     http3_benchmark_client
     http3_benchmark_server
     http1_echo

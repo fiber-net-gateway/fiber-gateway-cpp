@@ -45,6 +45,7 @@ private:
         std::uint32_t value_len = 0;
         std::uint32_t entry_size = 0;
         std::uint64_t name_hash = 0;
+        std::uint8_t flags = 0;
         bool live = false;
     };
 

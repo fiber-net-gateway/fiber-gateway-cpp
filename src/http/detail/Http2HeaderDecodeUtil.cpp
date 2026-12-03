@@ -41,6 +41,13 @@ common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *d
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    return materialize_name_huffman(pool, data, len, decoded_len, out, name_hash);
+}
+
+common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                       std::size_t decoded_len, std::string_view &out,
+                                       std::uint64_t &name_hash) noexcept {
+    out = {};
     if (decoded_len != 0) {
         auto *mem = static_cast<char *>(pool.alloc(decoded_len));
         if (!mem) {
@@ -75,6 +82,12 @@ common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *
     if (!ok) {
         return common::IoErr::Invalid;
     }
+    return materialize_value_huffman(pool, data, len, decoded_len, out);
+}
+
+common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                        std::size_t decoded_len, std::string_view &out) noexcept {
+    out = {};
     if (decoded_len == 0) {
         return common::IoErr::None;
     }

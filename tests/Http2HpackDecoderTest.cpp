@@ -30,42 +30,42 @@ struct DecodedEvent {
     fiber::http::Http2HpackEntryStorage storage = fiber::http::Http2HpackEntryStorage::Dynamic;
 };
 
+using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
+
 struct DecoderRecorder {
-    static fiber::common::IoErr on_indexed_field(void *ctx,
-                                                 fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->events.push_back({DecodedEvent::Kind::IndexedField, std::string(entry.name), std::string(entry.value),
                                 entry.name_hash, entry.storage});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_indexed_name(void *ctx,
-                                                fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->names.emplace_back(entry.name);
         self->pending_name = self->names.back();
         self->pending_name_hash = entry.name_hash;
         self->events.push_back(
                 {DecodedEvent::Kind::IndexedName, std::string(entry.name), {}, entry.name_hash, entry.storage});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->names.emplace_back(reinterpret_cast<const char *>(data), len);
         self->pending_name = self->names.back();
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
         self->events.push_back(
                 {DecodedEvent::Kind::NameRaw, std::string(self->pending_name), {}, self->pending_name_hash});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
+    static DecodeStatus on_name_huffman(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
 
         self->names.emplace_back(decoded_len, '\0');
@@ -73,18 +73,18 @@ struct DecoderRecorder {
         fiber::http::HpackHuffmanDecodeResult result = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->names.back().data()), decoded_len, true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
 
         self->pending_name = self->names.back();
         self->pending_name_hash = fiber::http::http_header_name_hash(self->pending_name);
         self->events.push_back(
                 {DecodedEvent::Kind::NameHuffman, std::string(self->pending_name), {}, self->pending_name_hash});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
-                                             fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_raw(void *ctx, const std::uint8_t *data, std::size_t len,
+                                     fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->values.emplace_back(reinterpret_cast<const char *>(data), len);
         std::string_view value = self->values.back();
@@ -94,16 +94,16 @@ struct DecoderRecorder {
             out->value = value;
         }
         self->events.push_back({DecodedEvent::Kind::ValueRaw, {}, std::string(value), 0});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
-    static fiber::common::IoErr on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
-                                                 fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
+    static DecodeStatus on_value_huffman(void *ctx, const std::uint8_t *data, std::size_t len,
+                                         fiber::http::Http2HpackDecoder::FieldView *out) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         bool ok = false;
         const std::size_t decoded_len = fiber::http::hpack_huffman_decoded_length(data, len, &ok);
         if (!ok) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
 
         self->values.emplace_back(decoded_len, '\0');
@@ -111,7 +111,7 @@ struct DecoderRecorder {
         fiber::http::HpackHuffmanDecodeResult result = fiber::http::hpack_huffman_decode(
                 state, data, len, reinterpret_cast<std::uint8_t *>(self->values.back().data()), decoded_len, true);
         if (result.code != fiber::http::HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return fiber::common::IoErr::Invalid;
+            return DecodeStatus::CompressionError;
         }
 
         std::string_view value = self->values.back();
@@ -121,7 +121,7 @@ struct DecoderRecorder {
             out->value = value;
         }
         self->events.push_back({DecodedEvent::Kind::ValueHuffman, {}, std::string(value), 0});
-        return fiber::common::IoErr::None;
+        return DecodeStatus::Ok;
     }
 
     static const fiber::http::Http2HpackDecoder::Ops &ops() noexcept {
@@ -153,7 +153,7 @@ TEST(Http2HpackDecoderTest, DecodesIndexedFieldFromStaticTable) {
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
 
     const std::uint8_t block[] = {0x82};
-    EXPECT_EQ(decoder.decode(block, sizeof(block), true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::Ok);
     ASSERT_EQ(recorder.events.size(), 1U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::IndexedField);
     EXPECT_EQ(recorder.events[0].name, ":method");
@@ -169,13 +169,13 @@ TEST(Http2HpackDecoderTest, DecodesLiteralFieldAcrossFragmentsAndReusesDynamicTa
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
 
     const std::uint8_t literal_block[] = {0x40, 0x03, 'f', 'o', 'o', 0x03, 'b', 'a', 'r'};
-    EXPECT_EQ(decoder.decode(literal_block, 2, false), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(literal_block, 2, false), DecodeStatus::Ok);
     EXPECT_TRUE(recorder.events.empty());
-    EXPECT_EQ(decoder.decode(literal_block + 2, 3, false), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(literal_block + 2, 3, false), DecodeStatus::Ok);
     ASSERT_EQ(recorder.events.size(), 1U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::NameRaw);
     EXPECT_EQ(recorder.events[0].name, "foo");
-    EXPECT_EQ(decoder.decode(literal_block + 5, sizeof(literal_block) - 5, true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(literal_block + 5, sizeof(literal_block) - 5, true), DecodeStatus::Ok);
 
     ASSERT_EQ(recorder.events.size(), 2U);
     EXPECT_EQ(recorder.events[1].kind, DecodedEvent::Kind::ValueRaw);
@@ -184,7 +184,7 @@ TEST(Http2HpackDecoderTest, DecodesLiteralFieldAcrossFragmentsAndReusesDynamicTa
     recorder.events.clear();
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
     const std::uint8_t indexed_block[] = {0xbe};
-    EXPECT_EQ(decoder.decode(indexed_block, sizeof(indexed_block), true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(indexed_block, sizeof(indexed_block), true), DecodeStatus::Ok);
     ASSERT_EQ(recorder.events.size(), 1U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::IndexedField);
     EXPECT_EQ(recorder.events[0].name, "foo");
@@ -199,7 +199,7 @@ TEST(Http2HpackDecoderTest, ReportsStorageForIndexedNames) {
     DecoderRecorder recorder;
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
     const std::uint8_t static_name_block[] = {0x02, 0x03, 'P', 'U', 'T'};
-    ASSERT_EQ(decoder.decode(static_name_block, sizeof(static_name_block), true), fiber::common::IoErr::None);
+    ASSERT_EQ(decoder.decode(static_name_block, sizeof(static_name_block), true), DecodeStatus::Ok);
     ASSERT_EQ(recorder.events.size(), 2U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::IndexedName);
     EXPECT_EQ(recorder.events[0].name, ":method");
@@ -208,12 +208,12 @@ TEST(Http2HpackDecoderTest, ReportsStorageForIndexedNames) {
     recorder.events.clear();
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
     const std::uint8_t inserted_field[] = {0x40, 0x03, 'f', 'o', 'o', 0x03, 'b', 'a', 'r'};
-    ASSERT_EQ(decoder.decode(inserted_field, sizeof(inserted_field), true), fiber::common::IoErr::None);
+    ASSERT_EQ(decoder.decode(inserted_field, sizeof(inserted_field), true), DecodeStatus::Ok);
 
     recorder.events.clear();
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
     const std::uint8_t dynamic_name_block[] = {0x0f, 0x2f, 0x01, 'x'};
-    ASSERT_EQ(decoder.decode(dynamic_name_block, sizeof(dynamic_name_block), true), fiber::common::IoErr::None);
+    ASSERT_EQ(decoder.decode(dynamic_name_block, sizeof(dynamic_name_block), true), DecodeStatus::Ok);
     ASSERT_EQ(recorder.events.size(), 2U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::IndexedName);
     EXPECT_EQ(recorder.events[0].name, "foo");
@@ -249,7 +249,7 @@ TEST(Http2HpackDecoderTest, DecodesHuffmanLiteralFieldViaOwnerCallbacks) {
 
     DecoderRecorder recorder;
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
-    EXPECT_EQ(decoder.decode(block.data(), block.size(), true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(block.data(), block.size(), true), DecodeStatus::Ok);
 
     ASSERT_EQ(recorder.events.size(), 2U);
     EXPECT_EQ(recorder.events[0].kind, DecodedEvent::Kind::NameHuffman);
@@ -266,7 +266,7 @@ TEST(Http2HpackDecoderTest, RejectsLiteralStringLongerThanConfiguredLimit) {
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
 
     const std::uint8_t block[] = {0x40, 0x03, 'f', 'o', 'o', 0x01, 'x'};
-    EXPECT_EQ(decoder.decode(block, sizeof(block), true), fiber::common::IoErr::Invalid);
+    EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::LimitExceeded);
 }
 
 TEST(Http2HpackDecoderTest, RejectsIndexedNameLongerThanConfiguredLimit) {
@@ -277,7 +277,7 @@ TEST(Http2HpackDecoderTest, RejectsIndexedNameLongerThanConfiguredLimit) {
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
 
     const std::uint8_t block[] = {0x01, 0x01, 'x'};
-    EXPECT_EQ(decoder.decode(block, sizeof(block), true), fiber::common::IoErr::Invalid);
+    EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::LimitExceeded);
 }
 
 TEST(Http2HpackDecoderTest, RejectsFifthIntegerContinuationByte) {
@@ -291,7 +291,7 @@ TEST(Http2HpackDecoderTest, RejectsFifthIntegerContinuationByte) {
     // Five zero-payload continuations would advance the shift to 35 before
     // the terminator, causing UB without the continuation-length guard.
     const std::uint8_t block[] = {0x3f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00};
-    EXPECT_EQ(decoder.decode(block, sizeof(block), true), fiber::common::IoErr::Invalid);
+    EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::CompressionError);
 }
 
 TEST(Http2HpackDecoderTest, RejectsFifthIntegerContinuationByteAcrossCalls) {
@@ -302,9 +302,9 @@ TEST(Http2HpackDecoderTest, RejectsFifthIntegerContinuationByteAcrossCalls) {
     decoder.begin_block(&recorder, &DecoderRecorder::ops());
 
     const std::uint8_t prefix[] = {0x3f, 0x80, 0x80, 0x80, 0x80};
-    EXPECT_EQ(decoder.decode(prefix, sizeof(prefix), false), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(prefix, sizeof(prefix), false), DecodeStatus::Ok);
     const std::uint8_t fifth[] = {0x80};
-    EXPECT_EQ(decoder.decode(fifth, sizeof(fifth), false), fiber::common::IoErr::Invalid);
+    EXPECT_EQ(decoder.decode(fifth, sizeof(fifth), false), DecodeStatus::CompressionError);
 }
 
 TEST(Http2HpackDecoderTest, AcceptsIntegerTerminatedInFourthContinuationByte) {
@@ -316,5 +316,5 @@ TEST(Http2HpackDecoderTest, AcceptsIntegerTerminatedInFourthContinuationByte) {
 
     // The same table size (31) fits within the supported continuation length.
     const std::uint8_t block[] = {0x3f, 0x80, 0x80, 0x80, 0x00};
-    EXPECT_EQ(decoder.decode(block, sizeof(block), true), fiber::common::IoErr::None);
+    EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::Ok);
 }

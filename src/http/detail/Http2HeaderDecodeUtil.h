@@ -1,12 +1,15 @@
 #ifndef FIBER_HTTP_DETAIL_HTTP2_HEADER_DECODE_UTIL_H
 #define FIBER_HTTP_DETAIL_HTTP2_HEADER_DECODE_UTIL_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
 
 #include <fiber/common/IoError.h>
 #include <fiber/common/mem/BufPool.h>
+#include <fiber/http/Http2HpackTableEntryView.h>
+#include <fiber/http/HttpHeaderHash.h>
 
 namespace fiber::http::detail {
 
@@ -17,10 +20,94 @@ namespace fiber::http::detail {
                                                  std::string_view &out, std::uint64_t &name_hash) noexcept;
 [[nodiscard]] common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
                                                      std::string_view &out, std::uint64_t &name_hash) noexcept;
+[[nodiscard]] common::IoErr materialize_name_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                                     std::size_t decoded_len, std::string_view &out,
+                                                     std::uint64_t &name_hash) noexcept;
 [[nodiscard]] common::IoErr materialize_value_raw(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
                                                   std::string_view &out) noexcept;
 [[nodiscard]] common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
                                                       std::string_view &out) noexcept;
+[[nodiscard]] common::IoErr materialize_value_huffman(mem::BufPool &pool, const std::uint8_t *data, std::size_t len,
+                                                      std::size_t decoded_len, std::string_view &out) noexcept;
+
+// RFC 9113 section 8.2.1: regular HTTP/2 header field names must be non-empty
+// lowercase HTTP tokens (no uppercase A-Z, no ':').
+inline constexpr std::array<std::uint8_t, 256> kHttp2RegularHeaderNameTable = []() consteval {
+    std::array<std::uint8_t, 256> table{};
+    for (unsigned char ch = 'a'; ch <= 'z'; ++ch) {
+        table[ch] = 1;
+    }
+    for (unsigned char ch = '0'; ch <= '9'; ++ch) {
+        table[ch] = 1;
+    }
+    constexpr std::string_view kExtra = "!#$%&'*+-.^_`|~";
+    for (char ch: kExtra) {
+        table[static_cast<unsigned char>(ch)] = 1;
+    }
+    return table;
+}();
+
+[[nodiscard]] constexpr bool is_valid_http2_regular_header_name(std::string_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    for (char ch: name) {
+        if (kHttp2RegularHeaderNameTable[static_cast<unsigned char>(ch)] == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// RFC 9113 section 8.2.1 / 8.2.2: classify a header field name into precomputed
+// Http2HpackTableEntryView flag bits (validity + connection-specific headers).
+[[nodiscard]] constexpr std::uint8_t classify_http2_header_name(std::string_view name,
+                                                                std::uint64_t name_hash) noexcept {
+    if (!is_valid_http2_regular_header_name(name)) {
+        return 0;
+    }
+    std::uint8_t flags = Http2HpackTableEntryView::kFlagValidRegularName;
+
+    constexpr std::uint64_t kConnectionHash = http_header_name_hash("connection");
+    constexpr std::uint64_t kKeepAliveHash = http_header_name_hash("keep-alive");
+    constexpr std::uint64_t kProxyConnectionHash = http_header_name_hash("proxy-connection");
+    constexpr std::uint64_t kTransferEncodingHash = http_header_name_hash("transfer-encoding");
+    constexpr std::uint64_t kUpgradeHash = http_header_name_hash("upgrade");
+    constexpr std::uint64_t kTeHash = http_header_name_hash("te");
+
+    if ((name_hash == kConnectionHash && name == "connection") ||
+        (name_hash == kKeepAliveHash && name == "keep-alive") ||
+        (name_hash == kProxyConnectionHash && name == "proxy-connection") ||
+        (name_hash == kTransferEncodingHash && name == "transfer-encoding") ||
+        (name_hash == kUpgradeHash && name == "upgrade")) {
+        flags |= Http2HpackTableEntryView::kFlagForbiddenConnectionName;
+    } else if (name_hash == kTeHash && name == "te") {
+        flags |= Http2HpackTableEntryView::kFlagIsTeName;
+    }
+    return flags;
+}
+
+[[nodiscard]] constexpr bool is_valid_http2_regular_field_with_name_flags(std::uint8_t name_flags,
+                                                                          std::string_view value) noexcept {
+    constexpr std::uint8_t kNameMask = Http2HpackTableEntryView::kFlagValidRegularName |
+                                       Http2HpackTableEntryView::kFlagForbiddenConnectionName |
+                                       Http2HpackTableEntryView::kFlagIsTeName;
+    const std::uint8_t masked = name_flags & kNameMask;
+    if (masked == Http2HpackTableEntryView::kFlagValidRegularName) {
+        return true;
+    }
+    return masked == (Http2HpackTableEntryView::kFlagValidRegularName | Http2HpackTableEntryView::kFlagIsTeName) &&
+           value == "trailers";
+}
+
+[[nodiscard]] constexpr std::uint8_t classify_http2_header_field(std::string_view name, std::uint64_t name_hash,
+                                                                 std::string_view value) noexcept {
+    std::uint8_t flags = classify_http2_header_name(name, name_hash);
+    if (is_valid_http2_regular_field_with_name_flags(flags, value)) {
+        flags |= Http2HpackTableEntryView::kFlagValidRegularField;
+    }
+    return flags;
+}
 
 } // namespace fiber::http::detail
 
