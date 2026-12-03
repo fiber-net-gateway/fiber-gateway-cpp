@@ -364,6 +364,12 @@ private:
     validate_initial_address(const QuicPacketHeader &packet, const QuicReceivedDatagram &datagram) const noexcept;
     [[nodiscard]] common::IoResult<void> send_direct_datagram(const std::uint8_t *data, std::size_t len,
                                                               const QuicReceivedDatagram &datagram) noexcept;
+    // Which socket a datagram leaves through: the preferred-address socket
+    // when its local port matches the spec, otherwise the main socket. The
+    // send scheduler partitions a batch by this mapping (QuicSendScheduler is
+    // a friend). A datagram's local port is the receiving socket's bound
+    // port — kernel-derived, never peer-supplied.
+    [[nodiscard]] net::UdpSocket &send_socket_for(const net::UdpPacketSendSpec &spec) noexcept;
     [[nodiscard]] bool allow_stateless_response(QuicStatelessResponseKind kind, const net::SocketAddress &peer,
                                                 std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] const StatelessResponseLimit &stateless_response_limit(QuicStatelessResponseKind kind) const noexcept;
@@ -379,14 +385,25 @@ private:
                      std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] ReceivePumpResult pump_receive() noexcept;
     [[nodiscard]] common::IoErr sync_socket_callbacks() noexcept;
+    // Subscribe one socket's readiness callbacks. Read is wanted for the whole
+    // started lifetime; write only while that socket is send-blocked, so the
+    // Ready-at-subscribe shortcut (a still-writable fd takes no subscription)
+    // can only fire for a socket that actually owes a Blocked->Ready edge.
+    [[nodiscard]] common::IoErr sync_one_socket_callbacks(net::UdpSocket &socket, bool want_read, bool want_write,
+                                                          bool &read_registered, bool &write_registered,
+                                                          bool &read_ready_flag,
+                                                          void (*read_cb)(void *, common::IoErr) noexcept,
+                                                          void (*write_cb)(void *, common::IoErr) noexcept) noexcept;
     void clear_socket_callbacks() noexcept;
     void schedule_io_pump(bool next_turn = false) noexcept;
     void drive_io() noexcept;
     void stop_io() noexcept;
     void fail_io() noexcept;
-    void handle_socket_ready(event::IoEvent event, common::IoErr err) noexcept;
+    void handle_socket_ready(bool preferred, event::IoEvent event, common::IoErr err) noexcept;
     static void on_socket_read_ready(void *ctx, common::IoErr err) noexcept;
     static void on_socket_write_ready(void *ctx, common::IoErr err) noexcept;
+    static void on_preferred_socket_read_ready(void *ctx, common::IoErr err) noexcept;
+    static void on_preferred_socket_write_ready(void *ctx, common::IoErr err) noexcept;
     static void on_io_pump(QuicUdpEndpoint *endpoint) noexcept;
     [[nodiscard]] common::IoResult<QuicBuildSendResult>
     build_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram, QuicSendBuildState &build_state,
@@ -408,6 +425,13 @@ private:
     Options options_{};
     event::EventLoop &loop_;
     std::unique_ptr<net::UdpSocket> socket_{};
+    // Second socket bound to the advertised preferred-address port (RFC 9000
+    // §9.6). Null unless the transport settings configure one; server
+    // admission only. Replies on paths the preferred socket received carry
+    // its bound port, and the UDP source port comes from the socket bind —
+    // this socket is the only way to send "from the preferred port".
+    std::unique_ptr<net::UdpSocket> preferred_socket_{};
+    std::uint16_t preferred_port_ = 0;
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
     std::array<net::UdpPacketRecvSlot, net::kUdpMaxBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;
@@ -452,6 +476,14 @@ private:
     bool read_ready_ = false;
     bool write_ready_ = false;
     bool write_blocked_ = false;
+    // Preferred-socket twins of the read/write readiness state. write_ready_
+    // stays shared: any send-blocked socket becoming writable re-arms the
+    // outbound pump, and only a socket the last flush actually blocked on
+    // holds a write subscription.
+    bool preferred_read_callback_registered_ = false;
+    bool preferred_write_callback_registered_ = false;
+    bool preferred_read_ready_ = false;
+    bool preferred_write_blocked_ = false;
     bool io_pump_running_ = false;
     bool io_pump_again_ = false;
     bool prefer_write_ = false;

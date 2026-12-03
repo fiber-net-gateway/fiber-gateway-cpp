@@ -84,6 +84,9 @@ struct ServerConfig {
     std::string key_file = "/certs/priv.key";
     std::string mode = "hq-interop";
     interop::VersionSelection versions{}; // count 0 = endpoint default {v1, v2}
+    // --preferred-address host:port values (runner convention: this server's
+    // own address, a different port; one IPv4 and/or one IPv6).
+    std::vector<std::string> preferred_addresses;
     bool retry = false;
     bool enable_0rtt = false;
     std::size_t h3_workers = 2;
@@ -315,6 +318,75 @@ create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
     return std::unexpected(fiber::common::IoErr::Invalid);
 }
 
+// Splits a --preferred-address value into host and port ("host:port" or
+// "[v6literal]:port"; the port is mandatory — a bare host has no obvious
+// default here, unlike the main bind's 443).
+[[nodiscard]] bool split_host_port(const std::string &text, std::string &host, std::uint16_t &port,
+                                   std::string &error) {
+    if (text.starts_with('[')) {
+        const std::size_t bracket = text.find(']');
+        if (bracket == std::string::npos || bracket == 1 || bracket + 2 > text.size() || text[bracket + 1] != ':') {
+            error = "expected [host]:port: " + text;
+            return false;
+        }
+        host = text.substr(1, bracket - 1);
+        if (!parse_bind_port(text.substr(bracket + 2), port)) {
+            error = "invalid port: " + text;
+            return false;
+        }
+        return true;
+    }
+    const std::size_t colon = text.rfind(':');
+    if (colon == std::string::npos || text.find(':') != colon || colon == 0) {
+        error = "expected host:port: " + text;
+        return false;
+    }
+    host = text.substr(0, colon);
+    if (!parse_bind_port(text.substr(colon + 1), port)) {
+        error = "invalid port: " + text;
+        return false;
+    }
+    return true;
+}
+
+// Resolves the --preferred-address values into the transport settings the
+// endpoint advertises (RFC 9000 §9.6). At most one address per family; the
+// endpoint binds one second socket on the shared port and replies to
+// migrated clients from it.
+[[nodiscard]] bool configure_preferred_addresses(const ServerConfig &config,
+                                                 fiber::quic::QuicTransportSettings &transport, std::string &error) {
+    for (const std::string &value: config.preferred_addresses) {
+        std::string host;
+        std::uint16_t port = 0;
+        if (!split_host_port(value, host, port, error)) {
+            return false;
+        }
+        fiber::net::SocketAddress address;
+        if (!interop::resolve_host(host, port, address, error)) {
+            std::string prefix = "--preferred-address ";
+            prefix += value;
+            prefix += ": ";
+            prefix += error;
+            error = std::move(prefix);
+            return false;
+        }
+        if (address.ip().is_v4()) {
+            if (transport.preferred_address_v4.port() != 0) {
+                error = "duplicate IPv4 --preferred-address: " + value;
+                return false;
+            }
+            transport.preferred_address_v4 = address;
+        } else {
+            if (transport.preferred_address_v6.port() != 0) {
+                error = "duplicate IPv6 --preferred-address: " + value;
+                return false;
+            }
+            transport.preferred_address_v6 = address;
+        }
+    }
+    return true;
+}
+
 int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
     const auto bind = parse_bind(config.bind);
     if (!bind) {
@@ -385,6 +457,11 @@ int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
     admission.recv_flow.stream_buffer_limit = kInitialMaxStreamData;
     admission.transport.initial_max_streams_bidi = kInitialMaxStreamsBidi;
     admission.transport.initial_max_streams_uni = kInitialMaxStreamsUni;
+    std::string preferred_error;
+    if (!configure_preferred_addresses(config, admission.transport, preferred_error)) {
+        std::cerr << "interop server: " << preferred_error << '\n';
+        return 1;
+    }
     admission.retry = config.retry;
     admission.connection_owner = &ctx;
     admission.create_connection = create_server_connection;
@@ -607,6 +684,9 @@ void print_usage(std::ostream &out) {
            "  --key FILE           private key PEM (default /certs/priv.key)\n"
            "  --mode hq-interop|h3 application protocol (default hq-interop)\n"
            "  --versions v1,v2     accepted wire versions (default v1,v2)\n"
+           "  --preferred-address HOST:PORT\n"
+           "                       advertise a preferred address (RFC 9000 section 9.6;\n"
+           "                       repeatable, one IPv4 and/or one IPv6, shared port)\n"
            "  --retry              require QUIC address validation (Retry)\n"
            "  --enable-0rtt        accept TLS 0-RTT early data\n"
            "  --workers N          h3 worker event loops (default 2)\n"
@@ -672,6 +752,13 @@ void print_usage(std::ostream &out) {
             if (!interop::parse_versions(value, config.versions, error)) {
                 return false;
             }
+        } else if (arg == "--preferred-address") {
+            const char *value = next_value();
+            if (value == nullptr) {
+                error = "--preferred-address requires a value";
+                return false;
+            }
+            config.preferred_addresses.emplace_back(value);
         } else if (arg == "--retry") {
             config.retry = true;
         } else if (arg == "--enable-0rtt") {
@@ -706,6 +793,10 @@ void print_usage(std::ostream &out) {
     }
     if (config.mode != "hq-interop" && config.mode != "h3") {
         error = "--mode must be hq-interop or h3";
+        return false;
+    }
+    if (!config.preferred_addresses.empty() && config.mode != "hq-interop") {
+        error = "--preferred-address requires --mode hq-interop";
         return false;
     }
     return true;

@@ -3102,6 +3102,18 @@ bool QuicConnection::should_retransmit_new_connection_id(std::uint64_t sequence_
     return slot != nullptr && slot->used && slot->advertised;
 }
 
+QuicConnectionId QuicConnection::preferred_address_connection_id() const noexcept {
+    if (options_.role != QuicConnectionRole::Server || !options_.transport.preferred_address_configured()) {
+        return {};
+    }
+    for (const QuicLocalConnectionIdSlot &slot: local_cids_) {
+        if (slot.used && slot.sequence_number == 1) {
+            return slot.endpoint_index.cid_key;
+        }
+    }
+    return {};
+}
+
 bool QuicConnection::has_active_local_connection_id(const QuicConnectionId &cid) const noexcept {
     for (const QuicLocalConnectionIdSlot &slot: local_cids_) {
         if (!slot.used) {

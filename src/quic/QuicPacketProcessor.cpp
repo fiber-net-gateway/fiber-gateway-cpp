@@ -112,11 +112,12 @@ struct FrameParseClose {
         }
     }
 
-    auto &space = conn.packet_number_space(packet.level);
-    if (packet.packet_number != space.largest_received_packet_number) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
+    // The datagram carries a 4-tuple no path has yet; binding it here is safe
+    // because callers run this after AEAD authentication succeeded, so the
+    // packet is from the real peer (RFC 9000 section 9: migration traffic is
+    // ordinary packets with fresh packet numbers from a new address). The
+    // unvalidated path stays under the anti-amplification send limit, so a
+    // new path cannot be used to amplify.
     if (QuicPath *probe = conn.find_path(QuicPathTag::Probe)) {
         conn.free_path(*probe);
     }
@@ -601,7 +602,14 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         }
     }
 
-    if (result.path != conn.active_path() && result.non_probing &&
+    // RFC 9000 section 9.3: a non-probing packet from a NEW peer address is
+    // the migration signal. A Backup-tagged path is one this endpoint
+    // deliberately moved away from — after a preferred-address migration the
+    // server MUST keep sending non-probing packets from its original address
+    // until it observes the client on the preferred one (section 9.6.2), and
+    // those packets land on the migrated client's Backup path. Following them
+    // would revert the migration and ping-pong between the two addresses.
+    if (result.path != conn.active_path() && result.path->tag != QuicPathTag::Backup && result.non_probing &&
         packet.packet_number == space.largest_received_packet_number) {
         if (packet.level == QuicEncryptionLevel::Application) {
             auto migrated = conn.handle_migration(*result.path, result.rebound, now);
@@ -617,6 +625,22 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
             if (!conn.set_active_path(*result.path)) {
                 return std::unexpected(common::IoErr::Invalid);
             }
+        }
+    }
+
+    // RFC 9000 §9.6 migration via preferred address (and any first-probe
+    // arrival): the client's first packet on a new 4-tuple is usually
+    // probing-only (PATH_CHALLENGE), which skips handle_migration above. A
+    // server that answers only PATH_RESPONSE never sends its own challenge
+    // from the new port, and the peer's migration stalls on an unvalidated
+    // path. Start validation immediately for Application-level packets on an
+    // unvalidated, non-active path — start_validation is idempotent for a
+    // path already Validating, and does nothing for validated paths.
+    if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
+        result.path != nullptr && result.path != conn.active_path() && !result.path->validated) {
+        auto validating = conn.start_path_validation(*result.path, now);
+        if (!validating) {
+            return std::unexpected(validating.error());
         }
     }
 

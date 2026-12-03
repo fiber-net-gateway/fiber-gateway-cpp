@@ -9,7 +9,7 @@ set -u
 SERVER_BIN=/usr/local/bin/fiber_quic_interop_server
 CLIENT_BIN=/usr/local/bin/fiber_quic_interop_client
 
-SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate"
+SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate connectionmigration"
 
 log() { echo "[fiber-endpoint] $*"; }
 
@@ -83,6 +83,14 @@ if [ "$ROLE" == "server" ]; then
             # The zerortt testcase needs the server to accept 0-RTT.
             ARGS+=(--enable-0rtt)
             ;;
+        connectionmigration)
+            # Advertise a preferred address (RFC 9000 §9.6): the compose
+            # extra_hosts resolve server4/server6 to this container's
+            # addresses; port 4433 is the extra socket the endpoint binds and
+            # replies from. The client side of this testcase runs as a plain
+            # transfer (TESTCASE=transfer).
+            ARGS+=(--preferred-address server4:4433 --preferred-address server6:4433)
+            ;;
         handshake|transfer|resumption|ecn|chacha20)
             # Plain hq-interop serving; defaults cover it. chacha20 only
             # narrows what the CLIENT offers — the server just negotiates it.
@@ -147,7 +155,9 @@ case "$TESTCASE_ENV" in
         ARGS+=(--key-update)
         ;;
     handshake|transfer|retry|ecn)
-        # Plain hq-interop downloads; defaults cover it.
+        # Plain hq-interop downloads; defaults cover it. connectionmigration
+        # never appears here: the runner sends the client TESTCASE=transfer
+        # (passive migration via the server's preferred address).
         ;;
 esac
 
