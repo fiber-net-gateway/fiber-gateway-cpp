@@ -129,6 +129,15 @@ struct AckOnlyPacketSummary {
     std::size_t in_flight = 0;
 };
 
+struct InitialAckPaddingSummary {
+    std::size_t datagram_len = 0;
+    fiber::quic::QuicPacketType packet_type = fiber::quic::QuicPacketType::Initial;
+    fiber::quic::QuicFrameType first_frame = fiber::quic::QuicFrameType::Padding;
+    std::uint32_t frame_count = 0;
+    std::uint32_t non_padding_frame_count = 0;
+    bool ack_eliciting = false;
+};
+
 struct DelayedAckTimerSummary {
     std::chrono::milliseconds elapsed{0};
     bool timer_armed_after_receive = false;
@@ -1735,6 +1744,113 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
             .in_flight = server.congestion().in_flight,
     });
     client.close();
+}
+
+// Sends one ACK-only Initial datagram from `sender_role` and reports what the
+// wire carried. RFC 9000 §14.1: a client MUST expand every UDP datagram with
+// an Initial packet to 1200 bytes, ACK-only ones included; a server is bound
+// to that floor only when its Initial packet is ack-eliciting.
+DetachedTask
+recv_initial_ack_only_datagram(fiber::event::EventLoop *loop, fiber::quic::QuicUdpEndpoint *endpoint,
+                               fiber::quic::QuicConnectionRole sender_role,
+                               std::promise<fiber::common::IoResult<InitialAckPaddingSummary>> *done_promise) {
+    fiber::net::UdpSocket peer_sock(*loop);
+    auto bound = peer_sock.bind(loopback(0), {});
+    if (!bound) {
+        done_promise->set_value(std::unexpected(bound.error()));
+        co_return;
+    }
+
+    const auto server_cid = cid_from_hex("a1b2c3d4e5f60718");
+    const auto client_cid = cid_from_hex("b1c2d3e4f5061728");
+    const bool sender_is_client = sender_role == fiber::quic::QuicConnectionRole::Client;
+    // The Initial packet protection keys derive from the DCID the sender
+    // writes (RFC 9001 §5.2): the client's chosen remote CID, echoed by a
+    // server.
+    const fiber::quic::QuicConnectionId dcid = sender_is_client ? server_cid : client_cid;
+    const fiber::quic::QuicConnectionId scid = sender_is_client ? client_cid : server_cid;
+
+    fiber::test::QuicTestEndpoint host(fiber::event::EventLoop::current());
+    fiber::quic::QuicConnection::Options sender_options{};
+    sender_options.role = sender_role;
+    sender_options.local_addr = endpoint->local_addr();
+    sender_options.remote_addr = peer_sock.local_addr();
+    sender_options.local_connection_id = scid;
+    sender_options.remote_connection_id = dcid;
+    fiber::quic::QuicConnection sender(host.get(), sender_options);
+    auto *path = sender.active_path();
+    if (path == nullptr) {
+        done_promise->set_value(std::unexpected(fiber::common::IoErr::Invalid));
+        co_return;
+    }
+    path->validated = true;
+
+    auto sender_keys =
+            fiber::quic::quic_init_initial_crypto(sender.crypto(), sender_role, dcid, fiber::quic::kQuicV1Spec);
+    if (!sender_keys) {
+        done_promise->set_value(std::unexpected(sender_keys.error()));
+        co_return;
+    }
+
+    // ACK-only Initial: the ACK frame is generated at datagram-build time, so
+    // the pending frame queue is empty when the padding decision is made —
+    // the exact shape §14.1's client rule must cover.
+    auto &space = sender.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    space.send_ack = true;
+    space.pending_ack = 3;
+
+    fiber::quic::QuicConnection::Options decoder_options{};
+    decoder_options.role =
+            sender_is_client ? fiber::quic::QuicConnectionRole::Server : fiber::quic::QuicConnectionRole::Client;
+    fiber::quic::QuicConnection decoder(host.get(), decoder_options);
+    auto decoder_keys = fiber::quic::quic_init_initial_crypto(decoder.crypto(), decoder_options.role, dcid,
+                                                              fiber::quic::kQuicV1Spec);
+    if (!decoder_keys) {
+        done_promise->set_value(std::unexpected(decoder_keys.error()));
+        co_return;
+    }
+
+    endpoint->schedule_send(sender);
+
+    auto readable = co_await peer_sock.wait_readable(std::chrono::milliseconds{500});
+    if (!readable) {
+        done_promise->set_value(std::unexpected(readable.error()));
+        co_return;
+    }
+
+    std::array<std::uint8_t, 1500> response{};
+    auto received = peer_sock.try_recv_from(response.data(), response.size());
+    if (!received) {
+        done_promise->set_value(std::unexpected(received.error()));
+        co_return;
+    }
+    auto decoded = fiber::quic::quic_decode_packet(decoder, response.data(), received->size, 0);
+    if (!decoded) {
+        done_promise->set_value(std::unexpected(decoded.error()));
+        co_return;
+    }
+
+    InitialAckPaddingSummary summary{};
+    summary.datagram_len = received->size;
+    summary.packet_type = decoded->header.type;
+    fiber::quic::QuicReadCursor payload(decoded->payload.readable_data(), decoded->payload.readable());
+    while (!payload.empty()) {
+        auto parsed = fiber::quic::quic_parse_frame_for_receiver(decoder_options.role, decoded->header.level, payload);
+        if (!parsed) {
+            done_promise->set_value(std::unexpected(parsed.error()));
+            co_return;
+        }
+        if (summary.frame_count == 0) {
+            summary.first_frame = parsed->frame.type;
+        }
+        if (parsed->frame.type != fiber::quic::QuicFrameType::Padding) {
+            ++summary.non_padding_frame_count;
+        }
+        ++summary.frame_count;
+        summary.ack_eliciting = summary.ack_eliciting || parsed->frame.ack_eliciting;
+    }
+    done_promise->set_value(summary);
+    peer_sock.close();
 }
 
 DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber::quic::QuicUdpEndpoint *endpoint,
@@ -3916,6 +4032,71 @@ TEST(QuicUdpEndpointTest, SplitsHandshakeCryptoFrameWhenPacketPayloadIsFull) {
     EXPECT_TRUE(response->payload_matches);
     EXPECT_TRUE(response->sending_empty);
     EXPECT_GE(response->in_flight, fiber::quic::kQuicCongestionMinInitialSize);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, ClientPadsAckOnlyInitialDatagramToMinimumSize) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
+    ASSERT_TRUE(endpoint.init(options));
+
+    std::promise<fiber::common::IoResult<InitialAckPaddingSummary>> response_promise;
+    auto response_future = response_promise.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() {
+        return recv_initial_ack_only_datagram(&group.at(0), &endpoint, fiber::quic::QuicConnectionRole::Client,
+                                              &response_promise);
+    });
+
+    ASSERT_EQ(response_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto response = response_future.get();
+    ASSERT_TRUE(response.has_value()) << static_cast<int>(response.error());
+    // RFC 9000 §14.1: every client datagram carrying an Initial packet is at
+    // least 1200 bytes, so a strict server never discards the client's ACKs.
+    EXPECT_EQ(response->datagram_len, fiber::quic::kMinInitialDatagramSize);
+    EXPECT_EQ(response->packet_type, fiber::quic::QuicPacketType::Initial);
+    EXPECT_EQ(response->first_frame, fiber::quic::QuicFrameType::Ack);
+    EXPECT_EQ(response->non_padding_frame_count, 1U);
+    EXPECT_GT(response->frame_count, response->non_padding_frame_count);
+    EXPECT_FALSE(response->ack_eliciting);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, ServerLeavesAckOnlyInitialDatagramUnpadded) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
+    ASSERT_TRUE(endpoint.init(options));
+
+    std::promise<fiber::common::IoResult<InitialAckPaddingSummary>> response_promise;
+    auto response_future = response_promise.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() {
+        return recv_initial_ack_only_datagram(&group.at(0), &endpoint, fiber::quic::QuicConnectionRole::Server,
+                                              &response_promise);
+    });
+
+    ASSERT_EQ(response_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    auto response = response_future.get();
+    ASSERT_TRUE(response.has_value()) << static_cast<int>(response.error());
+    // §14.1 only forces a server to pad ack-eliciting Initial packets; an
+    // ACK-only Initial datagram stays as small as its content.
+    EXPECT_LT(response->datagram_len, fiber::quic::kMinInitialDatagramSize);
+    EXPECT_EQ(response->packet_type, fiber::quic::QuicPacketType::Initial);
+    EXPECT_EQ(response->first_frame, fiber::quic::QuicFrameType::Ack);
+    EXPECT_EQ(response->non_padding_frame_count, 1U);
+    EXPECT_FALSE(response->ack_eliciting);
 
     close_endpoint_on_loop(group, endpoint);
     group.stop();

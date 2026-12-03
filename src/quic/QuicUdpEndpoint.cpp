@@ -125,15 +125,23 @@ namespace {
 
 [[nodiscard]] std::size_t padding_level_index(const QuicConnection &connection) noexcept {
     const QuicPacketNumberSpace &initial = connection.packet_number_space(QuicEncryptionLevel::Initial);
-    bool initial_ack_eliciting = false;
-    for (const QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
-         frame = initial.pending_frames.next_of(*frame)) {
-        if (quic_output_frame_ack_eliciting(frame->type)) {
-            initial_ack_eliciting = true;
-            break;
+    // RFC 9000 §14.1: a client MUST expand every UDP datagram carrying an Initial
+    // packet to 1200 bytes, ACK-only Initials included. A server is only held to
+    // that floor when its Initial packet is ack-eliciting, but §14.1 also lets a
+    // server discard any smaller Initial datagram — an unpadded client ACK never
+    // reaches the peer's loss recovery, and its retransmission PTO never resets
+    // (the nginx handshakeloss wedge).
+    bool pad_datagram = connection.role() == QuicConnectionRole::Client && has_packet_space_work(initial);
+    if (!pad_datagram) {
+        for (const QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
+             frame = initial.pending_frames.next_of(*frame)) {
+            if (quic_output_frame_ack_eliciting(frame->type)) {
+                pad_datagram = true;
+                break;
+            }
         }
     }
-    if (!initial_ack_eliciting) {
+    if (!pad_datagram) {
         return kQuicSendLevelCount;
     }
 
