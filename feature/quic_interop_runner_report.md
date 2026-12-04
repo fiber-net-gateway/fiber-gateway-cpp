@@ -398,7 +398,7 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 - **Phase 3 收官**：`connectionmigration` 服务端 `preferred_address` 全链路 + 客户端迁移（§3.13~§3.15）、L1/C1 multiconnect 接线（§3.9）与客户端 L1/C1 握手鲁棒性序列（§3.19~§3.23）全部落地：**L1 五行全绿**（含 nginx×L1 终局）、C1 3/5 绿、CM 客户端迁移对 picoquic 全绿——我方两侧无剩余协议缺口。
 - **剩余非 PASS**（全部证据链闭合、无一可由我方行为收敛）：fiber×quiche M 为 quiche 客户端发送调度缺陷（§3.12）；picoquic×C1 与 nginx×C1 为对端随机性缺陷、单格复跑转绿（§3.24A/B）；ngtcp2×CM 为 QIR 判定器严格性撞上对端首包形态、我方迁移经控制组实证正确（§3.24C）；其余全部为对端能力声明（`—`）。
 - **关卷方法论**：每个失败 cell 先抓双侧 pcap + 客户端 TRACE 日志交叉定位（tshark 用客户端 keylog 双侧解密），再做控制实验（ngtcp2 交叉、常量翻转、社区矩阵对照），最后蒸馏确定性单元测试——全程无"改了再跑碰运气"。§3.17 的常开插桩 → trace 反推 → 算术严丝合缝归因是该方法论在死锁类缺陷上的延伸（泄漏字节 1281 + 3762 = 钉死的 in_flight 5043）。
-- **后续（可选）**：ACK 频率调优（every-2nd-packet 策略的 12× ACK 包体量，§3.12）；Phase 4 工程化脚本与回归基线已收官（§6）。
+- **后续（可选）**：ACK 频率调优（every-2nd-packet 策略的 12× ACK 包体量，§3.12）；Phase 4 工程化脚本与回归基线已收官（§6）；PR #58 代码评审识别的待优化与重构事项已登记至 §7。
 
 ## 6. Phase 4 — 工程化脚本与回归基线
 
@@ -449,3 +449,72 @@ plan §4 的精简烟测矩阵固化为一个参数：
 | fiber-client（× ngtcp2, nginx） | 18 | 0 | 2（nginx 声明 v2 / ecn 不支持，与 §2.2 一致） |
 
 **exit 0**，两方向合计 4:50；产物归档于 `temp/interop-results/20261204-093918/`（matrix/JSON/日志树各就各位，failed-pcap-index 为空——无失败 cell）。基线与 §2 矩阵快照零漂移。
+
+## 7. PR #58 代码评审与后续优化清单（Backlog）
+
+登记日期：2026-12-04（基于 PR #58 rebase `master` `aeb2bf85` 后的完整 diff 审查）。按优先级分为 P0–P3，后续按需分批收口。
+
+### 7.1 P0 — 明确缺陷、生产风险与分支边界
+
+- [ ] **`QuicUdpEndpoint` `preferred_socket_` 写阻塞状态错置导致忙自旋**（`src/quic/QuicUdpEndpoint.cpp:1160-1162`, `1006-1051`）
+  - **问题**：`pump_outbound()` 中 `write_blocked_ = result.write_blocked;` 未排除 `result.blocked_preferred`。当仅 `preferred_socket_` 返回 `WouldBlock` 时，主 socket 的 `write_blocked_` 也被置为 `true`；随后 `sync_socket_callbacks()` 检测到主 socket 实际可写（`socket_->write_ready() == true`），触发 Ready-at-subscribe 捷径反复设置 `write_ready_ = true; io_pump_again_ = true;`，导致事件循环忙自旋。
+  - **方案**：改为 `write_blocked_ = result.write_blocked && !result.blocked_preferred;`，并补充针对 `preferred_socket_` 背压的单元测试（配合 §7.3 #1 抽象 `SocketSlot` 可从根源消除）。
+
+- [ ] **客户端握手期 PTO 退避无条件归零在低 RTT 生产环境存在高频发包风险**（`src/quic/QuicLossRecovery.cpp:95-101`）
+  - **问题**：`client_handshake_pto_rounds()` 对所有客户端 Initial/Handshake 空间恒返回 `0`（关闭 RFC 9002 §6.2.1 MUST 指数退避）。一旦收到 Initial ACK 拿到低 RTT 样本，PTO 基数大幅塌缩（§3.24B 已观察到 15ms RTT 下 ~22 pkt/s；数据中心 1ms RTT 下可达数百个 1200B UDP 包/秒），对端握手卡死时单连接将持续高频发包直至 idle timeout。
+  - **方案**：改为带封顶的指数退避（例如 `std::min(pto_count, max_backoff)` 或最小探测间隔下限如 `>= 200ms`），或将客户端握手期 PTO 退避上限做成 `QuicTransportSettings` 可配项（默认保持 RFC 退避行为）。
+
+- [ ] **`InteropCommon` 方括号 IPv6 URL 解析写反、越界读 UB 及端口溢出截断**（`tests/interop/InteropCommon.cpp:23-35`, `134-162`）
+  - **问题**：
+    1. 第 136 行 `if (bracket == npos || bracket + 1 != authority.size() || authority[bracket + 1] != ':')`：合法 `[::1]:443` 必被拒；无端口 `[::1]` 短路求值后访问 `authority[authority.size()]` 触发越界读 UB。
+    2. `parse_port()` 允许任意 1–5 位数字（`0..99999`），`parse_request_url()` 仅判 `parsed_port <= 0` 后强转 `uint16_t`，`65536..99999` 静默回绕（如 `65536 -> 0`）。
+  - **方案**：修正 `[ipv6]` / `[ipv6]:port` 分支判断，补齐 `<= 65535` 校验，并为 `InteropCommon` 增加 GTest 覆盖。
+
+- [ ] **清理与 QUIC 互操作无关的提交**（commit `c47abf2b`，`apps/prometheus/tests/DynamicSeriesTest.cpp:62`）
+  - **方案**：拆出为独立 PR 或单独合入 `master`，保持 `feat/quic-interop-runner` 变更范围纯粹。
+
+### 7.2 P1 — 核心库契约、边界校验与 Rebase 后 QLog 对齐
+
+- [ ] **补全 `preferred_address` 初始化边界校验**（`src/quic/QuicUdpEndpoint.cpp:599-627`, `src/quic/QuicTlsSession.cpp:255-268`）
+  - 端口冲突检查应比对实际绑定端口 `socket_->local_addr().port()`（支持主 socket 绑定端口 `0` 的场景），而非 `options_.bind_addr.port()`；
+  - 区分“完全指定地址（非 unspecified 且端口非 0）”与仅设置了端口的半残配置，并校验 `preferred_address_v4.family() == V4`、`preferred_address_v6.family() == V6`；
+  - 处理 `options_.udp.v6_only == true` 且同时配置 v4/v6 `preferred_address` 时的双栈冲突。
+
+- [ ] **对齐 `QuicConnection::request_key_update()` 在空闲连接上的行为与契约**（`include/fiber/quic/QuicConnection.h:145-151`, `src/quic/QuicConnection.cpp:1451-1485`）
+  - 当前 `request_key_update()` 仅置 `pending_key_update = true` 并调 `schedule_send()`：若连接空闲（无 pending 帧/ACK）不会主动发包；且 `on_application_packet_acked()` 在 `3*PTO` 门控之后也不会重新调度。
+  - **方案**：明确文档契约（附着在下一个 1-RTT 业务包）或在空闲/门控到期时主动入队 PING 驱动轮换。
+
+- [ ] **补齐 rebase `master`（PR #56 QLog）后的两处 QLog 断层**
+  - `src/quic/QuicPacketProcessor.cpp:369-372`：服务端丢弃握手确认前的早到 1-RTT 包时，补充 `#if FIBER_ENABLE_QLOG` 的 `qlog->emit_packet_dropped(..., UnexpectedPacket)`（与 L345-L350 Draining/Closed 分支一致）；
+  - `tests/interop/`（`Dockerfile`、`run_endpoint.sh`、`InteropServer.cpp`、`InteropClient.cpp`）：开启 `-DFIBER_ENABLE_QLOG=ON`，将 `QLOGDIR` 环境变量绑定到 `QuicQlogDirectoryFactory`（按 `feature/quic_qlog_plan.md` 规划落地）；同步将 `scripts/run_quic_interop.sh:291-298` 的失败产物索引改为递归扫描，纳入 `client/qlog/*.sqlog` 与 `server/qlog/*.sqlog`。
+
+### 7.3 P2 — 架构与性能重构
+
+- [ ] **重构 `QuicUdpEndpoint` 双 socket 状态为统一 `SocketSlot` 结构**（`include/fiber/quic/QuicUdpEndpoint.h:388-486`, `src/quic/QuicUdpEndpoint.cpp:993-1223`）
+  - 将主/备 socket 镜像复制的 `read_callback_registered_` / `write_callback_registered_` / `read_ready_` / `write_blocked_` 标志与 4 个静态回调收敛为 `SocketSlot` 数组，消除 8 参数 `sync_one_socket_callbacks(...)` 与重复 `if (preferred)` 分支；
+  - 顺带评估移除 `QuicSendScheduler` 中残留的 `socket_` 指针（`src/quic/QuicSendScheduler.cpp:181`），并避免单 socket 背压阻塞另一 socket 的出站发送。
+
+- [ ] **`InteropClient` 窗口化扇出改用 `QuicLocalStreamGate` 替换 10ms 轮询**（`tests/interop/InteropClient.cpp:548-589`）
+  - 复用 `include/fiber/quic/QuicLocalStreamGate.h` 驱动流控信用唤醒，消除 `multiplexing` 每批 10ms 人为延迟，同时修复连接中途异常关闭时仍空等 30s（`kStreamCreditStall`）才退出的问题。
+
+- [ ] **加固 `InteropServer` 协程生命周期、文件 I/O 语义与内存占用**（`tests/interop/InteropServer.cpp:196-250`, `532-589`, `601-647`）
+  - 将 `serve_hq_stream` 纳入 `LocalWaitGroup` 管理，避免 `SIGINT`/`SIGTERM` 停服时销毁栈上 `ctx` 引发 UAF 或 `FILE*` 泄漏；
+  - `serve_hq_stream` 与 `serve_file_h3` 增加 `fstat` + `S_ISREG` 检查（拒绝目录等非常规文件）；`serve_hq_stream` 先检查 `std::ferror(file)` 再决定是否发送 `FIN`，畸形请求时显式 reset 流；
+  - 读取缓冲按 `std::min<std::size_t>(kServeChunkBytes, file_size)` 分配（`multiplexing` 1000 并发小文件流可避免 ~64 MiB 瞬时堆分配）；
+  - `run_h3_server` 移除多余的 TCP `Http2Endpoint`（绑定固定端口 443 时无需 `inherit_port_from`）与全局指针 `g_h3_config`（直接 lambda 捕获 `&config`）。
+
+- [ ] **对齐 `h3` 模式与 `hq` 模式的 CLI / Keylog，并统一 `host:port` 解析**
+  - 在 `HttpServerTlsOptions` / `Http3ClientConnectOptions` 透传 `keylog` / `keylog_ctx`，使 `h3` 场景也能输出 `SSLKEYLOGFILE` 供 tshark 解密；
+  - 将 `Http3ServerOptions` 已支持的 `--versions`/`--retry`/`--enable-0rtt` 接入 `run_h3_server`，并对 `h3` 不支持的选项显式报错而非静默忽略；
+  - 将 `InteropCommon.cpp` 与 `InteropServer.cpp` 中三套重复的 `host:port` / 端口解析合并为一份公共工具函数；客户端 `max_connections` 无需按 `targets.size() + 4`（`multiplexing` 时为 2004）过度预分配；顺手修复 `KeylogWriter::open` 重复打开泄漏、`sanitize_www_path` NUL 字节检查、`h3_get` 写失败未 `abort`、`CloseFile` 忽略 `fclose` 错误等卫生问题。
+
+### 7.4 P3 — 测试稳定性与工程脚本打磨
+
+- [ ] **消除单测硬编码 ephemeral 端口与裸指针隐患**
+  - `tests/QuicClientTest.cpp:2019`、`tests/QuicUdpEndpointTest.cpp:3237,3284` 硬编码 `39433`/`39434`/`39435`（位于 Linux 默认 ephemeral 区间 `32768–60999`），并发 `ctest -j` 下可能偶发 `AddrInUse`，建议改为动态挑选空闲端口；
+  - `tests/QuicClientTest.cpp:1890-1992` `PreferredAddressObserver::connection` 改持 `QuicConnection::Lease` 或在 `on_destroy` 置空，避免跨 `sleep` 循环的悬垂指针风险。
+
+- [ ] **提升 `scripts/run_quic_interop.sh` 与 `tests/interop/run_endpoint.sh` 健壮性**
+  - `scripts/run_quic_interop.sh:165-188`：避免原地修改 git 追踪文件 `.dockerignore`（防止 `SIGKILL` 污染工作区）；`register_fiber` 改为临时文件 + `os.replace` 原子写；评估将 `DEFAULT_TESTS` 扩展至其余 11 个已验证的 `transfer` 类网络注入场景；
+  - `tests/interop/run_endpoint.sh`：`grep -q` 改为 `grep -Fq`；拆分 `SUPPORTED_SERVER_TESTS` / `SUPPORTED_CLIENT_TESTS`；检查 `/setup.sh` 与 `/wait-for-it.sh` 退出码；参数展开使用 `set -f` 或数组 `read -ra` 避免路径通配符误展开；
+  - `tests/interop/Dockerfile`：移除未使用的 `openssl` 构建期包，优化 COPY 分层以避免源码微调触发 BoringSSL 全量重建。
