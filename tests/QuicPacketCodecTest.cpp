@@ -249,9 +249,16 @@ TEST_P(QuicPacketCodecSuiteTest, EncodesAndDecodesApplicationPacket) {
             fiber::quic::quic_packet_keys(client.crypto(), fiber::quic::QuicEncryptionLevel::Application, false);
     ASSERT_TRUE(server_keys);
     ASSERT_TRUE(client_keys);
-    ASSERT_EQ(server_keys.header->key_len, client_keys.header->key_len);
-    for (std::size_t i = 0; i < server_keys.header->key_len; ++i) {
-        ASSERT_EQ(server_keys.header->key[i], client_keys.header->key[i]) << i;
+    const std::array<std::uint8_t, fiber::quic::kQuicHeaderProtectionSampleLength> hp_sample{
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+    std::uint8_t server_mask[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+    std::uint8_t client_mask[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+    ASSERT_TRUE(fiber::quic::quic_header_protection_mask(server_keys, hp_sample.data(), hp_sample.size(), server_mask)
+                        .has_value());
+    ASSERT_TRUE(fiber::quic::quic_header_protection_mask(client_keys, hp_sample.data(), hp_sample.size(), client_mask)
+                        .has_value());
+    for (std::size_t i = 0; i < fiber::quic::kQuicHeaderProtectionMaskLength; ++i) {
+        ASSERT_EQ(server_mask[i], client_mask[i]) << i;
     }
 
     fiber::quic::QuicOutputFrame frame{};

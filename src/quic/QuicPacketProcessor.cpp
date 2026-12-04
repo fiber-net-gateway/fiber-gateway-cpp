@@ -265,12 +265,13 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
             }
             discard_packet_number_space(conn, QuicEncryptionLevel::Handshake);
         }
-        // RFC 9001 §9.5 / nginx ngx_event_quic_ssl.c — pre-derive the first
-        // next-generation application keys so the connection can immediately
-        // respond to a peer-initiated key update without deriving on the fly
-        // (which would also leak a timing side channel).
+        // RFC 9001 §9.5 / nginx ngx_event_quic_ssl.c — pre-derive the next
+        // generation application read key so the connection can immediately
+        // authenticate a peer-initiated key update without deriving on the fly
+        // (which would also leak a timing side channel). Write keys rotate on
+        // demand during promotion.
         if (conn.crypto().application_read().ready() && conn.crypto().application_write().ready()) {
-            auto derived = quic_derive_next_key_pair(conn.crypto(), conn.version_spec());
+            auto derived = quic_derive_next_read_key(conn.crypto(), conn.version_spec());
             if (!derived) {
                 return std::unexpected(derived.error());
             }

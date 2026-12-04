@@ -70,6 +70,13 @@ quic_get_packet_dcid(const std::uint8_t *datagram, std::size_t datagram_len, std
 quic_encode_packet(QuicConnection &connection, const QuicPacketEncodeSpec &spec, QuicPacketPlaintext plaintext,
                    std::uint8_t *out, std::size_t out_cap) noexcept;
 
+// Encodes a single stateless Initial packet (packet number 0) without
+// constructing a QuicConnection, e.g. for pre-admission INVALID_TOKEN closes.
+[[nodiscard]] common::IoResult<std::size_t>
+quic_encode_stateless_initial_packet(const QuicVersionSpec &version, QuicPacketProtectionKeyView keys,
+                                     const QuicPacketEncodeSpec &spec, QuicPacketPlaintext plaintext, std::uint8_t *out,
+                                     std::size_t out_cap) noexcept;
+
 // Removes packet protection and returns the plaintext payload. Initial payloads
 // are fully frame-validated so callers can discard malformed unauthenticated
 // packets without side effects; strongly protected payloads are intentionally

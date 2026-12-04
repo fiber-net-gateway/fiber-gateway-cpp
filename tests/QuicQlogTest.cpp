@@ -1043,7 +1043,7 @@ TEST(QuicQlogObjectSizeTest, ConnectionAndStreamOverheadStaysBounded) {
     // tracker fits inside existing alignment padding).
     const std::size_t conn_size = sizeof(fiber::quic::QuicConnection);
     const std::size_t stream_size = sizeof(fiber::quic::QuicStream);
-    EXPECT_LE(conn_size, std::size_t{10240});
+    EXPECT_LE(conn_size, std::size_t{13312});
     EXPECT_LE(stream_size, std::size_t{512});
     EXPECT_LE(sizeof(fiber::quic::QuicQlogTrace *), std::size_t{8});
 }

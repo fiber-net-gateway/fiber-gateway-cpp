@@ -1696,7 +1696,6 @@ TEST(QuicConnectionTest, KeepaliveTimerQueuesApplicationPingWhenEstablished) {
     options.keepalive_interval = std::chrono::milliseconds(5);
     fiber::quic::QuicConnection conn(endpoint.get(), options);
     ASSERT_TRUE(conn.mark_established());
-    ASSERT_TRUE(conn.crypto().ensure_application());
     conn.crypto().application_write().packet->ready = true;
     conn.crypto().application_write().header->ready = true;
 
@@ -3942,8 +3941,8 @@ TEST(QuicConnectionTest, PendingKeyUpdateFlipsPhaseAtNextPacketBuild) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
         context.server.confirm_handshake();
         // Generation 0 already settled: its first packet was acked and the
@@ -3980,7 +3979,7 @@ TEST(QuicConnectionTest, PendingKeyUpdateWaitsForGenerationAckAndBackoff) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
 
         // Fresh epoch: generation 0 has no acked packet yet, so the request
@@ -4019,7 +4018,7 @@ TEST(QuicConnectionTest, PeerKeyUpdateDoesNotCancelPendingLocalRequest) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
 
         ASSERT_TRUE(context.client.request_key_update().has_value());

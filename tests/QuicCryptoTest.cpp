@@ -118,11 +118,22 @@ TEST(QuicCryptoTest, InitializesInitialPacketProtectionKeysForServerRole) {
     ASSERT_TRUE(state.initial_read().ready());
     ASSERT_TRUE(state.initial_write().ready());
     EXPECT_EQ(vec_from_array(state.initial_read().packet->iv), hex("fa044b2f42a3fd3b46fb255c"));
-    EXPECT_EQ(vec_from_bytes(state.initial_read().header->key.data(), state.initial_read().header->key_len),
-              hex("9f50449e04a0e810283a1e9933adedd2"));
     EXPECT_EQ(vec_from_array(state.initial_write().packet->iv), hex("0ac1493ca1905853b0bba03e"));
-    EXPECT_EQ(vec_from_bytes(state.initial_write().header->key.data(), state.initial_write().header->key_len),
-              hex("c206b8d9b9f0f37644430b490eeaa314"));
+    const auto verify_aes_hp = [](fiber::quic::QuicPacketProtectionKeyView keys,
+                                  const std::vector<std::uint8_t> &hp_key) {
+        const std::array<std::uint8_t, fiber::quic::kQuicHeaderProtectionSampleLength> sample{
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+        std::uint8_t actual[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+        ASSERT_TRUE(fiber::quic::quic_header_protection_mask(keys, sample.data(), sample.size(), actual).has_value());
+        AES_KEY expected_key{};
+        ASSERT_EQ(AES_set_encrypt_key(hp_key.data(), static_cast<unsigned>(hp_key.size() * 8U), &expected_key), 0);
+        std::uint8_t expected_block[AES_BLOCK_SIZE]{};
+        AES_encrypt(sample.data(), expected_block, &expected_key);
+        EXPECT_EQ(vec_from_bytes(actual, sizeof(actual)),
+                  vec_from_bytes(expected_block, fiber::quic::kQuicHeaderProtectionMaskLength));
+    };
+    verify_aes_hp(state.initial_read(), hex("9f50449e04a0e810283a1e9933adedd2"));
+    verify_aes_hp(state.initial_write(), hex("c206b8d9b9f0f37644430b490eeaa314"));
 }
 
 TEST(QuicCryptoTest, AppliesAndRemovesInitialHeaderProtection) {
@@ -257,74 +268,88 @@ TEST(QuicCryptoTest, DerivesNextKeyPair) {
     ASSERT_EQ(secret.size(), 32U);
 
     fiber::quic::QuicCryptoState state{};
-    ASSERT_TRUE(state.ensure_application());
-    auto set_read = fiber::quic::quic_set_packet_protection_secret(
-            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(),
-            fiber::quic::kQuicV1Spec);
+    auto set_read = fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
+                                                            fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
+                                                            secret.data(), secret.size(), fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(set_read.has_value());
-    auto set_write = fiber::quic::quic_set_packet_protection_secret(
-            state.application_write(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(),
-            fiber::quic::kQuicV1Spec);
+    auto set_write = fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, true,
+                                                             fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
+                                                             secret.data(), secret.size(), fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(set_write.has_value());
 
-    // Capture the original HP material so we can verify it carries forward.
-    const auto original_hp = state.application_read().header->key;
-    const std::size_t original_hp_len = state.application_read().header->key_len;
+    // Capture the original HP mask so we can verify it carries forward.
+    const std::array<std::uint8_t, fiber::quic::kQuicHeaderProtectionSampleLength> sample{
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+    std::uint8_t original_hp_mask[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+    ASSERT_TRUE(fiber::quic::quic_header_protection_mask(state.application_read(), sample.data(), sample.size(),
+                                                         original_hp_mask)
+                        .has_value());
 
-    // Derive the next-generation keys.
-    auto derived = fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV1Spec);
+    // Pre-derive the next-generation read key (write keys rotate on promote).
+    auto derived = fiber::quic::quic_derive_next_read_key(state, fiber::quic::kQuicV1Spec);
     ASSERT_TRUE(derived.has_value());
     EXPECT_TRUE(state.next_application_keys_ready());
     EXPECT_TRUE(state.next_application_read().ready());
-    EXPECT_TRUE(state.next_application_write().ready());
+    EXPECT_FALSE(state.has_previous_application_read_storage());
 
-    // Verify that the next secret differs from the current secret.
-    auto next_secret_read = vec_from_bytes(state.next_application_read().packet->secret.data(),
-                                           state.next_application_read().packet->secret_len);
-    auto next_secret_write = vec_from_bytes(state.next_application_write().packet->secret.data(),
-                                            state.next_application_write().packet->secret_len);
+    // Verify that the next read secret differs from the current secret.
+    const auto next_read_secret_span = state.next_application_read_secret();
+    auto next_secret_read = vec_from_bytes(next_read_secret_span.data(), next_read_secret_span.size());
     EXPECT_NE(next_secret_read, secret);
-    EXPECT_NE(next_secret_write, secret);
-    // Both directions derived from the same input secret with the same label →
-    // identical next-generation secret.
-    EXPECT_EQ(next_secret_read, next_secret_write);
 
     // Verify that HP material is carried forward (RFC 9001 §5.4.3).
-    EXPECT_EQ(state.next_application_read().header->key_len, original_hp_len);
-    EXPECT_EQ(state.next_application_read().header->key, original_hp);
-    EXPECT_EQ(state.next_application_write().header->key, original_hp);
+    std::uint8_t next_hp_mask[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+    ASSERT_TRUE(fiber::quic::quic_header_protection_mask(state.next_application_read(), sample.data(), sample.size(),
+                                                         next_hp_mask)
+                        .has_value());
+    EXPECT_EQ(vec_from_bytes(next_hp_mask, sizeof(next_hp_mask)),
+              vec_from_bytes(original_hp_mask, sizeof(original_hp_mask)));
 
     // Verify that the derived key/iv material differs from the current generation
     // (a sanity check that HKDF was actually applied).
-    EXPECT_NE(vec_from_bytes(state.application_read().packet->iv.data(), state.application_read().packet->iv_len),
-              vec_from_bytes(state.next_application_read().packet->iv.data(),
-                             state.next_application_read().packet->iv_len));
+    EXPECT_NE(vec_from_array(state.application_read().packet->iv),
+              vec_from_array(state.next_application_read().packet->iv));
 }
 
 TEST(QuicCryptoTest, KeyPromotionRotatesApplicationKeys) {
-    // Set up current keys with one secret and derive next keys.
+    // Set up current keys with one secret and pre-derive next read key.
     const auto secret_a = hex("9ac72ae2655b796a2e76aeee5ac549a70bc028b7b5ee39ed6add81c59e5a5f06");
     ASSERT_EQ(secret_a.size(), 32U);
 
     fiber::quic::QuicCryptoState state{};
-    ASSERT_TRUE(state.ensure_application());
-    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(
-            state.application_read(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(), secret_a.size(),
-            fiber::quic::kQuicV1Spec));
-    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(
-            state.application_write(), fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(), secret_a.size(),
-            fiber::quic::kQuicV1Spec));
-    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
+                                                        fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(),
+                                                        secret_a.size(), fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, true,
+                                                        fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret_a.data(),
+                                                        secret_a.size(), fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(state, fiber::quic::kQuicV1Spec));
+    EXPECT_FALSE(state.has_previous_application_read_storage());
 
-    // Snapshot the next-generation key material.
-    const auto next_secret_before = state.next_application_read().packet->secret;
+    // Snapshot the next-generation read key material and current read IV.
+    const auto current_read_iv_before = state.application_read().packet->iv;
+    const auto next_secret_span = state.next_application_read_secret();
+    const auto next_secret_before = vec_from_bytes(next_secret_span.data(), next_secret_span.size());
     const auto next_iv_before = state.next_application_read().packet->iv;
 
-    // Promote current ← next. The old current read keys remain in previous.
-    state.promote_application_keys();
-    EXPECT_EQ(state.application_read().packet->secret, next_secret_before);
+    // Promote current ← next (write key rotates on the fly from write_secret).
+    ASSERT_TRUE(state.promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
+    EXPECT_EQ(vec_from_bytes(state.application_read_secret().data(), state.application_read_secret().size()),
+              next_secret_before);
+    EXPECT_EQ(vec_from_bytes(state.application_write_secret().data(), state.application_write_secret().size()),
+              next_secret_before);
     EXPECT_EQ(state.application_read().packet->iv, next_iv_before);
+    EXPECT_EQ(state.application_write().packet->iv, next_iv_before);
     EXPECT_TRUE(state.application_read().ready());
+    EXPECT_TRUE(state.application_write().ready());
+    EXPECT_TRUE(state.has_previous_application_read_storage());
+    EXPECT_TRUE(state.previous_application_keys_ready());
+    EXPECT_EQ(state.previous_application_read().packet->iv, current_read_iv_before);
+
+    // Discarding previous read keys frees the on-demand storage.
+    state.discard_previous_application_read();
+    EXPECT_FALSE(state.previous_application_keys_ready());
+    EXPECT_FALSE(state.has_previous_application_read_storage());
 }
 
 TEST(QuicCryptoTest, CryptoBlockPoolReusesReleasedStages) {
@@ -340,15 +365,18 @@ TEST(QuicCryptoTest, CryptoBlockPoolReusesReleasedStages) {
         ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
                                                             fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
                                                             secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
-        EXPECT_EQ(pool.active_blocks(), 2U);
-        EXPECT_EQ(pool.allocation_misses(), 2U);
+        // Only the transient (Initial/Handshake/0-RTT) block uses the pool;
+        // 1-RTT application crypto lives inline inside QuicCryptoState.
+        EXPECT_EQ(pool.active_blocks(), 1U);
+        EXPECT_EQ(pool.allocation_misses(), 1U);
 
         state.discard_level(fiber::quic::QuicEncryptionLevel::Initial);
-        EXPECT_EQ(pool.active_blocks(), 1U);
+        EXPECT_EQ(pool.active_blocks(), 0U);
         EXPECT_EQ(pool.cached_blocks(), 1U);
+        EXPECT_TRUE(state.application_read().ready());
         state.reset();
         EXPECT_EQ(pool.active_blocks(), 0U);
-        EXPECT_EQ(pool.cached_blocks(), 2U);
+        EXPECT_EQ(pool.cached_blocks(), 1U);
     }
 
     {
@@ -356,13 +384,12 @@ TEST(QuicCryptoTest, CryptoBlockPoolReusesReleasedStages) {
         state.set_block_pool(&pool);
         ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(state, fiber::quic::QuicConnectionRole::Client, dcid,
                                                           fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(state.ensure_application());
-        EXPECT_EQ(pool.active_blocks(), 2U);
+        EXPECT_EQ(pool.active_blocks(), 1U);
         EXPECT_EQ(pool.cached_blocks(), 0U);
-        EXPECT_EQ(pool.allocation_misses(), 2U);
+        EXPECT_EQ(pool.allocation_misses(), 1U);
     }
     EXPECT_EQ(pool.active_blocks(), 0U);
-    EXPECT_EQ(pool.cached_blocks(), 2U);
+    EXPECT_EQ(pool.cached_blocks(), 1U);
 }
 
 TEST(QuicCryptoTest, DiscardedInitialKeysCannotReplaceApplicationState) {
@@ -382,9 +409,11 @@ TEST(QuicCryptoTest, DiscardedInitialKeysCannotReplaceApplicationState) {
     EXPECT_TRUE(state.application_read().ready());
 }
 
-TEST(QuicCryptoTest, ConnectionKeepsCryptoContextsOutOfLine) {
-    EXPECT_LT(sizeof(fiber::quic::QuicCryptoState), 128U);
-    EXPECT_LT(sizeof(fiber::quic::QuicConnection), 10U * 1024U);
+TEST(QuicCryptoTest, ConnectionKeepsTransientCryptoOutOfLineAndApplicationInline) {
+    EXPECT_LT(sizeof(fiber::quic::QuicCryptoState), 2600U);
+    EXPECT_LT(sizeof(fiber::quic::QuicConnection), 13U * 1024U);
+    EXPECT_LE(sizeof(fiber::quic::QuicHeaderProtectionKeys), 256U);
+    EXPECT_LE(sizeof(fiber::quic::QuicPacketProtectionKeys), 600U);
 }
 
 TEST(QuicCryptoTest, ProactivelyUpdatesApplicationKeysNearConfidentialityLimit) {
@@ -396,7 +425,7 @@ TEST(QuicCryptoTest, ProactivelyUpdatesApplicationKeysNearConfidentialityLimit) 
     ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(
             connection.crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
             fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
-    ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(connection.crypto(), fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(connection.crypto(), fiber::quic::kQuicV1Spec));
 
     connection.on_application_packet_encrypted(7);
     connection.on_application_packet_acked(7, std::chrono::steady_clock::now());
@@ -487,16 +516,23 @@ TEST(QuicCryptoTest, InitializesV2InitialPacketProtectionKeysForServerRole) {
     ASSERT_TRUE(state.initial_ready());
     // Server reads with the client secret, writes with the server secret
     // (RFC 9369 Appendix A.1): IV via "quicv2 iv", HP via "quicv2 hp".
-    EXPECT_EQ(vec_from_bytes(state.initial_read().packet->secret.data(), state.initial_read().packet->secret_len),
-              hex("14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"));
     EXPECT_EQ(vec_from_array(state.initial_read().packet->iv), hex("91f73e2351d8fa91660e909f"));
-    EXPECT_EQ(vec_from_bytes(state.initial_read().header->key.data(), state.initial_read().header->key_len),
-              hex("45b95e15235d6f45a6b19cbcb0294ba9"));
-    EXPECT_EQ(vec_from_bytes(state.initial_write().packet->secret.data(), state.initial_write().packet->secret_len),
-              hex("0263db1782731bf4588e7e4d93b7463907cb8cd8200b5da55a8bd488eafc37c1"));
     EXPECT_EQ(vec_from_array(state.initial_write().packet->iv), hex("dd13c276499c0249d3310652"));
-    EXPECT_EQ(vec_from_bytes(state.initial_write().header->key.data(), state.initial_write().header->key_len),
-              hex("edf6d05c83121201b436e16877593c3a"));
+    const auto verify_aes_hp = [](fiber::quic::QuicPacketProtectionKeyView keys,
+                                  const std::vector<std::uint8_t> &hp_key) {
+        const std::array<std::uint8_t, fiber::quic::kQuicHeaderProtectionSampleLength> sample{
+                0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+        std::uint8_t actual[fiber::quic::kQuicHeaderProtectionMaskLength]{};
+        ASSERT_TRUE(fiber::quic::quic_header_protection_mask(keys, sample.data(), sample.size(), actual).has_value());
+        AES_KEY expected_key{};
+        ASSERT_EQ(AES_set_encrypt_key(hp_key.data(), static_cast<unsigned>(hp_key.size() * 8U), &expected_key), 0);
+        std::uint8_t expected_block[AES_BLOCK_SIZE]{};
+        AES_encrypt(sample.data(), expected_block, &expected_key);
+        EXPECT_EQ(vec_from_bytes(actual, sizeof(actual)),
+                  vec_from_bytes(expected_block, fiber::quic::kQuicHeaderProtectionMaskLength));
+    };
+    verify_aes_hp(state.initial_read(), hex("45b95e15235d6f45a6b19cbcb0294ba9"));
+    verify_aes_hp(state.initial_write(), hex("edf6d05c83121201b436e16877593c3a"));
 }
 
 TEST(QuicCryptoTest, ValidatesRfc9369V2RetryIntegrityTag) {
@@ -532,21 +568,22 @@ TEST(QuicCryptoTest, V2LabelsApplyToTrafficSecretsAndKeyUpdate) {
     ASSERT_EQ(secret.size(), 32U);
 
     fiber::quic::QuicCryptoState state{};
-    ASSERT_TRUE(state.ensure_application());
-    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(state.application_read(),
-                                                               fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
-                                                               secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
-    ASSERT_TRUE(fiber::quic::quic_set_packet_protection_secret(state.application_write(),
-                                                               fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
-                                                               secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, false,
+                                                        fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
+                                                        secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(state, fiber::quic::QuicEncryptionLevel::Application, true,
+                                                        fiber::quic::QuicCryptoSuite::ChaCha20Poly1305Sha256,
+                                                        secret.data(), secret.size(), fiber::quic::kQuicV2Spec));
     EXPECT_EQ(vec_from_array(state.application_write().packet->iv), hex("a6b5bc6ab7dafce30ffff5dd"));
-    EXPECT_EQ(vec_from_bytes(state.application_write().header->key.data(), state.application_write().header->key_len),
+    EXPECT_EQ(vec_from_array(state.application_write().header->storage_.chacha_key),
               hex("d659760d2ba434a226fd37b35c69e2da8211d10c4f12538787d65645d5d1b8e2"));
 
     // The next-generation secret comes from "quicv2 ku".
-    auto derived = fiber::quic::quic_derive_next_key_pair(state, fiber::quic::kQuicV2Spec);
+    auto derived = fiber::quic::quic_derive_next_read_key(state, fiber::quic::kQuicV2Spec);
     ASSERT_TRUE(derived.has_value());
-    EXPECT_EQ(vec_from_bytes(state.next_application_write().packet->secret.data(),
-                             state.next_application_write().packet->secret_len),
+    EXPECT_EQ(vec_from_bytes(state.next_application_read_secret().data(), state.next_application_read_secret().size()),
+              hex("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88"));
+    ASSERT_TRUE(state.promote_application_keys(fiber::quic::kQuicV2Spec).has_value());
+    EXPECT_EQ(vec_from_bytes(state.application_write_secret().data(), state.application_write_secret().size()),
               hex("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88"));
 }

@@ -80,7 +80,6 @@ const fiber::quic::QuicOutputFrame *find_pending_frame_of_type(const fiber::quic
 // actually queue a CC frame at the Application level.
 void mark_established_with_app_keys(fiber::quic::QuicConnection &conn) {
     ASSERT_TRUE(conn.mark_established().has_value());
-    ASSERT_TRUE(conn.crypto().ensure_application());
     conn.crypto().application_write().packet->ready = true;
     conn.crypto().application_write().header->ready = true;
 }

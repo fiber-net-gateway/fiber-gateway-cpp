@@ -345,6 +345,81 @@ common::IoResult<QuicPacketEncodeResult> quic_encode_packet(QuicConnection &conn
     return result;
 }
 
+common::IoResult<std::size_t> quic_encode_stateless_initial_packet(const QuicVersionSpec &version,
+                                                                   QuicPacketProtectionKeyView keys,
+                                                                   const QuicPacketEncodeSpec &spec,
+                                                                   QuicPacketPlaintext plaintext, std::uint8_t *out,
+                                                                   std::size_t out_cap) noexcept {
+    if (spec.level != QuicEncryptionLevel::Initial || spec.payload == nullptr || spec.payload_len == 0 ||
+        out == nullptr || plaintext.data == nullptr || plaintext.capacity == 0 || !keys.ready()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    const std::size_t target_len = spec.max_packet_len == 0 ? out_cap : std::min(spec.max_packet_len, out_cap);
+    QuicPacketHeader packet{};
+    packet.level = QuicEncryptionLevel::Initial;
+    packet.long_header = true;
+    packet.type = QuicPacketType::Initial;
+    packet.version = version.version;
+    packet.dcid = spec.dcid;
+    packet.scid = spec.scid;
+    packet.token = spec.token;
+    packet.packet_number = 0;
+    packet.pn_len = 1;
+    packet.truncated_pn = 0;
+    packet.flags = kPacketFlagLong | kPacketFlagFixed | version.initial_type_bits;
+    packet.protected_flags = packet.flags;
+    packet.length = packet.pn_len + spec.payload_len + kAeadTagLength;
+
+    const std::size_t min_payload = std::max(quic_packet_payload_capacity(packet, spec.min_packet_len),
+                                             static_cast<std::size_t>(4U - packet.pn_len));
+    const std::size_t max_payload = quic_packet_payload_capacity(packet, target_len);
+    if (min_payload > max_payload || spec.payload_len > max_payload) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    const std::size_t padded_payload_len = std::max(spec.payload_len, min_payload);
+    if (padded_payload_len > plaintext.capacity) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    packet.length = packet.pn_len + padded_payload_len + kAeadTagLength;
+
+    QuicWriteCursor writer(out, out_cap);
+    std::uint8_t *pn = nullptr;
+    auto header_len = quic_create_packet_header(writer, packet, &pn);
+    if (!header_len) {
+        return std::unexpected(header_len.error());
+    }
+
+    if (spec.payload != plaintext.data) {
+        std::memmove(plaintext.data, spec.payload, spec.payload_len);
+    }
+    if (spec.payload_len < padded_payload_len) {
+        std::memset(plaintext.data + spec.payload_len, 0, padded_payload_len - spec.payload_len);
+    }
+
+    packet.packet_data = out;
+    packet.packet_len = *header_len + padded_payload_len + kAeadTagLength;
+    packet.protected_pn = pn;
+    packet.ciphertext = pn + packet.pn_len;
+    packet.ciphertext_len = padded_payload_len + kAeadTagLength;
+    if (packet.packet_len > out_cap) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+
+    auto sealed = quic_encrypt_packet_payload(packet, keys, plaintext.data, padded_payload_len, out + *header_len,
+                                              out_cap - *header_len);
+    if (!sealed) {
+        return std::unexpected(sealed.error());
+    }
+    packet.packet_len = *header_len + *sealed;
+
+    auto protected_header = quic_apply_header_protection(packet, keys, out, packet.packet_len);
+    if (!protected_header) {
+        return std::unexpected(protected_header.error());
+    }
+    return packet.packet_len;
+}
+
 common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram,
                                                             std::size_t datagram_len,
                                                             std::uint8_t short_dcid_len) noexcept {

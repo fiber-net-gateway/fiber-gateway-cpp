@@ -47,14 +47,18 @@ quic_set_packet_protection_secret(QuicPacketProtectionKeyView keys, QuicCryptoSu
                                                                 const std::uint8_t *secret, std::size_t secret_len,
                                                                 const QuicVersionSpec &version) noexcept;
 
-// Derive the next-generation Application keys from the current Application keys, per
-// RFC 9001 §6.1 Algorithm 8. The Application secrets are extended via
-// HKDF-Expand-Label("tls13 quic ku" — the version's ku label) and the resulting
-// key/IV are installed into the next read/write slots. Application
-// header-protection state is shared by every epoch because RFC 9001 §5.4.3 does
-// not rotate HP keys on key update.
-[[nodiscard]] common::IoResult<void> quic_derive_next_key_pair(QuicCryptoState &state,
+// Pre-derive the next-generation Application read key from the current read
+// secret per RFC 9001 §6.1 / §9.5. Application header-protection state is
+// shared across every epoch because RFC 9001 §5.4.3 does not rotate HP keys.
+[[nodiscard]] common::IoResult<void> quic_derive_next_read_key(QuicCryptoState &state,
                                                                const QuicVersionSpec &version) noexcept;
+
+// Promote Application read/write keys to the next generation: derives the next
+// write key on the fly from the current write secret, moves the old read key
+// into on-demand previous_read storage, and installs the pre-derived next read
+// key as current.
+[[nodiscard]] common::IoResult<void> quic_promote_application_keys(QuicCryptoState &state,
+                                                                   const QuicVersionSpec &version) noexcept;
 
 [[nodiscard]] QuicPacketProtectionKeyView quic_packet_keys(QuicCryptoState &state, QuicEncryptionLevel level,
                                                            bool write_keys) noexcept;

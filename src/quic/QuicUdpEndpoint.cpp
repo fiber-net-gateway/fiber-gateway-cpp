@@ -47,11 +47,16 @@ inline constexpr QuicEncryptionLevel kSendLevels[] = {
     return quic_create_retry_packet(spec, out);
 }
 
-[[nodiscard]] common::IoResult<std::size_t>
-encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHeader &packet,
-                                  const QuicReceivedDatagram &datagram, const char *reason, std::uint8_t *out,
-                                  std::size_t out_cap, QuicPacketPlaintext plaintext) noexcept {
+[[nodiscard]] common::IoResult<std::size_t> encode_invalid_token_close_packet(const QuicPacketHeader &packet,
+                                                                              const char *reason, std::uint8_t *out,
+                                                                              std::size_t out_cap,
+                                                                              QuicPacketPlaintext plaintext) noexcept {
     if (reason == nullptr || out == nullptr || out_cap == 0 || plaintext.data == nullptr || plaintext.capacity == 0) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    const QuicVersionSpec *version = quic_version_spec(packet.version);
+    if (version == nullptr || packet.dcid.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -72,20 +77,15 @@ encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHea
         return std::unexpected(frame_len.error());
     }
 
-    QuicConnection::Options conn_options{};
-    conn_options.role = QuicConnectionRole::Server;
-    conn_options.version = packet.version;
-    conn_options.local_addr = datagram.local;
-    conn_options.remote_addr = datagram.peer;
-    conn_options.original_destination_connection_id = packet.dcid;
-    conn_options.initial_destination_connection_id = packet.dcid;
-    conn_options.local_connection_id = packet.dcid;
-    conn_options.remote_connection_id = packet.scid;
-
-    QuicConnection temp(endpoint, conn_options);
-    auto initialized = temp.init_initial_crypto(packet.dcid);
-    if (!initialized) {
-        return std::unexpected(initialized.error());
+    auto secrets = quic_derive_initial_secrets(*version, packet.dcid);
+    if (!secrets) {
+        return std::unexpected(secrets.error());
+    }
+    QuicProtectionKeySlot write_slot{};
+    auto installed = quic_set_packet_protection_secret(write_slot.view(), QuicCryptoSuite::InitialAes128GcmSha256,
+                                                       secrets->server.data(), secrets->server.size(), *version);
+    if (!installed) {
+        return std::unexpected(installed.error());
     }
 
     QuicPacketEncodeSpec spec{};
@@ -98,11 +98,7 @@ encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHea
     spec.payload_ack_eliciting = false;
     spec.max_packet_len = out_cap;
 
-    auto encoded = quic_encode_packet(temp, spec, plaintext, out, out_cap);
-    if (!encoded) {
-        return std::unexpected(encoded.error());
-    }
-    return encoded->packet_len;
+    return quic_encode_stateless_initial_packet(*version, write_slot.view(), spec, plaintext, out, out_cap);
 }
 
 } // namespace
@@ -1936,8 +1932,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
                                           .capacity = kQuicUdpDefaultPlaintextBufferSize};
-            auto written = encode_invalid_token_close_packet(*this, *packet, datagram, validation->close_reason,
-                                                             out.data(), out.size(), plaintext);
+            auto written = encode_invalid_token_close_packet(*packet, validation->close_reason, out.data(), out.size(),
+                                                             plaintext);
             if (!written) {
                 ++dropped_datagram_count_;
                 return std::unexpected(written.error());

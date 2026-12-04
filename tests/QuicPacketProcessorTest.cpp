@@ -727,11 +727,11 @@ TEST(QuicPacketProcessorTest, MalformedKeyUpdatePacketDoesNotRotateKeys) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         ASSERT_TRUE(context.client.key_phase());
         ASSERT_FALSE(context.server.key_phase());
@@ -757,11 +757,11 @@ TEST(QuicPacketProcessorTest, AppliesAuthenticatedPeerKeyUpdate) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         const std::array<std::uint8_t, 1> payload{0x01};
         auto encoded = context.encode(payload.data(), payload.size(), 1);
@@ -784,8 +784,8 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
         const std::array<std::uint8_t, 1> payload{0x01};
@@ -793,7 +793,7 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
         ASSERT_TRUE(previous.has_value()) << static_cast<int>(previous.error());
         std::array<std::uint8_t, 256> previous_datagram = context.datagram;
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         auto current = context.encode(payload.data(), payload.size(), 1);
         ASSERT_TRUE(current.has_value()) << static_cast<int>(current.error());
