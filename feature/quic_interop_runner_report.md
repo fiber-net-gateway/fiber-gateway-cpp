@@ -1,6 +1,6 @@
-# QUIC 互操作报告（quic-interop-runner, Phase 1 + Phase 2 + Phase 3）
+# QUIC 互操作报告（quic-interop-runner, Phase 1 + Phase 2 + Phase 3 + Phase 4）
 
-日期：2026-12-02 ~ 12-03 · 分支：`feat/quic-interop-runner` · 运行器：官方 [quic-interop-runner](https://github.com/marten-seemann/quic-interop-runner)（`temp/quic-interop-runner`，compose v5.8.1，ns-3 仿真网络）
+日期：2026-12-02 ~ 12-04 · 分支：`feat/quic-interop-runner` · 运行器：官方 [quic-interop-runner](https://github.com/marten-seemann/quic-interop-runner)（`temp/quic-interop-runner`，compose v5.8.1，ns-3 仿真网络）
 
 ## 0. 概述
 
@@ -398,4 +398,54 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 - **Phase 3 收官**：`connectionmigration` 服务端 `preferred_address` 全链路 + 客户端迁移（§3.13~§3.15）、L1/C1 multiconnect 接线（§3.9）与客户端 L1/C1 握手鲁棒性序列（§3.19~§3.23）全部落地：**L1 五行全绿**（含 nginx×L1 终局）、C1 3/5 绿、CM 客户端迁移对 picoquic 全绿——我方两侧无剩余协议缺口。
 - **剩余非 PASS**（全部证据链闭合、无一可由我方行为收敛）：fiber×quiche M 为 quiche 客户端发送调度缺陷（§3.12）；picoquic×C1 与 nginx×C1 为对端随机性缺陷、单格复跑转绿（§3.24A/B）；ngtcp2×CM 为 QIR 判定器严格性撞上对端首包形态、我方迁移经控制组实证正确（§3.24C）；其余全部为对端能力声明（`—`）。
 - **关卷方法论**：每个失败 cell 先抓双侧 pcap + 客户端 TRACE 日志交叉定位（tshark 用客户端 keylog 双侧解密），再做控制实验（ngtcp2 交叉、常量翻转、社区矩阵对照），最后蒸馏确定性单元测试——全程无"改了再跑碰运气"。§3.17 的常开插桩 → trace 反推 → 算术严丝合缝归因是该方法论在死锁类缺陷上的延伸（泄漏字节 1281 + 3762 = 钉死的 in_flight 5043）。
-- **后续（可选）**：ACK 频率调优（every-2nd-packet 策略的 12× ACK 包体量，§3.12）；Phase 4 工程化脚本与回归基线（plan §4）。
+- **后续（可选）**：ACK 频率调优（every-2nd-packet 策略的 12× ACK 包体量，§3.12）；Phase 4 工程化脚本与回归基线已收官（§6）。
+
+## 6. Phase 4 — 工程化脚本与回归基线
+
+### 6.1 `scripts/run_quic_interop.sh`
+
+一键驱动官方 runner 并归档证据（plan §4 落地），取代手工记忆命令——§0 的矩阵命令即其内部形态：
+
+| 能力 | 说明 |
+|------|------|
+| 环境自检 | docker 守护进程 + compose v2 + tshark 版本（< 4.5 告警，本机 Wireshark 在 `~/.local/bin`）+ runner 工作区与 `.venv` + 镜像在位，缺项 exit 2 并指明缺失项 |
+| `--build` | 重建镜像；失败自动重试一次，存在 `temp/_deps/boringssl-src` 种子时回落离线构建（临时向 `.dockerignore` 追加 `!temp/_deps/boringssl-src`，trap 保证任何退出路径都还原——仓库永不携带该行） |
+| `--role server\|client\|both` | fiber 扮演方向（默认 both）；两方向串行执行，因 endpoint 绑定固定本地端口，一次只支持一个实例 |
+| `--peers` | 对端列表；缺省 fiber 作 server → `ngtcp2,picoquic,quiche,quic-go`、作 client → `ngtcp2,picoquic,quiche,nginx`（即 §2 两矩阵的对端集） |
+| `--tests` | 场景列表；缺省 = 端点已接线全集 13 场景（handshakeloss/handshakecorruption 映射 multiconnect）；`--smoke` 覆盖为核心 10 |
+| `--smoke` | 回归基线预设（§6.2） |
+| `--image` | 自定义镜像 tag（随之注册进 runner） |
+| fiber 注册 | 幂等注入/更新 runner `implementations_quic.json` 的 `fiber` 条目；`json.dumps(indent=2)` 与上游格式逐字节一致，条目已正确时零写入（runner 工作区 git diff 不变） |
+| 产物 | `--out-dir`（默认 `temp/interop-results/<时间戳>`）：`results-<方向>.json`、`matrix-<方向>.md`、`run-<方向>.log`、`logs-<方向>/`（完整日志树）、`summary.txt`、`failed-pcap-index.txt` |
+| 失败 pcap 索引 | 逐失败 cell 列出双侧 `sim/trace_node_*.pcap`、`client/keys.log`、`server/` 产物与 `output.txt`（含字节数）——直接对接 §3 关卷方法论的第一步（抓 pcap 交叉定位），无需再翻日志树 |
+| 退出码 | 0 = 全部跑通的 cell 成功（unsupported 不计失败）；1 = 存在失败 cell；2 = 环境/用法错误——CI-ready |
+
+用法：
+
+```bash
+./scripts/run_quic_interop.sh --smoke                        # 回归基线（~5 分钟）
+./scripts/run_quic_interop.sh --build                        # 重建镜像后跑全矩阵
+./scripts/run_quic_interop.sh --role client --peers ngtcp2,nginx --tests v2,zerortt
+```
+
+实现注意（坑在册）：runner `-j` 的 JSON 里 `results` 是 **client（外层）× server（内层）的扁平行矩阵**而非按 cell 键控——脚本用 JSON 自带的 `servers`/`clients` 顺序重建 `server_client` cell 名再对齐日志目录；BuildKit COPY 缓存对文件 mtime 敏感，git checkout/stash 重写过文件后 `--build` 实际是全量重建（本机约 5 分钟）；`docker build` 偶发资源 flake 重试一次即过。
+
+### 6.2 回归基线（`--smoke`）
+
+plan §4 的精简烟测矩阵固化为一个参数：
+
+- **方向 1**：fiber 作 server × 客户端 `ngtcp2,picoquic`；
+- **方向 2**：fiber 作 client × 服务端 `ngtcp2,nginx`；
+- **场景**：核心 10 = handshake, transfer, http3, retry, resumption, zerortt, v2, chacha20, keyupdate, ecn——覆盖历次回归最先破的协议面（握手协商/会话恢复/0-RTT、传输、H3 应用层、地址验证、版本协商、双套件、密钥更新、ECN）；
+- **通过标准**：脚本 exit 0（全部跑通 cell succeeded；对端声明 unsupported 的格不计失败）。
+
+**触发时机**：`src/quic/`、`src/tls/`、`src/http/*Http3*` 的重大重构（loss recovery / congestion / 路径管理 / 密钥编排 / 流控）前后各一次；非绿先归因（§3 方法论）再合入。
+
+**首次基线**（2026-12-04，`--build` 全新镜像 = 分支 HEAD，随后 `--smoke`）：
+
+| 方向 | succeeded | failed | unsupported |
+|------|-----------|--------|-------------|
+| fiber-server（× ngtcp2, picoquic） | 20 | 0 | 0 |
+| fiber-client（× ngtcp2, nginx） | 18 | 0 | 2（nginx 声明 v2 / ecn 不支持，与 §2.2 一致） |
+
+**exit 0**，两方向合计 4:50；产物归档于 `temp/interop-results/20261204-093918/`（matrix/JSON/日志树各就各位，failed-pcap-index 为空——无失败 cell）。基线与 §2 矩阵快照零漂移。
