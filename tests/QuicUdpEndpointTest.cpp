@@ -271,9 +271,14 @@ create_heap_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint
                                                              fiber::quic::QuicConnection(endpoint, owned_options));
 }
 
-fiber::quic::QuicUdpEndpoint::Options make_endpoint_options() noexcept {
-    fiber::quic::QuicUdpEndpoint::Options options{};
+fiber::quic::QuicUdpEndpoint::EndpointOptions make_endpoint_options() noexcept {
+    fiber::quic::QuicUdpEndpoint::EndpointOptions options{};
     options.bind_addr = loopback(0);
+    return options;
+}
+
+fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions make_server_options() noexcept {
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions options{};
     options.create_connection = create_heap_connection;
     return options;
 }
@@ -2742,9 +2747,9 @@ TEST(QuicUdpEndpointTest, StartDrainsReadableCallbackAcrossReceiveBudget) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.max_recv_datagrams_per_wakeup = 1;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
+    endpoint_options.max_recv_datagrams_per_wakeup = 1;
+    ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
 
     std::promise<fiber::common::IoResult<void>> start_promise;
     auto start_future = start_promise.get_future();
@@ -2787,8 +2792,7 @@ TEST(QuicUdpEndpointTest, CreatesConnectionForNewInitialDcid) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -2820,10 +2824,10 @@ TEST(QuicUdpEndpointTest, CustomConnectionFactoryCanEmbedConnection) {
 
     EmbeddedConnectionFactoryState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.connection_owner = &state;
-    options.create_connection = create_embedded_connection;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_embedded_connection;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -2856,10 +2860,10 @@ TEST(QuicUdpEndpointTest, ShutdownWaitsForLastLeaseOfDetachedConnection) {
 
     EmbeddedConnectionFactoryState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.connection_owner = &state;
-    options.create_connection = create_embedded_connection;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_embedded_connection;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -2900,12 +2904,12 @@ TEST(QuicUdpEndpointTest, PacingRemovesConnectionUntilTimerRequeuesIt) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.send.pacing.rate_numerator = 1;
-    options.send.pacing.rate_denominator = 10;
-    options.send.pacing.max_burst_packets = 1;
-    options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
+    endpoint_options.send.pacing.rate_numerator = 1;
+    endpoint_options.send.pacing.rate_denominator = 10;
+    endpoint_options.send.pacing.max_burst_packets = 1;
+    endpoint_options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
+    ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -2942,12 +2946,12 @@ TEST(QuicUdpEndpointTest, AckAndConnectionCloseBypassPacingWithoutConsumingDataB
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.send.pacing.rate_numerator = 1;
-    options.send.pacing.rate_denominator = 10;
-    options.send.pacing.max_burst_packets = 1;
-    options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
+    endpoint_options.send.pacing.rate_numerator = 1;
+    endpoint_options.send.pacing.rate_denominator = 10;
+    endpoint_options.send.pacing.max_burst_packets = 1;
+    endpoint_options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
+    ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -2986,14 +2990,15 @@ TEST(QuicUdpEndpointTest, DetachCancelsArmedPacingTimerBeforeDestroy) {
 
     EmbeddedConnectionFactoryState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.connection_owner = &state;
-    options.create_connection = create_embedded_connection;
-    options.send.pacing.rate_numerator = 1;
-    options.send.pacing.rate_denominator = 10;
-    options.send.pacing.max_burst_packets = 1;
-    options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
+    endpoint_options.send.pacing.rate_numerator = 1;
+    endpoint_options.send.pacing.rate_denominator = 10;
+    endpoint_options.send.pacing.max_burst_packets = 1;
+    endpoint_options.send.pacing.timer_granularity = std::chrono::milliseconds(1);
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_embedded_connection;
+    ASSERT_TRUE(endpoint.init(endpoint_options, server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3029,10 +3034,10 @@ TEST(QuicUdpEndpointTest, DetachCancelsPeerDataWaiterBeforeDestroy) {
 
     EmbeddedConnectionFactoryState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.connection_owner = &state;
-    options.create_connection = create_embedded_connection;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_embedded_connection;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3082,8 +3087,7 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3158,8 +3162,7 @@ TEST(QuicUdpEndpointTest, EstablishingConnectionQueuesLocalConnectionIdsUpToPeer
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3197,8 +3200,7 @@ TEST(QuicUdpEndpointTest, EstablishingConnectionCapsLocalConnectionIdsAtPeerLimi
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("7394c8f03e515708");
     const auto scid = cid_from_hex("21223344");
@@ -3227,8 +3229,7 @@ TEST(QuicUdpEndpointTest, RetiringLocalConnectionIdUnregistersAndReplenishes) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("6394c8f03e515708");
     const auto scid = cid_from_hex("31223344");
@@ -3269,8 +3270,7 @@ TEST(QuicUdpEndpointTest, RejectsRetiringCurrentLocalConnectionId) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("5394c8f03e515708");
     const auto scid = cid_from_hex("41223344");
@@ -3304,9 +3304,9 @@ TEST(QuicUdpEndpointTest, IdleTimeoutDeletesConnection) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.transport.max_idle_timeout = std::chrono::milliseconds(5);
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.transport.max_idle_timeout = std::chrono::milliseconds(5);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3334,9 +3334,9 @@ TEST(QuicUdpEndpointTest, RetryEnabledSendsRetryWithoutCreatingConnection) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.retry = true;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.retry = true;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("1020304050607080");
     const auto scid = cid_from_hex("a1a2a3a4");
@@ -3384,10 +3384,10 @@ TEST(QuicUdpEndpointTest, RetryResponsesAreRateLimited) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.retry = true;
-    options.stateless_response_limits.retry = {.endpoint_per_second = 2, .peer_per_second = 1};
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.retry = true;
+    server_options.stateless_response_limits.retry = {.endpoint_per_second = 2, .peer_per_second = 1};
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("1020304050607080");
     const auto scid = cid_from_hex("a1a2a3a4");
@@ -3426,12 +3426,12 @@ TEST(QuicUdpEndpointTest, GarbageInitialTokenIsAcceptedAsUnvalidatedWithoutRetry
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.address_validation_key_set = true;
-    for (std::size_t i = 0; i < options.address_validation_key.size(); ++i) {
-        options.address_validation_key[i] = static_cast<std::uint8_t>(0x40U + i);
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.address_validation_key_set = true;
+    for (std::size_t i = 0; i < server_options.address_validation_key.size(); ++i) {
+        server_options.address_validation_key[i] = static_cast<std::uint8_t>(0x40U + i);
     }
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("2021222324252627");
     const auto scid = cid_from_hex("31323334");
@@ -3457,18 +3457,18 @@ TEST(QuicUdpEndpointTest, InvalidRetryTokenCloseResponsesAreRateLimited) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.address_validation_key_set = true;
-    for (std::size_t i = 0; i < options.address_validation_key.size(); ++i) {
-        options.address_validation_key[i] = static_cast<std::uint8_t>(0x60U + i);
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.address_validation_key_set = true;
+    for (std::size_t i = 0; i < server_options.address_validation_key.size(); ++i) {
+        server_options.address_validation_key[i] = static_cast<std::uint8_t>(0x60U + i);
     }
-    options.stateless_response_limits.invalid_token_close = {.endpoint_per_second = 2, .peer_per_second = 1};
-    ASSERT_TRUE(endpoint.init(options));
+    server_options.stateless_response_limits.invalid_token_close = {.endpoint_per_second = 2, .peer_per_second = 1};
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("4041424344454647");
     const auto scid = cid_from_hex("51525354");
     auto token = fiber::quic::quic_create_address_token(
-            options.address_validation_key, loopback(1), fiber::quic::quic_unix_seconds_now() + 60,
+            server_options.address_validation_key, loopback(1), fiber::quic::quic_unix_seconds_now() + 60,
             fiber::quic::QuicAddressTokenKind::Retry, fiber::quic::kQuicVersion1, &dcid);
     ASSERT_TRUE(token.has_value()) << static_cast<int>(token.error());
 
@@ -3507,9 +3507,9 @@ TEST(QuicUdpEndpointTest, ValidRetryTokenCreatesValidatedConnectionWithRetryIds)
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.retry = true;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.retry = true;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto original_dcid = cid_from_hex("0102030405060708");
     const auto client_scid = cid_from_hex("aabbccdd");
@@ -3570,11 +3570,11 @@ TEST(QuicUdpEndpointTest, SendsNewTokenWhenPathValidationCompletes) {
     }
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.issue_new_token = true;
-    options.address_validation_key_set = true;
-    options.address_validation_key = key;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.issue_new_token = true;
+    server_options.address_validation_key_set = true;
+    server_options.address_validation_key = key;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("a0a1a2a3a4a5a6a7");
     const auto client_scid = cid_from_hex("b0b1b2b3");
@@ -3694,8 +3694,7 @@ TEST(QuicUdpEndpointTest, SendsInitialAckAfterProcessingAckElicitingInitial) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3746,8 +3745,7 @@ TEST(QuicUdpEndpointTest, DelaysFirstApplicationAckUntilTimerExpires) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<DelayedAckTimerSummary>> promise;
     auto future = promise.get_future();
@@ -3773,8 +3771,7 @@ TEST(QuicUdpEndpointTest, SendsPtoProbePingsInSeparatePackets) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<PtoProbePacketSummary>> promise;
     auto future = promise.get_future();
@@ -3799,8 +3796,7 @@ TEST(QuicUdpEndpointTest, PtoRetransmittedCryptoCoalescesIntoOneDatagram) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<PtoCryptoCoalesceSummary>> promise;
     auto future = promise.get_future();
@@ -3825,8 +3821,7 @@ TEST(QuicUdpEndpointTest, CoalescesInitialAndHandshakePacketsIntoOneUdpDatagram)
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<CoalescedPacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -3854,8 +3849,7 @@ TEST(QuicUdpEndpointTest, EncodesMoreThanEightFramesInOnePacket) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<ManyFramePacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -3885,8 +3879,7 @@ TEST(QuicUdpEndpointTest, SplitsHandshakeCryptoFrameWhenPacketPayloadIsFull) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<SplitFramePacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -3918,8 +3911,7 @@ TEST(QuicUdpEndpointTest, ClientPadsAckOnlyInitialDatagramToMinimumSize) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<InitialAckPaddingSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -3951,8 +3943,7 @@ TEST(QuicUdpEndpointTest, ServerLeavesAckOnlyInitialDatagramUnpadded) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<InitialAckPaddingSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -3983,8 +3974,7 @@ TEST(QuicUdpEndpointTest, SendsOnlyAckWhenCongestionWindowIsFull) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<AckOnlyPacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -4014,8 +4004,7 @@ TEST(QuicUdpEndpointTest, EncodesApplicationStreamFrameFromSendQueue) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<StreamPacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -4110,8 +4099,7 @@ TEST(QuicUdpEndpointTest, EncodesHttp3ControlStreamPrefaceFromScheduler) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<StreamPacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -4142,8 +4130,7 @@ TEST(QuicUdpEndpointTest, DoesNotPadInitialAckOnlyPacketToMinInitialSize) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::promise<fiber::common::IoResult<AckOnlyPacketSummary>> response_promise;
     auto response_future = response_promise.get_future();
@@ -4173,8 +4160,7 @@ TEST(QuicUdpEndpointTest, ReusesExistingConnectionForSameDcid) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0011223344556677");
     const auto scid = cid_from_hex("10203040");
@@ -4205,8 +4191,7 @@ TEST(QuicUdpEndpointTest, MovesActivePathWhenSameConnectionArrivesFromDifferentR
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708");
     const auto scid = cid_from_hex("aabbccdd");
@@ -4239,9 +4224,9 @@ TEST(QuicUdpEndpointTest, RejectsNewConnectionWhenSlotsAreFull) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.max_connections = 1;
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
+    endpoint_options.max_connections = 1;
+    ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
 
     const auto first_dcid = cid_from_hex("aaaaaaaaaaaaaaaa");
     const auto second_dcid = cid_from_hex("bbbbbbbbbbbbbbbb");
@@ -4272,8 +4257,7 @@ TEST(QuicUdpEndpointTest, DropsMalformedPacketWithoutCreatingConnection) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> datagram{};
     auto result = recv_after_send(group, endpoint, datagram.data(), datagram.size());
@@ -4292,13 +4276,13 @@ TEST(QuicUdpEndpointTest, SendsStatelessResetForUnknownShortHeaderDcid) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
     // Fixed secret so the reset token can be recomputed in the test.
-    options.stateless_reset_secret_set = true;
+    endpoint_options.stateless_reset_secret_set = true;
     for (std::size_t i = 0; i < fiber::quic::kQuicStatelessResetSecretLength; ++i) {
-        options.stateless_reset_secret[i] = static_cast<std::uint8_t>(0xa0U + i);
+        endpoint_options.stateless_reset_secret[i] = static_cast<std::uint8_t>(0xa0U + i);
     }
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
 
     // Unknown DCID of exactly the issued-CID length: the short-header parse
     // reads kQuicConnectionIdLength bytes as the DCID, so the stateless-reset
@@ -4347,7 +4331,7 @@ TEST(QuicUdpEndpointTest, SendsStatelessResetForUnknownShortHeaderDcid) {
 
     // Final 16 bytes == HMAC-SHA256(secret, [len|dcid])[:16].
     std::array<std::uint8_t, fiber::quic::kStatelessResetTokenLength> expected_token{};
-    compute_expected_stateless_reset_token(options.stateless_reset_secret, *dcid, expected_token.data());
+    compute_expected_stateless_reset_token(endpoint_options.stateless_reset_secret, *dcid, expected_token.data());
     EXPECT_EQ(std::memcmp(response.data() + len - fiber::quic::kStatelessResetTokenLength, expected_token.data(),
                           fiber::quic::kStatelessResetTokenLength),
               0);
@@ -4366,8 +4350,7 @@ TEST(QuicUdpEndpointTest, DoesNotSendStatelessResetForLongHeader) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708"); // 8 bytes, unknown
     std::array<std::uint8_t, 50> datagram{};
@@ -4408,8 +4391,7 @@ TEST(QuicUdpEndpointTest, SendsVersionNegotiationForUnsupportedVersionLongHeader
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708");
     const auto scid = cid_from_hex("11223344");
@@ -4478,8 +4460,7 @@ TEST(QuicUdpEndpointTest, DoesNotRespondToUndersizedUnsupportedVersionDatagram) 
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708");
     const auto scid = cid_from_hex("11223344");
@@ -4520,9 +4501,9 @@ TEST(QuicUdpEndpointTest, VersionNegotiationResponsesAreRateLimited) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.stateless_response_limits.version_negotiation = {.endpoint_per_second = 2, .peer_per_second = 1};
-    ASSERT_TRUE(endpoint.init(options));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.stateless_response_limits.version_negotiation = {.endpoint_per_second = 2, .peer_per_second = 1};
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("0102030405060708");
     const auto scid = cid_from_hex("11223344");
@@ -4562,8 +4543,7 @@ TEST(QuicUdpEndpointTest, DoesNotRespondToVersionNegotiationPacket) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708");
     const auto scid = cid_from_hex("11223344");
@@ -4604,8 +4584,7 @@ TEST(QuicUdpEndpointTest, DoesNotSendStatelessResetForTooSmallShortHeader) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708090a0b0c0d0e0f1011121314"); // 20 bytes, unknown
     // 30-byte short header: below the 41-byte trigger minimum (nginx
@@ -4648,8 +4627,7 @@ TEST(QuicUdpEndpointTest, StatelessResetIsRateLimited) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    ASSERT_TRUE(endpoint.init(options));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
 
     const auto dcid = cid_from_hex("0102030405060708090a0b0c0d0e0f1011121314"); // 20 bytes, unknown
     std::array<std::uint8_t, 50> datagram{};
