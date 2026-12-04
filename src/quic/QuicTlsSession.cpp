@@ -245,31 +245,6 @@ create_server_transport_params(QuicConnection &connection, std::uint8_t *out, st
     if (reset_token) {
         params.has_stateless_reset_token = true;
     }
-    // RFC 9000 §9.6: the preferred address carries its own Connection ID and
-    // stateless reset token; the client switches to both when migrating. The
-    // endpoint installs the CID as local slot 1 at admission, before this
-    // (re)encode — TLS setup is deferred past first-Initial authentication —
-    // so the lookup always sees it.
-    if (settings.preferred_address_configured()) {
-        const QuicConnectionId preferred_cid = connection.preferred_address_connection_id();
-        if (!preferred_cid.empty()) {
-            params.has_preferred_address = true;
-            // Copy only fully-specified families; the codec's defaults encode
-            // the unset family as port 0 (unadvertised).
-            if (settings.preferred_address_v4.port() != 0 && !settings.preferred_address_v4.ip().is_unspecified()) {
-                params.preferred_address.ipv4 = settings.preferred_address_v4;
-            }
-            if (settings.preferred_address_v6.port() != 0 && !settings.preferred_address_v6.ip().is_unspecified()) {
-                params.preferred_address.ipv6 = settings.preferred_address_v6;
-            }
-            params.preferred_address.connection_id = preferred_cid;
-            auto preferred_token =
-                    connection.stateless_reset_token_for(preferred_cid, params.preferred_address.stateless_reset_token);
-            if (!preferred_token) {
-                return std::unexpected(preferred_token.error());
-            }
-        }
-    }
     if (connection.retried()) {
         params.has_retry_source_connection_id = true;
         params.retry_source_connection_id = connection.retry_source_connection_id();

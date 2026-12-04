@@ -235,7 +235,6 @@ QuicSendScheduler::PumpResult QuicSendScheduler::pump() noexcept {
         pump_result.packets_sent += result.packets_sent;
         if (result.error == common::IoErr::WouldBlock) {
             pump_result.write_blocked = true;
-            pump_result.blocked_preferred = result.blocked_preferred;
             return pump_result;
         }
         if (result.error != common::IoErr::None) {
@@ -347,95 +346,58 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             return result;
         }
 
-        // Partition the batch into contiguous runs leaving through one socket
-        // (main or preferred-address, RFC 9000 §9.6): a sendmmsg call carries
-        // specs for one socket only, and GSO must not span the boundary (a
-        // different local port is a different path — make_send_messages
-        // already breaks GSO there). Frames are popped from the front of each
-        // space's sending list in commit/rollback order, so runs are
-        // committed strictly front-to-back and the unsent tail rolls back in
-        // reverse — processing runs out of order would misattribute frames.
-        std::size_t committed = 0;
-        while (committed < datagram_count) {
-            net::UdpSocket &run_socket = endpoint_.send_socket_for(specs[committed]);
-            std::size_t run_end = committed + 1;
-            while (run_end < datagram_count && &endpoint_.send_socket_for(specs[run_end]) == &run_socket) {
-                ++run_end;
+        QuicSendMessageBatch messages =
+                make_send_messages(datagrams.data(), datagram_count, allow_gso, options_.max_gso_segments);
+        auto sent = socket_->try_send_packets(messages.specs.data(), messages.count);
+        bool used_individual_fallback = false;
+        if (!sent && messages.count != 0 && messages.specs[0].gso_segment_size != 0 &&
+            gso_retryable_error(sent.error())) {
+            if (gso_unavailable_error(sent.error())) {
+                gso_enabled_ = false;
             }
-            const std::size_t run_len = run_end - committed;
-
-            QuicSendMessageBatch messages =
-                    make_send_messages(datagrams.data() + committed, run_len, allow_gso, options_.max_gso_segments);
-            auto sent = run_socket.try_send_packets(messages.specs.data(), messages.count);
-            bool used_individual_fallback = false;
-            if (!sent && messages.count != 0 && messages.specs[0].gso_segment_size != 0 &&
-                gso_retryable_error(sent.error())) {
-                if (gso_unavailable_error(sent.error())) {
-                    gso_enabled_ = false;
-                }
-                sent = run_socket.try_send_packets(specs.data() + committed, run_len);
-                used_individual_fallback = true;
-            }
-            if (!sent) {
-                if (sent.error() == common::IoErr::WouldBlock) {
-                    result.error = common::IoErr::WouldBlock;
-                    // Which socket the backpressure is on: the endpoint's
-                    // write subscriptions are per-socket.
-                    result.blocked_preferred = &run_socket == endpoint_.preferred_socket_.get();
-                } else {
-                    result.error = sent.error();
-                }
-                break;
-            }
-
-            const std::size_t sent_message_count = *sent;
-            FIBER_ASSERT(sent_message_count <= (used_individual_fallback ? run_len : messages.count));
-            const std::size_t last_datagram_end =
-                    sent_message_count == 0 ? 0 : messages.datagram_ends[sent_message_count - 1];
-            // datagram_ends are relative to the run's subarray.
-            const std::size_t run_sent =
-                    committed + (used_individual_fallback ? sent_message_count : last_datagram_end);
-            FIBER_ASSERT(run_sent <= run_end);
-            for (std::size_t i = committed; i < run_sent; ++i) {
-                if (datagrams[i].pacing_controlled) {
-                    quic_pacer_on_datagram_sent(connection.pacer_, datagrams[i].length);
-                }
-                endpoint_.commit_send_datagram(connection, datagrams[i]);
-            }
-            committed = run_sent;
-            if (run_sent < run_end) {
-                // Partial sendmmsg: the socket took a prefix of the run. The
-                // tail rolls back with the rest of the batch below and is
-                // rebuilt on the next loop iteration.
-                break;
-            }
+            sent = socket_->try_send_packets(specs.data(), datagram_count);
+            used_individual_fallback = true;
         }
-
-        for (std::size_t i = datagram_count; i > committed; --i) {
-            endpoint_.rollback_send_datagram(connection, datagrams[i - 1]);
-        }
-        endpoint_.finish_send_batch(connection);
-        result.packets_sent += datagram_packet_count(datagrams.data(), committed);
-
-        if (result.error != common::IoErr::None) {
-            if (result.error == common::IoErr::MessageTooLarge && committed < datagram_count &&
-                datagrams[committed].mtu_probe && datagrams[committed].path != nullptr) {
+        if (!sent) {
+            for (std::size_t i = datagram_count; i != 0; --i) {
+                endpoint_.rollback_send_datagram(connection, datagrams[i - 1]);
+            }
+            endpoint_.finish_send_batch(connection);
+            if (sent.error() == common::IoErr::MessageTooLarge && datagrams[0].mtu_probe &&
+                datagrams[0].path != nullptr) {
                 const QuicTime now = quic_time_ms(loop_.now());
-                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams[committed].path, now);
+                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams[0].path, now);
                 if (!handled) {
                     result.error = handled.error();
                     return result;
                 }
                 if (*handled) {
-                    // The probe failure was consumed (next smaller MTU armed
-                    // or probing abandoned). Clear the error before retrying:
-                    // pump() treats any non-None error as fatal for the
-                    // connection, and a stale MessageTooLarge from an
-                    // already-handled probe would close a healthy one.
-                    result.error = common::IoErr::None;
                     continue;
                 }
             }
+            result.error = sent.error();
+            return result;
+        }
+
+        const std::size_t sent_message_count = *sent;
+        FIBER_ASSERT(sent_message_count <= (used_individual_fallback ? datagram_count : messages.count));
+        const std::size_t last_datagram_end =
+                sent_message_count == 0 ? 0 : messages.datagram_ends[sent_message_count - 1];
+        const std::size_t sent_count = used_individual_fallback ? sent_message_count : last_datagram_end;
+        FIBER_ASSERT(sent_count <= datagram_count);
+        for (std::size_t i = 0; i < sent_count; ++i) {
+            if (datagrams[i].pacing_controlled) {
+                quic_pacer_on_datagram_sent(connection.pacer_, datagrams[i].length);
+            }
+            endpoint_.commit_send_datagram(connection, datagrams[i]);
+        }
+        for (std::size_t i = datagram_count; i > sent_count; --i) {
+            endpoint_.rollback_send_datagram(connection, datagrams[i - 1]);
+        }
+        endpoint_.finish_send_batch(connection);
+        result.packets_sent += datagram_packet_count(datagrams.data(), sent_count);
+
+        if (result.error != common::IoErr::None) {
             return result;
         }
 
@@ -451,7 +413,7 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             remove(connection);
             return result;
         }
-        if (committed < datagram_count) {
+        if (sent_count < datagram_count) {
             continue;
         }
     }

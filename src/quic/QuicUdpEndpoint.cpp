@@ -552,11 +552,6 @@ common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
     read_ready_ = false;
     write_ready_ = false;
     write_blocked_ = false;
-    preferred_read_callback_registered_ = false;
-    preferred_write_callback_registered_ = false;
-    preferred_read_ready_ = false;
-    preferred_write_blocked_ = false;
-    preferred_port_ = 0;
     io_pump_running_ = false;
     io_pump_again_ = false;
     prefer_write_ = false;
@@ -591,41 +586,6 @@ common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
         return std::unexpected(bound.error());
     }
 
-    // Second socket for the advertised preferred address (RFC 9000 §9.6):
-    // receiving on and replying from the preferred port both require a socket
-    // bound to it. Both advertised families must share the port (the runner
-    // convention — one extra port), and it must differ from the main bind.
-    preferred_socket_.reset();
-    if (options_.transport.preferred_address_configured() && server_admission_enabled_) {
-        const std::uint16_t v4_port = options_.transport.preferred_address_v4.port();
-        const std::uint16_t v6_port = options_.transport.preferred_address_v6.port();
-        if (v4_port != 0 && v6_port != 0 && v4_port != v6_port) {
-            close();
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        preferred_port_ = v4_port != 0 ? v4_port : v6_port;
-        if (preferred_port_ == options_.bind_addr.port()) {
-            close();
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        // Wildcard bind on every advertised family: dual-stack any_v6 when
-        // the advertisement includes v6 (covers v4 too), any_v4 for a
-        // v4-only advertisement. The routable addresses live in the transport
-        // parameter; the bind only has to own the port.
-        const net::SocketAddress preferred_bind_addr = v6_port != 0 ? net::SocketAddress::any_v6(preferred_port_)
-                                                                    : net::SocketAddress::any_v4(preferred_port_);
-        preferred_socket_ = std::make_unique<net::UdpSocket>(loop_);
-        if (!preferred_socket_) {
-            close();
-            return std::unexpected(common::IoErr::NoMem);
-        }
-        auto preferred_bound = preferred_socket_->bind(preferred_bind_addr, bind_options);
-        if (!preferred_bound) {
-            close();
-            return std::unexpected(preferred_bound.error());
-        }
-    }
-
     auto send_initialized = send_scheduler_.init(*socket_, options_.send);
     if (!send_initialized) {
         close();
@@ -654,7 +614,7 @@ common::IoResult<void> QuicUdpEndpoint::start() noexcept {
         clear_socket_callbacks();
         return std::unexpected(err);
     }
-    if (send_scheduler_.has_work() && !write_blocked_ && !preferred_write_blocked_) {
+    if (send_scheduler_.has_work() && !write_blocked_) {
         schedule_io_pump();
     }
     return {};
@@ -702,8 +662,6 @@ void QuicUdpEndpoint::close() noexcept {
     read_ready_ = false;
     write_ready_ = false;
     write_blocked_ = false;
-    preferred_read_ready_ = false;
-    preferred_write_blocked_ = false;
     io_pump_again_ = false;
     if (!io_pump_running_) {
         read_buffer_.reset();
@@ -750,14 +708,6 @@ void QuicUdpEndpoint::stop_io() noexcept {
             // descriptor before closing it on the constructing thread.
             FIBER_ASSERT(connections_.empty());
             (void) ::close(socket_->release_fd());
-        }
-    }
-    if (preferred_socket_ && preferred_socket_->valid()) {
-        if (loop_.in_loop()) {
-            preferred_socket_->close();
-        } else {
-            FIBER_ASSERT(connections_.empty());
-            (void) ::close(preferred_socket_->release_fd());
         }
     }
 }
@@ -887,31 +837,22 @@ common::IoResult<void> QuicUdpEndpoint::send_direct_datagram(const std::uint8_t 
     spec.peer = datagram.peer;
     spec.local = datagram.local;
     spec.has_local = !datagram.local.ip().is_unspecified();
-    net::UdpSocket &socket = send_socket_for(spec);
-    auto sent = socket.try_send_packet(spec);
+    auto sent = socket_->try_send_packet(spec);
     if (!sent) {
         return std::unexpected(sent.error());
     }
     if (*sent != len) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    // A successful direct send proves the socket it left through is
-    // writable. The write direction is Ready now and takes no readiness
-    // notification, so mirror one for the scheduler: without this, a
-    // registered write callback would wait for a Blocked→Ready transition
-    // that never comes.
-    if (&socket == socket_.get() ? write_blocked_ : preferred_write_blocked_) {
+    // A successful direct send proves the socket is writable. The write
+    // direction is Ready now and takes no readiness notification, so mirror
+    // one for the scheduler: without this, a registered write callback would
+    // wait for a Blocked→Ready transition that never comes.
+    if (write_blocked_) {
         write_ready_ = true;
         schedule_io_pump();
     }
     return {};
-}
-
-net::UdpSocket &QuicUdpEndpoint::send_socket_for(const net::UdpPacketSendSpec &spec) noexcept {
-    if (preferred_socket_ && spec.local.port() == preferred_port_) {
-        return *preferred_socket_;
-    }
-    return *socket_;
 }
 
 async::Task<common::IoResult<QuicUdpReceiveResult>> QuicUdpEndpoint::recv_once() noexcept {
@@ -953,43 +894,27 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
         }
     };
 
-    // One socket's non-blocking receive loop. The recv slots are shared, so
-    // only one socket's batch is pending at a time: a batch is fully drained
-    // before the other socket is polled. The ready flag is cleared only after
-    // the socket ran dry (WouldBlock or an empty batch) — exhaustion is what
-    // re-arms the epoll edge.
-    auto recv_from = [&](net::UdpSocket &socket, bool &read_ready_flag) noexcept {
-        if (!read_ready_flag) {
-            return;
-        }
-        while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
-            auto received = socket.try_recv_packets(recv_slots_.data(), options_.recv_batch_size);
-            if (!received) {
-                if (received.error() == common::IoErr::WouldBlock) {
-                    read_ready_flag = false;
-                } else {
-                    result.error = received.error();
-                }
-                return;
-            }
-            if (*received == 0) {
-                read_ready_flag = false;
-                return;
-            }
-            recv_pending_index_ = 0;
-            recv_pending_count_ = *received;
-            drain_pending();
-        }
-    };
-
     drain_pending();
-    // Main socket first, then the preferred-address socket.
-    recv_from(*socket_, read_ready_);
-    if (result.error == common::IoErr::None && !closing_ && preferred_socket_) {
-        recv_from(*preferred_socket_, preferred_read_ready_);
+    while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
+        auto received = socket_->try_recv_packets(recv_slots_.data(), options_.recv_batch_size);
+        if (!received) {
+            if (received.error() == common::IoErr::WouldBlock) {
+                read_ready_ = false;
+            } else {
+                result.error = received.error();
+            }
+            return result;
+        }
+        if (*received == 0) {
+            read_ready_ = false;
+            return result;
+        }
+        recv_pending_index_ = 0;
+        recv_pending_count_ = *received;
+        drain_pending();
     }
 
-    result.needs_reschedule = !closing_ && (recv_pending_count_ != 0 || read_ready_ || preferred_read_ready_);
+    result.needs_reschedule = !closing_ && (recv_pending_count_ != 0 || read_ready_);
     return result;
 }
 
@@ -998,101 +923,63 @@ common::IoErr QuicUdpEndpoint::sync_socket_callbacks() noexcept {
         return common::IoErr::BadFd;
     }
 
-    // Both sockets have persistent ET read interest once started. Write
-    // notifications are per-socket and subscribed only after backpressure on
-    // that socket (pacing and congestion use their own wakeups), so the
-    // Ready-at-subscribe trick below can only fire for a socket that actually
-    // owes a Blocked→Ready edge.
     const bool want_read = started_ && !closing_;
-    const common::IoErr err =
-            sync_one_socket_callbacks(*socket_, want_read, write_blocked_ && send_scheduler_.has_work() && !closing_,
-                                      read_callback_registered_, write_callback_registered_, read_ready_,
-                                      &QuicUdpEndpoint::on_socket_read_ready, &QuicUdpEndpoint::on_socket_write_ready);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    if (preferred_socket_ && preferred_socket_->valid()) {
-        return sync_one_socket_callbacks(
-                *preferred_socket_, want_read, preferred_write_blocked_ && send_scheduler_.has_work() && !closing_,
-                preferred_read_callback_registered_, preferred_write_callback_registered_, preferred_read_ready_,
-                &QuicUdpEndpoint::on_preferred_socket_read_ready, &QuicUdpEndpoint::on_preferred_socket_write_ready);
-    }
-    return common::IoErr::None;
-}
-
-common::IoErr QuicUdpEndpoint::sync_one_socket_callbacks(net::UdpSocket &socket, bool want_read, bool want_write,
-                                                         bool &read_registered, bool &write_registered,
-                                                         bool &read_ready_flag,
-                                                         void (*read_cb)(void *, common::IoErr) noexcept,
-                                                         void (*write_cb)(void *, common::IoErr) noexcept) noexcept {
+    // The socket has persistent ET interest. Subscribe to write notifications
+    // only after socket backpressure; pacing and congestion use their own wakeups.
+    const bool want_write = write_blocked_ && send_scheduler_.has_work() && !closing_;
     // A direction whose fd still tests Ready must be advanced by pumping, not
     // by subscribing: a Ready direction takes no subscription and produces no
     // Blocked→Ready transition to fire one. Treat it as an immediate wakeup.
-    if (want_read && !read_registered && socket.read_ready()) {
-        read_ready_flag = true;
+    if (want_read && !read_callback_registered_ && socket_->read_ready()) {
+        read_ready_ = true;
         io_pump_again_ = true;
-    } else if (want_read && !read_registered) {
-        const common::IoErr err = socket.set_read_callback(read_cb, this);
+    } else if (want_read && !read_callback_registered_) {
+        const common::IoErr err = socket_->set_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
-        read_registered = true;
+        read_callback_registered_ = true;
     }
-    // write_ready_ is shared: any send-blocked socket becoming writable
-    // re-arms the outbound pump.
-    if (want_write && !write_registered && socket.write_ready()) {
+    if (want_write && !write_callback_registered_ && socket_->write_ready()) {
         write_ready_ = true;
         io_pump_again_ = true;
-    } else if (want_write && !write_registered) {
-        const common::IoErr err = socket.set_write_callback(write_cb, this);
+    } else if (want_write && !write_callback_registered_) {
+        const common::IoErr err = socket_->set_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
-        write_registered = true;
+        write_callback_registered_ = true;
     }
-    if (!want_read && read_registered) {
-        const common::IoErr err = socket.clear_read_callback(read_cb, this);
+    if (!want_read && read_callback_registered_) {
+        const common::IoErr err = socket_->clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
-        read_registered = false;
+        read_callback_registered_ = false;
     }
-    if (!want_write && write_registered) {
-        const common::IoErr err = socket.clear_write_callback(write_cb, this);
+    if (!want_write && write_callback_registered_) {
+        const common::IoErr err = socket_->clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
-        write_registered = false;
+        write_callback_registered_ = false;
     }
     return common::IoErr::None;
 }
 
 void QuicUdpEndpoint::clear_socket_callbacks() noexcept {
-    if (socket_ && socket_->valid()) {
-        if (read_callback_registered_) {
-            (void) socket_->clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
-            read_callback_registered_ = false;
-        }
-        if (write_callback_registered_) {
-            (void) socket_->clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
-            write_callback_registered_ = false;
-        }
-    } else {
+    if (!socket_ || !socket_->valid()) {
         read_callback_registered_ = false;
         write_callback_registered_ = false;
+        return;
     }
-    if (preferred_socket_ && preferred_socket_->valid()) {
-        if (preferred_read_callback_registered_) {
-            (void) preferred_socket_->clear_read_callback(&QuicUdpEndpoint::on_preferred_socket_read_ready, this);
-            preferred_read_callback_registered_ = false;
-        }
-        if (preferred_write_callback_registered_) {
-            (void) preferred_socket_->clear_write_callback(&QuicUdpEndpoint::on_preferred_socket_write_ready, this);
-            preferred_write_callback_registered_ = false;
-        }
-    } else {
-        preferred_read_callback_registered_ = false;
-        preferred_write_callback_registered_ = false;
+    if (read_callback_registered_) {
+        (void) socket_->clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
+        read_callback_registered_ = false;
+    }
+    if (write_callback_registered_) {
+        (void) socket_->clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
+        write_callback_registered_ = false;
     }
 }
 
@@ -1131,7 +1018,7 @@ void QuicUdpEndpoint::drive_io() noexcept {
     bool needs_reschedule = false;
 
     auto pump_inbound = [&]() noexcept -> bool {
-        if (!started_ || (!read_ready_ && !preferred_read_ready_)) {
+        if (!started_ || !read_ready_) {
             return true;
         }
         const ReceivePumpResult result = pump_receive();
@@ -1146,20 +1033,16 @@ void QuicUdpEndpoint::drive_io() noexcept {
     auto pump_outbound = [&]() noexcept -> bool {
         if (!send_scheduler_.has_work()) {
             write_blocked_ = false;
-            preferred_write_blocked_ = false;
             write_ready_ = false;
             return true;
         }
-        // Either socket owing a Blocked→Ready edge holds the pump; write_ready_
-        // is shared, so one socket going writable releases both.
-        if ((write_blocked_ || preferred_write_blocked_) && !write_ready_) {
+        if (write_blocked_ && !write_ready_) {
             return true;
         }
 
         write_ready_ = false;
         const QuicSendScheduler::PumpResult result = send_scheduler_.pump();
         write_blocked_ = result.write_blocked;
-        preferred_write_blocked_ = result.write_blocked && result.blocked_preferred;
         needs_reschedule = needs_reschedule || result.needs_reschedule;
         return !closing_;
     };
@@ -1205,21 +1088,12 @@ void QuicUdpEndpoint::drive_io() noexcept {
     }
 }
 
-void QuicUdpEndpoint::handle_socket_ready(bool preferred, event::IoEvent event, common::IoErr err) noexcept {
-    if (preferred) {
-        if (event == event::IoEvent::Read && err != common::IoErr::None) {
-            preferred_read_callback_registered_ = false;
-        }
-        if (event == event::IoEvent::Write && err != common::IoErr::None) {
-            preferred_write_callback_registered_ = false;
-        }
-    } else {
-        if (event == event::IoEvent::Read && err != common::IoErr::None) {
-            read_callback_registered_ = false;
-        }
-        if (event == event::IoEvent::Write && err != common::IoErr::None) {
-            write_callback_registered_ = false;
-        }
+void QuicUdpEndpoint::handle_socket_ready(event::IoEvent event, common::IoErr err) noexcept {
+    if (event == event::IoEvent::Read && err != common::IoErr::None) {
+        read_callback_registered_ = false;
+    }
+    if (event == event::IoEvent::Write && err != common::IoErr::None) {
+        write_callback_registered_ = false;
     }
     if (closing_) {
         return;
@@ -1230,15 +1104,9 @@ void QuicUdpEndpoint::handle_socket_ready(bool preferred, event::IoEvent event, 
     }
 
     if (event == event::IoEvent::Read) {
-        if (preferred) {
-            preferred_read_ready_ = true;
-        } else {
-            read_ready_ = true;
-        }
+        read_ready_ = true;
     } else {
         FIBER_ASSERT(event == event::IoEvent::Write);
-        // Shared: any send-blocked socket becoming writable re-arms the
-        // outbound pump.
         write_ready_ = true;
     }
     drive_io();
@@ -1247,25 +1115,13 @@ void QuicUdpEndpoint::handle_socket_ready(bool preferred, event::IoEvent event, 
 void QuicUdpEndpoint::on_socket_read_ready(void *ctx, common::IoErr err) noexcept {
     auto *endpoint = static_cast<QuicUdpEndpoint *>(ctx);
     FIBER_ASSERT(endpoint != nullptr);
-    endpoint->handle_socket_ready(false, event::IoEvent::Read, err);
+    endpoint->handle_socket_ready(event::IoEvent::Read, err);
 }
 
 void QuicUdpEndpoint::on_socket_write_ready(void *ctx, common::IoErr err) noexcept {
     auto *endpoint = static_cast<QuicUdpEndpoint *>(ctx);
     FIBER_ASSERT(endpoint != nullptr);
-    endpoint->handle_socket_ready(false, event::IoEvent::Write, err);
-}
-
-void QuicUdpEndpoint::on_preferred_socket_read_ready(void *ctx, common::IoErr err) noexcept {
-    auto *endpoint = static_cast<QuicUdpEndpoint *>(ctx);
-    FIBER_ASSERT(endpoint != nullptr);
-    endpoint->handle_socket_ready(true, event::IoEvent::Read, err);
-}
-
-void QuicUdpEndpoint::on_preferred_socket_write_ready(void *ctx, common::IoErr err) noexcept {
-    auto *endpoint = static_cast<QuicUdpEndpoint *>(ctx);
-    FIBER_ASSERT(endpoint != nullptr);
-    endpoint->handle_socket_ready(true, event::IoEvent::Write, err);
+    endpoint->handle_socket_ready(event::IoEvent::Write, err);
 }
 
 void QuicUdpEndpoint::on_io_pump(QuicUdpEndpoint *endpoint) noexcept {
@@ -1913,31 +1769,6 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
     if (!registered) {
         unregister_connection_id(connection->original_dcid_index);
         return std::unexpected(registered.error());
-    }
-    // The preferred_address transport parameter (RFC 9000 §9.6) carries one
-    // connection ID issued exactly once, in the parameter itself, never via
-    // NEW_CONNECTION_ID. Install it as slot 1 at admission — sequence 1, used
-    // and advertised — and advance next_local_cid_sequence_ to 2, so the
-    // first NEW_CONNECTION_ID fill_local_connection_ids issues starts at
-    // sequence 2. The parameter is encoded after this install (TLS is
-    // deferred past admission), so it always sees a live slot-1 CID.
-    if (options_.transport.preferred_address_configured()) {
-        auto preferred_cid = generate_unique_connection_id();
-        if (!preferred_cid) {
-            unregister_connection_id(connection->original_dcid_index);
-            unregister_connection_id(connection->local_cids_[0].endpoint_index);
-            return std::unexpected(preferred_cid.error());
-        }
-        registered = register_connection_id(*connection, connection->local_cids_[1].endpoint_index, *preferred_cid);
-        if (!registered) {
-            unregister_connection_id(connection->original_dcid_index);
-            unregister_connection_id(connection->local_cids_[0].endpoint_index);
-            return std::unexpected(registered.error());
-        }
-        connection->local_cids_[1].sequence_number = 1;
-        connection->local_cids_[1].used = true;
-        connection->local_cids_[1].advertised = true;
-        connection->next_local_cid_sequence_ = 2;
     }
     // TLS (SSL_new) is deferred to QuicConnection::ensure_server_tls(),
     // invoked from quic_process_datagram after the first Initial packet is

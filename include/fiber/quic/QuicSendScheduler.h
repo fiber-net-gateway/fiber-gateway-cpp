@@ -86,11 +86,6 @@ public:
     struct PumpResult {
         std::size_t packets_sent = 0;
         bool write_blocked = false;
-        // Which socket a WouldBlock came from: the endpoint's write
-        // subscriptions are per-socket, so it needs to know exactly which
-        // socket owes the Blocked->Ready edge. Only meaningful with
-        // write_blocked.
-        bool blocked_preferred = false;
         bool needs_reschedule = false;
     };
 
@@ -109,7 +104,6 @@ private:
     struct FlushResult {
         common::IoErr error = common::IoErr::None;
         std::size_t packets_sent = 0;
-        bool blocked_preferred = false;
     };
 
     // QuicConnection is not standard-layout, but it is non-polymorphic, which

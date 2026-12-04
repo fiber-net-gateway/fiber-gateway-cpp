@@ -44,14 +44,8 @@ struct QuicUdpEndpointTestAccess {
         return endpoint.attach_client_connection(std::move(lease));
     }
     static void socket_error(QuicUdpEndpoint &endpoint, event::IoEvent event) noexcept {
-        endpoint.handle_socket_ready(false, event, common::IoErr::ConnReset);
+        endpoint.handle_socket_ready(event, common::IoErr::ConnReset);
     }
-    // Which socket a datagram leaves through for a given send spec (the
-    // preferred-address socket when the spec's local port matches).
-    static net::UdpSocket &send_socket_for(QuicUdpEndpoint &endpoint, const net::UdpPacketSendSpec &spec) noexcept {
-        return endpoint.send_socket_for(spec);
-    }
-    static std::uint16_t preferred_port(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.preferred_port_; }
 };
 
 } // namespace fiber::quic
@@ -3224,125 +3218,6 @@ TEST(QuicUdpEndpointTest, EstablishingConnectionCapsLocalConnectionIdsAtPeerLimi
     EXPECT_EQ(endpoint.find_connection(cid_from_new_connection_id(frames[0])), result->connection);
 
     close_endpoint_on_loop(group, endpoint);
-    group.stop();
-    group.join();
-}
-
-TEST(QuicUdpEndpointTest, PreferredAddressInstallsAdvertisedConnectionIdAtSequenceOne) {
-    fiber::event::EventLoopGroup group(1);
-    group.start();
-
-    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.transport.preferred_address_v4 = loopback(39434);
-    ASSERT_TRUE(endpoint.init(options));
-
-    const auto dcid = cid_from_hex("5394c8f03e515708");
-    const auto scid = cid_from_hex("41223344");
-    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> datagram{};
-    build_initial_datagram(datagram, dcid, scid);
-
-    auto result = recv_after_send(group, endpoint, datagram.data(), datagram.size());
-    ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
-    ASSERT_NE(result->connection, nullptr);
-
-    // The advertised CID (RFC 9000 §9.6) is installed at admission as local
-    // slot 1, sequence 1: it routes like any other local CID and is distinct
-    // from both the SCID and the later NEW_CONNECTION_ID issues.
-    const fiber::quic::QuicConnectionId preferred_cid = result->connection->preferred_address_connection_id();
-    EXPECT_EQ(preferred_cid.size(), fiber::quic::kQuicConnectionIdLength);
-    EXPECT_TRUE(preferred_cid.size() != result->connection->local_connection_id().size() ||
-                std::memcmp(preferred_cid.data(), result->connection->local_connection_id().data(),
-                            preferred_cid.size()) != 0)
-            << "the preferred CID is distinct from the initial SCID";
-    EXPECT_EQ(endpoint.find_connection(preferred_cid), result->connection);
-
-    auto established = establish_connection_on_loop(group, result->connection, 3);
-    ASSERT_TRUE(established.has_value()) << static_cast<int>(established.error());
-
-    // Slot 0 (SCID) + slot 1 (the preferred CID) leave one free slot; issuance
-    // starts at sequence 2 — the parameter CID is never re-advertised.
-    std::array<fiber::quic::QuicNewConnectionIdFrame, fiber::quic::kQuicLocalConnectionIdSlotCount> frames{};
-    EXPECT_EQ(collect_pending_new_connection_ids(*result->connection, frames), 1U);
-    EXPECT_EQ(frames[0].sequence_number, 2U);
-    EXPECT_EQ(frames[0].retire_prior_to, 0U);
-    EXPECT_EQ(endpoint.find_connection(cid_from_new_connection_id(frames[0])), result->connection);
-    EXPECT_TRUE(cid_from_new_connection_id(frames[0]).size() != preferred_cid.size() ||
-                std::memcmp(cid_from_new_connection_id(frames[0]).data(), preferred_cid.data(),
-                            cid_from_new_connection_id(frames[0]).size()) != 0)
-            << "the NEW_CONNECTION_ID issue is distinct from the advertised CID";
-
-    close_endpoint_on_loop(group, endpoint);
-    group.stop();
-    group.join();
-}
-
-TEST(QuicUdpEndpointTest, PreferredAddressRoutesDatagramsThroughSecondSocket) {
-    fiber::event::EventLoopGroup group(1);
-    group.start();
-
-    constexpr std::uint16_t kPreferredPort = 39435;
-    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-    options.transport.preferred_address_v4 = loopback(kPreferredPort);
-    ASSERT_TRUE(endpoint.init(options));
-
-    // The preferred-address socket is bound on the advertised port and owns
-    // the datagrams whose spec local port matches it; everything else leaves
-    // through the main socket.
-    EXPECT_EQ(fiber::quic::QuicUdpEndpointTestAccess::preferred_port(endpoint), kPreferredPort);
-    // make_endpoint_options() binds the main socket to an ephemeral port, so
-    // the two sockets never share one.
-    EXPECT_NE(endpoint.local_addr().port(), kPreferredPort);
-
-    fiber::net::UdpPacketSendSpec preferred_spec{};
-    preferred_spec.local = loopback(kPreferredPort);
-    fiber::net::UdpSocket &preferred =
-            fiber::quic::QuicUdpEndpointTestAccess::send_socket_for(endpoint, preferred_spec);
-    EXPECT_EQ(preferred.local_addr().port(), kPreferredPort);
-
-    fiber::net::UdpPacketSendSpec main_spec{};
-    main_spec.local = endpoint.local_addr();
-    fiber::net::UdpSocket &main = fiber::quic::QuicUdpEndpointTestAccess::send_socket_for(endpoint, main_spec);
-    EXPECT_EQ(main.local_addr().port(), endpoint.local_addr().port());
-    EXPECT_NE(&preferred, &main);
-
-    // A datagram without a local address (unspecified) defaults to the main
-    // socket: no path state means no preferred routing.
-    fiber::net::UdpPacketSendSpec bare_spec{};
-    fiber::net::UdpSocket &bare = fiber::quic::QuicUdpEndpointTestAccess::send_socket_for(endpoint, bare_spec);
-    EXPECT_EQ(&bare, &main);
-
-    close_endpoint_on_loop(group, endpoint);
-    group.stop();
-    group.join();
-}
-
-TEST(QuicUdpEndpointTest, RejectsMisconfiguredPreferredAddress) {
-    fiber::event::EventLoopGroup group(1);
-    group.start();
-
-    // Advertised families must share one port (one second socket).
-    {
-        fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-        fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-        options.transport.preferred_address_v4 = loopback(39436);
-        options.transport.preferred_address_v6 = {fiber::net::IpAddress::loopback_v6(), 39437};
-        auto initialized = endpoint.init(options);
-        ASSERT_FALSE(initialized.has_value());
-        EXPECT_EQ(initialized.error(), fiber::common::IoErr::Invalid);
-    }
-    // The preferred port must differ from the main bind.
-    {
-        fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-        fiber::quic::QuicUdpEndpoint::Options options = make_endpoint_options();
-        options.bind_addr = loopback(39438);
-        options.transport.preferred_address_v4 = loopback(39438);
-        auto initialized = endpoint.init(options);
-        ASSERT_FALSE(initialized.has_value());
-        EXPECT_EQ(initialized.error(), fiber::common::IoErr::Invalid);
-    }
-
     group.stop();
     group.join();
 }

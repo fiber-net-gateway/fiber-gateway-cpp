@@ -163,21 +163,6 @@ struct QuicTransportSettings {
     std::chrono::milliseconds max_ack_delay{25};
     std::uint64_t active_connection_id_limit = 4;
     bool disable_active_migration = false;
-    // Server only (RFC 9000 §9.6): advertise a preferred address for clients
-    // to migrate to after the handshake. An address is advertised when it is
-    // fully specified — a bare port with an unspecified IP would put
-    // 0.0.0.0/:: on the wire and break clients (the runner convention: the
-    // same address as the main listener, a different port). Both families may
-    // be set; they must share one port, and the owning endpoint binds a
-    // second socket on it — the UDP source port comes from the socket bind,
-    // so replying "from 4433" requires a socket bound to 4433.
-    net::SocketAddress preferred_address_v4{};
-    net::SocketAddress preferred_address_v6{};
-
-    [[nodiscard]] bool preferred_address_configured() const noexcept {
-        return (preferred_address_v4.port() != 0 && !preferred_address_v4.ip().is_unspecified()) ||
-               (preferred_address_v6.port() != 0 && !preferred_address_v6.ip().is_unspecified());
-    }
 };
 
 struct QuicRecvFlowControlSettings {
@@ -1030,13 +1015,6 @@ public:
     [[nodiscard]] common::IoResult<void> on_early_data_accepted() noexcept;
     void on_early_data_rejected() noexcept;
     [[nodiscard]] bool should_retransmit_new_connection_id(std::uint64_t sequence_number) const noexcept;
-    // The Connection ID the server advertised in its preferred_address
-    // transport parameter (RFC 9000 §9.6), or empty when none is configured.
-    // The endpoint installs it as local slot 1 (sequence 1) at admission, so
-    // it is the used slot carrying sequence_number == 1. Empty when the peer
-    // retired it (the transport parameter is only (re)encoded at handshake
-    // time, before any retirement can arrive).
-    [[nodiscard]] QuicConnectionId preferred_address_connection_id() const noexcept;
     [[nodiscard]] bool should_retransmit_retire_connection_id(std::uint64_t sequence_number) const noexcept;
     [[nodiscard]] bool has_active_local_connection_id(const QuicConnectionId &cid) const noexcept;
     [[nodiscard]] common::IoResult<void>
