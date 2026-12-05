@@ -1,6 +1,6 @@
 # Fiber Gateway (`lite_nginx`) vs OpenResty 1.31.9.1 全协议多报文性能压测方案
 
-- 文档状态：设计完成（待落地脚本与执行）
+- 文档状态：设计完成，已在 WSL2 完成首轮快速摸底（见 [`feature/openresty_h1_h2_h3_quick_recon_report.md`](openresty_h1_h2_h3_quick_recon_report.md)）
 - 制定日期：2026-12-05
 - 被测对象：`apps/lite_nginx`（基于 `fiber_lib` 全栈自研 C++23 协程网络栈）
 - 对比基线：**OpenResty 1.31.9.1**（2026-11-23 发布，Nginx 1.31.9 核心 + LuaJIT `v2.1-20261117`，启用 `--with-http_v3_module`）
