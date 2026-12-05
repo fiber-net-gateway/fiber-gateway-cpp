@@ -79,25 +79,36 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 }
 
 // RFC 9002 §6.2.1 doubles the PTO backoff on every expiry, and that is kept
-// for servers and for the Application space. A client still working through
-// the Initial or Handshake space instead probes at the base PTO cadence with
-// no backoff: measured against the interop runner's loss scenarios, the
-// picoquic/quiche/quic-go servers re-send their handshake flight only a
-// handful of times and then go dormant, which leaves the client's own
-// CHLO/Finished probes as the only recovery signal. With the RFC backoff
-// (997 ms base, doubling) only four probes fit in a 10 s budget and the
-// handshakeloss matrix — 30 % loss, 50 serial connections — fails roughly
-// half its runs; one padded datagram per PTO duration matches the cadence
-// class picoquic's own client deploys (80-250 ms) and recovers a wedged
-// handshake within a couple of rounds. The deviation is bounded to the
-// pre-confirmation client the way the anti-deadlock PTO of RFC 9002 §6.2.4
-// already is.
-[[nodiscard]] std::uint32_t client_handshake_pto_rounds(const QuicConnection &connection, QuicEncryptionLevel level,
-                                                        std::uint32_t pto_count) noexcept {
-    if (connection.role() == QuicConnectionRole::Client && level != QuicEncryptionLevel::Application) {
-        return 0;
+// uncapped for servers and for the Application space. A client still working
+// through the Initial or Handshake space keeps exponential backoff but caps
+// the per-round delay at max(base, kClientHandshakePtoMaxDelay):
+//   - at low RTT (e.g. 1 ms -> 2 ms base) it backs off naturally (2, 4, 8, ...
+//     512, 1000 ms) instead of hammering a stalled peer at ~500 pkt/s;
+//   - with no RTT sample yet (997 ms base) it stays at ~1 probe/s, so the
+//     client's own CHLO/Finished probes still recover against servers that go
+//     dormant after a handful of retransmissions (QIR handshakeloss/corruption);
+//   - at high RTT (base > cap) the cap yields to base so probes are never more
+//     aggressive than a single un-backed-off PTO.
+//
+// In the quiescent anti-deadlock path (no ack-eliciting frames in flight), the
+// base PTO is also floored to kClientAntiDeadlockMinPto: a peer that keeps
+// ACKing anti-deadlock PINGs without advancing TLS resets pto_count on every
+// ACK, so exponential backoff alone would otherwise ping-pong at 2 ms intervals.
+inline constexpr QuicTime kClientHandshakePtoMaxDelay{1000};
+inline constexpr QuicTime kClientAntiDeadlockMinPto{200};
+
+[[nodiscard]] QuicTime pto_interval(const QuicConnection &connection, QuicEncryptionLevel level,
+                                    std::uint32_t pto_count, bool anti_deadlock = false) noexcept {
+    QuicTime base = pto_duration(connection, level);
+    if (anti_deadlock && base < kClientAntiDeadlockMinPto) {
+        base = kClientAntiDeadlockMinPto;
     }
-    return pto_count;
+    const QuicTime backed_off = pto_backoff(base, pto_count);
+    if (connection.role() == QuicConnectionRole::Client && level != QuicEncryptionLevel::Application) {
+        const QuicTime cap = base > kClientHandshakePtoMaxDelay ? base : kClientHandshakePtoMaxDelay;
+        return backed_off > cap ? cap : backed_off;
+    }
+    return backed_off;
 }
 
 [[nodiscard]] bool should_retransmit_lost_frame(const QuicConnection &connection,
@@ -335,8 +346,7 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
     // fire out while silence lets it fire.
     if (client_handshake_quiescent(connection)) {
         const QuicEncryptionLevel probe_level = anti_deadlock_probe_level(connection);
-        QuicTime wait = pto_backoff(pto_duration(connection, probe_level),
-                                    client_handshake_pto_rounds(connection, probe_level, pto_count));
+        QuicTime wait = pto_interval(connection, probe_level, pto_count, /*anti_deadlock=*/true);
         if (wait < QuicTime{0}) {
             wait = QuicTime{0};
         }
@@ -376,10 +386,8 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
         }
 
         const QuicOutputFrame *back = space.sent_frames.back();
-        QuicTime wait = pto_anchor(back->send_time, space.pto_probe_time) +
-                        pto_backoff(pto_duration(connection, level),
-                                    client_handshake_pto_rounds(connection, level, pto_count)) -
-                        now;
+        QuicTime wait =
+                pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) - now;
         if (wait < QuicTime{0}) {
             wait = QuicTime{0};
         }
@@ -435,9 +443,7 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
             pto_wait = QuicTime{0};
         } else {
             const QuicOutputFrame *back = space.sent_frames.back();
-            pto_wait = pto_anchor(back->send_time, space.pto_probe_time) +
-                       pto_backoff(pto_duration(connection, level),
-                                   client_handshake_pto_rounds(connection, level, pto_count)) -
+            pto_wait = pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) -
                        now;
 
             if (back->packet_number <= space.largest_acked_packet_number &&
