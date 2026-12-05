@@ -90,7 +90,7 @@ struct QuicSendMessageBatch {
 };
 
 [[nodiscard]] QuicSendMessageBatch make_send_messages(const QuicSendDatagram *datagrams, std::size_t datagram_count,
-                                                      bool allow_gso, std::size_t max_gso_segments) noexcept {
+                                                      bool allow_gso) noexcept {
     QuicSendMessageBatch messages{};
     std::size_t index = 0;
     while (index < datagram_count) {
@@ -100,7 +100,7 @@ struct QuicSendMessageBatch {
 
         if (allow_gso && gso_datagram_eligible(first) && first.length == first.path->mtu && first.length != 0 &&
             first.length <= UINT16_MAX && first.length <= kQuicMaxGsoPayloadSize) {
-            while (end < datagram_count && end - index < max_gso_segments) {
+            while (end < datagram_count && end - index < kQuicSendMaxGsoSegments) {
                 const QuicSendDatagram &next = datagrams[end];
                 if (!gso_datagram_eligible(next) || next.path != first.path || next.spec.ecn != first.spec.ecn ||
                     next.data != first.data + total || next.length > first.length ||
@@ -131,13 +131,21 @@ struct QuicSendMessageBatch {
     return messages;
 }
 
+// The kernel rejects a UDP_SEGMENT (GSO) batch with EIO, EINVAL or EMSGSIZE for
+// GSO-specific reasons: EIO when the route can't produce CHECKSUM_PARTIAL (tx
+// checksum offload disabled — quic-network-simulator endpoints do exactly that
+// via ethtool), EINVAL for a segment that won't fit the path MTU, EMSGSIZE past
+// the PMTU with DF set. All are per-socket persistent, so the batch falls back
+// to individual datagrams and GSO is switched off. A non-GSO cause behind the
+// same errno is still handled: the fallback send fails again and the error
+// propagates unchanged.
 [[nodiscard]] bool gso_retryable_error(common::IoErr error) noexcept {
     return error == common::IoErr::NotSupported || error == common::IoErr::Invalid ||
-           error == common::IoErr::MessageTooLarge;
+           error == common::IoErr::MessageTooLarge || error == common::IoErr::Io;
 }
 
 [[nodiscard]] bool gso_unavailable_error(common::IoErr error) noexcept {
-    return error == common::IoErr::NotSupported || error == common::IoErr::Invalid;
+    return error == common::IoErr::NotSupported || error == common::IoErr::Invalid || error == common::IoErr::Io;
 }
 
 // FIBER_HAVE_UDP_SEGMENT only proves the build headers know the constant. A pre-4.18 kernel skips the unknown
@@ -161,9 +169,7 @@ QuicSendScheduler::QuicSendScheduler(QuicUdpEndpoint &endpoint) noexcept : endpo
 QuicSendScheduler::~QuicSendScheduler() { close(); }
 
 common::IoResult<void> QuicSendScheduler::init(net::UdpSocket &socket, const Options &options) noexcept {
-    if (initialized_ || options.max_datagrams_per_batch == 0 || options.max_gso_segments == 0 ||
-        options.max_datagrams_per_batch > net::kUdpMaxBatchSize || options.max_packets_per_wakeup == 0 ||
-        options.max_gso_segments > net::kUdpMaxBatchSize || options.max_packets_per_connection == 0 ||
+    if (initialized_ ||
         (options.pacing.enabled && (options.pacing.rate_numerator == 0 || options.pacing.rate_denominator == 0 ||
                                     options.pacing.max_burst_packets == 0 || options.pacing.max_burst_packets > 64 ||
                                     options.pacing.timer_granularity.count() < 0))) {
@@ -234,7 +240,7 @@ QuicSendScheduler::PumpResult QuicSendScheduler::pump() noexcept {
             remove(*connection);
         }
 
-        if (pump_result.packets_sent >= options_.max_packets_per_wakeup || flushes >= options_.max_packets_per_wakeup) {
+        if (pump_result.packets_sent >= kQuicSendMaxPacketsPerWakeup || flushes >= kQuicSendMaxPacketsPerWakeup) {
             pump_result.needs_reschedule = has_work();
             return pump_result;
         }
@@ -288,8 +294,8 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         bool pacing_delayed = false;
         std::chrono::steady_clock::time_point pacing_deadline{};
 
-        while (datagram_count < options_.max_datagrams_per_batch && arena_used < options_.send_buffer_size &&
-               result.packets_sent + batch_packets < options_.max_packets_per_connection) {
+        while (datagram_count < kQuicSendMaxDatagramsPerBatch && arena_used < kQuicSendBufferSize &&
+               result.packets_sent + batch_packets < kQuicSendMaxPacketsPerConnection) {
             const QuicPath *active_path = connection.active_path();
             const std::size_t path_mtu = active_path != nullptr ? active_path->mtu : kQuicCongestionMinInitialSize;
             const auto pacing = quic_pacer_check(build_state.pacer, options_.pacing, build_state.congestion,
@@ -298,7 +304,7 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
 
             QuicSendDatagram &datagram = datagrams[datagram_count];
             datagram.data = endpoint_.send_buffer_.get() + arena_used;
-            datagram.capacity = options_.send_buffer_size - arena_used;
+            datagram.capacity = kQuicSendBufferSize - arena_used;
 
             auto built = endpoint_.build_send_datagram(connection, datagram, build_state, mode);
             if (!built) {
@@ -338,8 +344,7 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             return result;
         }
 
-        QuicSendMessageBatch messages =
-                make_send_messages(datagrams.data(), datagram_count, allow_gso, options_.max_gso_segments);
+        QuicSendMessageBatch messages = make_send_messages(datagrams.data(), datagram_count, allow_gso);
         auto sent = socket_->try_send_packets(messages.specs.data(), messages.count);
         bool used_individual_fallback = false;
         if (!sent && messages.count != 0 && messages.specs[0].gso_segment_size != 0 &&
@@ -393,7 +398,7 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             return result;
         }
 
-        if (result.packets_sent >= options_.max_packets_per_connection) {
+        if (result.packets_sent >= kQuicSendMaxPacketsPerConnection) {
             if (endpoint_.connection_has_send_work(connection)) {
                 rotate_front_to_back(connection);
             } else {

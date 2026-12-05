@@ -65,6 +65,8 @@ IoErr io_err_from_errno(int err) noexcept {
 #endif
         case ECANCELED:
             return IoErr::Canceled;
+        case EIO:
+            return IoErr::Io;
         default:
             return IoErr::Unknown;
     }
@@ -118,6 +120,8 @@ int io_err_to_errno(IoErr err) noexcept {
 #endif
         case IoErr::Canceled:
             return ECANCELED;
+        case IoErr::Io:
+            return EIO;
         case IoErr::Unknown:
         default:
             return EINVAL;
@@ -168,6 +172,8 @@ std::string_view io_err_name(IoErr err) noexcept {
             return "not_supported";
         case IoErr::Canceled:
             return "canceled";
+        case IoErr::Io:
+            return "io";
         case IoErr::Unknown:
         default:
             return "unknown";

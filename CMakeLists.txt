@@ -22,6 +22,8 @@ option(FIBER_BUILD_PROMETHEUS "Build the reusable fiber::prometheus component" $
 option(FIBER_BUILD_HTTP_COMPRESSION "Build the reusable HTTP gzip response writer" ${FIBER_BUILD_APPS})
 option(FIBER_BUILD_CAT_DEMO "Build the CAT client demo" OFF)
 option(FIBER_BUILD_PROMETHEUS_BENCHMARK "Build the Prometheus record-path benchmark" OFF)
+option(FIBER_BUILD_QUIC_INTEROP
+    "Build the quic-interop-runner endpoint binaries under tests/interop/" OFF)
 
 include(cmake/Deps.cmake)
 include(cmake/CompilerChecks.cmake)
@@ -236,7 +238,8 @@ if(FIBER_BUILD_TESTS)
                 "${CMAKE_CURRENT_LIST_DIR}/tests/GzipResponseWriterTest.cpp")
         endif()
         if (FIBER_TEST_SOURCES)
-            add_executable(fiber_tests ${FIBER_TEST_SOURCES})
+            add_executable(fiber_tests ${FIBER_TEST_SOURCES}
+                "${CMAKE_CURRENT_LIST_DIR}/tests/interop/InteropCommon.cpp")
             target_include_directories(fiber_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
             # boringssl::ssl is deliberately NOT in fiber_lib (10 §10): the
             # differential peers driven from these tests are its only consumer.
@@ -274,6 +277,12 @@ if(FIBER_BUILD_TESTS)
             endif()
         endif()
     endif()
+endif()
+
+# quic-interop-runner endpoints: independent of FIBER_BUILD_TESTS (the
+# interop image builds with tests off). Registers plain executables.
+if (FIBER_BUILD_QUIC_INTEROP)
+    add_subdirectory(tests/interop "${CMAKE_BINARY_DIR}/interop")
 endif()
 
 if (FIBER_BUILD_NACOS)

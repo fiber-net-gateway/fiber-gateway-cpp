@@ -152,20 +152,30 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
     if (early_.offered_ext) {
         // 0-RTT write side (10 定谳 5): TCP builds the early record cipher;
         // QUIC only exports the secret — early data is STREAM frames there
-        // and the QUIC layer seals them itself.
+        // and the QUIC layer seals them itself. The early secret is derived
+        // once: the QUIC export, the TCP cipher init, and the key log all
+        // want the same bytes.
+        auto early_secret = tls_client_early_secret(*sched_, hello_);
+        if (!early_secret.has_value()) {
+            fail_local(TlsAlertDesc::InternalError);
+            return;
+        }
+        if (cfg_.keylog != nullptr) {
+            cfg_.keylog(cfg_.keylog_ctx, kTlsKeylogLabelClientEarlyTraffic,
+                        {hello_.client_random.data(), hello_.client_random.size()}, early_secret->bytes());
+        }
+        // early_.offered_ext implies psk_offered_, which implies session != nullptr
+        // (both derive from the same null check); the analyzer cannot track the
+        // member-carried dataflow.
+        // NOLINTBEGIN(clang-analyzer-core.NullDereference)
+        // NOLINTBEGIN(clang-analyzer-core.NonNullParamChecker)
         if (cfg_.quic != nullptr) {
-            auto early_secret = tls_client_early_secret(*sched_, hello_);
-            // early_.offered_ext implies psk_offered_, which implies session != nullptr
-            // (both derive from the same null check); the analyzer cannot track the
-            // member-carried dataflow.
-            // NOLINTBEGIN(clang-analyzer-core.NullDereference)
-            // NOLINTBEGIN(clang-analyzer-core.NonNullParamChecker)
-            if (!early_secret.has_value() || !cfg_.quic->set_secret(cfg_.quic->ctx, TlsQuicLevel::EarlyData, true,
-                                                                    session->suite, early_secret->bytes())) {
+            if (!cfg_.quic->set_secret(cfg_.quic->ctx, TlsQuicLevel::EarlyData, true, session->suite,
+                                       early_secret->bytes())) {
                 fail_local(TlsAlertDesc::InternalError);
                 return;
             }
-        } else if (!tls_client_init_early_write(*sched_, *session, hello_, early_.write)) {
+        } else if (!tls_client_init_early_write(*session, *early_secret, early_.write)) {
             fail_local(TlsAlertDesc::InternalError);
             return;
         }

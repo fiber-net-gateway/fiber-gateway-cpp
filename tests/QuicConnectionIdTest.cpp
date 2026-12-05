@@ -71,4 +71,18 @@ TEST(QuicConnectionIdTest, RejectsInvalidBytes) {
     EXPECT_FALSE(QuicConnectionId::from_bytes(bytes.data(), bytes.size()).has_value());
 }
 
+TEST(QuicConnectionIdTest, IssuedLengthStaysBelowDissectorGuessCeiling) {
+    // QIR connectionmigration vs quic-go: Wireshark's QUIC dissector guesses
+    // the DCID length of an unknown short header as MIN(20, payload-18). At
+    // exactly 20 the guess hits the real length, the packet resolves straight
+    // through the connection-ID map, and the migration conversation attach is
+    // skipped — a zero-length-SCID peer (quic-go) then cannot be associated
+    // on the migrated path at all, and the interop runner's rebind checks see
+    // no decrypted frames. The issued length must stay strictly below 20.
+    // 8 remains the floor: the initial DCID and the stateless-reset detection
+    // heuristic both want at least 8 bytes (RFC 9000 §10.3.1).
+    EXPECT_LT(fiber::quic::kQuicConnectionIdLength, fiber::quic::kMaxConnectionIdLength);
+    EXPECT_GE(fiber::quic::kQuicConnectionIdLength, 8U);
+}
+
 } // namespace

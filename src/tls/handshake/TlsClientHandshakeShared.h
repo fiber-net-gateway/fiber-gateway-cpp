@@ -79,13 +79,14 @@ template<std::size_t N>
     return n;
 }
 
-[[nodiscard]] constexpr std::size_t tls_client_suite_offer_index(std::uint16_t raw) noexcept {
-    for (std::size_t i = 0; i < kTlsSuitePreference.size(); ++i) {
-        if (kTlsSuitePreference[i] == raw) {
-            return i;
+[[nodiscard]] constexpr bool tls_client_suite_offered(std::span<const std::uint16_t> offered,
+                                                      std::uint16_t raw) noexcept {
+    for (const std::uint16_t suite: offered) {
+        if (suite == raw) {
+            return true;
         }
     }
-    return kTlsSuitePreference.size();
+    return false;
 }
 
 [[nodiscard]] constexpr bool tls_client_group_offered(std::uint16_t raw) noexcept {
@@ -124,6 +125,10 @@ struct TlsClientHelloState {
     TlsNamedGroup kx_group = TlsNamedGroup::X25519; // group of the share in `ch`
     std::array<std::uint8_t, 32> client_random{};
     std::array<std::uint8_t, 32> session_id{};
+    // The suite list the wire CH carries: tls_effective_suite_order() or the
+    // config override. ServerHello suite validation checks membership here.
+    // Borrows the static order or the config span — both outlive the engine.
+    std::span<const std::uint16_t> offered_suites{};
 };
 
 // The 0-RTT write window. Opened before the version is known (the early
@@ -173,10 +178,11 @@ struct TlsClientHandshakeOutcome {
 [[nodiscard]] common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
                                                                   const TlsClientHelloState &hello) noexcept;
 
-// Derives the early-traffic cipher from Hash(CH) — the pre-fork 0-RTT write
-// instance (both CH1-attached early data and the window the fork inherits).
-[[nodiscard]] bool tls_client_init_early_write(TlsKeySchedule13 &sched, const TlsSessionOffer &session,
-                                               const TlsClientHelloState &hello, TlsRecordCipher &write) noexcept;
+// Builds the early-traffic record cipher from the pre-derived early secret
+// (tls_client_early_secret) — the pre-fork 0-RTT write instance (both
+// CH1-attached early data and the window the fork inherits).
+[[nodiscard]] bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret &early_secret,
+                                               TlsRecordCipher &write) noexcept;
 
 } // namespace fiber::tls
 

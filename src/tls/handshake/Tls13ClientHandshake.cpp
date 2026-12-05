@@ -69,7 +69,7 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         fail(TlsAlertDesc::UnsupportedExtension); // 1.2-only echoes never appear in a 1.3 SH
         return;
     }
-    if (tls_client_suite_offer_index(sh.cipher_suite) == kTlsSuitePreference.size()) {
+    if (!tls_client_suite_offered(hello_.offered_suites, sh.cipher_suite)) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
@@ -148,6 +148,8 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelClientHandshakeTraffic, client_hs_);
+    keylog_secret(kTlsKeylogLabelServerHandshakeTraffic, server_hs_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both handshake secrets export at derivation
         // (BoringSSL parity — the QUIC layer derives packet keys per
@@ -185,8 +187,7 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
         return;
     }
     const TlsSuiteInfo *info = tls_suite_info(static_cast<TlsCipherSuiteId>(sh.cipher_suite));
-    if (tls_client_suite_offer_index(sh.cipher_suite) == kTlsSuitePreference.size() || info == nullptr ||
-        !info->is_tls13) {
+    if (!tls_client_suite_offered(hello_.offered_suites, sh.cipher_suite) || info == nullptr || !info->is_tls13) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
@@ -621,6 +622,8 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelClientTraffic0, client_app0_);
+    keylog_secret(kTlsKeylogLabelServerTraffic0, server_app0_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both application secrets export right after the
         // server Fin verifies (the QUIC layer gates usage by stream state);

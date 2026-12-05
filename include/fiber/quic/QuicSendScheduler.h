@@ -16,8 +16,17 @@ namespace fiber::quic {
 
 class QuicUdpEndpoint;
 
-inline constexpr std::size_t kQuicSendDefaultBufferSize = 65536;
+inline constexpr std::size_t kQuicSendBufferSize = 65536;
+inline constexpr std::size_t kQuicSendMaxDatagramsPerBatch = net::kUdpMaxBatchSize;
+inline constexpr std::size_t kQuicSendMaxGsoSegments = net::kUdpMaxBatchSize;
+inline constexpr std::size_t kQuicSendMaxPacketsPerWakeup = 64;
+inline constexpr std::size_t kQuicSendMaxPacketsPerConnection = 64;
 inline constexpr std::size_t kQuicSendLevelCount = 4;
+static_assert(kQuicSendBufferSize > 0);
+static_assert(kQuicSendMaxDatagramsPerBatch > 0 && kQuicSendMaxDatagramsPerBatch <= net::kUdpMaxBatchSize);
+static_assert(kQuicSendMaxGsoSegments > 0 && kQuicSendMaxGsoSegments <= net::kUdpMaxBatchSize);
+static_assert(kQuicSendMaxPacketsPerWakeup > 0);
+static_assert(kQuicSendMaxPacketsPerConnection > 0);
 
 enum class QuicBuildMode : std::uint8_t {
     Normal,
@@ -71,11 +80,6 @@ struct QuicSendBuildState {
 class QuicSendScheduler : public common::NonCopyable, public common::NonMovable {
 public:
     struct Options {
-        std::size_t send_buffer_size = kQuicSendDefaultBufferSize;
-        std::size_t max_datagrams_per_batch = net::kUdpMaxBatchSize;
-        std::size_t max_gso_segments = net::kUdpMaxBatchSize;
-        std::size_t max_packets_per_wakeup = 64;
-        std::size_t max_packets_per_connection = 64;
         QuicPacingOptions pacing{};
         bool enable_gso = true;
     };

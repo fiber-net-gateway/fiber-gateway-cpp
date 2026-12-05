@@ -112,11 +112,12 @@ struct FrameParseClose {
         }
     }
 
-    auto &space = conn.packet_number_space(packet.level);
-    if (packet.packet_number != space.largest_received_packet_number) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
+    // The datagram carries a 4-tuple no path has yet; binding it here is safe
+    // because callers run this after AEAD authentication succeeded, so the
+    // packet is from the real peer (RFC 9000 section 9: migration traffic is
+    // ordinary packets with fresh packet numbers from a new address). The
+    // unvalidated path stays under the anti-amplification send limit, so a
+    // new path cannot be used to amplify.
     if (QuicPath *probe = conn.find_path(QuicPathTag::Probe)) {
         conn.free_path(*probe);
     }
@@ -148,7 +149,16 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     conn.reset_pto_count();
     discard_frame_queue(conn, space, space.pending_frames);
     discard_frame_queue(conn, space, space.sending_frames);
-    discard_frame_queue(conn, space, space.sent_frames);
+    // The peer drops this space's keys with the discard, so the frames still
+    // in sent_frames can never be acknowledged or declared lost. Release
+    // their in-flight bytes here: leaving them counted pins in_flight at the
+    // pre-discard value while the window only shrinks, eventually blocking
+    // every congestion-controlled send for the rest of the connection's life.
+    while (QuicOutputFrame *frame = space.sent_frames.pop_front()) {
+        quic_congestion_on_packet_discarded(conn.congestion(), frame->packet_number, frame->packet_len,
+                                            conn.reset_packet_number());
+        space.release_frame(*frame);
+    }
     if (space.ack_frame.hook.linked()) {
         space.pending_frames.erase(space.ack_frame);
     }
@@ -255,12 +265,13 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
             }
             discard_packet_number_space(conn, QuicEncryptionLevel::Handshake);
         }
-        // RFC 9001 §9.5 / nginx ngx_event_quic_ssl.c — pre-derive the first
-        // next-generation application keys so the connection can immediately
-        // respond to a peer-initiated key update without deriving on the fly
-        // (which would also leak a timing side channel).
+        // RFC 9001 §9.5 / nginx ngx_event_quic_ssl.c — pre-derive the next
+        // generation application read key so the connection can immediately
+        // authenticate a peer-initiated key update without deriving on the fly
+        // (which would also leak a timing side channel). Write keys rotate on
+        // demand during promotion.
         if (conn.crypto().application_read().ready() && conn.crypto().application_write().ready()) {
-            auto derived = quic_derive_next_key_pair(conn.crypto(), conn.version_spec());
+            auto derived = quic_derive_next_read_key(conn.crypto(), conn.version_spec());
             if (!derived) {
                 return std::unexpected(derived.error());
             }
@@ -332,6 +343,32 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     }
     // RFC 9000 §10.2.2: in the Draining state we silently discard packets.
     if (conn.state() == QuicConnectionState::Draining || conn.state() == QuicConnectionState::Closed) {
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = conn.qlog()) {
+            (void) qlog->emit_packet_dropped(datagram.received_at, packet.type, packet.packet_len,
+                                             QuicQlogPacketDropTrigger::UnexpectedPacket);
+        }
+#endif
+        return result;
+    }
+    // RFC 9001 §5.7: a server MUST NOT process incoming 1-RTT packets before
+    // the TLS handshake is complete, so it cannot acknowledge them either.
+    // Dropping here (after AEAD authentication and path binding — the bytes
+    // still count toward anti-amplification) is not just conformance: an
+    // early ACK would confirm the client's handshake (§4.1.2: an
+    // acknowledgement for a 1-RTT packet), forcing the client to discard its
+    // Handshake keys (§4.9.2) before this server has the client's Finished.
+    // If the datagram carrying the Finished was lost, the client then has no
+    // way to retransmit it and both sides deadlock — observed against picoquic
+    // under the interop runner's 30% drop scenario. A dropped packet is
+    // simply never acknowledged; the peer re-sends its payload under a new
+    // packet number, which passes once the handshake completes. 0-RTT
+    // (EarlyData) packets are long-header and unaffected. On the server,
+    // handshake_confirmed() flips in the same transition that completes the
+    // TLS handshake (handle_crypto_frame → mark_established → confirm_handshake),
+    // so it is the post-handshake predicate here.
+    if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
+        !conn.handshake_confirmed()) {
 #if FIBER_ENABLE_QLOG
         if (QuicQlogTrace *qlog = conn.qlog()) {
             (void) qlog->emit_packet_dropped(datagram.received_at, packet.type, packet.packet_len,
@@ -601,7 +638,14 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         }
     }
 
-    if (result.path != conn.active_path() && result.non_probing &&
+    // RFC 9000 section 9.3: a non-probing packet from a NEW peer address is
+    // the migration signal. A Backup-tagged path is one this endpoint
+    // deliberately moved away from — after a preferred-address migration the
+    // server MUST keep sending non-probing packets from its original address
+    // until it observes the client on the preferred one (section 9.6.2), and
+    // those packets land on the migrated client's Backup path. Following them
+    // would revert the migration and ping-pong between the two addresses.
+    if (result.path != conn.active_path() && result.path->tag != QuicPathTag::Backup && result.non_probing &&
         packet.packet_number == space.largest_received_packet_number) {
         if (packet.level == QuicEncryptionLevel::Application) {
             auto migrated = conn.handle_migration(*result.path, result.rebound, now);
@@ -617,6 +661,22 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
             if (!conn.set_active_path(*result.path)) {
                 return std::unexpected(common::IoErr::Invalid);
             }
+        }
+    }
+
+    // RFC 9000 §9.6 migration via preferred address (and any first-probe
+    // arrival): the client's first packet on a new 4-tuple is usually
+    // probing-only (PATH_CHALLENGE), which skips handle_migration above. A
+    // server that answers only PATH_RESPONSE never sends its own challenge
+    // from the new port, and the peer's migration stalls on an unvalidated
+    // path. Start validation immediately for Application-level packets on an
+    // unvalidated, non-active path — start_validation is idempotent for a
+    // path already Validating, and does nothing for validated paths.
+    if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
+        result.path != nullptr && result.path != conn.active_path() && !result.path->validated) {
+        auto validating = conn.start_path_validation(*result.path, now);
+        if (!validating) {
+            return std::unexpected(validating.error());
         }
     }
 

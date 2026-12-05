@@ -162,6 +162,11 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
             return;
         }
         client_early_ = std::move(early).value();
+        // Keylog at derivation (BoringSSL logs CLIENT_EARLY_TRAFFIC_SECRET the
+        // moment the schedule produces it): the fire is unconditional — the
+        // early-accept decision gates USAGE (and the QUIC read export), not
+        // the log row.
+        keylog_secret(kTlsKeylogLabelClientEarlyTraffic, client_early_);
     }
     send_server_flight(ch, z.bytes(), false);
 }
@@ -538,6 +543,8 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelServerHandshakeTraffic, server_hs_);
+    keylog_secret(kTlsKeylogLabelClientHandshakeTraffic, client_hs_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both handshake secrets export at SH construction
         // (BoringSSL parity); the outbound CRYPTO level leaves Initial only
@@ -677,6 +684,8 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    keylog_secret(kTlsKeylogLabelServerTraffic0, server_app0_);
+    keylog_secret(kTlsKeylogLabelClientTraffic0, client_app0_);
     if (cfg_.quic != nullptr) {
         // QUIC (10 §4): both application secrets export at the flight tail;
         // the outbound level advances so the post-handshake NST rides

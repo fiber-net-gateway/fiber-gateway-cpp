@@ -124,8 +124,8 @@ struct Harness {
                quic_set_encryption_secret(peer, QuicEncryptionLevel::Application, false, suite, our_write.data(), len,
                                           fiber::quic::kQuicV1Spec)
                        .has_value() &&
-               quic_derive_next_key_pair(conn.crypto(), fiber::quic::kQuicV1Spec).has_value() &&
-               quic_derive_next_key_pair(peer, fiber::quic::kQuicV1Spec).has_value();
+               quic_derive_next_read_key(conn.crypto(), fiber::quic::kQuicV1Spec).has_value() &&
+               quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec).has_value();
     }
 
     bool start(bool small_peer, bool confirmed) {
@@ -172,12 +172,14 @@ struct Harness {
     // RFC 9001 6: the peer rotates to its next keys and flips the phase; the
     // following generation is derived right away so it can update again.
     void peer_key_update() {
-        if (!peer.next_application_keys_ready() && !quic_derive_next_key_pair(peer, fiber::quic::kQuicV1Spec)) {
+        if (!peer.next_application_keys_ready() && !quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec)) {
             return;
         }
-        peer.promote_application_keys();
+        if (!peer.promote_application_keys(fiber::quic::kQuicV1Spec)) {
+            return;
+        }
         peer_phase = !peer_phase;
-        (void) quic_derive_next_key_pair(peer, fiber::quic::kQuicV1Spec);
+        (void) quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec);
     }
 
     std::uint64_t pick_packet_number(std::uint8_t mode) {

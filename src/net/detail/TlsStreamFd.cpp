@@ -549,6 +549,8 @@ TlsStreamFd::HandshakeTask TlsStreamFd::handshake(const TlsServerParam &param, s
     cfg.min_version = static_cast<std::uint16_t>(param.min_version);
     cfg.max_version = static_cast<std::uint16_t>(param.max_version);
     cfg.enable_early_data = param.enable_early_data;
+    cfg.keylog = param.keylog;
+    cfg.keylog_ctx = param.keylog_ctx;
     cfg.now_unix_ms = system_now_unix_ms();
     // Session tickets (09 §6): the service's adapters are staged here so the
     // engine borrows them for the handshake. Unconfigured stays null — no NST,

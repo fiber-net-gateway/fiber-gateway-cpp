@@ -112,6 +112,14 @@ void quic_congestion_on_packet_sent(QuicCongestionState &cg, std::size_t packet_
     }
 }
 
+void quic_congestion_on_packet_discarded(QuicCongestionState &cg, std::uint64_t packet_number, std::size_t packet_len,
+                                         std::uint64_t reset_packet_number) noexcept {
+    if (packet_len == 0 || packet_number < reset_packet_number) {
+        return;
+    }
+    subtract_in_flight(cg, packet_len);
+}
+
 bool quic_congestion_on_ack(QuicCongestionState &cg, const QuicAckSample &sample, std::uint64_t reset_packet_number,
                             QuicTime now, QuicTime oldest_sent_time) noexcept {
     if (sample.packet_len == 0 || sample.packet_number < reset_packet_number) {

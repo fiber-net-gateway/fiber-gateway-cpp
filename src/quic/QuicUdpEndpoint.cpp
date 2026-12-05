@@ -47,11 +47,16 @@ inline constexpr QuicEncryptionLevel kSendLevels[] = {
     return quic_create_retry_packet(spec, out);
 }
 
-[[nodiscard]] common::IoResult<std::size_t>
-encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHeader &packet,
-                                  const QuicReceivedDatagram &datagram, const char *reason, std::uint8_t *out,
-                                  std::size_t out_cap, QuicPacketPlaintext plaintext) noexcept {
+[[nodiscard]] common::IoResult<std::size_t> encode_invalid_token_close_packet(const QuicPacketHeader &packet,
+                                                                              const char *reason, std::uint8_t *out,
+                                                                              std::size_t out_cap,
+                                                                              QuicPacketPlaintext plaintext) noexcept {
     if (reason == nullptr || out == nullptr || out_cap == 0 || plaintext.data == nullptr || plaintext.capacity == 0) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    const QuicVersionSpec *version = quic_version_spec(packet.version);
+    if (version == nullptr || packet.dcid.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -72,20 +77,15 @@ encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHea
         return std::unexpected(frame_len.error());
     }
 
-    QuicConnection::Options conn_options{};
-    conn_options.role = QuicConnectionRole::Server;
-    conn_options.version = packet.version;
-    conn_options.local_addr = datagram.local;
-    conn_options.remote_addr = datagram.peer;
-    conn_options.original_destination_connection_id = packet.dcid;
-    conn_options.initial_destination_connection_id = packet.dcid;
-    conn_options.local_connection_id = packet.dcid;
-    conn_options.remote_connection_id = packet.scid;
-
-    QuicConnection temp(endpoint, conn_options);
-    auto initialized = temp.init_initial_crypto(packet.dcid);
-    if (!initialized) {
-        return std::unexpected(initialized.error());
+    auto secrets = quic_derive_initial_secrets(*version, packet.dcid);
+    if (!secrets) {
+        return std::unexpected(secrets.error());
+    }
+    QuicProtectionKeySlot write_slot{};
+    auto installed = quic_set_packet_protection_secret(write_slot.view(), QuicCryptoSuite::InitialAes128GcmSha256,
+                                                       secrets->server.data(), secrets->server.size(), *version);
+    if (!installed) {
+        return std::unexpected(installed.error());
     }
 
     QuicPacketEncodeSpec spec{};
@@ -98,11 +98,7 @@ encode_invalid_token_close_packet(QuicUdpEndpoint &endpoint, const QuicPacketHea
     spec.payload_ack_eliciting = false;
     spec.max_packet_len = out_cap;
 
-    auto encoded = quic_encode_packet(temp, spec, plaintext, out, out_cap);
-    if (!encoded) {
-        return std::unexpected(encoded.error());
-    }
-    return encoded->packet_len;
+    return quic_encode_stateless_initial_packet(*version, write_slot.view(), spec, plaintext, out, out_cap);
 }
 
 } // namespace
@@ -125,15 +121,23 @@ namespace {
 
 [[nodiscard]] std::size_t padding_level_index(const QuicConnection &connection) noexcept {
     const QuicPacketNumberSpace &initial = connection.packet_number_space(QuicEncryptionLevel::Initial);
-    bool initial_ack_eliciting = false;
-    for (const QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
-         frame = initial.pending_frames.next_of(*frame)) {
-        if (quic_output_frame_ack_eliciting(frame->type)) {
-            initial_ack_eliciting = true;
-            break;
+    // RFC 9000 §14.1: a client MUST expand every UDP datagram carrying an Initial
+    // packet to 1200 bytes, ACK-only Initials included. A server is only held to
+    // that floor when its Initial packet is ack-eliciting, but §14.1 also lets a
+    // server discard any smaller Initial datagram — an unpadded client ACK never
+    // reaches the peer's loss recovery, and its retransmission PTO never resets
+    // (the nginx handshakeloss wedge).
+    bool pad_datagram = connection.role() == QuicConnectionRole::Client && has_packet_space_work(initial);
+    if (!pad_datagram) {
+        for (const QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
+             frame = initial.pending_frames.next_of(*frame)) {
+            if (quic_output_frame_ack_eliciting(frame->type)) {
+                pad_datagram = true;
+                break;
+            }
         }
     }
-    if (!initial_ack_eliciting) {
+    if (!pad_datagram) {
         return kQuicSendLevelCount;
     }
 
@@ -439,19 +443,7 @@ namespace {
 } // namespace
 
 common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_options) noexcept {
-    Options options{};
-    options.bind_addr = endpoint_options.bind_addr;
-    options.max_connections = endpoint_options.max_connections;
-    options.udp = endpoint_options.udp;
-    options.send = endpoint_options.send;
-    options.max_recv_datagrams_per_wakeup = endpoint_options.max_recv_datagrams_per_wakeup;
-    options.max_recv_bytes_per_wakeup = endpoint_options.max_recv_bytes_per_wakeup;
-    options.recv_batch_size = endpoint_options.recv_batch_size;
-    options.retained_storage_limit = endpoint_options.retained_storage_limit;
-    options.stateless_reset_secret_set = endpoint_options.stateless_reset_secret_set;
-    options.stateless_reset_secret = endpoint_options.stateless_reset_secret;
-    options.qlog = endpoint_options.qlog;
-    return init(options);
+    return init_internal(endpoint_options, nullptr);
 }
 
 common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_options,
@@ -459,58 +451,31 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
     if (server_options.create_connection == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
-
-    Options options{};
-    options.bind_addr = endpoint_options.bind_addr;
-    options.max_connections = endpoint_options.max_connections;
-    options.udp = endpoint_options.udp;
-    options.send = endpoint_options.send;
-    options.max_recv_datagrams_per_wakeup = endpoint_options.max_recv_datagrams_per_wakeup;
-    options.max_recv_bytes_per_wakeup = endpoint_options.max_recv_bytes_per_wakeup;
-    options.recv_batch_size = endpoint_options.recv_batch_size;
-    options.retained_storage_limit = endpoint_options.retained_storage_limit;
-    options.stateless_reset_secret_set = endpoint_options.stateless_reset_secret_set;
-    options.stateless_reset_secret = endpoint_options.stateless_reset_secret;
-    options.qlog = endpoint_options.qlog;
-    options.tls = server_options.tls;
-    options.supported_versions = server_options.supported_versions;
-    options.supported_version_count = server_options.supported_version_count;
-    options.compatible_version_negotiation = server_options.compatible_version_negotiation;
-    options.transport = server_options.transport;
-    options.keepalive_interval = server_options.keepalive_interval;
-    options.recv_flow = server_options.recv_flow;
-    options.max_ack_delay = server_options.transport.max_ack_delay;
-    options.ack_delay_exponent = server_options.transport.ack_delay_exponent;
-    options.retry = server_options.retry;
-    options.issue_new_token = server_options.issue_new_token;
-    options.address_validation_key_set = server_options.address_validation_key_set;
-    options.address_validation_key = server_options.address_validation_key;
-    options.stateless_response_limits = server_options.stateless_response_limits;
-    options.retry_token_lifetime = server_options.retry_token_lifetime;
-    options.new_token_lifetime = server_options.new_token_lifetime;
-    options.connection_owner = server_options.connection_owner;
-    options.create_connection = server_options.create_connection;
-    return init(options);
+    return init_internal(endpoint_options, &server_options);
 }
 
-common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
-    if (initialized_ || options.max_connections == 0 || options.send.send_buffer_size == 0 ||
-        options.max_recv_datagrams_per_wakeup == 0 || options.max_recv_bytes_per_wakeup == 0 ||
-        options.recv_batch_size == 0 || options.recv_batch_size > net::kUdpMaxBatchSize ||
-        options.recv_batch_size > SIZE_MAX / kQuicUdpDefaultReadBufferSize ||
-        options.retry_token_lifetime.count() < 0 || options.new_token_lifetime.count() < 0) {
+common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &endpoint_options,
+                                                      const ServerAdmissionOptions *server_options) noexcept {
+    if (initialized_ || endpoint_options.max_connections == 0) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (options.supported_version_count == 0 || options.supported_version_count > kQuicMaxEndpointVersions) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    for (std::size_t i = 0; i < options.supported_version_count; ++i) {
-        if (quic_version_spec(options.supported_versions[i]) == nullptr) {
+    if (server_options != nullptr) {
+        if (server_options->create_connection == nullptr || server_options->retry_token_lifetime.count() < 0 ||
+            server_options->new_token_lifetime.count() < 0) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        for (std::size_t j = 0; j < i; ++j) {
-            if (options.supported_versions[j] == options.supported_versions[i]) {
+        if (server_options->supported_version_count == 0 ||
+            server_options->supported_version_count > kQuicMaxEndpointVersions) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        for (std::size_t i = 0; i < server_options->supported_version_count; ++i) {
+            if (quic_version_spec(server_options->supported_versions[i]) == nullptr) {
                 return std::unexpected(common::IoErr::Invalid);
+            }
+            for (std::size_t j = 0; j < i; ++j) {
+                if (server_options->supported_versions[j] == server_options->supported_versions[i]) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
             }
         }
     }
@@ -518,23 +483,28 @@ common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
     // A caller-owned connection still alive from an earlier run may hold
     // credit in the budget about to be reinitialized.
     FIBER_ASSERT(external_connections_alive_ == 0);
-    options_ = options;
-    server_admission_enabled_ = options_.create_connection != nullptr;
-    recv_storage_budget_.init(options_.retained_storage_limit);
-    if (options_.retry) {
-        options_.issue_new_token = true;
+    endpoint_options_ = endpoint_options;
+    server_options_ = server_options != nullptr ? *server_options : ServerAdmissionOptions{};
+    server_admission_enabled_ = server_options != nullptr;
+    recv_storage_budget_.init(endpoint_options_.retained_storage_limit);
+    if (server_admission_enabled_) {
+        if (server_options_.retry) {
+            server_options_.issue_new_token = true;
+        }
+        if ((server_options_.retry || server_options_.issue_new_token) && !server_options_.address_validation_key_set) {
+            if (RAND_bytes(server_options_.address_validation_key.data(),
+                           server_options_.address_validation_key.size()) != 1) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            server_options_.address_validation_key_set = true;
+        }
     }
-    if ((options_.retry || options_.issue_new_token) && !options_.address_validation_key_set) {
-        if (RAND_bytes(options_.address_validation_key.data(), options_.address_validation_key.size()) != 1) {
+    if (!endpoint_options_.stateless_reset_secret_set) {
+        if (RAND_bytes(endpoint_options_.stateless_reset_secret.data(),
+                       endpoint_options_.stateless_reset_secret.size()) != 1) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        options_.address_validation_key_set = true;
-    }
-    if (!options_.stateless_reset_secret_set) {
-        if (RAND_bytes(options_.stateless_reset_secret.data(), options_.stateless_reset_secret.size()) != 1) {
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        options_.stateless_reset_secret_set = true;
+        endpoint_options_.stateless_reset_secret_set = true;
     }
     started_ = false;
     closing_ = false;
@@ -557,28 +527,28 @@ common::IoResult<void> QuicUdpEndpoint::init(const Options &options) noexcept {
     reset_token_buckets_.fill(nullptr);
 
     socket_ = std::make_unique<net::UdpSocket>(loop_);
-    read_buffer_ = std::make_unique<std::uint8_t[]>(options_.recv_batch_size * kQuicUdpDefaultReadBufferSize);
-    send_plaintext_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpDefaultPlaintextBufferSize);
-    send_buffer_ = std::make_unique<std::uint8_t[]>(options_.send.send_buffer_size);
+    read_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpRecvBatchSize * kQuicUdpReadBufferSize);
+    send_plaintext_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpPlaintextBufferSize);
+    send_buffer_ = std::make_unique<std::uint8_t[]>(kQuicSendBufferSize);
     if (!socket_ || !read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
         close();
         return std::unexpected(common::IoErr::NoMem);
     }
-    for (std::size_t i = 0; i < options_.recv_batch_size; ++i) {
-        recv_slots_[i].buf = read_buffer_.get() + i * kQuicUdpDefaultReadBufferSize;
-        recv_slots_[i].capacity = kQuicUdpDefaultReadBufferSize;
+    for (std::size_t i = 0; i < kQuicUdpRecvBatchSize; ++i) {
+        recv_slots_[i].buf = read_buffer_.get() + (i * kQuicUdpReadBufferSize);
+        recv_slots_[i].capacity = kQuicUdpReadBufferSize;
     }
 
-    net::UdpBindOptions bind_options = options_.udp;
+    net::UdpBindOptions bind_options = endpoint_options_.udp;
     bind_options.recv_packet_info = true;
     bind_options.recv_ecn = true;
-    auto bound = socket_->bind(options_.bind_addr, bind_options);
+    auto bound = socket_->bind(endpoint_options_.bind_addr, bind_options);
     if (!bound) {
         close();
         return std::unexpected(bound.error());
     }
 
-    auto send_initialized = send_scheduler_.init(*socket_, options_.send);
+    auto send_initialized = send_scheduler_.init(*socket_, endpoint_options_.send);
     if (!send_initialized) {
         close();
         return std::unexpected(send_initialized.error());
@@ -736,7 +706,7 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
         connection->local_connection_id().empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (active_connection_count_ >= options_.max_connections) {
+    if (active_connection_count_ >= endpoint_options_.max_connections) {
         ++rejected_connection_count_;
         return std::unexpected(common::IoErr::NoMem);
     }
@@ -780,8 +750,8 @@ std::uint32_t quic_random_grease_version() noexcept {
 }
 
 std::span<const std::uint32_t> QuicUdpEndpoint::supported_versions() const noexcept {
-    FIBER_ASSERT(options_.supported_version_count <= options_.supported_versions.size());
-    return {options_.supported_versions.data(), options_.supported_version_count};
+    FIBER_ASSERT(server_options_.supported_version_count <= server_options_.supported_versions.size());
+    return {server_options_.supported_versions.data(), server_options_.supported_version_count};
 }
 
 common::IoResult<QuicClientIdentity> QuicUdpEndpoint::allocate_client_identity() noexcept {
@@ -855,7 +825,7 @@ async::Task<common::IoResult<QuicUdpReceiveResult>> QuicUdpEndpoint::recv_once()
         co_return std::unexpected(common::IoErr::Busy);
     }
 
-    auto recv = co_await socket_->recv_packet(read_buffer_.get(), kQuicUdpDefaultReadBufferSize);
+    auto recv = co_await socket_->recv_packet(read_buffer_.get(), kQuicUdpReadBufferSize);
     if (!recv) {
         co_return std::unexpected(recv.error());
     }
@@ -868,8 +838,8 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
     FIBER_ASSERT(read_buffer_ != nullptr);
 
     auto budget_available = [&]() noexcept {
-        return result.datagrams_received < options_.max_recv_datagrams_per_wakeup &&
-               result.bytes_received < options_.max_recv_bytes_per_wakeup;
+        return result.datagrams_received < kQuicUdpMaxRecvDatagramsPerWakeup &&
+               result.bytes_received < kQuicUdpMaxRecvBytesPerWakeup;
     };
 
     auto drain_pending = [&]() noexcept {
@@ -888,7 +858,7 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
 
     drain_pending();
     while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
-        auto received = socket_->try_recv_packets(recv_slots_.data(), options_.recv_batch_size);
+        auto received = socket_->try_recv_packets(recv_slots_.data(), kQuicUdpRecvBatchSize);
         if (!received) {
             if (received.error() == common::IoErr::WouldBlock) {
                 read_ready_ = false;
@@ -1356,7 +1326,7 @@ bool QuicUdpEndpoint::handle_peer_stateless_reset(const std::uint8_t *packet_dat
 common::IoResult<void>
 QuicUdpEndpoint::create_stateless_reset_token(const QuicConnectionId &cid,
                                               std::uint8_t out[kStatelessResetTokenLength]) const noexcept {
-    if (out == nullptr || !options_.stateless_reset_secret_set) {
+    if (out == nullptr || !endpoint_options_.stateless_reset_secret_set) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -1368,8 +1338,8 @@ QuicUdpEndpoint::create_stateless_reset_token(const QuicConnectionId &cid,
 
     std::uint8_t digest[32]{};
     unsigned int digest_len = 0;
-    if (HMAC(EVP_sha256(), options_.stateless_reset_secret.data(),
-             static_cast<int>(options_.stateless_reset_secret.size()), message, 1 + cid.size(), digest,
+    if (HMAC(EVP_sha256(), endpoint_options_.stateless_reset_secret.data(),
+             static_cast<int>(endpoint_options_.stateless_reset_secret.size()), message, 1 + cid.size(), digest,
              &digest_len) == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -1385,18 +1355,18 @@ const QuicUdpEndpoint::StatelessResponseLimit &
 QuicUdpEndpoint::stateless_response_limit(QuicStatelessResponseKind kind) const noexcept {
     switch (kind) {
         case QuicStatelessResponseKind::StatelessReset:
-            return options_.stateless_response_limits.stateless_reset;
+            return server_options_.stateless_response_limits.stateless_reset;
         case QuicStatelessResponseKind::VersionNegotiation:
-            return options_.stateless_response_limits.version_negotiation;
+            return server_options_.stateless_response_limits.version_negotiation;
         case QuicStatelessResponseKind::Retry:
-            return options_.stateless_response_limits.retry;
+            return server_options_.stateless_response_limits.retry;
         case QuicStatelessResponseKind::InvalidTokenClose:
-            return options_.stateless_response_limits.invalid_token_close;
+            return server_options_.stateless_response_limits.invalid_token_close;
         case QuicStatelessResponseKind::Count:
             break;
     }
     FIBER_ASSERT(false);
-    return options_.stateless_response_limits.stateless_reset;
+    return server_options_.stateless_response_limits.stateless_reset;
 }
 
 bool QuicUdpEndpoint::allow_stateless_response(QuicStatelessResponseKind kind, const net::SocketAddress &peer,
@@ -1600,21 +1570,21 @@ QuicUdpEndpoint::validate_initial_address(const QuicPacketHeader &packet,
     validation.original_destination_connection_id = packet.dcid;
 
     if (packet.token.empty()) {
-        if (options_.retry) {
+        if (server_options_.retry) {
             validation.action = QuicInitialValidationAction::SendRetry;
         }
         return validation;
     }
 
-    if (!options_.address_validation_key_set) {
-        if (options_.retry) {
+    if (!server_options_.address_validation_key_set) {
+        if (server_options_.retry) {
             validation.action = QuicInitialValidationAction::SendRetry;
         }
         return validation;
     }
 
-    auto checked = quic_validate_address_token(options_.address_validation_key, datagram.peer, quic_unix_seconds_now(),
-                                               packet.version, packet.token);
+    auto checked = quic_validate_address_token(server_options_.address_validation_key, datagram.peer,
+                                               quic_unix_seconds_now(), packet.version, packet.token);
     if (!checked) {
         return std::unexpected(checked.error());
     }
@@ -1634,7 +1604,7 @@ QuicUdpEndpoint::validate_initial_address(const QuicPacketHeader &packet,
             // RFC 9000 §8.1.3 requires an unrecognized token to be treated as
             // an unvalidated address; only an authenticated Retry token can be
             // rejected with INVALID_TOKEN under the stricter §8.1.2 rule.
-            if (options_.retry) {
+            if (server_options_.retry) {
                 validation.action = QuicInitialValidationAction::SendRetry;
             }
             return validation;
@@ -1649,7 +1619,7 @@ QuicUdpEndpoint::validate_initial_address(const QuicPacketHeader &packet,
                                                   : kInvalidAddressValidationTokenReason;
                 return validation;
             }
-            if (options_.retry) {
+            if (server_options_.retry) {
                 validation.action = QuicInitialValidationAction::SendRetry;
             }
             return validation;
@@ -1659,16 +1629,16 @@ QuicUdpEndpoint::validate_initial_address(const QuicPacketHeader &packet,
 }
 
 common::IoResult<void> QuicUdpEndpoint::queue_new_token(QuicConnection &connection, QuicPath &path) const noexcept {
-    if (!options_.issue_new_token) {
+    if (!server_options_.issue_new_token) {
         return {};
     }
-    if (!options_.address_validation_key_set) {
+    if (!server_options_.address_validation_key_set) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
     const std::uint64_t expires =
-            quic_unix_seconds_now() + static_cast<std::uint64_t>(options_.new_token_lifetime.count());
-    auto token = quic_create_address_token(options_.address_validation_key, path.remote, expires,
+            quic_unix_seconds_now() + static_cast<std::uint64_t>(server_options_.new_token_lifetime.count());
+    auto token = quic_create_address_token(server_options_.address_validation_key, path.remote, expires,
                                            QuicAddressTokenKind::NewToken, connection.version(), nullptr);
     if (!token) {
         return std::unexpected(token.error());
@@ -1693,13 +1663,13 @@ common::IoResult<void> QuicUdpEndpoint::queue_new_token(QuicConnection &connecti
 common::IoResult<QuicConnection *>
 QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicReceivedDatagram &datagram,
                                    const QuicInitialValidation &validation) noexcept {
-    if (!server_admission_enabled_ || options_.create_connection == nullptr) {
+    if (!server_admission_enabled_ || server_options_.create_connection == nullptr) {
         return std::unexpected(common::IoErr::NotSupported);
     }
     if (find_connection(packet.dcid) != nullptr) {
         return std::unexpected(common::IoErr::Already);
     }
-    if (active_connection_count_ >= options_.max_connections) {
+    if (active_connection_count_ >= endpoint_options_.max_connections) {
         ++rejected_connection_count_;
         return std::unexpected(common::IoErr::NoMem);
     }
@@ -1733,18 +1703,17 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
     conn_options.local_connection_id = local_connection_id;
     conn_options.remote_connection_id = packet.scid;
     conn_options.retry_source_connection_id = validation.retry_source_connection_id;
-    conn_options.transport = options_.transport;
-    conn_options.keepalive_interval = options_.keepalive_interval;
-    conn_options.transport.max_ack_delay = options_.max_ack_delay;
-    conn_options.transport.ack_delay_exponent = options_.ack_delay_exponent;
-    conn_options.recv_flow = options_.recv_flow;
-    conn_options.max_peer_bidirectional_streams = options_.transport.initial_max_streams_bidi;
-    conn_options.max_peer_unidirectional_streams = options_.transport.initial_max_streams_uni;
+    conn_options.transport = server_options_.transport;
+    conn_options.keepalive_interval = server_options_.keepalive_interval;
+    conn_options.recv_flow = server_options_.recv_flow;
+    conn_options.max_peer_bidirectional_streams = server_options_.transport.initial_max_streams_bidi;
+    conn_options.max_peer_unidirectional_streams = server_options_.transport.initial_max_streams_uni;
     conn_options.has_retry_source_connection_id = validation.retried;
     conn_options.initial_path_validated = validation.address_validated;
-    conn_options.server_tls = options_.tls;
+    conn_options.server_tls = server_options_.tls;
 
-    QuicConnection::Lease lease = options_.create_connection(options_.connection_owner, *this, conn_options);
+    QuicConnection::Lease lease =
+            server_options_.create_connection(server_options_.connection_owner, *this, conn_options);
     QuicConnection *connection = lease.get();
     if (connection == nullptr) {
         ++rejected_connection_count_;
@@ -1928,8 +1897,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
 
             const std::uint64_t expires =
-                    quic_unix_seconds_now() + static_cast<std::uint64_t>(options_.retry_token_lifetime.count());
-            auto token = quic_create_address_token(options_.address_validation_key, datagram.peer, expires,
+                    quic_unix_seconds_now() + static_cast<std::uint64_t>(server_options_.retry_token_lifetime.count());
+            auto token = quic_create_address_token(server_options_.address_validation_key, datagram.peer, expires,
                                                    QuicAddressTokenKind::Retry, packet->version, &packet->dcid);
             if (!token) {
                 ++dropped_datagram_count_;
@@ -1959,9 +1928,9 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
-                                          .capacity = kQuicUdpDefaultPlaintextBufferSize};
-            auto written = encode_invalid_token_close_packet(*this, *packet, datagram, validation->close_reason,
-                                                             out.data(), out.size(), plaintext);
+                                          .capacity = kQuicUdpPlaintextBufferSize};
+            auto written = encode_invalid_token_close_packet(*packet, validation->close_reason, out.data(), out.size(),
+                                                             plaintext);
             if (!written) {
                 ++dropped_datagram_count_;
                 return std::unexpected(written.error());
@@ -2166,39 +2135,67 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         }
 
         const std::size_t max_payload = quic_packet_payload_capacity(header, allowed);
-        auto frame_len = quic_output_frame_encoded_len(*source);
-        if (!frame_len) {
-            return std::unexpected(frame_len.error());
-        }
-        if (*frame_len > max_payload) {
-            continue;
-        }
 
-        QuicOutputFrame *frame = candidate.pending_frames.pop_front();
-        if (frame == nullptr) {
-            return std::unexpected(common::IoErr::Invalid);
+        // Coalesce the path's pending control frames into this one packet
+        // instead of spending a datagram per frame. This is a correctness
+        // requirement, not just efficiency: the first packet an endpoint
+        // puts on a path must carry a PATH_CHALLENGE of its own (RFC 9000
+        // §8.2.1), and answering an incoming probe with a PATH_RESPONSE-only
+        // packet leaves the new path unvalidated from this side until some
+        // later packet — peers that wait for the sender's challenge before
+        // migrating stall, and the interop runner's connectionmigration check
+        // rejects a challenge-less first packet outright. Frames whose
+        // packet-shaping flags differ from the front's (mtu-probe or
+        // minimum-length class) stay queued: they change the budget the
+        // front frame already fixed.
+        QuicOutputFrameList coalesced{};
+        std::size_t frames_len = 0;
+        bool payload_has_padding = false;
+        while (!candidate.pending_frames.empty()) {
+            QuicOutputFrame *next = candidate.pending_frames.front();
+            if (next->mtu_probe != source->mtu_probe || next->min_packet_len != source->min_packet_len) {
+                break;
+            }
+            auto next_len = quic_output_frame_encoded_len(*next);
+            if (!next_len) {
+                while (!coalesced.empty()) {
+                    candidate.pending_frames.push_front(*coalesced.pop_back());
+                }
+                return std::unexpected(next_len.error());
+            }
+            if (frames_len + *next_len > max_payload) {
+                break;
+            }
+            frames_len += *next_len;
+            payload_has_padding = payload_has_padding || next->type == QuicFrameType::Padding;
+            coalesced.push_back(*candidate.pending_frames.pop_front());
+        }
+        if (coalesced.empty()) {
+            // The front frame alone does not fit the packet budget; leave it
+            // queued for a fresh attempt with a larger allowance.
+            continue;
         }
 
         datagram = QuicSendDatagram{};
         datagram.data = data;
         datagram.capacity = allowed;
         datagram.path = &candidate;
-        datagram.mtu_probe = frame->mtu_probe;
+        datagram.mtu_probe = source->mtu_probe;
 
         QuicPacketEncodeSpec spec{};
         spec.level = QuicEncryptionLevel::Application;
         spec.dcid = candidate.remote_connection_id;
         spec.scid = connection.local_connection_id();
-        spec.frames = frame;
-        spec.frame_count = 1;
+        spec.frame_queue = &coalesced;
         spec.min_packet_len = min_packet_len;
         spec.max_packet_len = allowed;
 
-        QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
-                                      .capacity = kQuicUdpDefaultPlaintextBufferSize};
+        QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(), .capacity = kQuicUdpPlaintextBufferSize};
         auto encoded = quic_encode_packet(connection, spec, plaintext, datagram.data, datagram.capacity);
         if (!encoded) {
-            candidate.pending_frames.push_front(*frame);
+            while (!coalesced.empty()) {
+                candidate.pending_frames.push_front(*coalesced.pop_back());
+            }
             datagram = QuicSendDatagram{};
             datagram.data = data;
             datagram.capacity = capacity;
@@ -2209,11 +2206,21 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         }
 
         const QuicTime now = quic_time_ms(loop_.now());
-        frame->packet_number = encoded->packet_number;
-        frame->send_time = now;
-        frame->packet_ack_eliciting = encoded->ack_eliciting;
-        frame->packet_len = encoded->ack_eliciting ? static_cast<std::uint32_t>(encoded->packet_len) : 0;
-        space.sending_frames.push_back(*frame);
+        std::size_t frame_count = 0;
+        bool accounted_packet = false;
+        while (!coalesced.empty()) {
+            QuicOutputFrame *frame = coalesced.pop_front();
+            frame->packet_number = encoded->packet_number;
+            frame->send_time = now;
+            frame->packet_ack_eliciting = encoded->ack_eliciting;
+            frame->packet_len = 0;
+            if (encoded->ack_eliciting && !accounted_packet && quic_output_frame_ack_eliciting(frame->type)) {
+                frame->packet_len = static_cast<std::uint32_t>(encoded->packet_len);
+                accounted_packet = true;
+            }
+            space.sending_frames.push_back(*frame);
+            ++frame_count;
+        }
 
         QuicSendPacketRecord &packet = datagram.packets[0];
         packet = QuicSendPacketRecord{};
@@ -2221,11 +2228,11 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         packet.length = encoded->packet_len;
         packet.packet_number = encoded->packet_number;
         packet.ack_eliciting = encoded->ack_eliciting;
-        packet.frame_count = 1;
+        packet.frame_count = frame_count;
 
         datagram.length = encoded->packet_len;
         datagram.packet_count = 1;
-        datagram.pacing_controlled = encoded->ack_eliciting || frame->type == QuicFrameType::Padding;
+        datagram.pacing_controlled = encoded->ack_eliciting || payload_has_padding;
         datagram.spec.buf = datagram.data;
         datagram.spec.len = datagram.length;
         datagram.spec.peer = candidate.remote;
@@ -2366,7 +2373,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             continue;
         }
         std::uint8_t *packet_payload = send_plaintext_buffer_.get();
-        constexpr std::size_t packet_payload_cap = kQuicUdpDefaultPlaintextBufferSize;
+        constexpr std::size_t packet_payload_cap = kQuicUdpPlaintextBufferSize;
         if (packet_payload == nullptr || max_payload > packet_payload_cap) {
             rollback_encoded();
             return std::unexpected(common::IoErr::NoMem);
@@ -2477,7 +2484,14 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             }
             payload_len += *written;
             ++packet.frame_count;
-            if (frame->pto_probe) {
+            if (frame->pto_probe && frame->type == QuicFrameType::Ping) {
+                // A queued PING probe isolates itself into its own packet so a
+                // PTO expiration produces two separate probe packets (RFC 9002
+                // §6.2.2). PTO-retransmitted CRYPTO keeps the coalesced shape
+                // of the original flight instead: one padded datagram carries
+                // the whole retransmission, which matters under loss and the
+                // anti-amplification limit where one frame per packet burns
+                // budget 1.5x faster and needs every small datagram delivered.
                 break;
             }
         }

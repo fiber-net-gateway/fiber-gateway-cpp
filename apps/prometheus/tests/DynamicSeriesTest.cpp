@@ -59,6 +59,7 @@ TEST(DynamicSeriesTest, ValidatesConfigurationAndTypedBindings) {
                                         {.mode = SeriesMode::Static, .max_series = 0, .max_storage_bytes = 1})
                       .error(),
               IoErr::Invalid);
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): the out-of-range mode is the rejection under test
     EXPECT_EQ(registry.register_counter("bad_total", "", {}, {static_cast<SeriesMode>(99), 2}).error(), IoErr::Invalid);
     EXPECT_EQ(registry.register_counter("bad_total", "", kNames,
                                         {SeriesMode::Lru, std::numeric_limits<std::size_t>::max()})

@@ -10,6 +10,9 @@
 
 #include <fiber/net/IpAddress.h>
 #include <fiber/quic/QuicPacketProcessor.h>
+#if FIBER_ENABLE_QLOG
+#include <fiber/quic/QuicQlog.h>
+#endif
 #include "quic/QuicCrypto.h"
 #include "quic/QuicPacketCodec.h"
 #include "quic/QuicTransportCodec.h"
@@ -144,10 +147,11 @@ fiber::quic::QuicConnection::Options application_server_options(const fiber::qui
 }
 
 struct ApplicationPacketTestContext {
-    ApplicationPacketTestContext() :
+    explicit ApplicationPacketTestContext(
+            fiber::quic::QuicUdpEndpoint &server_endpoint = fiber::test::quic_endpoint()) :
         server_cid(cid_from_hex("0102030405060708")), client_cid(cid_from_hex("1112131415161718")),
         client(fiber::test::quic_endpoint(), application_client_options(server_cid, client_cid)),
-        server(fiber::test::quic_endpoint(), application_server_options(server_cid, client_cid)) {
+        server(server_endpoint, application_server_options(server_cid, client_cid)) {
         for (std::size_t i = 0; i < secret.size(); ++i) {
             secret[i] = static_cast<std::uint8_t>(i + 1);
         }
@@ -424,6 +428,8 @@ TEST(QuicPacketProcessorTest, ProcessesApplicationPingPacket) {
         ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
                                                             fiber::quic::QuicEncryptionLevel::Application, false, suite,
                                                             secret.data(), 32, fiber::quic::kQuicV1Spec));
+        // The server only processes 1-RTT once its handshake is complete.
+        server.confirm_handshake();
 
         fiber::quic::QuicOutputFrame frame{};
         frame.type = fiber::quic::QuicFrameType::Ping;
@@ -457,10 +463,185 @@ TEST(QuicPacketProcessorTest, ProcessesApplicationPingPacket) {
     });
 }
 
+// RFC 9001 §5.7: a server must not process incoming 1-RTT packets before the
+// TLS handshake is complete, so it cannot acknowledge them either. An early
+// ACK would confirm the client's handshake (§4.1.2: an acknowledgement for a
+// 1-RTT packet), letting the client discard its Handshake keys (§4.9.2)
+// while this server still misses the client's Finished — if that datagram
+// was lost, neither side can complete the handshake and both idle out.
+// The gated packet is authenticated and counts toward anti-amplification,
+// but its packet number never enters the ACK ranges, so it can never be
+// acknowledged; the peer retransmits under a new number once the handshake
+// completes.
+TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletes) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ApplicationPacketTestContext context;
+        ASSERT_TRUE(context.init_keys());
+
+        const std::array<std::uint8_t, 1> payload{0x01}; // PING
+        for (int gated = 0; gated < 2; ++gated) {
+            auto encoded = context.encode(payload.data(), payload.size(), 1);
+            ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+            auto received = received_datagram(context.datagram.data(), encoded->packet_len);
+            auto result = fiber::quic::quic_process_datagram(context.server, received,
+                                                             static_cast<std::uint8_t>(context.server_cid.size()));
+            ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+            EXPECT_EQ(result->packet_count, 1U);
+            EXPECT_EQ(result->frame_count, 0U);
+            EXPECT_FALSE(result->ack_eliciting);
+            EXPECT_FALSE(result->send_ack);
+            EXPECT_FALSE(result->send_output);
+        }
+
+        // No ACK state was created for the gated packets: the peer must
+        // retransmit them under new packet numbers. (No Initial packet was
+        // ever delivered either, so the connection never left Init.)
+        const auto &space = context.server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        EXPECT_EQ(space.pending_ack, fiber::quic::kUnsetPacketNumber);
+        EXPECT_EQ(space.ack_range_count, 0U);
+        EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Init);
+
+        // Once the handshake completes the traffic flows again: a
+        // retransmission under a new packet number is processed and ACKed,
+        // and the ACK range holds only that packet number.
+        context.server.confirm_handshake();
+        auto encoded = context.encode(payload.data(), payload.size(), 1);
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        auto received = received_datagram(context.datagram.data(), encoded->packet_len);
+        auto result = fiber::quic::quic_process_datagram(context.server, received,
+                                                         static_cast<std::uint8_t>(context.server_cid.size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+        EXPECT_TRUE(result->ack_eliciting);
+        EXPECT_TRUE(result->send_ack);
+        EXPECT_EQ(space.largest_range, encoded->packet_number);
+        EXPECT_EQ(space.first_range, 0U);
+    });
+}
+
+#if FIBER_ENABLE_QLOG
+TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletesEmitsQlogDrop) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct CaptureSink {
+            std::vector<std::string> records{};
+
+            static bool write_record(void *ctx, const char *data, std::size_t len) noexcept {
+                static_cast<CaptureSink *>(ctx)->records.emplace_back(data, len);
+                return true;
+            }
+            static void flush(void * /*unused*/) noexcept {}
+            static void destroy(void * /*unused*/) noexcept {}
+
+            static fiber::quic::QuicQlogSink open(void *ctx, fiber::quic::QuicConnectionRole /*unused*/,
+                                                  const fiber::quic::QuicConnectionId & /*unused*/,
+                                                  const fiber::net::SocketAddress & /*unused*/,
+                                                  std::uint32_t /*unused*/) noexcept {
+                static const fiber::quic::QuicQlogSinkOps kOps{
+                        .write_record = &CaptureSink::write_record,
+                        .flush = &CaptureSink::flush,
+                        .destroy = &CaptureSink::destroy,
+                };
+                return fiber::quic::QuicQlogSink{.ctx = ctx, .ops = &kOps};
+            }
+        };
+
+        CaptureSink sink;
+        fiber::quic::QuicUdpEndpoint qlog_endpoint(fiber::event::EventLoop::current());
+        fiber::quic::QuicUdpEndpoint::EndpointOptions ep_opts{};
+        ep_opts.bind_addr = loopback(0);
+        ep_opts.qlog = fiber::quic::QuicQlogFactory{.ctx = &sink, .open_connection = &CaptureSink::open};
+        ASSERT_TRUE(qlog_endpoint.init(ep_opts).has_value());
+
+        ApplicationPacketTestContext context(qlog_endpoint);
+        ASSERT_TRUE(context.init_keys());
+        ASSERT_NE(context.server.qlog(), nullptr);
+
+        const std::array<std::uint8_t, 1> payload{0x01}; // PING
+        auto encoded = context.encode(payload.data(), payload.size(), 1);
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        auto received = received_datagram(context.datagram.data(), encoded->packet_len);
+        auto result = fiber::quic::quic_process_datagram(context.server, received,
+                                                         static_cast<std::uint8_t>(context.server_cid.size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+        EXPECT_EQ(result->frame_count, 0U);
+
+        bool saw_unexpected_drop = false;
+        for (const std::string &record: sink.records) {
+            if (record.contains("\"name\":\"quic:packet_dropped\"") &&
+                record.contains("\"trigger\":\"unexpected_packet\"")) {
+                saw_unexpected_drop = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_unexpected_drop);
+    });
+}
+#endif
+
+// RFC 9001 §4.9: when a packet-number space is discarded, the peer stops
+// acknowledging it (it drops the keys), so unacknowledged frames released
+// with the space must also give back their in-flight bytes. Leaving them
+// counted pins in_flight at the pre-discard value while the congestion
+// window only ever shrinks, so eventually in_flight >= window blocks every
+// congestion-controlled frame — stream data, HANDSHAKE_DONE, new-session
+// tickets — for the rest of the connection's life. Observed as a 30 s
+// full-deadlock against picoquic under the interop runner's 30 % corruption
+// scenario: the server finished its handshake with ~2.7 KiB of unacknowledged
+// Initial/Handshake crypto bytes counted forever, then sent nothing but
+// congestion-exempt probes until both endpoints idle-timed out.
+TEST(QuicPacketProcessorTest, DiscardingHandshakeSpaceReleasesInFlightBytes) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ApplicationPacketTestContext context;
+        ASSERT_TRUE(context.init_keys());
+
+        // The client's retransmitted Finished sits unacknowledged in the
+        // Handshake space: the server's ACK for it was lost in flight.
+        auto &handshake = context.client.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        fiber::quic::QuicOutputFrame *finished = handshake.alloc_frame();
+        ASSERT_NE(finished, nullptr);
+        finished->type = fiber::quic::QuicFrameType::Crypto;
+        finished->packet_number = 0;
+        finished->packet_len = 1200;
+        finished->send_time = fiber::quic::QuicTime{10};
+        finished->packet_ack_eliciting = true;
+        handshake.next_packet_number = 1;
+        handshake.sent_frames.push_back(*finished);
+        fiber::quic::quic_congestion_on_packet_sent(context.client.congestion(), 1200, true, false);
+        ASSERT_EQ(context.client.congestion().in_flight, 1200U);
+
+        // The server's HANDSHAKE_DONE confirms the client's handshake and
+        // discards the Handshake space (keys, queues and frames).
+        const std::array<std::uint8_t, 1> handshake_done{
+                static_cast<std::uint8_t>(fiber::quic::QuicFrameType::HandshakeDone)};
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        spec.dcid = context.client_cid;
+        spec.payload = handshake_done.data();
+        spec.payload_len = handshake_done.size();
+        spec.payload_frame_count = 1;
+        spec.payload_ack_eliciting = true;
+        std::array<std::uint8_t, 256> datagram{};
+        std::array<std::uint8_t, 256> encode_plaintext{};
+        auto encoded = fiber::quic::quic_encode_packet(
+                context.server, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()},
+                datagram.data(), datagram.size());
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        auto received = received_datagram(datagram.data(), encoded->packet_len);
+        auto result = fiber::quic::quic_process_datagram(context.client, received,
+                                                         static_cast<std::uint8_t>(context.client_cid.size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+
+        EXPECT_TRUE(context.client.handshake_confirmed());
+        EXPECT_TRUE(handshake.sent_frames.empty());
+        // The released frame's bytes leave in_flight with the space.
+        EXPECT_EQ(context.client.congestion().in_flight, 0U);
+    });
+}
+
 TEST(QuicPacketProcessorTest, ParsesNextPacketAfterSkippingPreparsedHandshakeWithoutKeys) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
+        context.server.confirm_handshake();
         const std::array<std::uint8_t, 1> payload{0x01};
         auto encoded = context.encode(payload.data(), payload.size(), 1);
         ASSERT_TRUE(encoded.has_value());
@@ -503,6 +684,7 @@ TEST(QuicPacketProcessorTest, MalformedApplicationTailClosesWithFrameEncodingErr
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
+        context.server.confirm_handshake();
 
         const std::array<std::uint8_t, 2> payload{0x01, 0x1f}; // PING, then unknown frame type
         auto encoded = context.encode(payload.data(), payload.size(), 2);
@@ -528,6 +710,7 @@ TEST(QuicPacketProcessorTest, DisallowedApplicationFrameClosesWithProtocolViolat
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
+        context.server.confirm_handshake();
 
         const std::array<std::uint8_t, 1> payload{
                 static_cast<std::uint8_t>(fiber::quic::QuicFrameType::HandshakeDone),
@@ -607,11 +790,11 @@ TEST(QuicPacketProcessorTest, MalformedKeyUpdatePacketDoesNotRotateKeys) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         ASSERT_TRUE(context.client.key_phase());
         ASSERT_FALSE(context.server.key_phase());
@@ -637,11 +820,11 @@ TEST(QuicPacketProcessorTest, AppliesAuthenticatedPeerKeyUpdate) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         const std::array<std::uint8_t, 1> payload{0x01};
         auto encoded = context.encode(payload.data(), payload.size(), 1);
@@ -664,8 +847,8 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_key_pair(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
         const std::array<std::uint8_t, 1> payload{0x01};
@@ -673,7 +856,7 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
         ASSERT_TRUE(previous.has_value()) << static_cast<int>(previous.error());
         std::array<std::uint8_t, 256> previous_datagram = context.datagram;
 
-        context.client.crypto().promote_application_keys();
+        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
         context.client.crypto().epoch().phase = true;
         auto current = context.encode(payload.data(), payload.size(), 1);
         ASSERT_TRUE(current.has_value()) << static_cast<int>(current.error());
@@ -827,6 +1010,9 @@ TEST(QuicPacketProcessorTest, ConnectionCloseDuringGracefulShutdownEntersDrainin
                                                             fiber::quic::QuicEncryptionLevel::Application, false, suite,
                                                             secret.data(), 32, fiber::quic::kQuicV1Spec));
         ASSERT_TRUE(server.mark_established().has_value());
+        // A server confirms its handshake in the same transition that
+        // establishes it; 1-RTT frames only flow once confirmed.
+        server.confirm_handshake();
 
         fiber::quic::QuicStreamFrame stream_frame{};
         stream_frame.stream_id = 0;
@@ -891,6 +1077,9 @@ TEST(QuicPacketProcessorTest, PathChallengeQueuesPathResponse) {
         ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
                                                             fiber::quic::QuicEncryptionLevel::Application, false, suite,
                                                             secret.data(), 32, fiber::quic::kQuicV1Spec));
+        // Path challenges arrive on 1-RTT, which the server only processes
+        // once its handshake is complete.
+        server.confirm_handshake();
 
         fiber::quic::QuicOutputFrame frame{};
         frame.type = fiber::quic::QuicFrameType::PathChallenge;

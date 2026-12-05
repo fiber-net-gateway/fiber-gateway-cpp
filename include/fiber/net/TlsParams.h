@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../common/IoError.h"
+#include "../tls/TlsConfig.h"
 #include "../tls/handshake/TlsHandshakeMessage.h"
 
 namespace fiber::tls {
@@ -59,6 +60,16 @@ struct TlsClientParam {
     std::span<const std::string_view> alpn{};
     std::string_view server_name{};
     std::string_view verify_name{};
+    // NSS Key Log export (tls::TlsKeylogCallback): forwarded into the engine
+    // config, fires at every TLS 1.3 derivation point. Null (default) = zero
+    // overhead. Borrowed like the rest — must stay valid until the handshake
+    // co_returns.
+    tls::TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
+    // Cipher suite preference override, forwarded into the engine config:
+    // empty = engine default, non-empty = offer exactly these TLS 1.3
+    // suites. Borrowed — must stay valid until the handshake co_returns.
+    std::span<const std::uint16_t> cipher_suites{};
 };
 
 inline constexpr std::chrono::milliseconds kDefaultTlsHandshakeTimeout{10000};
@@ -161,6 +172,12 @@ struct TlsServerParam {
     // valid until the handshake co_returns. Immutable after construction, and
     // mint/open are lock-free, so one service may be shared by every worker.
     const tls::TlsTicketService *ticket_service = nullptr;
+    // NSS Key Log export (tls::TlsKeylogCallback): forwarded into the engine
+    // config, fires at every TLS 1.3 derivation point. Null (default) = zero
+    // overhead. Borrowed like the rest — must stay valid until the handshake
+    // co_returns.
+    tls::TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
 
     [[nodiscard]] bool enabled() const noexcept { return configure_callback != nullptr; }
 };

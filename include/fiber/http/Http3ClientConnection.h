@@ -59,6 +59,8 @@ struct Http3ClientConnectOptions {
     std::chrono::milliseconds keepalive_interval{0};
     std::chrono::milliseconds handshake_timeout{net::kDefaultTlsHandshakeTimeout};
     bool allow_insecure = false;
+    tls::TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
     // QUIC version selection (feature/quic_v2.md D1): connect_negotiating()
     // tries the preference in order, restarting a fresh connection on a
     // Version Negotiation packet (RFC 9368 §2.1). A direct connect() keeps
@@ -197,6 +199,8 @@ private:
     const net::SocketAddress remote_addr_;
     const std::chrono::milliseconds handshake_timeout_;
     const bool allow_insecure_;
+    const tls::TlsKeylogCallback keylog_ = nullptr;
+    void *const keylog_ctx_ = nullptr;
     // Set by the constructor when the endpoint could not allocate an identity;
     // surfaced by connect().
     common::IoErr identity_error_ = common::IoErr::None;

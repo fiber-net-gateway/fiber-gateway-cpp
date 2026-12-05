@@ -10,3 +10,4 @@
 /ai-server.env
 /fuzz/corpus
 /work
+__pycache__/

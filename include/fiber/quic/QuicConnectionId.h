@@ -13,7 +13,20 @@ namespace fiber::quic {
 
 class QuicConnection;
 
-inline constexpr std::size_t kQuicConnectionIdLength = kMaxConnectionIdLength;
+// Length of the Connection IDs this stack issues (server SCID, NEW_CONNECTION_ID,
+// Retry SCID). 8 is the de-facto convention (picoquic, s2n-quic; ngtcp2 stays
+// below 20 as well) and deliberately NOT the RFC maximum: Wireshark's QUIC
+// dissector guesses the DCID length of an unknown short header as
+// MIN(20, payload-18) and, when that guess lands exactly on the real length,
+// resolves the packet straight through the connection-ID map — which skips the
+// migration attach (conversation_add_proto_data) it otherwise performs while
+// decrementing the guess to a known length. With 20-byte CIDs a migrated flow
+// from a zero-length-SCID peer (quic-go) then cannot be associated at all on
+// the new path, and the interop runner's rebind checks — which read
+// PATH_CHALLENGE frames off the server-side trace — see no decrypted frames.
+// Any length strictly below 20 routes the first new-path packet through the
+// decrement loop and attaches the conversation.
+inline constexpr std::size_t kQuicConnectionIdLength = 8;
 inline constexpr std::size_t kQuicLocalConnectionIdSlotCount = 3;
 // Capacity for peer-issued CIDs we track per connection (RFC 9000 §5.1.1).
 // Sized larger than the advertised active_connection_id_limit so that a peer

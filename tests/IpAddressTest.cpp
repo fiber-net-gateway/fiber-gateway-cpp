@@ -66,6 +66,24 @@ TEST(IpAddressTest, MulticastDetection) {
     EXPECT_FALSE(v4_other.is_multicast());
 }
 
+TEST(IpAddressTest, V4MappedDetection) {
+    // ::ffff:192.0.2.1
+    const auto mapped = fiber::net::IpAddress::v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 0, 2, 1});
+    EXPECT_TRUE(mapped.is_v4_mapped());
+
+    // ::ffff:0:0 stays inside the /96 even with zero host bits.
+    const auto mapped_zero = fiber::net::IpAddress::v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0});
+    EXPECT_TRUE(mapped_zero.is_v4_mapped());
+
+    EXPECT_FALSE(fiber::net::IpAddress::loopback_v6().is_v4_mapped());
+    EXPECT_FALSE(fiber::net::IpAddress::any_v6().is_v4_mapped());
+    EXPECT_FALSE(fiber::net::IpAddress::v4({192, 0, 2, 1}).is_v4_mapped());
+
+    // ::x:y (translation prefix, zeros then non-FF marker) is not v4-mapped.
+    const auto translated = fiber::net::IpAddress::v6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 192, 0, 2, 1});
+    EXPECT_FALSE(translated.is_v4_mapped());
+}
+
 TEST(IpAddressTest, ToStringViewMatchesToString) {
     const std::array<fiber::net::IpAddress, 5> addresses = {
             fiber::net::IpAddress::v4({192, 168, 0, 1}),

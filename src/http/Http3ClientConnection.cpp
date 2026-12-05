@@ -30,7 +30,7 @@ std::uint32_t effective_qpack_string_limit(std::size_t max_header_field_size) no
 Http3ClientConnection::Http3ClientConnection(Http3Client &client, const Http3ClientConnectOptions &options) noexcept :
     client_(client), server_name_(options.server_name), verify_name_(options.verify_name),
     remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
-    allow_insecure_(options.allow_insecure),
+    allow_insecure_(options.allow_insecure), keylog_(options.keylog), keylog_ctx_(options.keylog_ctx),
     quic_(client.endpoint(), own_quic_options(make_quic_options(client, options, identity_error_), this)),
     local_stream_gate_(quic_),
     control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
@@ -42,8 +42,8 @@ Http3ClientConnection::Http3ClientConnection(Http3Client &client, const quic::Qu
                                              const Http3ClientConnectOptions &options) noexcept :
     client_(client), server_name_(options.server_name), verify_name_(options.verify_name),
     remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
-    allow_insecure_(options.allow_insecure), quic_(client.endpoint(), own_quic_options(quic_options, this)),
-    local_stream_gate_(quic_),
+    allow_insecure_(options.allow_insecure), keylog_(options.keylog), keylog_ctx_(options.keylog_ctx),
+    quic_(client.endpoint(), own_quic_options(quic_options, this)), local_stream_gate_(quic_),
     control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
     drain_timeout_(client.options().drain_timeout), max_header_field_size_(client.options().max_header_field_size),
     max_header_list_size_(client.options().max_header_list_size),
@@ -262,6 +262,8 @@ async::Task<Http3ClientConnectResult> Http3ClientConnection::connect() noexcept 
     params.tls.alpn = client_.alpn();
     params.tls.server_name = server_name_;
     params.tls.verify_name = verify_name_;
+    params.tls.keylog = keylog_;
+    params.tls.keylog_ctx = keylog_ctx_;
     params.allow_insecure = allow_insecure_;
     params.resumption_session = &cached.session;
     params.token = cached.token;

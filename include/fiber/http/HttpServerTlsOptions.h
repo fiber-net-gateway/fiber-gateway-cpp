@@ -31,6 +31,8 @@ struct HttpServerTlsOptions {
     int min_version = 0x0303; // TLS 1.2
     int max_version = 0x0304; // TLS 1.3
     bool enable_early_data = false;
+    tls::TlsKeylogCallback keylog = nullptr;
+    void *keylog_ctx = nullptr;
     // Stateless session tickets (09 §6). Empty (the default) = tickets off:
     // the server sends no NewSessionTicket and resumes nothing. Non-empty is
     // validated at server start (hex width, unique ids, at most 8 keys) and

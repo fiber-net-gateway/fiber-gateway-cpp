@@ -30,12 +30,16 @@ struct TlsServerParam;
 
 namespace fiber::quic {
 
-inline constexpr std::size_t kQuicUdpDefaultReadBufferSize = 65536;
-inline constexpr std::size_t kQuicUdpDefaultRecvBatchSize = 16;
-inline constexpr std::size_t kQuicUdpDefaultPlaintextBufferSize = 65536;
-inline constexpr std::size_t kQuicUdpDefaultMaxRecvDatagramsPerWakeup = 64;
-inline constexpr std::size_t kQuicUdpDefaultMaxRecvBytesPerWakeup =
-        static_cast<const std::size_t>(static_cast<const std::size_t>(256 * 1024));
+inline constexpr std::size_t kQuicUdpReadBufferSize = 65536;
+inline constexpr std::size_t kQuicUdpRecvBatchSize = 16;
+inline constexpr std::size_t kQuicUdpPlaintextBufferSize = 65536;
+inline constexpr std::size_t kQuicUdpMaxRecvDatagramsPerWakeup = 64;
+inline constexpr std::size_t kQuicUdpMaxRecvBytesPerWakeup = std::size_t{256} * 1024;
+static_assert(kQuicUdpReadBufferSize > 0);
+static_assert(kQuicUdpRecvBatchSize > 0 && kQuicUdpRecvBatchSize <= net::kUdpMaxBatchSize);
+static_assert(kQuicUdpPlaintextBufferSize > 0);
+static_assert(kQuicUdpMaxRecvDatagramsPerWakeup > 0);
+static_assert(kQuicUdpMaxRecvBytesPerWakeup > 0);
 inline constexpr std::size_t kQuicStatelessResetSecretLength = 32;
 // Stateless reset packet sizing, matching nginx (ngx_event_quic_output.c):
 // NGX_QUIC_MIN_PKT_LEN (41 = 21 + 20-byte server CID) is the smallest short
@@ -92,9 +96,6 @@ public:
         std::size_t max_connections = 1024;
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
-        std::size_t max_recv_datagrams_per_wakeup = kQuicUdpDefaultMaxRecvDatagramsPerWakeup;
-        std::size_t max_recv_bytes_per_wakeup = kQuicUdpDefaultMaxRecvBytesPerWakeup;
-        std::size_t recv_batch_size = kQuicUdpDefaultRecvBatchSize;
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
@@ -109,7 +110,7 @@ public:
         // Deployed Versions). Ordered by preference; every entry must resolve
         // via quic_version_spec (init rejects the options otherwise). Default
         // {v1, v2} (feature/quic_v2.md D2); narrow to v1 only for legacy
-        // deployments. Mirrored on the legacy Options aggregate.
+        // deployments.
         std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
         std::size_t supported_version_count = 2;
         // Compatible version negotiation (RFC 9368 §2.3, feature/quic_v2.md
@@ -127,54 +128,12 @@ public:
         std::chrono::seconds retry_token_lifetime{3};
         std::chrono::seconds new_token_lifetime{600};
         void *connection_owner = nullptr;
-        QuicConnection::Lease (*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
-                                                   const QuicConnection::Options &options) noexcept = nullptr;
-    };
-
-    // Compatibility aggregate for existing server users. New code should use
-    // EndpointOptions and, when accepting connections, ServerAdmissionOptions.
-    struct Options {
-        net::SocketAddress bind_addr{};
-        std::size_t max_connections = 1024;
-        const net::TlsServerParam *tls = nullptr;
-        net::UdpBindOptions udp{.reuse_addr = false};
-        QuicSendScheduler::Options send{};
-        QuicTransportSettings transport{};
-        std::chrono::milliseconds keepalive_interval{0};
-        QuicRecvFlowControlSettings recv_flow{};
-        std::chrono::milliseconds max_ack_delay{25};
-        std::uint64_t ack_delay_exponent = 3;
-        std::size_t max_recv_datagrams_per_wakeup = kQuicUdpDefaultMaxRecvDatagramsPerWakeup;
-        std::size_t max_recv_bytes_per_wakeup = kQuicUdpDefaultMaxRecvBytesPerWakeup;
-        std::size_t recv_batch_size = kQuicUdpDefaultRecvBatchSize;
-        std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
-        bool retry = false;
-        bool issue_new_token = false;
-        // Wire versions this endpoint accepts and advertises — Version
-        // Negotiation replies, Initial admission, and the server's
-        // version_information Available Versions (RFC 9368 §5: Fully
-        // Deployed Versions). Ordered by preference; every entry must resolve
-        // via quic_version_spec (init rejects the options otherwise). Default
-        // {v1, v2} (feature/quic_v2.md D2); narrow to v1 only for legacy
-        // deployments.
-        std::array<std::uint32_t, kQuicMaxEndpointVersions> supported_versions{kQuicVersion1, kQuicVersion2};
-        std::size_t supported_version_count = 2;
-        bool compatible_version_negotiation = true;
-        bool address_validation_key_set = false;
-        std::array<std::uint8_t, kQuicAddressValidationKeyLength> address_validation_key{};
-        bool stateless_reset_secret_set = false;
-        std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
-        StatelessResponseLimits stateless_response_limits{};
-        std::chrono::seconds retry_token_lifetime{3};
-        std::chrono::seconds new_token_lifetime{600};
-        void *connection_owner = nullptr;
         // Required. The endpoint never allocates QuicConnection itself; this
         // callback must construct the connection on the given endpoint and
         // return an owning lease whose destroy callback releases the concrete
         // connection storage when ref_count reaches zero.
         QuicConnection::Lease (*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
                                                    const QuicConnection::Options &options) noexcept = nullptr;
-        QuicQlogFactory qlog{};
     };
 
     // The endpoint, every connection it hosts and the send scheduler all run
@@ -196,7 +155,6 @@ public:
     [[nodiscard]] common::IoResult<void> init(const EndpointOptions &endpoint_options) noexcept;
     [[nodiscard]] common::IoResult<void> init(const EndpointOptions &endpoint_options,
                                               const ServerAdmissionOptions &server_options) noexcept;
-    [[nodiscard]] common::IoResult<void> init(const Options &options) noexcept;
     // Starts callback-driven I/O and must run on the endpoint's event loop.
     [[nodiscard]] common::IoResult<void> start() noexcept;
     // Graceful teardown, on the endpoint's loop: stops admitting connections,
@@ -216,7 +174,7 @@ public:
     [[nodiscard]] bool running() const noexcept { return started_ && !closing_; }
     [[nodiscard]] event::EventLoop &loop() const noexcept { return loop_; }
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept;
-    [[nodiscard]] const QuicQlogFactory &qlog_factory() const noexcept { return options_.qlog; }
+    [[nodiscard]] const QuicQlogFactory &qlog_factory() const noexcept { return endpoint_options_.qlog; }
     [[nodiscard]] std::size_t active_connection_count() const noexcept { return active_connection_count_; }
     [[nodiscard]] std::size_t dropped_datagram_count() const noexcept { return dropped_datagram_count_; }
     [[nodiscard]] std::size_t rejected_connection_count() const noexcept { return rejected_connection_count_; }
@@ -254,11 +212,11 @@ public:
     // local CID that is unique in this endpoint's index and differs from the
     // ODCID. Nothing is registered until the connection built with them calls
     // connect().
-    // The validated supported-version list from Options (span into options_).
+    // The validated supported-version list from ServerAdmissionOptions.
     [[nodiscard]] std::span<const std::uint32_t> supported_versions() const noexcept;
     void note_compatible_version_switch() noexcept { ++compatible_version_switch_count_; }
     [[nodiscard]] bool compatible_version_negotiation() const noexcept {
-        return options_.compatible_version_negotiation;
+        return server_options_.compatible_version_negotiation;
     }
 
     [[nodiscard]] common::IoResult<QuicClientIdentity> allocate_client_identity() noexcept;
@@ -341,6 +299,8 @@ private:
     [[nodiscard]] static const QuicConnectionIdIndex *
     index_from_dcid_hook(const common::IntrusiveRbTreeHook *hook) noexcept;
 
+    [[nodiscard]] common::IoResult<void> init_internal(const EndpointOptions &endpoint_options,
+                                                       const ServerAdmissionOptions *server_options) noexcept;
     void detach_connection(QuicConnection &connection) noexcept;
     void force_detach_connection(QuicConnection &connection) noexcept;
     [[nodiscard]] common::IoResult<QuicConnectionId> generate_connection_id() noexcept;
@@ -405,11 +365,12 @@ private:
     [[nodiscard]] static bool should_delay_ack(const QuicConnection &connection, const QuicPacketNumberSpace &space,
                                                QuicTime now) noexcept;
 
-    Options options_{};
+    EndpointOptions endpoint_options_{};
+    ServerAdmissionOptions server_options_{};
     event::EventLoop &loop_;
     std::unique_ptr<net::UdpSocket> socket_{};
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
-    std::array<net::UdpPacketRecvSlot, net::kUdpMaxBatchSize> recv_slots_{};
+    std::array<net::UdpPacketRecvSlot, kQuicUdpRecvBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;
     std::size_t recv_pending_count_ = 0;
     std::unique_ptr<std::uint8_t[]> send_plaintext_buffer_{};

@@ -308,7 +308,7 @@ namespace {
 
 // Hand-built version_information wire: varint id 0x11, varint length, then
 // Chosen Version + Available Versions, each 4 bytes big-endian.
-std::vector<std::uint8_t> version_information_bytes(std::initializer_list<std::uint32_t> versions) {
+std::vector<std::uint8_t> version_information_bytes(const std::uint32_t *versions, std::size_t count) {
     std::vector<std::uint8_t> body;
     const auto push32 = [&body](std::uint32_t value) {
         body.push_back(static_cast<std::uint8_t>(value >> 24U));
@@ -316,14 +316,29 @@ std::vector<std::uint8_t> version_information_bytes(std::initializer_list<std::u
         body.push_back(static_cast<std::uint8_t>(value >> 8U));
         body.push_back(static_cast<std::uint8_t>(value));
     };
-    for (const std::uint32_t version: versions) {
-        push32(version);
+    for (std::size_t i = 0; i < count; ++i) {
+        push32(versions[i]);
     }
     std::vector<std::uint8_t> wire;
     wire.push_back(0x11);
-    wire.push_back(static_cast<std::uint8_t>(body.size()));
+    // varint length: 34 entries make a 136-byte body, past the one-byte form.
+    const std::size_t len = body.size();
+    if (len < 64) {
+        wire.push_back(static_cast<std::uint8_t>(len));
+    } else {
+        wire.push_back(static_cast<std::uint8_t>(0x40U | (len >> 8U)));
+        wire.push_back(static_cast<std::uint8_t>(len & 0xffU));
+    }
     wire.insert(wire.end(), body.begin(), body.end());
     return wire;
+}
+
+std::vector<std::uint8_t> version_information_bytes(std::initializer_list<std::uint32_t> versions) {
+    return version_information_bytes(versions.begin(), versions.size());
+}
+
+std::vector<std::uint8_t> version_information_bytes(const std::vector<std::uint32_t> &versions) {
+    return version_information_bytes(versions.data(), versions.size());
 }
 
 } // namespace
@@ -389,13 +404,17 @@ TEST(QuicTransportParamsCodecTest, RejectsMalformedVersionInformation) {
         const char *name;
         std::vector<std::uint8_t> wire;
     };
+    // The available-list bound exists only to keep QuicVersionInfo fixed-size;
+    // picoquic's real 14-version list must parse, so the rejection case sits
+    // past the 32-entry cap.
+    std::vector<std::uint32_t> over_bound(34, v2);
+    over_bound[0] = v1;
     const std::vector<Case> cases = {
             {.name = "too short", .wire = version_information_bytes({})},
             {.name = "not multiple of four", .wire = {0x11, 0x05, 0x6b, 0x33, 0x43, 0xcf, 0x00}},
             {.name = "zero chosen", .wire = version_information_bytes({0U, v1})},
             {.name = "zero available", .wire = version_information_bytes({v2, 0U})},
-            {.name = "nine available entries",
-             .wire = version_information_bytes({v2, v2, v2, v2, v2, v2, v2, v2, v2, v1})},
+            {.name = "thirty-three available entries", .wire = version_information_bytes(over_bound)},
     };
     for (const Case &test: cases) {
         fiber::quic::QuicTransportParams parsed{};
@@ -403,6 +422,40 @@ TEST(QuicTransportParamsCodecTest, RejectsMalformedVersionInformation) {
         EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed))
                 << test.name;
     }
+}
+
+TEST(QuicTransportParamsCodecTest, ParsesDeploymentSizedVersionInformation) {
+    // The server list a real deployment sends: picoquic advertises v1, v2,
+    // v2-draft-01, nine draft numbers, and two internal aliases — 13
+    // Available Versions. An 8-entry parse cap turned exactly this peer into
+    // a TRANSPORT_PARAMETER_ERROR close on our client (QIR v2 testcase); the
+    // codec must absorb fat lists up to its 32-entry bound.
+    const std::vector<std::uint32_t> picoquic_list{
+            fiber::quic::kQuicVersion1,
+            fiber::quic::kQuicVersion1,
+            fiber::quic::kQuicVersion2,
+            0x709a50c4U,
+            0xff000022U,
+            0xff000021U,
+            0xff000020U,
+            0xff00001fU,
+            0xff00001dU,
+            0xff00001eU,
+            0xff00001cU,
+            0xff00001bU,
+            0x50435131U,
+            0x50435130U,
+    };
+    const auto wire = version_information_bytes(picoquic_list);
+
+    fiber::quic::QuicTransportParams parsed{};
+    fiber::quic::QuicReadCursor in(wire.data(), wire.size());
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in, parsed));
+    EXPECT_TRUE(parsed.version_information.present);
+    EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion1);
+    EXPECT_EQ(parsed.version_information.available_count, 13U);
+    EXPECT_EQ(parsed.version_information.available[1], fiber::quic::kQuicVersion2);
+    EXPECT_EQ(parsed.version_information.available[12], 0x50435130U);
 }
 
 TEST(QuicTransportParamsCodecTest, ServerRejectsClientChosenMissingFromAvailable) {

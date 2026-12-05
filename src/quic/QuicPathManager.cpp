@@ -307,6 +307,14 @@ common::IoResult<void> QuicPathManager::queue_path_challenge_frame(QuicPath &pat
     frame->type = QuicFrameType::PathChallenge;
     frame->path = &path;
     frame->min_packet_len = static_cast<std::uint16_t>(kMinInitialDatagramSize);
+    // RFC 9000 §8.2.1: a PATH_CHALLENGE must go out even when the congestion
+    // window is exhausted mid-transfer — path validation would otherwise stall
+    // behind cwnd and migration would keep sending on the old path. build_
+    // path_control_datagram tries these frames first for exactly that reason;
+    // without the exemption the congestion gate there drops every challenge
+    // and the new 4-tuple only ever sees ACK/data. Anti-amplification is
+    // unaffected: it is a per-datagram budget, not a frame flag.
+    frame->ignore_congestion = true;
     std::memcpy(frame->u.path_challenge.data, data, sizeof(frame->u.path_challenge.data));
     path.pending_frames.push_back(*frame);
     connection_.schedule_send();
@@ -327,6 +335,10 @@ common::IoResult<void> QuicPathManager::queue_path_response_frame(QuicPath &path
     frame->type = QuicFrameType::PathResponse;
     frame->path = &path;
     frame->min_packet_len = static_cast<std::uint16_t>(kMinInitialDatagramSize);
+    // Same congestion exemption as PATH_CHALLENGE: a response stalled behind a
+    // full cwnd never reaches the validating peer, and path validation then
+    // fails on a timer (RFC 9000 §8.2).
+    frame->ignore_congestion = true;
     std::memcpy(frame->u.path_response.data, data, sizeof(frame->u.path_response.data));
     path.pending_frames.push_back(*frame);
     connection_.schedule_send();
@@ -429,9 +441,16 @@ common::IoResult<void> QuicPathManager::start_validation(QuicPath &path, QuicTim
     }
 
     path.tries = 0;
-    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge), sizeof(path.challenge)) != 1) {
+    // Both queued PATH_CHALLENGE frames carry the same 8 bytes. A peer that
+    // keeps a single pending PATH_RESPONSE slot (picoquic) answers only the
+    // last challenge it saw; with two different random payloads that answer
+    // fails to match the first packet's challenge on the wire. RFC 9000
+    // §8.2.1 permits repeated challenges with identical data, and
+    // recv_path_response_frame_with_path still matches either slot.
+    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge[0]), sizeof(path.challenge[0])) != 1) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    std::memcpy(path.challenge[1], path.challenge[0], sizeof(path.challenge[1]));
 
     clear_frames(path, QuicFrameType::PathChallenge);
     auto first = queue_path_challenge_frame(path, path.challenge[0]);
@@ -795,7 +814,11 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
             case QuicPathState::Idle:
                 break;
         }
-        if (!expired) {
+        // Only a real failure is fatal. Ok(false) is the routine outcome:
+        // the path failed validation and was freed (or the active-path
+        // fallback already closed with NoViablePath), or the MTU descent
+        // bottomed out and the path went Idle — the connection carries on.
+        if (!expired.has_value()) {
             manager->connection_.close(QuicErrorCode::InternalError);
             return;
         }

@@ -52,6 +52,11 @@ namespace {
 
 namespace certfix = fiber::tls::certfix;
 
+using fiber::tls::kTlsKeylogLabelClientEarlyTraffic;
+using fiber::tls::kTlsKeylogLabelClientHandshakeTraffic;
+using fiber::tls::kTlsKeylogLabelClientTraffic0;
+using fiber::tls::kTlsKeylogLabelServerHandshakeTraffic;
+using fiber::tls::kTlsKeylogLabelServerTraffic0;
 using fiber::tls::TlsAlertDesc;
 using fiber::tls::TlsCertificateChain;
 using fiber::tls::TlsCipherSuiteId;
@@ -956,6 +961,48 @@ TEST(TlsQuicHandshake, OurClientBoringServerHrr) {
     });
 }
 
+// Cipher-suite narrowing (09 §4.2): offering only 0x1303 forces the
+// negotiation to ChaCha20-Poly1305 even on AES hardware, and every exported
+// secret carries the negotiated suite.
+TEST(TlsQuicHandshake, ClientCipherSuitePreferenceForcesChacha20) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        static constexpr std::array<std::uint16_t, 1> kChachaOnly{
+                static_cast<std::uint16_t>(TlsCipherSuiteId::TlsChacha20Poly1305Sha256)};
+        QuicMaterial material;
+        EngineQuicSink sink;
+        auto peer = BoringQuic::make_server(BoringQuic::ServerOptions{}, kServerParams);
+        ASSERT_NE(nullptr, peer);
+
+        TlsClientConfig cfg = material.client_cfg(sink);
+        cfg.cipher_suites = kChachaOnly;
+        TlsClientHandshakeEngine engine(cfg, nullptr);
+        ASSERT_TRUE(pump_client_engine(sink, engine, *peer));
+        EXPECT_FALSE(engine.failed());
+
+        expect_secrets_match(sink, *peer);
+        for (const EngineQuicSink::SecretRec &rec: sink.secrets) {
+            EXPECT_EQ(TlsCipherSuiteId::TlsChacha20Poly1305Sha256, rec.suite);
+        }
+    });
+}
+
+// A non-1.3 entry in the override fails the ClientHello build instead of
+// silently shrinking the offer — same shape as the ALPN config guard.
+TEST(TlsQuicHandshake, ClientCipherSuitePreferenceRejectsNonTls13Entry) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        static constexpr std::array<std::uint16_t, 1> kAes128Gcm12{0x002F}; // ECDHE-RSA-AES128-GCM, 1.2-only
+        QuicMaterial material;
+        EngineQuicSink sink;
+        TlsClientConfig cfg = material.client_cfg(sink);
+        cfg.cipher_suites = kAes128Gcm12;
+        TlsClientHandshakeEngine engine(cfg, nullptr);
+        EXPECT_TRUE(engine.done());
+        EXPECT_TRUE(engine.failed());
+        EXPECT_EQ(TlsAlertDesc::InternalError, engine.failure_alert());
+        EXPECT_TRUE(sink.out.empty());
+    });
+}
+
 // =====================================================================
 // §2 — our QUIC server ↔ BoringSSL QUIC client: mirror matrix + the NST
 // minted with the 0xffffffff QUIC sentinel, parsed by a real client.
@@ -1400,6 +1447,177 @@ TEST(TlsQuicHandshake, SelfInteropEarlyDataAccepted) {
 
         expect_engine_export_order(client_sink);
         expect_engine_export_order(server_sink);
+    });
+}
+
+// =====================================================================
+// NSS Key Log export (feature/quic_interop_runner_plan §3.1): every
+// derivation point fires the keylog callback on BOTH the TCP and QUIC faces
+// (the fire sits before the quic fork) — the QUIC-mode self-interop below
+// exercises the shared sub-flow code, and the rows are cross-checked against
+// the sink's recorded QUIC secret exports.
+// =====================================================================
+
+namespace {
+
+struct KeylogRecorder {
+    struct Rec {
+        std::string label;
+        std::vector<std::uint8_t> random;
+        std::vector<std::uint8_t> secret;
+    };
+    std::vector<Rec> recs;
+
+    static void callback(void *ctx, std::string_view label, std::span<const std::uint8_t> random,
+                         std::span<const std::uint8_t> secret) noexcept {
+        auto &self = *static_cast<KeylogRecorder *>(ctx);
+        self.recs.push_back(Rec{.label = std::string(label),
+                                .random = {random.begin(), random.end()},
+                                .secret = {secret.begin(), secret.end()}});
+    }
+    [[nodiscard]] const Rec *find(std::string_view label) const noexcept {
+        for (const Rec &rec: recs) {
+            if (rec.label == label) {
+                return &rec;
+            }
+        }
+        return nullptr;
+    }
+};
+
+// A CLIENT_*-labeled row carries client_X_traffic_secret: the client engine's
+// WRITE secret at that level, the server engine's READ secret; SERVER_* rows
+// flip. The rows must byte-match the engine's QUIC exports — tshark and the
+// QUIC layer must be seeing the same secrets.
+void expect_keylog_matches_sink(const KeylogRecorder &log, const EngineQuicSink &sink, bool is_client) {
+    struct Pair {
+        std::string_view label;
+        TlsQuicLevel level;
+        bool write;
+    };
+    const Pair pairs[] = {
+            {.label = kTlsKeylogLabelClientHandshakeTraffic, .level = TlsQuicLevel::Handshake, .write = true},
+            {.label = kTlsKeylogLabelServerHandshakeTraffic, .level = TlsQuicLevel::Handshake, .write = false},
+            {.label = kTlsKeylogLabelClientTraffic0, .level = TlsQuicLevel::Application, .write = true},
+            {.label = kTlsKeylogLabelServerTraffic0, .level = TlsQuicLevel::Application, .write = false},
+    };
+    for (const Pair &pair: pairs) {
+        const KeylogRecorder::Rec *rec = log.find(pair.label);
+        ASSERT_NE(nullptr, rec) << "missing keylog row " << pair.label;
+        const EngineQuicSink::SecretRec *secret = sink.find_secret(pair.level, is_client ? pair.write : !pair.write);
+        ASSERT_NE(nullptr, secret) << "missing QUIC export for " << pair.label;
+        EXPECT_TRUE(secrets_equal(rec->secret, secret->bytes)) << "keylog/QUIC export mismatch for " << pair.label;
+        EXPECT_EQ(32U, rec->random.size()) << "client_random must be 32 bytes";
+    }
+}
+
+} // namespace
+
+TEST(TlsQuicHandshake, KeylogRowsFullHandshake) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        QuicMaterial material;
+        KeylogRecorder client_log;
+        KeylogRecorder server_log;
+
+        EngineQuicSink client_sink;
+        EngineQuicSink server_sink;
+        TlsClientConfig ccfg = material.client_cfg(client_sink);
+        ccfg.keylog = &KeylogRecorder::callback;
+        ccfg.keylog_ctx = &client_log;
+        TlsServerConfig scfg = material.server_cfg(server_sink);
+        scfg.keylog = &KeylogRecorder::callback;
+        scfg.keylog_ctx = &server_log;
+        TlsServerHandshakeEngine server(scfg, nullptr, nullptr);
+        TlsClientHandshakeEngine client(ccfg, nullptr);
+
+        ASSERT_TRUE(pump_self(client_sink, client, server_sink, server));
+        EXPECT_FALSE(client.failed());
+        EXPECT_FALSE(server.failed());
+
+        // Both sides emit exactly the four 1-RTT rows (no 0-RTT offered) and
+        // each row's secret equals the engine's QUIC export of the matching
+        // direction.
+        expect_keylog_matches_sink(client_log, client_sink, true);
+        expect_keylog_matches_sink(server_log, server_sink, false);
+
+        // The client_random in every row is the CH random — one value, shared
+        // by both sides, appearing in all rows of both logs.
+        const KeylogRecorder::Rec *c = client_log.find(kTlsKeylogLabelClientHandshakeTraffic);
+        const KeylogRecorder::Rec *s = server_log.find(kTlsKeylogLabelClientHandshakeTraffic);
+        ASSERT_NE(nullptr, c);
+        ASSERT_NE(nullptr, s);
+        EXPECT_TRUE(secrets_equal(c->random, s->random));
+        EXPECT_EQ(4U, client_log.recs.size());
+        EXPECT_EQ(4U, server_log.recs.size());
+    });
+}
+
+TEST(TlsQuicHandshake, KeylogRowsEarlyDataAccepted) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        QuicMaterial material;
+        TestSessionStore store;
+        const TlsTicketMinter minter = store.minter_hook();
+        const TlsResumptionLookup lookup = store.lookup_hook();
+
+        // hop 1: mint a 0-RTT-capable ticket (enable_early_data gates the
+        // sentinel; no keylog needed on this hop).
+        {
+            EngineQuicSink hop1_client_sink;
+            EngineQuicSink hop1_server_sink;
+            TlsServerConfig hop1_cfg = material.server_cfg(hop1_server_sink);
+            hop1_cfg.enable_early_data = true;
+            TlsServerHandshakeEngine server(hop1_cfg, nullptr, &minter);
+            TlsClientHandshakeEngine client(material.client_cfg(hop1_client_sink), nullptr);
+            ASSERT_TRUE(pump_self(hop1_client_sink, client, hop1_server_sink, server));
+        }
+        const TestSessionStore::Entry *entry = store.first_entry();
+        ASSERT_NE(nullptr, entry);
+
+        // hop 2: offer the ticket with early data, keylog on both sides.
+        KeylogRecorder client_log;
+        KeylogRecorder server_log;
+        EngineQuicSink client_sink;
+        EngineQuicSink server_sink;
+        TlsSessionOffer offer;
+        const std::vector<std::uint8_t> ticket = store.first_ticket();
+        offer.identity = ticket;
+        offer.obfuscated_ticket_age = entry->age_add;
+        offer.suite = entry->suite;
+        offer.psk = entry->psk;
+        offer.max_early_data = entry->max_early_data;
+
+        TlsClientConfig ccfg = material.client_cfg(client_sink);
+        ccfg.keylog = &KeylogRecorder::callback;
+        ccfg.keylog_ctx = &client_log;
+        TlsServerConfig scfg = material.server_cfg(server_sink);
+        scfg.enable_early_data = true;
+        scfg.keylog = &KeylogRecorder::callback;
+        scfg.keylog_ctx = &server_log;
+        TlsServerHandshakeEngine server(scfg, &lookup, &minter);
+        TlsClientHandshakeEngine client(ccfg, &offer);
+
+        ASSERT_TRUE(pump_self(client_sink, client, server_sink, server));
+        EXPECT_FALSE(client.failed());
+        EXPECT_FALSE(server.failed());
+
+        // The four 1-RTT rows still match the QUIC exports, and the early row
+        // appears on both sides: the client fires it at its 0-RTT write
+        // derivation, the server at its 0-RTT read derivation.
+        expect_keylog_matches_sink(client_log, client_sink, true);
+        expect_keylog_matches_sink(server_log, server_sink, false);
+        const KeylogRecorder::Rec *client_early = client_log.find(kTlsKeylogLabelClientEarlyTraffic);
+        const KeylogRecorder::Rec *server_early = server_log.find(kTlsKeylogLabelClientEarlyTraffic);
+        ASSERT_NE(nullptr, client_early);
+        ASSERT_NE(nullptr, server_early);
+        const EngineQuicSink::SecretRec *early_write = client_sink.find_secret(TlsQuicLevel::EarlyData, true);
+        const EngineQuicSink::SecretRec *early_read = server_sink.find_secret(TlsQuicLevel::EarlyData, false);
+        ASSERT_NE(nullptr, early_write);
+        ASSERT_NE(nullptr, early_read);
+        EXPECT_TRUE(secrets_equal(client_early->secret, early_write->bytes));
+        EXPECT_TRUE(secrets_equal(server_early->secret, early_read->bytes));
+        EXPECT_TRUE(secrets_equal(client_early->secret, server_early->secret));
+        EXPECT_EQ(5U, client_log.recs.size());
+        EXPECT_EQ(5U, server_log.recs.size());
     });
 }
 

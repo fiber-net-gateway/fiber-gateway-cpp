@@ -110,14 +110,6 @@ derive_packet_protection_keys(QuicPacketProtectionKeyView keys,
                                              secret.size(), version);
 }
 
-[[nodiscard]] common::IoResult<void> init_aes_header_protection(QuicHeaderProtectionKeys &keys) noexcept {
-    if (AES_set_encrypt_key(keys.key.data(), static_cast<unsigned>(keys.key_len * 8U), &keys.aes_key) != 0) {
-        keys.reset();
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    return {};
-}
-
 [[nodiscard]] common::IoResult<void>
 derive_packet_protection_keys_from_secret(QuicPacketProtectionKeyView keys, QuicCryptoSuite suite,
                                           const std::uint8_t *secret, std::size_t secret_len,
@@ -130,33 +122,35 @@ derive_packet_protection_keys_from_secret(QuicPacketProtectionKeyView keys, Quic
     keys.packet->reset();
     keys.header->reset();
     keys.packet->suite = suite;
-    keys.packet->secret_len = secret_len;
-    keys.packet->iv_len = kQuicIvLength;
-    keys.header->key_len = spec.hp_len;
     keys.header->chacha20 = spec.hp_chacha20;
-    std::memcpy(keys.packet->secret.data(), secret, secret_len);
 
     std::array<std::uint8_t, kQuicMaxKeyLength> packet_key{};
+    std::array<std::uint8_t, kQuicMaxHeaderProtectionKeyLength> hp_key{};
+    auto cleanup_temp = [&]() noexcept {
+        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        OPENSSL_cleanse(hp_key.data(), hp_key.size());
+    };
+
     auto derived = hkdf_expand_label(spec.digest, packet_key.data(), spec.key_len, secret, secret_len,
                                      version.key_label, nullptr, 0);
     if (!derived) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        cleanup_temp();
         keys.packet->reset();
         keys.header->reset();
         return std::unexpected(derived.error());
     }
-    derived = hkdf_expand_label(spec.digest, keys.packet->iv.data(), keys.packet->iv_len, secret, secret_len,
+    derived = hkdf_expand_label(spec.digest, keys.packet->iv.data(), keys.packet->iv.size(), secret, secret_len,
                                 version.iv_label, nullptr, 0);
     if (!derived) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        cleanup_temp();
         keys.packet->reset();
         keys.header->reset();
         return std::unexpected(derived.error());
     }
-    derived = hkdf_expand_label(spec.digest, keys.header->key.data(), keys.header->key_len, secret, secret_len,
-                                version.hp_label, nullptr, 0);
+    derived = hkdf_expand_label(spec.digest, hp_key.data(), spec.hp_len, secret, secret_len, version.hp_label, nullptr,
+                                0);
     if (!derived) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        cleanup_temp();
         keys.packet->reset();
         keys.header->reset();
         return std::unexpected(derived.error());
@@ -164,21 +158,23 @@ derive_packet_protection_keys_from_secret(QuicPacketProtectionKeyView keys, Quic
 
     if (!EVP_AEAD_CTX_init(&keys.packet->aead, spec.aead, packet_key.data(), spec.key_len, EVP_AEAD_DEFAULT_TAG_LENGTH,
                            nullptr)) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        cleanup_temp();
         keys.packet->reset();
         keys.header->reset();
         return std::unexpected(common::IoErr::Invalid);
     }
-    OPENSSL_cleanse(packet_key.data(), packet_key.size());
     keys.packet->aead_initialized = true;
 
-    if (!keys.header->chacha20) {
-        auto hp = init_aes_header_protection(*keys.header);
-        if (!hp) {
-            keys.packet->reset();
-            return std::unexpected(hp.error());
-        }
+    if (keys.header->chacha20) {
+        std::memcpy(keys.header->storage_.chacha_key.data(), hp_key.data(), spec.hp_len);
+    } else if (AES_set_encrypt_key(hp_key.data(), static_cast<unsigned>(spec.hp_len * 8U),
+                                   &keys.header->storage_.aes_key) != 0) {
+        cleanup_temp();
+        keys.packet->reset();
+        keys.header->reset();
+        return std::unexpected(common::IoErr::Invalid);
     }
+    cleanup_temp();
 
     keys.header->ready = true;
     keys.packet->ready = true;
@@ -206,7 +202,7 @@ packet_number_offset(const QuicPacketHeader &packet, const std::uint8_t *datagra
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    std::memcpy(nonce, keys.iv.data(), keys.iv_len);
+    std::memcpy(nonce, keys.iv.data(), keys.iv.size());
     for (std::size_t i = 0; i < 8; ++i) {
         nonce[kQuicIvLength - 1 - i] ^=
                 static_cast<std::uint8_t>((packet_number >> static_cast<unsigned>(i * 8U)) & 0xffU);
@@ -356,53 +352,66 @@ common::IoResult<void> quic_set_encryption_secret(QuicCryptoState &state, QuicEn
     if (level == QuicEncryptionLevel::Initial) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    auto allocated = level == QuicEncryptionLevel::Application ? state.ensure_application() : state.ensure_transient();
-    if (!allocated) {
-        return std::unexpected(allocated.error());
+    if (level != QuicEncryptionLevel::Application) {
+        auto allocated = state.ensure_transient();
+        if (!allocated) {
+            return std::unexpected(allocated.error());
+        }
     }
     auto keys = quic_packet_keys(state, level, write_secret);
     if (!keys) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    return quic_set_packet_protection_secret(keys, suite, secret, secret_len, version);
+    auto installed = quic_set_packet_protection_secret(keys, suite, secret, secret_len, version);
+    if (!installed) {
+        return std::unexpected(installed.error());
+    }
+    if (level == QuicEncryptionLevel::Application) {
+        if (write_secret) {
+            state.set_application_write_secret(secret, secret_len);
+        } else {
+            state.set_application_read_secret(secret, secret_len);
+        }
+    }
+    return {};
 }
 
 namespace {
 
-[[nodiscard]] common::IoResult<void> derive_next_keys(const QuicPacketProtectionKeys &current,
-                                                      QuicPacketProtectionKeys &next,
-                                                      const QuicVersionSpec &version) noexcept {
-    if (!current.ready || current.secret_len == 0) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    const SuiteSpec spec = suite_spec(current.suite);
-    if (spec.aead == nullptr || spec.digest == nullptr || current.secret_len != spec.secret_len) {
+[[nodiscard]] common::IoResult<void>
+derive_next_aead_key(QuicCryptoSuite suite, std::span<const std::uint8_t> current_secret,
+                     QuicPacketProtectionKeys &next, std::array<std::uint8_t, kQuicMaxSecretLength> &next_secret,
+                     std::size_t &next_secret_len, const QuicVersionSpec &version) noexcept {
+    const SuiteSpec spec = suite_spec(suite);
+    if (spec.aead == nullptr || spec.digest == nullptr || current_secret.size() != spec.secret_len) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
     next.reset();
-    next.suite = current.suite;
-    next.secret_len = current.secret_len;
-    next.iv_len = current.iv_len;
+    next.suite = suite;
+    next_secret_len = 0;
 
-    auto derived = hkdf_expand_label(spec.digest, next.secret.data(), next.secret_len, current.secret.data(),
-                                     current.secret_len, version.ku_label, nullptr, 0);
+    auto derived = hkdf_expand_label(spec.digest, next_secret.data(), spec.secret_len, current_secret.data(),
+                                     current_secret.size(), version.ku_label, nullptr, 0);
     if (!derived) {
+        OPENSSL_cleanse(next_secret.data(), next_secret.size());
         next.reset();
         return std::unexpected(derived.error());
     }
     std::array<std::uint8_t, kQuicMaxKeyLength> packet_key{};
-    derived = hkdf_expand_label(spec.digest, packet_key.data(), spec.key_len, next.secret.data(), next.secret_len,
+    derived = hkdf_expand_label(spec.digest, packet_key.data(), spec.key_len, next_secret.data(), spec.secret_len,
                                 version.key_label, nullptr, 0);
     if (!derived) {
         OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        OPENSSL_cleanse(next_secret.data(), next_secret.size());
         next.reset();
         return std::unexpected(derived.error());
     }
-    derived = hkdf_expand_label(spec.digest, next.iv.data(), next.iv_len, next.secret.data(), next.secret_len,
+    derived = hkdf_expand_label(spec.digest, next.iv.data(), next.iv.size(), next_secret.data(), spec.secret_len,
                                 version.iv_label, nullptr, 0);
     if (!derived) {
         OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        OPENSSL_cleanse(next_secret.data(), next_secret.size());
         next.reset();
         return std::unexpected(derived.error());
     }
@@ -410,37 +419,60 @@ namespace {
     if (!EVP_AEAD_CTX_init(&next.aead, spec.aead, packet_key.data(), spec.key_len, EVP_AEAD_DEFAULT_TAG_LENGTH,
                            nullptr)) {
         OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        OPENSSL_cleanse(next_secret.data(), next_secret.size());
         next.reset();
         return std::unexpected(common::IoErr::Invalid);
     }
     OPENSSL_cleanse(packet_key.data(), packet_key.size());
     next.aead_initialized = true;
     next.ready = true;
+    next_secret_len = spec.secret_len;
     return {};
 }
 
 } // namespace
 
-common::IoResult<void> quic_derive_next_key_pair(QuicCryptoState &state, const QuicVersionSpec &version) noexcept {
+common::IoResult<void> quic_derive_next_read_key(QuicCryptoState &state, const QuicVersionSpec &version) noexcept {
+    auto current_read = state.application_read();
+    auto next_read = state.next_application_read();
+    const auto read_secret = state.application_read_secret();
+    if (!current_read.ready() || !next_read || read_secret.empty()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    std::array<std::uint8_t, kQuicMaxSecretLength> next_secret{};
+    std::size_t next_secret_len = 0;
+    auto derived = derive_next_aead_key(current_read.packet->suite, read_secret, *next_read.packet, next_secret,
+                                        next_secret_len, version);
+    if (!derived) {
+        next_read.packet->reset();
+        return std::unexpected(derived.error());
+    }
+    state.set_next_application_read_secret(next_secret.data(), next_secret_len);
+    OPENSSL_cleanse(next_secret.data(), next_secret.size());
+    return {};
+}
+
+common::IoResult<void> quic_promote_application_keys(QuicCryptoState &state, const QuicVersionSpec &version) noexcept {
     auto current_read = state.application_read();
     auto current_write = state.application_write();
     auto next_read = state.next_application_read();
-    auto next_write = state.next_application_write();
-    if (!current_read.ready() || !current_write.ready() || !next_read || !next_write) {
+    const auto write_secret = state.application_write_secret();
+    if (!current_read.ready() || !current_write.ready() || !next_read.ready() || write_secret.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    auto derived_read = derive_next_keys(*current_read.packet, *next_read.packet, version);
-    if (!derived_read) {
-        next_read.packet->reset();
-        return std::unexpected(derived_read.error());
+
+    QuicPacketProtectionKeys new_write_key{};
+    std::array<std::uint8_t, kQuicMaxSecretLength> new_write_secret{};
+    std::size_t new_write_secret_len = 0;
+    auto derived = derive_next_aead_key(current_write.packet->suite, write_secret, new_write_key, new_write_secret,
+                                        new_write_secret_len, version);
+    if (!derived) {
+        return std::unexpected(derived.error());
     }
-    auto derived_write = derive_next_keys(*current_write.packet, *next_write.packet, version);
-    if (!derived_write) {
-        next_read.packet->reset();
-        next_write.packet->reset();
-        return std::unexpected(derived_write.error());
-    }
-    return {};
+    auto committed = state.commit_application_key_promotion(std::move(new_write_key), new_write_secret.data(),
+                                                            new_write_secret_len);
+    OPENSSL_cleanse(new_write_secret.data(), new_write_secret.size());
+    return committed;
 }
 
 QuicPacketProtectionKeyView quic_packet_keys(QuicCryptoState &state, QuicEncryptionLevel level,
@@ -469,12 +501,13 @@ common::IoResult<void> quic_header_protection_mask(QuicPacketProtectionKeyView k
         std::uint32_t counter = 0;
         std::memcpy(&counter, sample, sizeof(counter));
         static constexpr std::uint8_t kZeros[kQuicHeaderProtectionMaskLength]{};
-        CRYPTO_chacha_20(mask, kZeros, kQuicHeaderProtectionMaskLength, keys.header->key.data(), sample + 4, counter);
+        CRYPTO_chacha_20(mask, kZeros, kQuicHeaderProtectionMaskLength, keys.header->storage_.chacha_key.data(),
+                         sample + 4, counter);
         return {};
     }
 
     std::uint8_t encrypted[AES_BLOCK_SIZE]{};
-    AES_encrypt(sample, encrypted, &keys.header->aes_key);
+    AES_encrypt(sample, encrypted, &keys.header->storage_.aes_key);
     std::memcpy(mask, encrypted, kQuicHeaderProtectionMaskLength);
     return {};
 }

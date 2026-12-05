@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include <openssl/aead.h>
 #include <openssl/aes.h>
@@ -229,18 +230,17 @@ enum class QuicCryptoSuite : std::uint8_t {
     ChaCha20Poly1305Sha256,
 };
 
-struct QuicPacketProtectionKeys : public common::NonCopyable, public common::NonMovable {
+struct QuicPacketProtectionKeys : public common::NonCopyable {
     QuicPacketProtectionKeys() noexcept;
+    QuicPacketProtectionKeys(QuicPacketProtectionKeys &&other) noexcept;
+    QuicPacketProtectionKeys &operator=(QuicPacketProtectionKeys &&other) noexcept;
     ~QuicPacketProtectionKeys();
 
     void reset() noexcept;
 
-    QuicCryptoSuite suite = QuicCryptoSuite::InitialAes128GcmSha256;
-    std::array<std::uint8_t, kQuicMaxSecretLength> secret{};
-    std::array<std::uint8_t, kQuicIvLength> iv{};
-    std::size_t secret_len = 0;
-    std::size_t iv_len = 0;
     EVP_AEAD_CTX aead{};
+    std::array<std::uint8_t, kQuicIvLength> iv{};
+    QuicCryptoSuite suite = QuicCryptoSuite::InitialAes128GcmSha256;
     bool aead_initialized = false;
     bool ready = false;
 };
@@ -251,9 +251,10 @@ struct QuicHeaderProtectionKeys : public common::NonCopyable, public common::Non
 
     void reset() noexcept;
 
-    std::array<std::uint8_t, kQuicMaxHeaderProtectionKeyLength> key{};
-    std::size_t key_len = 0;
-    AES_KEY aes_key{};
+    union Storage {
+        AES_KEY aes_key;
+        std::array<std::uint8_t, kQuicMaxHeaderProtectionKeyLength> chacha_key;
+    } storage_{};
     bool chacha20 = false;
     bool ready = false;
 };
@@ -298,31 +299,38 @@ struct QuicTransientCryptoBlock : public common::NonCopyable, public common::Non
     QuicProtectionKeySlot handshake_read{};
     QuicProtectionKeySlot handshake_write{};
     QuicTransientCryptoBlock *pool_next = nullptr;
+    std::uint32_t legacy_initial_version = 0;
 };
 
-struct QuicApplicationCryptoBlock : public common::NonCopyable, public common::NonMovable {
-    QuicApplicationCryptoBlock() noexcept = default;
-    ~QuicApplicationCryptoBlock() = default;
+// Inline 1-RTT crypto state owned directly by QuicCryptoState. Current read/write
+// keys and the pre-derived next read key stay inline for zero-allocation steady
+// state and constant-time peer key-update reception; previous_read_key is
+// allocated only during the 3*PTO transition window after a key update and freed
+// when discarded. Write keys rotate on the fly from write_secret on promotion.
+struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMovable {
+    QuicApplicationCrypto() noexcept = default;
+    ~QuicApplicationCrypto();
 
     void reset() noexcept;
+    void discard_previous_read() noexcept;
 
     [[nodiscard]] QuicPacketProtectionKeyView current_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView next_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView previous_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView current_write() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView next_write() noexcept;
-    void promote() noexcept;
 
-    std::array<QuicPacketProtectionKeys, 3> read_keys{};
-    std::array<QuicPacketProtectionKeys, 2> write_keys{};
+    QuicPacketProtectionKeys read_key{};
+    QuicPacketProtectionKeys next_read_key{};
+    QuicPacketProtectionKeys write_key{};
     QuicHeaderProtectionKeys read_header{};
     QuicHeaderProtectionKeys write_header{};
-    std::uint8_t current_read_index = 0;
-    std::uint8_t next_read_index = 1;
-    std::uint8_t previous_read_index = 2;
-    std::uint8_t current_write_index = 0;
-    std::uint8_t next_write_index = 1;
-    QuicApplicationCryptoBlock *pool_next = nullptr;
+    std::array<std::uint8_t, kQuicMaxSecretLength> read_secret{};
+    std::array<std::uint8_t, kQuicMaxSecretLength> next_read_secret{};
+    std::array<std::uint8_t, kQuicMaxSecretLength> write_secret{};
+    QuicPacketProtectionKeys *previous_read_key = nullptr;
+    std::uint8_t read_secret_len = 0;
+    std::uint8_t next_read_secret_len = 0;
+    std::uint8_t write_secret_len = 0;
 };
 
 inline constexpr std::size_t kQuicCryptoBlockPoolMaxCached = 64;
@@ -333,9 +341,7 @@ public:
     ~QuicCryptoBlockPool();
 
     [[nodiscard]] QuicTransientCryptoBlock *alloc_transient() noexcept;
-    [[nodiscard]] QuicApplicationCryptoBlock *alloc_application() noexcept;
     void release(QuicTransientCryptoBlock *block) noexcept;
-    void release(QuicApplicationCryptoBlock *block) noexcept;
 
     [[nodiscard]] std::size_t active_blocks() const noexcept { return active_blocks_; }
     [[nodiscard]] std::size_t cached_blocks() const noexcept { return cached_blocks_; }
@@ -343,7 +349,6 @@ public:
 
 private:
     QuicTransientCryptoBlock *transient_free_ = nullptr;
-    QuicApplicationCryptoBlock *application_free_ = nullptr;
     std::size_t active_blocks_ = 0;
     std::size_t cached_blocks_ = 0;
     std::size_t allocation_misses_ = 0;
@@ -366,6 +371,11 @@ struct QuicKeyEpochState {
     bool phase = false;
     bool handshake_confirmed = false;
     bool current_write_acked = false;
+    // Set by request_key_update(); the next gate-passing packet build flips
+    // the key phase. Cleared by that promotion. A peer-initiated update does
+    // not cancel a pending local request: it simply waits for the new
+    // generation to be acknowledged.
+    bool pending_key_update = false;
 };
 
 struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
@@ -376,10 +386,24 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
     [[nodiscard]] common::IoResult<void> reset_initial_keys() noexcept;
     void set_block_pool(QuicCryptoBlockPool *pool) noexcept;
     [[nodiscard]] common::IoResult<void> ensure_transient() noexcept;
-    [[nodiscard]] common::IoResult<void> ensure_application() noexcept;
     void discard_level(QuicEncryptionLevel level) noexcept;
     void discard_previous_application_read() noexcept;
-    void promote_application_keys() noexcept;
+    [[nodiscard]] common::IoResult<void> promote_application_keys(const QuicVersionSpec &version) noexcept;
+    [[nodiscard]] common::IoResult<void> commit_application_key_promotion(QuicPacketProtectionKeys &&new_write_key,
+                                                                          const std::uint8_t *new_write_secret,
+                                                                          std::size_t new_write_secret_len) noexcept;
+    void set_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    void set_application_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    void set_next_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> application_read_secret() const noexcept {
+        return {application_.read_secret.data(), application_.read_secret_len};
+    }
+    [[nodiscard]] std::span<const std::uint8_t> next_application_read_secret() const noexcept {
+        return {application_.next_read_secret.data(), application_.next_read_secret_len};
+    }
+    [[nodiscard]] std::span<const std::uint8_t> application_write_secret() const noexcept {
+        return {application_.write_secret.data(), application_.write_secret_len};
+    }
 
     [[nodiscard]] QuicPacketProtectionKeyView initial_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView initial_write() noexcept;
@@ -393,8 +417,12 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
                                                                 const QuicConnectionId &derivation_cid,
                                                                 const QuicVersionSpec &spec) noexcept;
     void discard_legacy_initial() noexcept;
-    [[nodiscard]] bool has_legacy_initial() const noexcept { return legacy_initial_version_ != 0; }
-    [[nodiscard]] std::uint32_t legacy_initial_version() const noexcept { return legacy_initial_version_; }
+    [[nodiscard]] bool has_legacy_initial() const noexcept {
+        return transient_ != nullptr && transient_->legacy_initial_version != 0;
+    }
+    [[nodiscard]] std::uint32_t legacy_initial_version() const noexcept {
+        return transient_ != nullptr ? transient_->legacy_initial_version : 0;
+    }
     [[nodiscard]] QuicPacketProtectionKeyView legacy_initial_read() noexcept;
     // Read-epoch routing for Initial packets: the long-header Version field
     // picks legacy vs current — deterministic, no trial decryption.
@@ -403,10 +431,12 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
     [[nodiscard]] QuicPacketProtectionKeyView early_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView handshake_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView handshake_write() noexcept;
+    // Read-only readiness probe for the loss timer (const connection view);
+    // same view, never used to install or rotate keys.
+    [[nodiscard]] QuicPacketProtectionKeyView handshake_write() const noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView application_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView application_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView next_application_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView next_application_write() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView previous_application_read() noexcept;
     [[nodiscard]] QuicPacketProtectionKeyView application_read(QuicReadKeyEpoch epoch) noexcept;
     [[nodiscard]] QuicReadKeyEpoch select_application_read_epoch(bool wire_phase,
@@ -414,18 +444,19 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
 
     [[nodiscard]] bool initial_ready() noexcept { return initial_read().ready() && initial_write().ready(); }
     [[nodiscard]] bool next_application_keys_ready() noexcept {
-        return next_application_read().ready() && next_application_write().ready();
+        return next_application_read().ready() && application_.write_secret_len != 0;
     }
     [[nodiscard]] bool previous_application_keys_ready() noexcept { return previous_application_read().ready(); }
+    [[nodiscard]] bool has_previous_application_read_storage() const noexcept {
+        return application_.previous_read_key != nullptr;
+    }
     [[nodiscard]] bool has_transient_block() const noexcept { return transient_ != nullptr; }
-    [[nodiscard]] bool has_application_block() const noexcept { return application_ != nullptr; }
     [[nodiscard]] bool initial_discarded() const noexcept { return initial_discarded_; }
     [[nodiscard]] bool early_write_ready() const noexcept {
         return transient_ != nullptr && transient_->early_write.packet.ready && transient_->early_write.header.ready;
     }
     [[nodiscard]] bool application_write_ready() const noexcept {
-        return application_ != nullptr && application_->write_keys[application_->current_write_index].ready &&
-               application_->write_header.ready;
+        return application_.write_key.ready && application_.write_header.ready;
     }
     [[nodiscard]] QuicKeyEpochState &epoch() noexcept { return epoch_; }
     [[nodiscard]] const QuicKeyEpochState &epoch() const noexcept { return epoch_; }
@@ -433,12 +464,10 @@ struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
 private:
     void release_transient_if_empty() noexcept;
     void release_transient() noexcept;
-    void release_application() noexcept;
 
     QuicCryptoBlockPool *pool_ = nullptr;
-    std::uint32_t legacy_initial_version_ = 0;
     QuicTransientCryptoBlock *transient_ = nullptr;
-    QuicApplicationCryptoBlock *application_ = nullptr;
+    QuicApplicationCrypto application_{};
     QuicKeyEpochState epoch_{};
     bool initial_discarded_ = false;
 };
@@ -866,6 +895,14 @@ public:
     void on_application_packet_encrypted(std::uint64_t packet_number) noexcept;
     void on_application_packet_acked(std::uint64_t largest_acked, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] common::IoResult<void> apply_peer_key_update(std::uint64_t packet_number) noexcept;
+    // Asks for a locally-initiated key update (RFC 9001 §6). The switch itself
+    // piggybacks on the next outbound 1-RTT packet once all safety gates pass:
+    // handshake confirmed, the current key generation acknowledged, next keys
+    // derived, and the 3*PTO backoff honored. Until then the request stays
+    // pending; an idle connection does not emit a synthetic PING solely to
+    // force a flip. Invalid when the handshake is not confirmed yet or the
+    // connection is closing.
+    [[nodiscard]] common::IoResult<void> request_key_update() noexcept;
     void on_application_packet_authenticated(QuicReadKeyEpoch epoch, std::uint64_t packet_number) noexcept;
     [[nodiscard]] bool record_application_authentication_failure() noexcept;
     void arm_key_update_discard_timer() noexcept;
@@ -957,6 +994,12 @@ public:
     }
     [[nodiscard]] common::IoResult<void> handle_migration(QuicPath &path, bool rebound, QuicTime now) noexcept {
         return path_manager_.handle_migration(path, rebound, now);
+    }
+    // Begin path validation (RFC 9000 §8.2) for an unvalidated non-active
+    // path: queues a pair of PATH_CHALLENGE frames and arms the validation
+    // timer. Idempotent for a path already Validating.
+    [[nodiscard]] common::IoResult<void> start_path_validation(QuicPath &path, QuicTime now) noexcept {
+        return path_manager_.start_validation(path, now);
     }
     [[nodiscard]] static std::size_t path_send_limit(const QuicPath &path, std::size_t size) noexcept {
         return QuicPathManager::send_limit(path, size);

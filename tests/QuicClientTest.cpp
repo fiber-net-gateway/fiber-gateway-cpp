@@ -819,11 +819,12 @@ TEST(QuicClientTest, VerifyNameMayDifferFromServerName) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -881,11 +882,12 @@ TEST_P(QuicClientMtlsTest, EnforcesClientCertificateAuthentication) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -941,11 +943,12 @@ TEST(QuicClientTest, RejectsCertificateForWrongHostname) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1040,12 +1043,13 @@ TEST(QuicClientTest, CompletesVerifiedLoopbackHandshakeAfterRetry) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
     server_options.retry = true;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1179,11 +1183,12 @@ TEST(QuicClientTest, CompatibleSwitchRejectsEarlyData) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1236,13 +1241,14 @@ TEST(QuicClientTest, CompatibleClientUnswitchedAgainstV1OnlyServer) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
     server_options.supported_versions = {fiber::quic::kQuicVersion1};
     server_options.supported_version_count = 1;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1289,12 +1295,13 @@ TEST(QuicClientTest, CompatibleNegotiationAfterRetry) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
     server_options.retry = true;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1345,11 +1352,12 @@ TEST(QuicClientTest, CompatibleNegotiationSwitchesV1FirstFlightToV2) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1400,14 +1408,15 @@ TEST(QuicClientTest, NegotiatesV1FallbackWhenServerIsV1Only) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
     server_options.retry = true;
     server_options.supported_versions = {fiber::quic::kQuicVersion1};
     server_options.supported_version_count = 1;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1453,12 +1462,13 @@ TEST(QuicClientTest, CompletesV2LoopbackHandshakeAfterRetry) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
     server_options.retry = true;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1502,13 +1512,14 @@ TEST(QuicClientTest, ReusesSessionAndNewTokenWithEarlyData) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_server_connection;
     server_options.issue_new_token = true;
     server_tls.enable_early_data = true;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1718,8 +1729,9 @@ TEST(QuicClientTest, EarlyDataRejectedOnTransportParamsChange) {
     tls_a.enable_early_data = true;
     tls_b.enable_early_data = true;
 
-    fiber::quic::QuicUdpEndpoint::Options options_a{};
-    options_a.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions options_a{};
     options_a.tls = &tls_a;
     options_a.create_connection = create_server_connection;
     options_a.issue_new_token = true;
@@ -1727,14 +1739,14 @@ TEST(QuicClientTest, EarlyDataRejectedOnTransportParamsChange) {
     // connection overwrites initial_max_data from recv_flow), so this is the
     // knob that reaches the sealed early-data context.
     options_a.recv_flow.conn_recv_limit = 1U << 20;
-    ASSERT_TRUE(server_a.init(options_a));
+    ASSERT_TRUE(server_a.init(endpoint_options, options_a));
 
     // The changed 0-RTT-relevant params: a different receive budget alters
     // the sealed context, and the gate must veto the early data.
-    fiber::quic::QuicUdpEndpoint::Options options_b = options_a;
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions options_b = options_a;
     options_b.tls = &tls_b;
     options_b.recv_flow.conn_recv_limit = 2U << 20;
-    ASSERT_TRUE(server_b.init(options_b));
+    ASSERT_TRUE(server_b.init(endpoint_options, options_b));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1791,16 +1803,17 @@ TEST(QuicClientTest, EarlyDataRejectedWhenServerDeclinesEarlyData) {
     tls_a.enable_early_data = true; // mints 0-RTT-capable tickets
     tls_b.enable_early_data = false; // but the resume server declines
 
-    fiber::quic::QuicUdpEndpoint::Options options_a{};
-    options_a.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions options_a{};
     options_a.tls = &tls_a;
     options_a.create_connection = create_server_connection;
     options_a.issue_new_token = true;
-    ASSERT_TRUE(server_a.init(options_a));
+    ASSERT_TRUE(server_a.init(endpoint_options, options_a));
 
-    fiber::quic::QuicUdpEndpoint::Options options_b = options_a;
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions options_b = options_a;
     options_b.tls = &tls_b;
-    ASSERT_TRUE(server_b.init(options_b));
+    ASSERT_TRUE(server_b.init(endpoint_options, options_b));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};
@@ -1851,11 +1864,12 @@ TEST(QuicClientTest, RetainedDynamicCredentialReleasesAtHandshakeDone) {
     group.start();
 
     fiber::quic::QuicUdpEndpoint server_endpoint(group.at(0));
-    fiber::quic::QuicUdpEndpoint::Options server_options{};
-    server_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::EndpointOptions server_endpoint_options{};
+    server_endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options{};
     server_options.tls = &server_tls;
     server_options.create_connection = create_connection;
-    ASSERT_TRUE(server_endpoint.init(server_options));
+    ASSERT_TRUE(server_endpoint.init(server_endpoint_options, server_options));
 
     fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions client_options{};

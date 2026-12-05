@@ -15,6 +15,16 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 
 [[nodiscard]] QuicTime max_time() noexcept { return QuicTime{std::numeric_limits<std::int64_t>::max()}; }
 
+// A PTO arm anchor: the space's own time reference (last received packet,
+// oldest in-flight send) clamped forward to the last probe event. Without the
+// clamp a stale reference — frozen once the peer goes silent — keeps the
+// computed wait at zero, and the timer re-arms at delay 0 and re-fires inside
+// the same run_due_timers batch forever: the event loop starves while every
+// pass allocates two more PING probe frames (the handshakeloss OOM wedge).
+[[nodiscard]] QuicTime pto_anchor(QuicTime reference, QuicTime probe_time) noexcept {
+    return reference < probe_time ? probe_time : reference;
+}
+
 [[nodiscard]] QuicTime pto_duration(const QuicConnection &connection, QuicEncryptionLevel level) noexcept {
     return quic_pto(connection.rtt(), connection.peer_transport().params.max_ack_delay,
                     level == QuicEncryptionLevel::Application, connection.state() == QuicConnectionState::Established);
@@ -34,6 +44,71 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
         value *= 2;
     }
     return QuicTime{value};
+}
+
+// RFC 9002 Appendix A.8 (GetPtoTimeAndSpace): the anti-deadlock PTO applies
+// while the endpoint has no ack-eliciting packets in flight. Non-ack-eliciting
+// frames (an ACK we owe nothing for) do not count — they are neither lost nor
+// probed.
+[[nodiscard]] bool space_has_ack_eliciting_in_flight(const QuicPacketNumberSpace &space) noexcept {
+    for (const QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
+         frame = space.sent_frames.next_of(*frame)) {
+        if (frame->packet_ack_eliciting) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// RFC 9002 §6.2.2.1: a client that has not had its handshake confirmed and has
+// no acknowledgment for any Handshake packet must keep the PTO timer armed even
+// with nothing in flight.
+[[nodiscard]] bool client_handshake_quiescent(const QuicConnection &connection) noexcept {
+    return connection.role() == QuicConnectionRole::Client && !connection.handshake_confirmed() &&
+           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Initial)) &&
+           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Handshake));
+}
+
+// The space the anti-deadlock probe goes out in: the Handshake space once its
+// write keys are installed (a Handshake packet proves address ownership to the
+// server), else the Initial space — the only other one with keys, whose padded
+// datagrams also feed a blocked server's anti-amplification budget.
+[[nodiscard]] QuicEncryptionLevel anti_deadlock_probe_level(const QuicConnection &connection) noexcept {
+    return connection.crypto().handshake_write().ready() ? QuicEncryptionLevel::Handshake
+                                                         : QuicEncryptionLevel::Initial;
+}
+
+// RFC 9002 §6.2.1 doubles the PTO backoff on every expiry, and that is kept
+// uncapped for servers and for the Application space. A client still working
+// through the Initial or Handshake space keeps exponential backoff but caps
+// the per-round delay at max(base, kClientHandshakePtoMaxDelay):
+//   - at low RTT (e.g. 1 ms -> 2 ms base) it backs off naturally (2, 4, 8, ...
+//     512, 1000 ms) instead of hammering a stalled peer at ~500 pkt/s;
+//   - with no RTT sample yet (997 ms base) it stays at ~1 probe/s, so the
+//     client's own CHLO/Finished probes still recover against servers that go
+//     dormant after a handful of retransmissions (QIR handshakeloss/corruption);
+//   - at high RTT (base > cap) the cap yields to base so probes are never more
+//     aggressive than a single un-backed-off PTO.
+//
+// In the quiescent anti-deadlock path (no ack-eliciting frames in flight), the
+// base PTO is also floored to kClientAntiDeadlockMinPto: a peer that keeps
+// ACKing anti-deadlock PINGs without advancing TLS resets pto_count on every
+// ACK, so exponential backoff alone would otherwise ping-pong at 2 ms intervals.
+inline constexpr QuicTime kClientHandshakePtoMaxDelay{1000};
+inline constexpr QuicTime kClientAntiDeadlockMinPto{200};
+
+[[nodiscard]] QuicTime pto_interval(const QuicConnection &connection, QuicEncryptionLevel level,
+                                    std::uint32_t pto_count, bool anti_deadlock = false) noexcept {
+    QuicTime base = pto_duration(connection, level);
+    if (anti_deadlock && base < kClientAntiDeadlockMinPto) {
+        base = kClientAntiDeadlockMinPto;
+    }
+    const QuicTime backed_off = pto_backoff(base, pto_count);
+    if (connection.role() == QuicConnectionRole::Client && level != QuicEncryptionLevel::Application) {
+        const QuicTime cap = base > kClientHandshakePtoMaxDelay ? base : kClientHandshakePtoMaxDelay;
+        return backed_off > cap ? cap : backed_off;
+    }
+    return backed_off;
 }
 
 [[nodiscard]] bool should_retransmit_lost_frame(const QuicConnection &connection,
@@ -254,6 +329,33 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
     bool has_lost = false;
     bool has_pto = false;
 
+    // Anti-deadlock handshake PTO (RFC 9002 §6.2.2.1 and Appendix A.8): a
+    // client whose handshake is not confirmed and that has no ack-eliciting
+    // packet in flight must still arm the PTO and keep probing. Two deadlock
+    // shapes need it. A server blocked by the anti-amplification limit has no
+    // received bytes to grow its 3x budget, and a lossy handshake can leave
+    // everything the client sent acknowledged while the flight that carries
+    // the ServerHello (or the rest of it) keeps being lost or corrupted —
+    // packets the client cannot even decode, so nothing is recorded in the
+    // Handshake space either. The per-space arms go quiet in both shapes and
+    // the client would wait out the server's backed-off retransmissions
+    // passively (the handshakeloss/corruption wedge). Like the RFC's
+    // GetPtoTimeAndSpace, the arm restarts from the current time — every
+    // re-arm lands a full PTO ahead — and the timer is recomputed on every
+    // processed datagram and every ack-eliciting send, so traffic pushes the
+    // fire out while silence lets it fire.
+    if (client_handshake_quiescent(connection)) {
+        const QuicEncryptionLevel probe_level = anti_deadlock_probe_level(connection);
+        QuicTime wait = pto_interval(connection, probe_level, pto_count, /*anti_deadlock=*/true);
+        if (wait < QuicTime{0}) {
+            wait = QuicTime{0};
+        }
+        if (!has_pto || wait < pto_delay) {
+            pto_delay = wait;
+            has_pto = true;
+        }
+    }
+
     for (QuicEncryptionLevel level: kLossLevels) {
         const QuicPacketNumberSpace &space = connection.packet_number_space(level);
         if (space.sent_frames.empty()) {
@@ -284,7 +386,8 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
         }
 
         const QuicOutputFrame *back = space.sent_frames.back();
-        QuicTime wait = back->send_time + pto_backoff(pto_duration(connection, level), pto_count) - now;
+        QuicTime wait =
+                pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) - now;
         if (wait < QuicTime{0}) {
             wait = QuicTime{0};
         }
@@ -320,19 +423,107 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
 
     for (QuicEncryptionLevel level: kLossLevels) {
         QuicPacketNumberSpace &space = connection.packet_number_space(level);
+
+        QuicTime pto_wait;
         if (space.sent_frames.empty()) {
+            // Anti-deadlock handshake probes, the queueing half of the arm in
+            // quic_loss_detection_timer. The timer firing is the only trigger:
+            // the arm restarts from the current time, so there is no earlier
+            // deadline to recompute — RFC 9002 Appendix A.9 (OnLossDetection
+            // Timeout) sends the anti-deadlock probe unconditionally. The
+            // probe level follows the arm: the Handshake space once its write
+            // keys are installed — has_level_send_work() does not gate the
+            // Handshake level on key readiness, and encoding without keys
+            // fails the datagram build — else the Initial space, whose
+            // datagrams the send path pads to the minimum size (RFC 9000
+            // §14.1), which is what feeds an amplification-limited server.
+            if (!client_handshake_quiescent(connection) || level != anti_deadlock_probe_level(connection)) {
+                continue;
+            }
+            pto_wait = QuicTime{0};
+        } else {
+            const QuicOutputFrame *back = space.sent_frames.back();
+            pto_wait = pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) -
+                       now;
+
+            if (back->packet_number <= space.largest_acked_packet_number &&
+                space.largest_acked_packet_number != kUnsetPacketNumber) {
+                continue;
+            }
+
+            if (level != QuicEncryptionLevel::Application && pto_wait <= QuicTime{0}) {
+                // RFC 9002 §6.2.2: a PTO probe may carry retransmitted data, and a
+                // handshake probe SHOULD. Retransmit the unacknowledged CRYPTO of
+                // the space as the probe — the same pop-and-requeue mechanics loss
+                // detection uses — so a second ClientHello or flight copy goes out
+                // under a long RTT before the first ACK can possibly arrive
+                // (kInitialRtt puts the first PTO below one RTT). The original
+                // packets stay valid: duplicate CRYPTO is deduplicated by the
+                // receiver's reassembler, and the ACK of the old packet number
+                // simply finds nothing left to erase.
+                bool requeued_crypto = false;
+                QuicOutputFrame *frame = space.sent_frames.front();
+                while (frame != nullptr) {
+                    QuicOutputFrame *next = space.sent_frames.next_of(*frame);
+                    if (frame->type == QuicFrameType::Crypto &&
+                        (space.largest_acked_packet_number == kUnsetPacketNumber ||
+                         frame->packet_number > space.largest_acked_packet_number)) {
+                        space.sent_frames.erase(*frame);
+                        // The erased packet number leaves the tracked
+                        // unacknowledged set — an ACK for it finds nothing
+                        // left to erase — so its in-flight bytes must be
+                        // released here, before the fields are zeroed; the
+                        // retransmission is charged again on commit.
+                        quic_congestion_on_packet_discarded(connection.congestion(), frame->packet_number,
+                                                            frame->packet_len, connection.reset_packet_number());
+                        frame->packet_number = 0;
+                        frame->packet_len = 0;
+                        frame->send_time = QuicTime{0};
+                        frame->packet_ack_eliciting = false;
+                        frame->ignore_congestion = true;
+                        frame->pto_probe = true;
+                        space.pending_frames.push_back(*frame);
+                        requeued_crypto = true;
+                    }
+                    frame = next;
+                }
+                if (requeued_crypto) {
+                    // The retransmitted CRYPTO is itself ack-eliciting, satisfying
+                    // the "at least one ack-eliciting packet" requirement; a bare
+                    // PING on top would only add bytes.
+                    space.pto_probe_time = now;
+                    queued = true;
+                    continue;
+                }
+            }
+        }
+
+        if (pto_wait > QuicTime{0}) {
             continue;
         }
 
-        const QuicOutputFrame *back = space.sent_frames.back();
-        QuicTime wait = back->send_time + pto_backoff(pto_duration(connection, level), pto_count) - now;
+        // The probe event advances the space's stamp so every PTO arm — the
+        // timer's and this queue's, this space's and the empty-space
+        // anti-deadlock one — lands a full PTO past this instant. The anchors
+        // those arms are otherwise computed from (last received packet,
+        // oldest in-flight send) do not advance when the peer is silent, and
+        // an arm at delay 0 spins the timer inside one run_due_timers batch.
+        space.pto_probe_time = now;
 
-        if (back->packet_number <= space.largest_acked_packet_number &&
-            space.largest_acked_packet_number != kUnsetPacketNumber) {
-            continue;
+        // A probe batch already sitting in pending_frames satisfies this
+        // round: the send path carries it out as the probe, and stacking
+        // PINGs behind it would grow the frame pool without bound while the
+        // datagram path is stalled.
+        bool probe_pending = false;
+        for (const QuicOutputFrame *pending = space.pending_frames.front(); pending != nullptr;
+             pending = space.pending_frames.next_of(*pending)) {
+            if (pending->pto_probe) {
+                probe_pending = true;
+                break;
+            }
         }
-
-        if (wait > QuicTime{0}) {
+        if (probe_pending) {
+            queued = true;
             continue;
         }
 

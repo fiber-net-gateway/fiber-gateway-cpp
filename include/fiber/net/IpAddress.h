@@ -37,6 +37,7 @@ public:
     [[nodiscard]] bool is_loopback() const noexcept;
     [[nodiscard]] bool is_unspecified() const noexcept;
     [[nodiscard]] bool is_multicast() const noexcept;
+    [[nodiscard]] bool is_v4_mapped() const noexcept;
     [[nodiscard]] std::array<std::uint8_t, kV4Size> v4_bytes() const noexcept {
         FIBER_ASSERT(is_v4());
         return {bytes_[0], bytes_[1], bytes_[2], bytes_[3]};

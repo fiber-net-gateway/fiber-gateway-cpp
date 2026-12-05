@@ -215,6 +215,16 @@ void parse_control_messages(const msghdr &msg, const SocketAddress &bound, UdpPa
     }
 }
 
+// The kernel hands a datagram to the IPv4 path when the destination is an IPv4 address or a
+// v4-mapped one on a dual-stack socket (udpv6_sendmsg -> udp_sendmsg), and that path parses only
+// SOL_IP control messages: an IPV6_PKTINFO or IPV6_TCLASS cmsg there is silently ignored. The cmsg
+// forms must follow the effective transmission family, not the sockaddr family — a dual-stack
+// listener reports IPv4 peers as v4-mapped sockaddr_in6, so choosing by family alone would drop
+// the ECN marking (and the explicit source address) for every server-to-IPv4-client datagram.
+[[nodiscard]] bool spec_transmits_v4(const UdpPacketSendSpec &spec) noexcept {
+    return spec.peer.family() == IpFamily::V4 || spec.peer.ip().is_v4_mapped();
+}
+
 std::size_t build_send_control(const UdpPacketSendSpec &spec, std::array<unsigned char, kSendControlCapacity> &control,
                                msghdr &msg) noexcept {
     msg.msg_control = nullptr;
@@ -232,6 +242,8 @@ std::size_t build_send_control(const UdpPacketSendSpec &spec, std::array<unsigne
         msg.msg_controllen = 0;
         return 0;
     }
+
+    const bool v4_transmission = spec_transmits_v4(spec);
 
     unsigned char *used_end = control.data();
     auto mark_used = [&](cmsghdr *cur) noexcept {
@@ -265,13 +277,22 @@ std::size_t build_send_control(const UdpPacketSendSpec &spec, std::array<unsigne
             }
         } else if (sa->sa_family == AF_INET6) {
             const auto *in6 = reinterpret_cast<const sockaddr_in6 *>(sa);
-            cmsg->cmsg_level = IPPROTO_IPV6;
-            cmsg->cmsg_type = IPV6_PKTINFO;
-            cmsg->cmsg_len = CMSG_LEN(sizeof(in6_pktinfo));
-            auto *pkt6 = reinterpret_cast<in6_pktinfo *>(CMSG_DATA(cmsg));
-            std::memset(pkt6, 0, sizeof(*pkt6));
-            pkt6->ipi6_addr = in6->sin6_addr;
-            pkt6->ipi6_ifindex = in6->sin6_scope_id;
+            if (v4_transmission && spec.local.ip().is_v4_mapped()) {
+                cmsg->cmsg_level = IPPROTO_IP;
+                cmsg->cmsg_type = IP_PKTINFO;
+                cmsg->cmsg_len = CMSG_LEN(sizeof(in_pktinfo));
+                auto *pkt = reinterpret_cast<in_pktinfo *>(CMSG_DATA(cmsg));
+                std::memset(pkt, 0, sizeof(*pkt));
+                std::memcpy(&pkt->ipi_spec_dst, &in6->sin6_addr.s6_addr[12], sizeof(in_addr));
+            } else {
+                cmsg->cmsg_level = IPPROTO_IPV6;
+                cmsg->cmsg_type = IPV6_PKTINFO;
+                cmsg->cmsg_len = CMSG_LEN(sizeof(in6_pktinfo));
+                auto *pkt6 = reinterpret_cast<in6_pktinfo *>(CMSG_DATA(cmsg));
+                std::memset(pkt6, 0, sizeof(*pkt6));
+                pkt6->ipi6_addr = in6->sin6_addr;
+                pkt6->ipi6_ifindex = in6->sin6_scope_id;
+            }
             cmsg = advance(cmsg);
             if (!cmsg && spec.ecn != UdpEcn::Unspecified) {
                 return 0;
@@ -284,7 +305,7 @@ std::size_t build_send_control(const UdpPacketSendSpec &spec, std::array<unsigne
         if (!cmsg) {
             return 0;
         }
-        if (spec.peer.family() == IpFamily::V4) {
+        if (v4_transmission) {
             cmsg->cmsg_level = IPPROTO_IP;
             cmsg->cmsg_type = IP_TOS;
             cmsg->cmsg_len = CMSG_LEN(sizeof(ecn));
