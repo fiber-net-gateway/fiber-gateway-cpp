@@ -363,8 +363,9 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
     if clock_step > 0.1:
         reasons.append(f"clock_step={clock_step:.3f}s")
     if not meta.get("handshake_mode") and perf.get("elapsed_sec") is not None:
-        diff = perf["elapsed_sec"] - nom_dur
-        if diff < -0.15 or diff > 0.75:
+        expected_elapsed = (nom_dur + nom_warm) if tool == "h2load" else nom_dur
+        diff = perf["elapsed_sec"] - expected_elapsed
+        if diff < -0.25 or diff > 1.50:
             reasons.append(f"duration_drift={diff:+.2f}s")
     if meta["proto"] == "h3":
         if udp_rcv_err > 0 or udp_snd_err > 0:

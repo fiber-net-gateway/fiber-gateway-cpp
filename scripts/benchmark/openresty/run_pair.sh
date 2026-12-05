@@ -102,10 +102,11 @@ done
     || fail "missing required arguments (--out-dir, --proto, --scenario, --path)"
 
 mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
 
 start_clockwatch() {
     local log_file="$1"
-    python3 - "$log_file" <<'PY' &
+    python3 - "$log_file" >/dev/null 2>&1 <<'PY' &
 import signal, sys, time
 log_file = sys.argv[1]
 stop = False
@@ -178,7 +179,7 @@ run_single_proxy() {
                 --working-directory="$PROJECT_ROOT" \
                 --property="StandardOutput=file:${prefix}.sut.log" \
                 --property="StandardError=file:${prefix}.sut.err" \
-                "$or_bin_override" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf"
+                "$or_bin_override" -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf"
         fi
         sut_pid="$(systemctl --user show "$unit_name" --property=MainPID --value)"
     else
@@ -187,7 +188,7 @@ run_single_proxy() {
                 >"${prefix}.sut.log" 2>"${prefix}.sut.err" &
             sut_pid=$!
         else
-            taskset -c "$SUT_CPUS" "$or_bin_override" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf" \
+            taskset -c "$SUT_CPUS" "$or_bin_override" -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf" \
                 >"${prefix}.sut.log" 2>"${prefix}.sut.err" &
             sut_pid=$!
         fi

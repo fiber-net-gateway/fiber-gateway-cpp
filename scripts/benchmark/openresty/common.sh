@@ -152,11 +152,13 @@ render_openresty_config() {
     local workers="${3:-$WORKERS}"
     local quic_gso="${4:-on}"
     mkdir -p "$(dirname "$output")"
-    python3 - "$template" "$output" "$workers" "$quic_gso" \
+    local template_dir
+    template_dir="$(cd "$(dirname "$template")" && pwd)"
+    python3 - "$template" "$template_dir" "$output" "$workers" "$quic_gso" \
         "$SUT_HOST" "$SUT_HTTP_PORT" "$SUT_TLS_PORT" "$BACKEND_HOST" "$BACKEND_PORT" <<'PY'
-import re, sys
+import os, re, sys
 
-tpl, out, workers, gso, sut_host, http_port, tls_port, be_host, be_port = sys.argv[1:]
+tpl, tpl_dir, out, workers, gso, sut_host, http_port, tls_port, be_host, be_port = sys.argv[1:]
 with open(tpl, "r", encoding="utf-8") as f:
     text = f.read()
 
@@ -166,6 +168,15 @@ text = re.sub(r"listen\s+[^;\s]+:18080;", f"listen {sut_host}:{http_port};", tex
 text = re.sub(r"listen\s+[^;\s]+:18443\s+ssl;", f"listen {sut_host}:{tls_port} ssl;", text)
 text = re.sub(r"listen\s+[^;\s]+:18443\s+quic\s+reuseport;", f"listen {sut_host}:{tls_port} quic reuseport;", text)
 text = re.sub(r"server\s+127\.0\.0\.1:19001;", f"server {be_host}:{be_port};", text)
+
+def abs_ssl(match):
+    key, rel = match.group(1), match.group(2)
+    if os.path.isabs(rel):
+        return match.group(0)
+    resolved = os.path.normpath(os.path.join(tpl_dir, rel))
+    return f"{key} {resolved};"
+
+text = re.sub(r"\b(ssl_certificate|ssl_certificate_key)\s+([^;\s]+);", abs_ssl, text)
 
 with open(out, "w", encoding="utf-8") as f:
     f.write(text)

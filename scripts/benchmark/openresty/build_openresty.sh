@@ -134,8 +134,17 @@ fi
 
 mkdir -p "$src_cache"
 
-# Prepare repository-pinned zlib reference sources.
-"$project_root/scripts/prepare_zlib_reference.sh"
+# Prepare zlib sources: prefer pinned reference, fall back to GitHub zlib release.
+if [[ ! -f "$zlib_source_dir/configure" ]]; then
+    if ! "$project_root/scripts/prepare_zlib_reference.sh"; then
+        zlib_version="${ZLIB_VERSION:-1.3.1}"
+        zlib_url="${ZLIB_URL:-https://github.com/madler/zlib/releases/download/v${zlib_version}/zlib-${zlib_version}.tar.gz}"
+        zlib_archive="$src_cache/zlib-${zlib_version}.tar.gz"
+        download_tarball "$zlib_url" "$zlib_archive"
+        zlib_source_dir="$src_cache/zlib-${zlib_version}"
+        extract_once "$zlib_archive" "$zlib_source_dir" "configure"
+    fi
+fi
 
 # Download OpenResty and PCRE2 archives.
 or_archive="$src_cache/openresty-${openresty_version}.tar.gz"
@@ -204,6 +213,7 @@ fi
 
 echo "Configuring OpenResty ${openresty_version} (mode=${mode}, cc=${c_compiler}, jobs=${make_jobs})"
 (
+    export CC="$c_compiler"
     cd "$or_src"
     ./configure "${configure_args[@]}"
     make -j"$make_jobs"

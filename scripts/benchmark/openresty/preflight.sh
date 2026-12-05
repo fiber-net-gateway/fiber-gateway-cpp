@@ -60,7 +60,7 @@ if [[ "$skip_backend_cap" -eq 0 ]]; then
     for path in /bench/64b /bench/1k /bench/64k /bench/1m; do
         out="$(taskset -c "$LOADGEN_CPUS" "$H2LOAD_BIN" --h1 -t4 -c64 -D3s --warm-up-time=1s \
             "http://${BACKEND_HOST}:${BACKEND_PORT}${path}" 2>&1)"
-        rps="$(grep -E '^finished in ' <<<"$out" | awk '{print $(NF-1)}' || echo "?")"
+        rps="$(grep -E '^finished in ' <<<"$out" | sed -n 's/.*,[[:space:]]*\([0-9.][0-9.]*\)[[:space:]]*req\/s.*/\1/p' || echo "?")"
         failed="$(grep -E '^requests:' <<<"$out" | sed -n 's/.* \([0-9][0-9]*\) failed.*/\1/p' || echo "?")"
         echo "  backend direct GET $path: ${rps} req/s (failed=${failed})"
         [[ "$failed" == "0" ]] || fail "backend direct load had failed requests on $path"
@@ -91,8 +91,8 @@ start_sut_preflight() {
     else
         local conf="$BENCH_RUNTIME_DIR/preflight_openresty.conf"
         render_openresty_config "$script_dir/configs/openresty.conf" "$conf" "$WORKERS" "on"
-        "$OPENRESTY_BIN" -t -p "$PROJECT_ROOT/" -c "$conf" >/dev/null 2>&1
-        taskset -c "$SUT_CPUS" "$OPENRESTY_BIN" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$conf" >"$tmp_dir/openresty.log" 2>&1 &
+        "$OPENRESTY_BIN" -t -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -p "$PROJECT_ROOT/" -c "$conf" >/dev/null 2>&1
+        taskset -c "$SUT_CPUS" "$OPENRESTY_BIN" -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$conf" >"$tmp_dir/openresty.log" 2>&1 &
         sut_pid=$!
     fi
     wait_tcp_ready "$SUT_HOST" "$SUT_HTTP_PORT" || fail "$proxy did not listen on $SUT_HTTP_PORT"
