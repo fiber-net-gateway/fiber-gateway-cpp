@@ -101,28 +101,8 @@ TEST(QuicSendSchedulerTest, InitRejectsInvalidOptions) {
             EXPECT_FALSE(scheduler.initialized());
         };
 
-        // Batch and budget bounds.
-        QuicSendScheduler::Options options = flat_scheduler_options();
-        options.max_datagrams_per_batch = 0;
-        expect_invalid(options);
-        options = flat_scheduler_options();
-        options.max_datagrams_per_batch = fiber::net::kUdpMaxBatchSize + 1;
-        expect_invalid(options);
-        options = flat_scheduler_options();
-        options.max_gso_segments = 0;
-        expect_invalid(options);
-        options = flat_scheduler_options();
-        options.max_gso_segments = fiber::net::kUdpMaxBatchSize + 1;
-        expect_invalid(options);
-        options = flat_scheduler_options();
-        options.max_packets_per_wakeup = 0;
-        expect_invalid(options);
-        options = flat_scheduler_options();
-        options.max_packets_per_connection = 0;
-        expect_invalid(options);
-
         // Pacing shape: every field of an enabled pacer must be usable.
-        options = flat_scheduler_options();
+        QuicSendScheduler::Options options = flat_scheduler_options();
         options.pacing.enabled = true;
         options.pacing.rate_numerator = 0;
         expect_invalid(options);
@@ -146,10 +126,6 @@ TEST(QuicSendSchedulerTest, InitRejectsInvalidOptions) {
         // The boundary values themselves are all accepted, and a scheduler
         // that was never initialized accepts a later valid init.
         QuicSendScheduler::Options boundary = flat_scheduler_options();
-        boundary.max_datagrams_per_batch = 1;
-        boundary.max_gso_segments = 1;
-        boundary.max_packets_per_wakeup = 1;
-        boundary.max_packets_per_connection = 1;
         boundary.pacing.enabled = true;
         boundary.pacing.max_burst_packets = 64;
         ASSERT_TRUE(scheduler.init(socket, boundary).has_value());
@@ -225,31 +201,30 @@ TEST(QuicSendSchedulerTest, PumpSendsProbeDatagramsAndDrainsConnection) {
 }
 
 TEST(QuicSendSchedulerTest, PumpStopsAtPerWakeupBudget) {
-    // max_packets_per_wakeup bounds the work per pump round: with a budget of
-    // one connection the first pump fully drains connection A and stops,
-    // reporting that B still needs a reschedule.
+    // kQuicSendMaxPacketsPerWakeup bounds the work per pump round: once
+    // connection A hits the wakeup budget, the first pump stops and reports
+    // that connection B still needs a reschedule.
     fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
         fiber::net::UdpSocket socket(fiber::test::quic_loop());
         ASSERT_TRUE(socket.bind(loopback(0), {}).has_value());
         QuicSendScheduler scheduler(fiber::test::quic_endpoint());
-        QuicSendScheduler::Options options = flat_scheduler_options();
-        options.max_packets_per_wakeup = 1;
-        ASSERT_TRUE(scheduler.init(socket, options).has_value());
+        ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
 
+        constexpr std::size_t kWakeupBudget = fiber::quic::kQuicSendMaxPacketsPerWakeup;
         QuicConnection first(fiber::test::quic_endpoint(), probe_connection_options(5592));
         QuicConnection second(fiber::test::quic_endpoint(), probe_connection_options(5593));
         install_handshake_write_keys(first);
         install_handshake_write_keys(second);
-        queue_probe_pings(first, 2);
+        queue_probe_pings(first, kWakeupBudget);
         queue_probe_pings(second, 2);
         scheduler.submit(first);
         scheduler.submit(second);
 
         const auto round1 = scheduler.pump();
-        EXPECT_EQ(round1.packets_sent, 2U); // one connection's full flush
+        EXPECT_EQ(round1.packets_sent, kWakeupBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), 2U);
+        EXPECT_EQ(sent_handshake_frame_count(first), kWakeupBudget);
         EXPECT_EQ(sent_handshake_frame_count(second), 0U); // untouched this round
 
         const auto round2 = scheduler.pump();
@@ -264,48 +239,55 @@ TEST(QuicSendSchedulerTest, PumpStopsAtPerWakeupBudget) {
 }
 
 TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
-    // max_packets_per_connection splits a busy connection's work across
-    // flushes and rotates it behind its peers: with a budget of one packet,
-    // two connections each holding two probe pings are serviced alternately
-    // (A, B in the first round), never A drained before B starts.
+    // kQuicSendMaxPacketsPerConnection splits a busy connection's work across
+    // flushes and rotates it behind its peers: when both connections exceed the
+    // per-connection budget, A is rotated behind B after round 1 so B gets
+    // serviced in round 2 before A's tail packet goes out.
     fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
         fiber::net::UdpSocket socket(fiber::test::quic_loop());
         ASSERT_TRUE(socket.bind(loopback(0), {}).has_value());
         QuicSendScheduler scheduler(fiber::test::quic_endpoint());
-        QuicSendScheduler::Options options = flat_scheduler_options();
-        options.max_packets_per_wakeup = 2;
-        options.max_packets_per_connection = 1;
-        ASSERT_TRUE(scheduler.init(socket, options).has_value());
+        ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
 
+        constexpr std::size_t kConnBudget = fiber::quic::kQuicSendMaxPacketsPerConnection;
         QuicConnection first(fiber::test::quic_endpoint(), probe_connection_options(5594));
         QuicConnection second(fiber::test::quic_endpoint(), probe_connection_options(5595));
         install_handshake_write_keys(first);
         install_handshake_write_keys(second);
-        queue_probe_pings(first, 2);
-        queue_probe_pings(second, 2);
+        queue_probe_pings(first, kConnBudget + 1);
+        queue_probe_pings(second, kConnBudget + 1);
         scheduler.submit(first);
         scheduler.submit(second);
 
-        // Round 1: one packet from each connection — first rotated behind
-        // second after its single-packet budget, then the wakeup budget
-        // stopped the round with both still queued.
+        // Round 1: first hits its per-connection budget with 1 packet left and
+        // rotates behind second; the wakeup budget stops the round there.
         const auto round1 = scheduler.pump();
-        EXPECT_EQ(round1.packets_sent, 2U);
+        EXPECT_EQ(round1.packets_sent, kConnBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), 1U);
-        EXPECT_EQ(sent_handshake_frame_count(second), 1U);
+        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_frame_count(second), 0U);
         EXPECT_TRUE(first.send_queue_hook_.linked());
         EXPECT_TRUE(second.send_queue_hook_.linked());
 
-        // Round 2: the wakeup budget now covers both remaining packets; each
-        // connection is drained (and removed) at its own budget boundary.
+        // Round 2: second is now at the front, hits its per-connection budget,
+        // and rotates behind first while first's remaining packet waits.
         const auto round2 = scheduler.pump();
-        EXPECT_EQ(round2.packets_sent, 2U);
-        EXPECT_FALSE(round2.needs_reschedule);
+        EXPECT_EQ(round2.packets_sent, kConnBudget);
+        EXPECT_TRUE(round2.needs_reschedule);
+        EXPECT_TRUE(scheduler.has_work());
+        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget);
+        EXPECT_TRUE(first.send_queue_hook_.linked());
+        EXPECT_TRUE(second.send_queue_hook_.linked());
+
+        // Round 3: both remaining tail packets drain and both leave the queue.
+        const auto round3 = scheduler.pump();
+        EXPECT_EQ(round3.packets_sent, 2U);
+        EXPECT_FALSE(round3.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), 2U);
-        EXPECT_EQ(sent_handshake_frame_count(second), 2U);
+        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget + 1);
+        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget + 1);
         EXPECT_FALSE(first.send_queue_hook_.linked());
         EXPECT_FALSE(second.send_queue_hook_.linked());
 

@@ -456,10 +456,7 @@ common::IoResult<void> QuicUdpEndpoint::init(const EndpointOptions &endpoint_opt
 
 common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &endpoint_options,
                                                       const ServerAdmissionOptions *server_options) noexcept {
-    if (initialized_ || endpoint_options.max_connections == 0 || endpoint_options.send.send_buffer_size == 0 ||
-        endpoint_options.max_recv_datagrams_per_wakeup == 0 || endpoint_options.max_recv_bytes_per_wakeup == 0 ||
-        endpoint_options.recv_batch_size == 0 || endpoint_options.recv_batch_size > net::kUdpMaxBatchSize ||
-        endpoint_options.recv_batch_size > SIZE_MAX / kQuicUdpDefaultReadBufferSize) {
+    if (initialized_ || endpoint_options.max_connections == 0) {
         return std::unexpected(common::IoErr::Invalid);
     }
     if (server_options != nullptr) {
@@ -530,16 +527,16 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     reset_token_buckets_.fill(nullptr);
 
     socket_ = std::make_unique<net::UdpSocket>(loop_);
-    read_buffer_ = std::make_unique<std::uint8_t[]>(endpoint_options_.recv_batch_size * kQuicUdpDefaultReadBufferSize);
-    send_plaintext_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpDefaultPlaintextBufferSize);
-    send_buffer_ = std::make_unique<std::uint8_t[]>(endpoint_options_.send.send_buffer_size);
+    read_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpRecvBatchSize * kQuicUdpReadBufferSize);
+    send_plaintext_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpPlaintextBufferSize);
+    send_buffer_ = std::make_unique<std::uint8_t[]>(kQuicSendBufferSize);
     if (!socket_ || !read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
         close();
         return std::unexpected(common::IoErr::NoMem);
     }
-    for (std::size_t i = 0; i < endpoint_options_.recv_batch_size; ++i) {
-        recv_slots_[i].buf = read_buffer_.get() + (i * kQuicUdpDefaultReadBufferSize);
-        recv_slots_[i].capacity = kQuicUdpDefaultReadBufferSize;
+    for (std::size_t i = 0; i < kQuicUdpRecvBatchSize; ++i) {
+        recv_slots_[i].buf = read_buffer_.get() + (i * kQuicUdpReadBufferSize);
+        recv_slots_[i].capacity = kQuicUdpReadBufferSize;
     }
 
     net::UdpBindOptions bind_options = endpoint_options_.udp;
@@ -828,7 +825,7 @@ async::Task<common::IoResult<QuicUdpReceiveResult>> QuicUdpEndpoint::recv_once()
         co_return std::unexpected(common::IoErr::Busy);
     }
 
-    auto recv = co_await socket_->recv_packet(read_buffer_.get(), kQuicUdpDefaultReadBufferSize);
+    auto recv = co_await socket_->recv_packet(read_buffer_.get(), kQuicUdpReadBufferSize);
     if (!recv) {
         co_return std::unexpected(recv.error());
     }
@@ -841,8 +838,8 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
     FIBER_ASSERT(read_buffer_ != nullptr);
 
     auto budget_available = [&]() noexcept {
-        return result.datagrams_received < endpoint_options_.max_recv_datagrams_per_wakeup &&
-               result.bytes_received < endpoint_options_.max_recv_bytes_per_wakeup;
+        return result.datagrams_received < kQuicUdpMaxRecvDatagramsPerWakeup &&
+               result.bytes_received < kQuicUdpMaxRecvBytesPerWakeup;
     };
 
     auto drain_pending = [&]() noexcept {
@@ -861,7 +858,7 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
 
     drain_pending();
     while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
-        auto received = socket_->try_recv_packets(recv_slots_.data(), endpoint_options_.recv_batch_size);
+        auto received = socket_->try_recv_packets(recv_slots_.data(), kQuicUdpRecvBatchSize);
         if (!received) {
             if (received.error() == common::IoErr::WouldBlock) {
                 read_ready_ = false;
@@ -1931,7 +1928,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
-                                          .capacity = kQuicUdpDefaultPlaintextBufferSize};
+                                          .capacity = kQuicUdpPlaintextBufferSize};
             auto written = encode_invalid_token_close_packet(*packet, validation->close_reason, out.data(), out.size(),
                                                              plaintext);
             if (!written) {
@@ -2193,8 +2190,7 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         spec.min_packet_len = min_packet_len;
         spec.max_packet_len = allowed;
 
-        QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
-                                      .capacity = kQuicUdpDefaultPlaintextBufferSize};
+        QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(), .capacity = kQuicUdpPlaintextBufferSize};
         auto encoded = quic_encode_packet(connection, spec, plaintext, datagram.data, datagram.capacity);
         if (!encoded) {
             while (!coalesced.empty()) {
@@ -2377,7 +2373,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             continue;
         }
         std::uint8_t *packet_payload = send_plaintext_buffer_.get();
-        constexpr std::size_t packet_payload_cap = kQuicUdpDefaultPlaintextBufferSize;
+        constexpr std::size_t packet_payload_cap = kQuicUdpPlaintextBufferSize;
         if (packet_payload == nullptr || max_payload > packet_payload_cap) {
             rollback_encoded();
             return std::unexpected(common::IoErr::NoMem);

@@ -15,6 +15,7 @@
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <sys/socket.h>
 
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
@@ -46,6 +47,7 @@ struct QuicUdpEndpointTestAccess {
     static void socket_error(QuicUdpEndpoint &endpoint, event::IoEvent event) noexcept {
         endpoint.handle_socket_ready(event, common::IoErr::ConnReset);
     }
+    static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_->fd(); }
 };
 
 } // namespace fiber::quic
@@ -864,13 +866,6 @@ DetachedTask observe_endpoint_connection_count_after_delay(fiber::quic::QuicUdpE
     fiber::event::EventLoop::current().stop();
 }
 
-DetachedTask report_endpoint_connection_count_after_delay(fiber::quic::QuicUdpEndpoint *endpoint,
-                                                          std::chrono::milliseconds delay,
-                                                          std::promise<std::size_t> *done_promise) {
-    co_await fiber::async::sleep(delay);
-    done_promise->set_value(endpoint->active_connection_count());
-}
-
 DetachedTask send_datagram(fiber::event::EventLoop *loop, std::uint16_t port, const std::uint8_t *data, std::size_t len,
                            std::promise<fiber::common::IoErr> *done_promise) {
     fiber::net::UdpSocket client(*loop);
@@ -962,6 +957,55 @@ send_datagram_from_port_and_recv_response(fiber::event::EventLoop *loop, std::ui
     done_promise->set_value(received ? fiber::common::IoResult<std::size_t>{received->size}
                                      : std::unexpected(received.error()));
     client.close();
+}
+
+DetachedTask send_distinct_initial_datagrams(fiber::event::EventLoop *loop, std::uint16_t port, std::size_t count,
+                                             std::promise<fiber::common::IoErr> *done_promise) {
+    fiber::net::UdpSocket client(*loop);
+    auto bound = client.bind(loopback(0), {});
+    if (!bound) {
+        done_promise->set_value(bound.error());
+        co_return;
+    }
+
+    const auto scid = cid_from_hex("11223344");
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> datagram{};
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::array<std::uint8_t, 8> dcid_bytes{0x83,
+                                                     0x94,
+                                                     0xc8,
+                                                     0xf0,
+                                                     0x3e,
+                                                     0x51,
+                                                     static_cast<std::uint8_t>(i >> 8U),
+                                                     static_cast<std::uint8_t>(i & 0xffU)};
+        auto dcid = fiber::quic::QuicConnectionId::from_bytes(dcid_bytes.data(), dcid_bytes.size());
+        if (!dcid) {
+            done_promise->set_value(fiber::common::IoErr::Invalid);
+            client.close();
+            co_return;
+        }
+        build_initial_datagram(datagram, *dcid, scid);
+        auto sent = co_await client.send_to(datagram.data(), datagram.size(), loopback(port));
+        if (!sent) {
+            done_promise->set_value(sent.error());
+            client.close();
+            co_return;
+        }
+    }
+
+    done_promise->set_value(fiber::common::IoErr::None);
+    client.close();
+}
+
+DetachedTask wait_endpoint_connection_count(fiber::quic::QuicUdpEndpoint *endpoint, std::size_t expected,
+                                            std::chrono::milliseconds timeout,
+                                            std::promise<std::size_t> *done_promise) {
+    const auto deadline = endpoint->loop().now() + timeout;
+    while (endpoint->active_connection_count() < expected && endpoint->loop().now() < deadline) {
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+    }
+    done_promise->set_value(endpoint->active_connection_count());
 }
 
 DetachedTask send_two_datagrams(fiber::event::EventLoop *loop, std::uint16_t port, const std::uint8_t *first,
@@ -2748,8 +2792,11 @@ TEST(QuicUdpEndpointTest, StartDrainsReadableCallbackAcrossReceiveBudget) {
 
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options = make_endpoint_options();
-    endpoint_options.max_recv_datagrams_per_wakeup = 1;
     ASSERT_TRUE(endpoint.init(endpoint_options, make_server_options()));
+    const int recv_buf_size = 512 * 1024;
+    ASSERT_EQ(::setsockopt(fiber::quic::QuicUdpEndpointTestAccess::socket_fd(endpoint), SOL_SOCKET, SO_RCVBUF,
+                           &recv_buf_size, sizeof(recv_buf_size)),
+              0);
 
     std::promise<fiber::common::IoResult<void>> start_promise;
     auto start_future = start_promise.get_future();
@@ -2757,30 +2804,23 @@ TEST(QuicUdpEndpointTest, StartDrainsReadableCallbackAcrossReceiveBudget) {
     ASSERT_EQ(start_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     ASSERT_TRUE(start_future.get().has_value());
 
-    const auto first_dcid = cid_from_hex("8394c8f03e515708");
-    const auto second_dcid = cid_from_hex("9394c8f03e515708");
-    const auto scid = cid_from_hex("11223344");
-    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> first{};
-    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> second{};
-    build_initial_datagram(first, first_dcid, scid);
-    build_initial_datagram(second, second_dcid, scid);
-
+    constexpr std::size_t kDatagramCount = fiber::quic::kQuicUdpMaxRecvDatagramsPerWakeup + 1;
     std::promise<fiber::common::IoErr> send_promise;
     std::promise<std::size_t> count_promise;
     auto send_future = send_promise.get_future();
     auto count_future = count_promise.get_future();
     fiber::async::spawn(group.at(0), [&]() {
-        return send_two_datagrams(&group.at(0), endpoint.local_addr().port(), first.data(), first.size(), second.data(),
-                                  second.size(), &send_promise);
+        return send_distinct_initial_datagrams(&group.at(0), endpoint.local_addr().port(), kDatagramCount,
+                                               &send_promise);
     });
     fiber::async::spawn(group.at(0), [&]() {
-        return report_endpoint_connection_count_after_delay(&endpoint, std::chrono::milliseconds(30), &count_promise);
+        return wait_endpoint_connection_count(&endpoint, kDatagramCount, std::chrono::seconds(2), &count_promise);
     });
 
     ASSERT_EQ(send_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     ASSERT_EQ(count_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     EXPECT_EQ(send_future.get(), fiber::common::IoErr::None);
-    EXPECT_EQ(count_future.get(), 2U);
+    EXPECT_EQ(count_future.get(), kDatagramCount);
 
     close_endpoint_on_loop(group, endpoint);
     group.stop();

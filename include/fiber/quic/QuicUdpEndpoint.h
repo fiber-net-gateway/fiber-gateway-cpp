@@ -30,12 +30,16 @@ struct TlsServerParam;
 
 namespace fiber::quic {
 
-inline constexpr std::size_t kQuicUdpDefaultReadBufferSize = 65536;
-inline constexpr std::size_t kQuicUdpDefaultRecvBatchSize = 16;
-inline constexpr std::size_t kQuicUdpDefaultPlaintextBufferSize = 65536;
-inline constexpr std::size_t kQuicUdpDefaultMaxRecvDatagramsPerWakeup = 64;
-inline constexpr std::size_t kQuicUdpDefaultMaxRecvBytesPerWakeup =
-        static_cast<const std::size_t>(static_cast<const std::size_t>(256 * 1024));
+inline constexpr std::size_t kQuicUdpReadBufferSize = 65536;
+inline constexpr std::size_t kQuicUdpRecvBatchSize = 16;
+inline constexpr std::size_t kQuicUdpPlaintextBufferSize = 65536;
+inline constexpr std::size_t kQuicUdpMaxRecvDatagramsPerWakeup = 64;
+inline constexpr std::size_t kQuicUdpMaxRecvBytesPerWakeup = std::size_t{256} * 1024;
+static_assert(kQuicUdpReadBufferSize > 0);
+static_assert(kQuicUdpRecvBatchSize > 0 && kQuicUdpRecvBatchSize <= net::kUdpMaxBatchSize);
+static_assert(kQuicUdpPlaintextBufferSize > 0);
+static_assert(kQuicUdpMaxRecvDatagramsPerWakeup > 0);
+static_assert(kQuicUdpMaxRecvBytesPerWakeup > 0);
 inline constexpr std::size_t kQuicStatelessResetSecretLength = 32;
 // Stateless reset packet sizing, matching nginx (ngx_event_quic_output.c):
 // NGX_QUIC_MIN_PKT_LEN (41 = 21 + 20-byte server CID) is the smallest short
@@ -92,9 +96,6 @@ public:
         std::size_t max_connections = 1024;
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
-        std::size_t max_recv_datagrams_per_wakeup = kQuicUdpDefaultMaxRecvDatagramsPerWakeup;
-        std::size_t max_recv_bytes_per_wakeup = kQuicUdpDefaultMaxRecvBytesPerWakeup;
-        std::size_t recv_batch_size = kQuicUdpDefaultRecvBatchSize;
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
@@ -369,7 +370,7 @@ private:
     event::EventLoop &loop_;
     std::unique_ptr<net::UdpSocket> socket_{};
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
-    std::array<net::UdpPacketRecvSlot, net::kUdpMaxBatchSize> recv_slots_{};
+    std::array<net::UdpPacketRecvSlot, kQuicUdpRecvBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;
     std::size_t recv_pending_count_ = 0;
     std::unique_ptr<std::uint8_t[]> send_plaintext_buffer_{};
