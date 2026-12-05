@@ -896,11 +896,12 @@ public:
     void on_application_packet_acked(std::uint64_t largest_acked, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] common::IoResult<void> apply_peer_key_update(std::uint64_t packet_number) noexcept;
     // Asks for a locally-initiated key update (RFC 9001 §6). The switch itself
-    // happens at the next packet build once the safety gates pass: handshake
-    // confirmed, the current key generation acknowledged, next keys derived,
-    // and the 3*PTO backoff honored. Until then the request stays pending and
-    // fires from the ACK that settles the current generation. Invalid when the
-    // handshake is not confirmed yet or the connection is closing.
+    // piggybacks on the next outbound 1-RTT packet once all safety gates pass:
+    // handshake confirmed, the current key generation acknowledged, next keys
+    // derived, and the 3*PTO backoff honored. Until then the request stays
+    // pending; an idle connection does not emit a synthetic PING solely to
+    // force a flip. Invalid when the handshake is not confirmed yet or the
+    // connection is closing.
     [[nodiscard]] common::IoResult<void> request_key_update() noexcept;
     void on_application_packet_authenticated(QuicReadKeyEpoch epoch, std::uint64_t packet_number) noexcept;
     [[nodiscard]] bool record_application_authentication_failure() noexcept;

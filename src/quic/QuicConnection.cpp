@@ -1474,8 +1474,9 @@ common::IoResult<void> QuicConnection::request_key_update() noexcept {
         return std::unexpected(common::IoErr::Invalid);
     }
     epoch.pending_key_update = true;
-    // The phase flip rides on the next outbound 1-RTT packet; nudge the
-    // scheduler so a quiet connection still builds one (an ACK or PTO PING).
+    // The phase flip piggybacks on the next outbound 1-RTT packet once the
+    // safety gates pass; flush any already-queued outbound work without
+    // synthesizing a PING on an idle connection.
     schedule_send();
     return {};
 }

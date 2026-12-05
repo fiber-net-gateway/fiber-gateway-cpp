@@ -10,6 +10,9 @@
 
 #include <fiber/net/IpAddress.h>
 #include <fiber/quic/QuicPacketProcessor.h>
+#if FIBER_ENABLE_QLOG
+#include <fiber/quic/QuicQlog.h>
+#endif
 #include "quic/QuicCrypto.h"
 #include "quic/QuicPacketCodec.h"
 #include "quic/QuicTransportCodec.h"
@@ -144,10 +147,11 @@ fiber::quic::QuicConnection::Options application_server_options(const fiber::qui
 }
 
 struct ApplicationPacketTestContext {
-    ApplicationPacketTestContext() :
+    explicit ApplicationPacketTestContext(
+            fiber::quic::QuicUdpEndpoint &server_endpoint = fiber::test::quic_endpoint()) :
         server_cid(cid_from_hex("0102030405060708")), client_cid(cid_from_hex("1112131415161718")),
         client(fiber::test::quic_endpoint(), application_client_options(server_cid, client_cid)),
-        server(fiber::test::quic_endpoint(), application_server_options(server_cid, client_cid)) {
+        server(server_endpoint, application_server_options(server_cid, client_cid)) {
         for (std::size_t i = 0; i < secret.size(); ++i) {
             secret[i] = static_cast<std::uint8_t>(i + 1);
         }
@@ -513,6 +517,65 @@ TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletes) {
         EXPECT_EQ(space.first_range, 0U);
     });
 }
+
+#if FIBER_ENABLE_QLOG
+TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletesEmitsQlogDrop) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct CaptureSink {
+            std::vector<std::string> records{};
+
+            static bool write_record(void *ctx, const char *data, std::size_t len) noexcept {
+                static_cast<CaptureSink *>(ctx)->records.emplace_back(data, len);
+                return true;
+            }
+            static void flush(void * /*unused*/) noexcept {}
+            static void destroy(void * /*unused*/) noexcept {}
+
+            static fiber::quic::QuicQlogSink open(void *ctx, fiber::quic::QuicConnectionRole /*unused*/,
+                                                  const fiber::quic::QuicConnectionId & /*unused*/,
+                                                  const fiber::net::SocketAddress & /*unused*/,
+                                                  std::uint32_t /*unused*/) noexcept {
+                static const fiber::quic::QuicQlogSinkOps kOps{
+                        .write_record = &CaptureSink::write_record,
+                        .flush = &CaptureSink::flush,
+                        .destroy = &CaptureSink::destroy,
+                };
+                return fiber::quic::QuicQlogSink{.ctx = ctx, .ops = &kOps};
+            }
+        };
+
+        CaptureSink sink;
+        fiber::quic::QuicUdpEndpoint qlog_endpoint(fiber::event::EventLoop::current());
+        fiber::quic::QuicUdpEndpoint::EndpointOptions ep_opts{};
+        ep_opts.bind_addr = loopback(0);
+        ep_opts.qlog = fiber::quic::QuicQlogFactory{.ctx = &sink, .open_connection = &CaptureSink::open};
+        ASSERT_TRUE(qlog_endpoint.init(ep_opts).has_value());
+
+        ApplicationPacketTestContext context(qlog_endpoint);
+        ASSERT_TRUE(context.init_keys());
+        ASSERT_NE(context.server.qlog(), nullptr);
+
+        const std::array<std::uint8_t, 1> payload{0x01}; // PING
+        auto encoded = context.encode(payload.data(), payload.size(), 1);
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+        auto received = received_datagram(context.datagram.data(), encoded->packet_len);
+        auto result = fiber::quic::quic_process_datagram(context.server, received,
+                                                         static_cast<std::uint8_t>(context.server_cid.size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+        EXPECT_EQ(result->frame_count, 0U);
+
+        bool saw_unexpected_drop = false;
+        for (const std::string &record: sink.records) {
+            if (record.contains("\"name\":\"quic:packet_dropped\"") &&
+                record.contains("\"trigger\":\"unexpected_packet\"")) {
+                saw_unexpected_drop = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_unexpected_drop);
+    });
+}
+#endif
 
 // RFC 9001 §4.9: when a packet-number space is discarded, the peer stops
 // acknowledging it (it drops the keys), so unacknowledged frames released

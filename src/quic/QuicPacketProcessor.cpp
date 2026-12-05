@@ -369,6 +369,12 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // so it is the post-handshake predicate here.
     if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
         !conn.handshake_confirmed()) {
+#if FIBER_ENABLE_QLOG
+        if (QuicQlogTrace *qlog = conn.qlog()) {
+            (void) qlog->emit_packet_dropped(datagram.received_at, packet.type, packet.packet_len,
+                                             QuicQlogPacketDropTrigger::UnexpectedPacket);
+        }
+#endif
         return result;
     }
     if (packet.level == QuicEncryptionLevel::Application && decoded.read_epoch == QuicReadKeyEpoch::Next &&
