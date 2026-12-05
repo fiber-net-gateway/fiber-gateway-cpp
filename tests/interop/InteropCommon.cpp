@@ -20,21 +20,82 @@ void append_hex(char *dst, std::size_t &len, std::span<const std::uint8_t> bytes
     }
 }
 
-[[nodiscard]] int parse_port(std::string_view text) noexcept {
+} // namespace
+
+bool parse_port(std::string_view text, std::uint16_t &port_out) noexcept {
     if (text.empty() || text.size() > 5) {
-        return -1;
+        return false;
     }
     int value = 0;
     for (const char c: text) {
         if (c < '0' || c > '9') {
-            return -1;
+            return false;
         }
-        value = value * 10 + (c - '0');
+        value = (value * 10) + (c - '0');
     }
-    return value;
+    if (value <= 0 || value > 65535) {
+        return false;
+    }
+    port_out = static_cast<std::uint16_t>(value);
+    return true;
 }
 
-} // namespace
+bool split_host_port(std::string_view text, std::string_view &host_out, std::uint16_t &port_out, bool allow_bare_ipv6,
+                     bool allow_empty_host, std::string &error) {
+    if (text.empty()) {
+        if (!allow_empty_host) {
+            error = "empty host";
+            return false;
+        }
+        host_out = {};
+        return true;
+    }
+
+    std::string_view host_view;
+    if (text.starts_with('[')) {
+        const std::size_t bracket = text.find(']');
+        if (bracket == std::string_view::npos) {
+            error = "malformed bracketed authority: " + std::string(text);
+            return false;
+        }
+        host_view = text.substr(1, bracket - 1);
+        if (bracket + 1 < text.size()) {
+            if (text[bracket + 1] != ':') {
+                error = "malformed bracketed authority: " + std::string(text);
+                return false;
+            }
+            const std::string_view port_view = text.substr(bracket + 2);
+            if (!parse_port(port_view, port_out)) {
+                error = "invalid port: " + std::string(port_view);
+                return false;
+            }
+        }
+    } else {
+        const std::size_t first_colon = text.find(':');
+        if (first_colon == std::string_view::npos) {
+            host_view = text;
+        } else {
+            const std::size_t last_colon = text.rfind(':');
+            if (allow_bare_ipv6 && first_colon != last_colon) {
+                host_view = text;
+            } else {
+                host_view = text.substr(0, first_colon);
+                const std::string_view port_view = text.substr(first_colon + 1);
+                if (!parse_port(port_view, port_out)) {
+                    error = "invalid port: " + std::string(port_view);
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (host_view.empty()) {
+        error = "empty host: " + std::string(text);
+        return false;
+    }
+    host_out = host_view;
+    return true;
+}
 
 KeylogWriter::~KeylogWriter() {
     if (file_ != nullptr) {
@@ -46,8 +107,16 @@ bool KeylogWriter::open(const char *path) noexcept {
     if (path == nullptr || path[0] == '\0') {
         return false;
     }
-    file_ = std::fopen(path, "a");
-    return file_ != nullptr;
+    std::FILE *next = std::fopen(path, "a");
+    if (next == nullptr) {
+        return false;
+    }
+    const std::scoped_lock guard(mutex_);
+    if (file_ != nullptr) {
+        std::fclose(file_);
+    }
+    file_ = next;
+    return true;
 }
 
 void KeylogWriter::callback(void *ctx, std::string_view label, std::span<const std::uint8_t> client_random,
@@ -63,7 +132,7 @@ void KeylogWriter::write_line(std::string_view label, std::span<const std::uint8
     if (file_ == nullptr) {
         return;
     }
-    if (label.size() + client_random.size() * 2 + secret.size() * 2 + 3 > kKeylogLineCapacity) {
+    if (label.size() + (client_random.size() * 2) + (secret.size() * 2) + 3 > kKeylogLineCapacity) {
         return; // a malformed label; the runner never sends one this large
     }
     char line[kKeylogLineCapacity];
@@ -76,7 +145,7 @@ void KeylogWriter::write_line(std::string_view label, std::span<const std::uint8
     append_hex(line, len, secret);
     line[len++] = '\n';
 
-    const std::lock_guard<std::mutex> guard(mutex_);
+    const std::scoped_lock guard(mutex_);
     (void) std::fwrite(line, 1, len, file_);
     (void) std::fflush(file_); // the runner may read the file while we run
 }
@@ -127,41 +196,9 @@ bool parse_request_url(std::string_view url, RequestTarget &out, std::string &er
         return false;
     }
 
-    // Split host and port. "[ipv6]:port", "host:port", "host" — an unbracketed
-    // IPv6 literal has no colon-delimited port, so only one ':' means a port.
     std::string_view host_view;
     std::uint16_t port = 443;
-    if (authority.starts_with('[')) {
-        const std::size_t bracket = authority.find(']');
-        if (bracket == std::string_view::npos || bracket + 1 != authority.size() || authority[bracket + 1] != ':') {
-            error = "malformed bracketed authority: " + std::string(authority);
-            return false;
-        }
-        host_view = authority.substr(1, bracket - 1);
-        const std::string_view port_view = authority.substr(bracket + 2);
-        const int parsed_port = parse_port(port_view);
-        if (parsed_port <= 0) {
-            error = "invalid port: " + std::string(port_view);
-            return false;
-        }
-        port = static_cast<std::uint16_t>(parsed_port);
-    } else {
-        const std::size_t colon = authority.find(':');
-        if (colon == std::string_view::npos) {
-            host_view = authority;
-        } else {
-            host_view = authority.substr(0, colon);
-            const std::string_view port_view = authority.substr(colon + 1);
-            const int parsed_port = parse_port(port_view);
-            if (parsed_port <= 0) {
-                error = "invalid port: " + std::string(port_view);
-                return false;
-            }
-            port = static_cast<std::uint16_t>(parsed_port);
-        }
-    }
-    if (host_view.empty()) {
-        error = "URL has an empty host: " + std::string(url);
+    if (!split_host_port(authority, host_view, port, /*allow_bare_ipv6=*/false, /*allow_empty_host=*/false, error)) {
         return false;
     }
 
@@ -206,6 +243,10 @@ bool resolve_host(const std::string &host, std::uint16_t port, fiber::net::Socke
 }
 
 bool sanitize_www_path(std::string_view path, std::string &out, std::string &error) {
+    if (path.contains('\0')) {
+        error = "NUL byte in path";
+        return false;
+    }
     if (!path.starts_with('/')) {
         error = "path does not start with '/': " + std::string(path);
         return false;
@@ -227,7 +268,7 @@ bool sanitize_www_path(std::string_view path, std::string &out, std::string &err
             error = "path traversal segment: " + std::string(path);
             return false;
         }
-        if (segment.find('\\') != std::string_view::npos) {
+        if (segment.contains('\\')) {
             error = "backslash in path segment: " + std::string(path);
             return false;
         }

@@ -9,6 +9,8 @@
 // Session tickets are always minted (stateless TlsTicketService, one random
 // key) so resumption works; --enable-0rtt additionally accepts early data.
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -18,12 +20,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <fiber/async/LocalWaitGroup.h>
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -35,7 +39,6 @@
 #include <fiber/http/HttpExchange.h>
 #include <fiber/http/HttpServerTlsOptions.h>
 #include <fiber/http/Server.h>
-#include <fiber/http/endpoint/Http2Endpoint.h>
 #include <fiber/http/endpoint/Http3Endpoint.h>
 #include <fiber/net/IpAddress.h>
 #include <fiber/net/SocketAddress.h>
@@ -43,6 +46,9 @@
 #include <fiber/net/TlsPemSource.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
 #include <fiber/quic/QuicConnection.h>
+#if FIBER_ENABLE_QLOG
+#include <fiber/quic/QuicQlogFileSink.h>
+#endif
 #include <fiber/quic/QuicStream.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/tls/TlsTicketService.h>
@@ -71,9 +77,6 @@ constexpr std::size_t kServeChunkBytes = 64U << 10;
 constexpr auto kStreamIoTimeout = 30s;
 
 volatile std::sig_atomic_t g_stop_requested = 0;
-// The h3 request handler is a bare function registered on the http::Server;
-// it reads the process config through this pointer, set before start().
-const struct ServerConfig *g_h3_config = nullptr;
 
 void on_signal(int /*unused*/) { g_stop_requested = 1; }
 
@@ -83,6 +86,7 @@ struct ServerConfig {
     std::string cert_file = "/certs/cert.pem";
     std::string key_file = "/certs/priv.key";
     std::string mode = "hq-interop";
+    std::string qlog_dir;
     interop::VersionSelection versions{}; // count 0 = endpoint default {v1, v2}
     bool retry = false;
     bool enable_0rtt = false;
@@ -92,6 +96,16 @@ struct ServerConfig {
 struct HqServerContext {
     fiber::event::EventLoop &loop;
     const ServerConfig &config;
+    fiber::async::LocalWaitGroup stream_group{};
+};
+
+struct FileGuard {
+    std::FILE *file = nullptr;
+    ~FileGuard() {
+        if (file != nullptr) {
+            std::fclose(file);
+        }
+    }
 };
 
 // ---- hq-interop mode -------------------------------------------------------
@@ -191,45 +205,66 @@ fiber::async::Task<bool> read_request_path(fiber::quic::QuicStream &stream, std:
 }
 
 fiber::async::Task<void> serve_hq_stream(HqServerContext &ctx, fiber::quic::QuicStream *stream_raw) noexcept {
+    struct StreamScope {
+        fiber::async::LocalWaitGroup &group;
+        ~StreamScope() { group.done(); }
+    } stream_scope{.group = ctx.stream_group};
+
     // The lease pins the stream storage: after the connection closes, reads
     // and writes fail with terminal errors instead of touching freed memory.
     fiber::quic::QuicStream::Lease lease = fiber::quic::QuicStream::Lease::adopt(stream_raw);
 
     std::string rel_path;
     if (!co_await read_request_path(*lease, rel_path)) {
+        (void) lease->reset(0);
         co_return;
     }
 
     const std::string file_path = ctx.config.www_root + "/" + rel_path;
-    std::FILE *file = std::fopen(file_path.c_str(), "rb");
-    if (file == nullptr) {
-        // Missing file: half-close with no payload. The runner's exact byte
-        // comparison then fails visibly, which is the honest outcome for a
-        // server-side /www setup problem.
+    FileGuard file_guard{std::fopen(file_path.c_str(), "rb")};
+    struct stat st{};
+    if (file_guard.file == nullptr || ::fstat(::fileno(file_guard.file), &st) != 0 || !S_ISREG(st.st_mode)) {
+        // Missing or non-regular file: half-close with no payload. The runner's
+        // exact byte comparison then fails visibly, which is the honest outcome
+        // for a server-side /www setup problem.
         std::cerr << "interop server: file not found: " << file_path << '\n';
         (void) co_await write_all(*lease, nullptr, 0, true, kStreamIoTimeout);
         co_return;
     }
 
-    std::vector<std::uint8_t> chunk(kServeChunkBytes);
+    const std::size_t file_size = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0;
+    if (file_size == 0) {
+        (void) co_await write_all(*lease, nullptr, 0, true, kStreamIoTimeout);
+        co_return;
+    }
+
+    std::vector<std::uint8_t> chunk(std::min(kServeChunkBytes, file_size));
+    std::size_t remaining = file_size;
     bool ok = true;
-    for (;;) {
-        const std::size_t got = std::fread(chunk.data(), 1, chunk.size(), file);
-        const bool last = got < chunk.size();
-        const auto written = co_await write_all(*lease, chunk.data(), got, last, kStreamIoTimeout);
-        if (!written) {
+    while (remaining > 0) {
+        const std::size_t want = std::min(remaining, chunk.size());
+        const std::size_t got = std::fread(chunk.data(), 1, want, file_guard.file);
+        if (std::ferror(file_guard.file) != 0) {
+            std::cerr << "interop server: read error on " << file_path << '\n';
+            (void) lease->reset(0);
             ok = false;
             break;
+        }
+        const bool eof = got < want;
+        const bool last = eof || got == remaining;
+        if (got > 0 || last) {
+            const auto written =
+                    co_await write_all(*lease, got > 0 ? chunk.data() : nullptr, got, last, kStreamIoTimeout);
+            if (!written) {
+                ok = false;
+                break;
+            }
         }
         if (last) {
             break;
         }
+        remaining -= got;
     }
-    if (std::ferror(file) != 0) {
-        std::cerr << "interop server: read error on " << file_path << '\n';
-        ok = false;
-    }
-    std::fclose(file);
     if (!ok) {
         std::cerr << "interop server: aborted serving " << file_path << '\n';
     }
@@ -242,6 +277,7 @@ void on_peer_stream_attached(void *owner, fiber::quic::QuicStream &stream) noexc
     // parameter, which lives in the frame.
     fiber::quic::QuicStream::Lease lease = stream.lease();
     fiber::quic::QuicStream *pinned = lease.release_raw();
+    ctx.stream_group.add();
     fiber::async::spawn(ctx.loop,
                         [&ctx, pinned]() -> fiber::async::DetachedTask { co_await serve_hq_stream(ctx, pinned); });
 }
@@ -260,43 +296,12 @@ create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
 // Bind addresses: "" / "*" / "v6" / "v4" (wildcards), "[ipv6]", "[ipv6]:port",
 // "host:port" (single colon), "host", or a bare IPv6 literal. The bracketed
 // form is what the runner passes ("[::]:443" — dual-stack on Linux).
-[[nodiscard]] bool parse_bind_port(const std::string &text, std::uint16_t &port) noexcept {
-    if (text.empty()) {
-        return false;
-    }
-    char *end = nullptr;
-    const unsigned long value = std::strtoul(text.c_str(), &end, 10);
-    if (end == nullptr || *end != '\0' || value == 0 || value > 65535) {
-        return false;
-    }
-    port = static_cast<std::uint16_t>(value);
-    return true;
-}
-
 [[nodiscard]] fiber::common::IoResult<fiber::net::SocketAddress> parse_bind(const std::string &text) noexcept {
-    std::string host = text;
+    std::string_view host;
     std::uint16_t port = 443;
-    if (host.starts_with('[')) {
-        const std::size_t bracket = host.find(']');
-        if (bracket == std::string::npos || bracket == 1) {
-            return std::unexpected(fiber::common::IoErr::Invalid);
-        }
-        std::string literal = host.substr(1, bracket - 1);
-        if (bracket + 1 != host.size()) {
-            if (bracket + 2 > host.size() || host[bracket + 1] != ':' ||
-                !parse_bind_port(host.substr(bracket + 2), port)) {
-                return std::unexpected(fiber::common::IoErr::Invalid);
-            }
-        }
-        host = std::move(literal);
-    } else if (!host.empty()) {
-        const std::size_t colon = host.rfind(':');
-        if (colon != std::string::npos && host.find(':') == colon) {
-            if (!parse_bind_port(host.substr(colon + 1), port)) {
-                return std::unexpected(fiber::common::IoErr::Invalid);
-            }
-            host.resize(colon);
-        }
+    std::string error;
+    if (!interop::split_host_port(text, host, port, /*allow_bare_ipv6=*/true, /*allow_empty_host=*/true, error)) {
+        return std::unexpected(fiber::common::IoErr::Invalid);
     }
 
     if (host.empty() || host == "*") {
@@ -324,6 +329,17 @@ int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
 
     fiber::event::EventLoop loop;
     HqServerContext ctx{.loop = loop, .config = config};
+#if FIBER_ENABLE_QLOG
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+    if (!config.qlog_dir.empty()) {
+        fiber::quic::QuicQlogDirectoryFactory::Options qlog_opts{};
+        qlog_opts.directory = config.qlog_dir;
+        qlog_opts.sample_rate = 1;
+        qlog_opts.max_active_traces = 1024;
+        qlog_opts.async_writer = false;
+        qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(std::move(qlog_opts));
+    }
+#endif
     fiber::quic::QuicUdpEndpoint endpoint(ctx.loop);
 
     fiber::net::TlsCredentialOptions credential_options{};
@@ -370,6 +386,11 @@ int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
     fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
     endpoint_options.bind_addr = *bind;
     endpoint_options.max_connections = 1024;
+#if FIBER_ENABLE_QLOG
+    if (qlog_factory != nullptr) {
+        endpoint_options.qlog = qlog_factory->factory();
+    }
+#endif
 
     fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions admission{};
     admission.tls = &tls_param;
@@ -398,13 +419,14 @@ int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
     // start() arms the socket callbacks, which is loop-only; the bind itself
     // already happened in init(), so main stays free to bail on failure.
     int start_error = 0;
-    fiber::async::spawn(loop, [&endpoint, &loop, &config, &start_error]() -> fiber::async::DetachedTask {
+    fiber::async::spawn(loop, [&endpoint, &loop, &ctx, &config, &start_error]() -> fiber::async::DetachedTask {
         const auto started = endpoint.start();
         if (!started) {
             start_error = 1;
             std::cerr << "interop server: endpoint start failed: " << fiber::common::io_err_name(started.error())
                       << '\n';
             co_await endpoint.shutdown();
+            co_await ctx.stream_group.join();
             loop.stop();
             co_return;
         }
@@ -416,10 +438,11 @@ int run_hq_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
             co_await fiber::async::sleep(200ms);
         }
         // Graceful teardown: CONNECTION_CLOSE on every hosted connection, join
-        // the leases, then deregister the socket -- all while the loop still
-        // turns, because the loop asserts that no poller registration
-        // outlives a stop.
+        // the leases and in-flight stream tasks, then deregister the socket --
+        // all while the loop still turns, because the loop asserts that no
+        // poller registration outlives a stop and stream tasks borrow `ctx`.
         co_await endpoint.shutdown();
+        co_await ctx.stream_group.join();
         loop.stop();
     });
     loop.run();
@@ -452,8 +475,9 @@ fiber::async::Task<bool> serve_file_h3(fiber::http::HttpExchange &exchange, cons
     }
 
     const std::string file_path = config.www_root + "/" + rel_path;
-    std::FILE *file = std::fopen(file_path.c_str(), "rb");
-    if (file == nullptr) {
+    FileGuard file_guard{std::fopen(file_path.c_str(), "rb")};
+    struct stat st{};
+    if (file_guard.file == nullptr || ::fstat(::fileno(file_guard.file), &st) != 0 || !S_ISREG(st.st_mode)) {
         std::cerr << "interop server: file not found: " << file_path << '\n';
         constexpr std::string_view kNotFound = "not found\n";
         const auto head = co_await send_header(exchange, 404, nullptr,
@@ -466,36 +490,26 @@ fiber::async::Task<bool> serve_file_h3(fiber::http::HttpExchange &exchange, cons
         co_return true;
     }
 
-    std::fseek(file, 0, SEEK_END);
-    const long size = std::ftell(file);
-    std::fseek(file, 0, SEEK_SET);
-    if (size < 0) {
-        std::fclose(file);
-        const auto head =
-                co_await send_header(exchange, 500, nullptr, fiber::http::HttpBodySpec::ContentLength(0), true);
-        co_return head.has_value();
-    }
-
+    const std::size_t file_size = st.st_size > 0 ? static_cast<std::size_t>(st.st_size) : 0;
     fiber::http::HttpHeaders headers(exchange.pool());
     headers.set("Content-Type", "application/octet-stream");
     const bool head_only = exchange.method() == fiber::http::HttpMethod::Head;
-    const auto head =
-            co_await send_header(exchange, 200, &headers,
-                                 fiber::http::HttpBodySpec::ContentLength(static_cast<std::size_t>(size)), head_only);
-    if (!head || head_only) {
-        std::fclose(file);
+    const bool empty_body = head_only || file_size == 0;
+    const auto head = co_await send_header(exchange, 200, &headers, fiber::http::HttpBodySpec::ContentLength(file_size),
+                                           empty_body);
+    if (!head || empty_body) {
         co_return head.has_value();
     }
 
-    std::vector<std::uint8_t> chunk(kServeChunkBytes);
+    std::vector<std::uint8_t> chunk(std::min(kServeChunkBytes, file_size));
     bool ok = true;
-    std::size_t remaining = static_cast<std::size_t>(size);
+    std::size_t remaining = file_size;
     while (remaining > 0) {
         const std::size_t want = std::min(remaining, chunk.size());
-        const std::size_t got = std::fread(chunk.data(), 1, want, file);
-        if (got == 0) {
-            ok = false; // short read: the body ends early, which the exact
-            break; // byte comparison will flag
+        const std::size_t got = std::fread(chunk.data(), 1, want, file_guard.file);
+        if (got == 0 || std::ferror(file_guard.file) != 0) {
+            ok = false; // short read or I/O error: abort the stream
+            break;
         }
         const bool last = got == remaining;
         const auto written = co_await exchange.write_all(chunk.data(), got, last);
@@ -505,28 +519,30 @@ fiber::async::Task<bool> serve_file_h3(fiber::http::HttpExchange &exchange, cons
         }
         remaining -= got;
     }
-    std::fclose(file);
     if (!ok) {
         std::cerr << "interop server: aborted serving " << file_path << '\n';
     }
     co_return ok;
 }
 
-fiber::async::Task<void> handle_h3_request(fiber::http::HttpExchange &exchange) noexcept {
-    // g_h3_config is set before server.start() and points at storage that
-    // outlives every request (the config lives in main's frame).
-    const bool served = co_await serve_file_h3(exchange, *g_h3_config);
-    if (!served) {
-        (void) exchange.abort(fiber::common::IoErr::Canceled);
-    }
-}
-
-int run_h3_server(const ServerConfig &config) {
+int run_h3_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
     const auto bind = parse_bind(config.bind);
     if (!bind) {
         std::cerr << "interop server: invalid --bind value: " << config.bind << '\n';
         return 1;
     }
+
+#if FIBER_ENABLE_QLOG
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+    if (!config.qlog_dir.empty()) {
+        fiber::quic::QuicQlogDirectoryFactory::Options qlog_opts{};
+        qlog_opts.directory = config.qlog_dir;
+        qlog_opts.sample_rate = 1;
+        qlog_opts.max_active_traces = 1024;
+        qlog_opts.async_writer = false;
+        qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(std::move(qlog_opts));
+    }
+#endif
 
     fiber::event::EventLoop accept_loop;
     fiber::event::EventLoopGroup worker_group(config.h3_workers);
@@ -544,30 +560,42 @@ int run_h3_server(const ServerConfig &config) {
         return 1;
     }
 
-    fiber::http::Http2Endpoint::Options server_options{};
-    server_options.tls.configure_callback = &fiber::net::configure_tls_with_credential;
-    server_options.tls.configure_ctx = &*credential;
-    server_options.tls.min_version = 0x0304;
-    server_options.tls.max_version = 0x0304;
-    server_options.address = *bind;
-    fiber::http::Server server(accept_loop, handle_h3_request, &worker_group);
-    const auto *shared_endpoint = server.add_endpoint<fiber::http::Http2Endpoint>(server_options);
-    if (shared_endpoint == nullptr) {
-        worker_group.stop();
-        worker_group.join();
-        return 1;
-    }
+    fiber::http::HttpHandler handler = [&config](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        const bool served = co_await serve_file_h3(exchange, config);
+        if (!served) {
+            (void) exchange.abort(fiber::common::IoErr::Canceled);
+        }
+    };
+    fiber::http::Server server(accept_loop, std::move(handler), &worker_group);
 
     fiber::http::Http3Endpoint::Options h3_options{};
-    h3_options.address = server_options.address;
-    h3_options.tls = server_options.tls;
-    h3_options.inherit_port_from = shared_endpoint;
-    if (!server.add_endpoint<fiber::http::Http3Endpoint>(std::move(h3_options))) {
+    h3_options.address = *bind;
+    h3_options.tls.configure_callback = &fiber::net::configure_tls_with_credential;
+    h3_options.tls.configure_ctx = &*credential;
+    h3_options.tls.min_version = 0x0304;
+    h3_options.tls.max_version = 0x0304;
+    h3_options.tls.enable_early_data = config.enable_0rtt;
+    if (keylog.valid()) {
+        h3_options.tls.keylog = &interop::KeylogWriter::callback;
+        h3_options.tls.keylog_ctx = &keylog;
+    }
+    if (config.versions.count > 0) {
+        h3_options.http3.quic_supported_versions = config.versions.versions;
+        h3_options.http3.quic_supported_version_count = config.versions.count;
+    }
+    h3_options.http3.retry = config.retry;
+    h3_options.http3.enable_early_data = config.enable_0rtt;
+#if FIBER_ENABLE_QLOG
+    if (qlog_factory != nullptr) {
+        h3_options.http3.qlog = qlog_factory->factory();
+    }
+#endif
+    const auto *h3_endpoint = server.add_endpoint<fiber::http::Http3Endpoint>(std::move(h3_options));
+    if (h3_endpoint == nullptr) {
         worker_group.stop();
         worker_group.join();
         return 1;
     }
-    g_h3_config = &config;
     const auto started = server.start();
     if (!started) {
         std::cerr << "interop server: bind failed: " << fiber::common::io_err_name(started.error()) << '\n';
@@ -576,8 +604,9 @@ int run_h3_server(const ServerConfig &config) {
         return 1;
     }
 
-    std::cout << "interop server: h3 listening on " << shared_endpoint->local_addr().to_string()
-              << " www=" << config.www_root << " workers=" << config.h3_workers << '\n';
+    std::cout << "interop server: h3 listening on " << h3_endpoint->local_addr().to_string()
+              << " www=" << config.www_root << " workers=" << config.h3_workers
+              << " retry=" << (config.retry ? "on" : "off") << " 0rtt=" << (config.enable_0rtt ? "on" : "off") << '\n';
     std::cout.flush(); // the runner greps this line before sending traffic
     fiber::async::spawn(accept_loop, [&server]() -> fiber::async::DetachedTask { co_await server.serve(); });
     fiber::async::spawn(accept_loop, [&server, &accept_loop]() -> fiber::async::DetachedTask {
@@ -611,6 +640,7 @@ void print_usage(std::ostream &out) {
            "  --enable-0rtt        accept TLS 0-RTT early data\n"
            "  --workers N          h3 worker event loops (default 2)\n"
            "  --keylog FILE        NSS key log file ($SSLKEYLOGFILE)\n"
+           "  --qlog-dir DIR       QLog output directory ($QLOGDIR)\n"
            "  --help               show this help\n";
 }
 
@@ -699,6 +729,13 @@ void print_usage(std::ostream &out) {
                 error = "cannot open keylog file: " + std::string(value);
                 return false;
             }
+        } else if (arg == "--qlog-dir") {
+            const char *value = next_value();
+            if (value == nullptr) {
+                error = "--qlog-dir requires a value";
+                return false;
+            }
+            config.qlog_dir = value;
         } else {
             error = "unknown option: " + std::string(arg);
             return false;
@@ -727,5 +764,5 @@ int main(int argc, char **argv) {
     (void) std::signal(SIGTERM, on_signal);
     (void) std::signal(SIGPIPE, SIG_IGN);
 
-    return config.mode == "h3" ? run_h3_server(config) : run_hq_server(config, keylog);
+    return config.mode == "h3" ? run_h3_server(config, keylog) : run_hq_server(config, keylog);
 }

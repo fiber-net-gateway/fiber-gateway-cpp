@@ -12,12 +12,11 @@
 #                  client vs ngtcp2,nginx over the 10 core scenarios (~3-5 min)
 #   --role         which direction(s) fiber plays (default: both)
 #   --peers        comma-separated peer implementations (default: ngtcp2,picoquic,quiche,
-#                  quic-go when fiber is the server; ngtcp2,picoquic,quiche,nginx when
-#                  fiber is the client)
-#   --tests        comma-separated runner test names (default: every scenario the in-tree
-#                  endpoint supports — handshake transfer retry resumption zerortt http3
-#                  v2 chacha20 keyupdate ecn connectionmigration handshakeloss
-#                  handshakecorruption)
+#                  quic-go when fiber is the server; ngtcp2,picoquic,quiche,quic-go,nginx
+#                  when fiber is the client)
+#   --tests        comma-separated runner test names (default: full verified matrix per
+#                  direction — 21 server scenarios incl. rebind-port/rebind-addr; 20 client
+#                  scenarios incl. connectionmigration)
 #   --build        rebuild the interop image first; on failure retries once, falling back
 #                  to the in-tree BoringSSL seed under temp/_deps/ (offline mode)
 #   --image        image tag to build, register and run (default: fiber-quic-interop:latest)
@@ -52,9 +51,10 @@ BUILD=0
 SAVE_FILES=0
 DEBUG=0
 
-DEFAULT_SERVER_PEERS="ngtcp2,picoquic,quiche,quic-go" # fiber is the server, these the clients
-DEFAULT_CLIENT_PEERS="ngtcp2,picoquic,quiche,nginx"   # fiber is the client, these the servers
-DEFAULT_TESTS="handshake,transfer,retry,resumption,zerortt,http3,v2,chacha20,keyupdate,ecn,connectionmigration,handshakeloss,handshakecorruption"
+DEFAULT_SERVER_PEERS="ngtcp2,picoquic,quiche,quic-go"       # fiber is the server, these the clients
+DEFAULT_CLIENT_PEERS="ngtcp2,picoquic,quiche,quic-go,nginx" # fiber is the client, these the servers
+DEFAULT_SERVER_TESTS="handshake,transfer,longrtt,multiplexing,retry,resumption,zerortt,http3,v2,chacha20,keyupdate,ecn,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,blackhole,ipv6,rebind-port,rebind-addr"
+DEFAULT_CLIENT_TESTS="handshake,transfer,longrtt,multiplexing,retry,resumption,zerortt,http3,v2,chacha20,keyupdate,ecn,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,blackhole,ipv6,connectionmigration"
 SMOKE_TESTS="handshake,transfer,http3,retry,resumption,zerortt,v2,chacha20,keyupdate,ecn"
 
 need_value() {
@@ -88,11 +88,13 @@ esac
 if (( SMOKE )); then
   SRV_PEERS="${PEERS:-ngtcp2,picoquic}"
   CLI_PEERS="${PEERS:-ngtcp2,nginx}"
-  TESTS="${TESTS:-$SMOKE_TESTS}"
+  SRV_TESTS="${TESTS:-$SMOKE_TESTS}"
+  CLI_TESTS="${TESTS:-$SMOKE_TESTS}"
 else
   SRV_PEERS="${PEERS:-$DEFAULT_SERVER_PEERS}"
   CLI_PEERS="${PEERS:-$DEFAULT_CLIENT_PEERS}"
-  TESTS="${TESTS:-$DEFAULT_TESTS}"
+  SRV_TESTS="${TESTS:-$DEFAULT_SERVER_TESTS}"
+  CLI_TESTS="${TESTS:-$DEFAULT_CLIENT_TESTS}"
 fi
 
 if [[ -z "$OUT_DIR" ]]; then
@@ -100,13 +102,12 @@ if [[ -z "$OUT_DIR" ]]; then
 fi
 [[ "$OUT_DIR" = /* ]] || OUT_DIR="$REPO_ROOT/$OUT_DIR"
 
-# Restores .dockerignore no matter how the script exits (the offline build seed appends a
-# negation line to it; the repo must never carry that change).
-DOCKERIGNORE_BACKUP=""
+# Temp directory for offline BoringSSL seed builds (uses BuildKit's per-Dockerfile
+# .dockerignore so git-tracked .dockerignore in the repo is never modified).
+SEED_BUILD_DIR=""
 cleanup() {
-  if [[ -n "$DOCKERIGNORE_BACKUP" && -f "$DOCKERIGNORE_BACKUP" ]]; then
-    mv -f "$DOCKERIGNORE_BACKUP" "$REPO_ROOT/.dockerignore"
-    echo "restored .dockerignore" >&2
+  if [[ -n "$SEED_BUILD_DIR" && -d "$SEED_BUILD_DIR" ]]; then
+    rm -rf "$SEED_BUILD_DIR"
   fi
 }
 trap cleanup EXIT
@@ -174,23 +175,26 @@ build_image() {
 }
 
 seed_build() {
-  local backup="$REPO_ROOT/.dockerignore.interop-seed"
-  cp "$REPO_ROOT/.dockerignore" "$backup" || return 1
-  DOCKERIGNORE_BACKUP="$backup"
-  if ! grep -qx '!temp/_deps/boringssl-src' "$REPO_ROOT/.dockerignore"; then
-    printf '%s\n' '!temp/_deps/boringssl-src' >> "$REPO_ROOT/.dockerignore"
+  local seed_dir
+  seed_dir="$(mktemp -d "${TMPDIR:-/tmp}/fiber-interop-seed.XXXXXX")" || return 1
+  SEED_BUILD_DIR="$seed_dir"
+  sed 's|^# @BORINGSSL_SEED@$|COPY temp/_deps/boringssl-src temp/_deps/boringssl-src|' \
+    "$REPO_ROOT/tests/interop/Dockerfile" > "$seed_dir/Dockerfile" || return 1
+  cp "$REPO_ROOT/.dockerignore" "$seed_dir/Dockerfile.dockerignore" || return 1
+  if ! grep -qx '!temp/_deps/boringssl-src' "$seed_dir/Dockerfile.dockerignore"; then
+    printf '%s\n' '!temp/_deps/boringssl-src' >> "$seed_dir/Dockerfile.dockerignore"
   fi
-  ( cd "$REPO_ROOT" && docker build -t "$IMAGE" -f tests/interop/Dockerfile . )
+  ( cd "$REPO_ROOT" && docker build -t "$IMAGE" -f "$seed_dir/Dockerfile" . )
   local rc=$?
-  mv -f "$backup" "$REPO_ROOT/.dockerignore"
-  DOCKERIGNORE_BACKUP=""
+  rm -rf "$seed_dir"
+  SEED_BUILD_DIR=""
   return "$rc"
 }
 
 register_fiber() {
   IMPL_JSON="$RUNNER_DIR/implementations_quic.json" FIBER_IMAGE="$IMAGE" \
     python3 -I -c '
-import json, os, sys
+import json, os, sys, tempfile
 path = os.environ["IMPL_JSON"]
 entry = {
     "image": os.environ["FIBER_IMAGE"],
@@ -199,17 +203,25 @@ entry = {
 }
 try:
     with open(path) as f:
-        obj = json.load(f)
+        current = f.read()
+    obj = json.loads(current)
 except (OSError, ValueError) as ex:
     print("cannot read " + path + ": " + str(ex), file=sys.stderr)
     sys.exit(1)
 obj["fiber"] = entry
 new = json.dumps(obj, indent=2)
-with open(path) as f:
-    current = f.read()
 if new != current:
-    with open(path, "w") as f:
-        f.write(new)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".impl.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(tmp_fd, "w") as f:
+            f.write(new)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     print("registered fiber entry in " + path)
 else:
     print("fiber entry already registered")
@@ -219,7 +231,7 @@ else:
 FAILED=0
 
 run_direction() {
-  local label="$1" servers="$2" clients="$3"
+  local label="$1" servers="$2" clients="$3" tests="$4"
   local log_dir="$OUT_DIR/logs-$label"
   local json_path="$OUT_DIR/results-$label.json"
   local run_log="$OUT_DIR/run-$label.log"
@@ -230,8 +242,8 @@ run_direction() {
   fi
 
   echo
-  echo "=== $label: servers=$servers clients=$clients tests=$TESTS ==="
-  local flags=(-s "$servers" -c "$clients" -t "$TESTS" -l "$log_dir" -j "$json_path" -m)
+  echo "=== $label: servers=$servers clients=$clients tests=$tests ==="
+  local flags=(-s "$servers" -c "$clients" -t "$tests" -l "$log_dir" -j "$json_path" -m)
   if (( SAVE_FILES )); then
     flags+=(-f true)
   fi
@@ -240,12 +252,12 @@ run_direction() {
   fi
   ( cd "$RUNNER_DIR" && PATH="$HOME/.local/bin:$PATH" .venv/bin/python run.py "${flags[@]}" ) 2>&1 | tee "$run_log"
   rc=${PIPESTATUS[0]}
-  if (( rc != 0 )); then
-    echo "error: run.py exited $rc for $label (see $run_log)" >&2
+  if [[ ! -f "$json_path" ]]; then
+    echo "error: run.py exited $rc with no results JSON for $label — unknown test name? (see $run_log)" >&2
     exit 2
   fi
-  if [[ ! -f "$json_path" ]]; then
-    echo "error: no results JSON produced for $label — unknown test name? (see $run_log)" >&2
+  if (( rc != 0 && rc != 1 )); then
+    echo "error: run.py exited $rc for $label (see $run_log)" >&2
     exit 2
   fi
 
@@ -292,10 +304,12 @@ with open(os.environ["INDEX_PATH"], "a") as idx:
         for sub in ("sim", "client", "server"):
             d = os.path.join(tdir, sub)
             if os.path.isdir(d):
-                for fn in sorted(os.listdir(d)):
-                    p = os.path.join(d, fn)
-                    if os.path.isfile(p):
-                        paths.append(p)
+                for root, dirs, files in os.walk(d):
+                    dirs.sort()
+                    for fn in sorted(files):
+                        p = os.path.join(root, fn)
+                        if os.path.isfile(p):
+                            paths.append(p)
         out = os.path.join(tdir, "output.txt")
         if os.path.isfile(out):
             paths.append(out)
@@ -325,15 +339,17 @@ mkdir -p "$OUT_DIR"
 : > "$OUT_DIR/summary.txt"
 {
   echo "# quic-interop run $(date -Is)"
-  echo "# tests: $TESTS"
+  echo "# server-tests: $SRV_TESTS"
+  echo "# client-tests: $CLI_TESTS"
 } > "$OUT_DIR/failed-pcap-index.txt"
 
-DIR_LABELS=() DIR_SERVERS=() DIR_CLIENTS=()
+DIR_LABELS=() DIR_SERVERS=() DIR_CLIENTS=() DIR_TESTS=()
 case "$ROLE" in
   server|both)
     DIR_LABELS+=("fiber-server")
     DIR_SERVERS+=("fiber")
     DIR_CLIENTS+=("$SRV_PEERS")
+    DIR_TESTS+=("$SRV_TESTS")
     ;;
 esac
 case "$ROLE" in
@@ -341,16 +357,16 @@ case "$ROLE" in
     DIR_LABELS+=("fiber-client")
     DIR_SERVERS+=("$CLI_PEERS")
     DIR_CLIENTS+=("fiber")
+    DIR_TESTS+=("$CLI_TESTS")
     ;;
 esac
 
 echo "image:    $IMAGE"
 echo "out-dir:  $OUT_DIR"
 echo "role:     $ROLE (directions: ${DIR_LABELS[*]})"
-echo "tests:    $TESTS"
 
 for i in "${!DIR_LABELS[@]}"; do
-  run_direction "${DIR_LABELS[i]}" "${DIR_SERVERS[i]}" "${DIR_CLIENTS[i]}"
+  run_direction "${DIR_LABELS[i]}" "${DIR_SERVERS[i]}" "${DIR_CLIENTS[i]}" "${DIR_TESTS[i]}"
 done
 
 echo

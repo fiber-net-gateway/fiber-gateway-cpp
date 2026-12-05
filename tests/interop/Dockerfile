@@ -16,25 +16,42 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     g++ \
     ninja-build \
-    openssl \
     python3 \
     python3-pip \
     && python3 -m pip install --no-cache-dir --break-system-packages "cmake>=4.1,<5" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
-COPY . .
+COPY CMakeLists.txt ./
+COPY cmake/ cmake/
+COPY tests/interop/CMakeLists.txt tests/interop/CMakeLists.txt
+# @BORINGSSL_SEED@
 
-RUN cmake -S . -B /build -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=gcc \
-    -DCMAKE_CXX_COMPILER=g++ \
-    -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
-    -DFIBER_BUILD_TESTS=OFF \
-    -DFIBER_BUILD_EXAMPLES=OFF \
-    -DFIBER_BUILD_APPS=OFF \
-    -DFIBER_BUILD_QUIC_INTEROP=ON \
-    && cmake --build /build \
+# Pre-build BoringSSL in its own layer so edits to src/, include/, or
+# tests/interop/*.cpp reuse the compiled libcrypto.a cache.
+RUN mkdir -p src/dummy tests/interop \
+    && printf 'void fiber_boringssl_prewarm_stub() {}\n' > src/dummy/stub.cpp \
+    && printf 'int main() { return 0; }\n' > tests/interop/InteropCommon.cpp \
+    && cp tests/interop/InteropCommon.cpp tests/interop/InteropServer.cpp \
+    && cp tests/interop/InteropCommon.cpp tests/interop/InteropClient.cpp \
+    && cmake -S . -B /build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc \
+        -DCMAKE_CXX_COMPILER=g++ \
+        -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+        -DFIBER_ENABLE_QLOG=ON \
+        -DFIBER_BUILD_TESTS=OFF \
+        -DFIBER_BUILD_EXAMPLES=OFF \
+        -DFIBER_BUILD_APPS=OFF \
+        -DFIBER_BUILD_QUIC_INTEROP=ON \
+    && cmake --build /build --target crypto --parallel "$(nproc)" \
+    && rm -rf src tests/interop/InteropCommon.cpp tests/interop/InteropServer.cpp tests/interop/InteropClient.cpp
+
+COPY include/ include/
+COPY src/ src/
+COPY tests/interop/ tests/interop/
+
+RUN cmake --build /build \
         --target fiber_quic_interop_server fiber_quic_interop_client \
         --parallel "$(nproc)"
 

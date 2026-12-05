@@ -238,7 +238,8 @@ if(FIBER_BUILD_TESTS)
                 "${CMAKE_CURRENT_LIST_DIR}/tests/GzipResponseWriterTest.cpp")
         endif()
         if (FIBER_TEST_SOURCES)
-            add_executable(fiber_tests ${FIBER_TEST_SOURCES})
+            add_executable(fiber_tests ${FIBER_TEST_SOURCES}
+                "${CMAKE_CURRENT_LIST_DIR}/tests/interop/InteropCommon.cpp")
             target_include_directories(fiber_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
             # boringssl::ssl is deliberately NOT in fiber_lib (10 §10): the
             # differential peers driven from these tests are its only consumer.

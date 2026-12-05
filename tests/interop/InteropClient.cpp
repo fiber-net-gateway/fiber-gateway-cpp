@@ -46,6 +46,10 @@
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/TrustStore.h>
 #include <fiber/quic/QuicConnection.h>
+#include <fiber/quic/QuicLocalStreamGate.h>
+#if FIBER_ENABLE_QLOG
+#include <fiber/quic/QuicQlogFileSink.h>
+#endif
 #include <fiber/quic/QuicStream.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/tls/TlsConfig.h>
@@ -70,10 +74,8 @@ constexpr std::uint64_t kMaxLocalStreams = 1024;
 // normal connections still establish in one RTT.
 constexpr auto kConnectTimeout = 30s;
 constexpr auto kStreamIoTimeout = 30s;
-// Fan-out credit poll: how long no stream completion and no launch may pass
-// while requests wait for peer MAX_STREAMS credit before giving up.
+// Maximum wait for peer MAX_STREAMS credit while attaching a local stream.
 constexpr auto kStreamCreditStall = 30s;
-constexpr auto kCreditPollInterval = 10ms;
 // The resumption session must arrive (as a NewSessionTicket) before the first
 // connection closes, or the second connection silently degrades to a full
 // handshake and the resumption/zerortt testcases fail.
@@ -87,6 +89,7 @@ struct ClientConfig {
     std::string out_dir = "/downloads";
     std::string mode = "hq-interop";
     std::string ca_file;
+    std::string qlog_dir;
     interop::VersionSelection versions{}; // count 0 = v1 only, no version_information
     bool insecure = false;
     bool resume = false;
@@ -140,6 +143,25 @@ fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*
     return name;
 }
 
+struct OutputFile {
+    std::FILE *file = nullptr;
+
+    ~OutputFile() {
+        if (file != nullptr) {
+            (void) std::fclose(file);
+        }
+    }
+
+    [[nodiscard]] bool close() noexcept {
+        if (file == nullptr) {
+            return true;
+        }
+        std::FILE *handle = file;
+        file = nullptr;
+        return std::fclose(handle) == 0;
+    }
+};
+
 // Writes one drained IoBufChain to the file; false on I/O failure.
 [[nodiscard]] bool write_chain(std::FILE *file, fiber::mem::IoBufChain &chunk) noexcept {
     while (fiber::mem::IoBufNode *node = chunk.pop_front_node()) {
@@ -182,10 +204,15 @@ fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*
 
 // ---- hq-interop mode -------------------------------------------------------
 
-// Client-role ops callbacks. `owner` points at the SessionStore.
+struct HqConnectionOwner {
+    SessionStore &store;
+    fiber::quic::QuicLocalStreamGate *gate = nullptr;
+};
+
+// Client-role ops callbacks. `owner` points at HqConnectionOwner.
 bool on_new_tls_session(void *owner, fiber::quic::QuicConnection &connection,
                         fiber::tls::TlsSessionState &&session) noexcept {
-    auto &store = *static_cast<SessionStore *>(owner);
+    SessionStore &store = static_cast<HqConnectionOwner *>(owner)->store;
     store.session = std::move(session);
     store.have_session = true;
     // Seed conn2's flow-control limits with the values observed on conn1 so
@@ -202,12 +229,26 @@ void on_new_token(void *owner, fiber::quic::QuicConnection & /*unused*/, const s
     if (token == nullptr || token_len == 0 || token_len > kMaxTokenBytes) {
         return;
     }
-    auto &store = *static_cast<SessionStore *>(owner);
+    SessionStore &store = static_cast<HqConnectionOwner *>(owner)->store;
     std::memcpy(store.token.data(), token, token_len);
     store.token_len = token_len;
 }
 
-void on_early_data_rejected(void *owner) noexcept { static_cast<SessionStore *>(owner)->early_data_rejected = true; }
+void on_early_data_rejected(void *owner) noexcept {
+    static_cast<HqConnectionOwner *>(owner)->store.early_data_rejected = true;
+}
+
+void on_state_change(void *owner, fiber::quic::QuicConnection & /*unused*/) noexcept {
+    if (auto *gate = static_cast<HqConnectionOwner *>(owner)->gate; gate != nullptr) {
+        gate->on_state_change();
+    }
+}
+
+void on_capacity_change(void *owner, fiber::quic::QuicConnection & /*unused*/) noexcept {
+    if (auto *gate = static_cast<HqConnectionOwner *>(owner)->gate; gate != nullptr) {
+        gate->on_capacity_change();
+    }
+}
 
 // Reads the response into `file` until fin; false on stream error.
 fiber::async::Task<bool> drain_response(fiber::quic::QuicStream &stream, std::FILE *file) noexcept {
@@ -227,42 +268,41 @@ fiber::async::Task<bool> drain_response(fiber::quic::QuicStream &stream, std::FI
 }
 
 // One GET on one locally initiated stream, for the established-connection
-// path: attach, write the request, read the response.
-fiber::async::Task<bool> hq_get(fiber::quic::QuicConnection &connection, const interop::RequestTarget &target,
+// path: wait for stream credit through the gate, open the file, write the
+// request, and drain the response.
+fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const interop::RequestTarget &target,
                                 const std::string &out_dir, std::string &error) noexcept {
-    const std::string out_path = out_dir + "/" + download_file_name(target);
-    std::FILE *file = std::fopen(out_path.c_str(), "wb");
-    if (file == nullptr) {
-        error = "cannot open output file: " + out_path;
-        co_return false;
-    }
-    struct CloseFile {
-        std::FILE *file;
-        ~CloseFile() { std::fclose(file); }
-    } close_file{file};
-
     auto lease =
             fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
     if (!lease) {
         error = "stream allocation failed";
         co_return false;
     }
-    const auto attached =
-            connection.try_attach_local_stream(std::move(lease), fiber::quic::QuicStreamType::Bidirectional,
-                                               fiber::quic::QuicStreamEarlyDataMode::OneRttOnly);
+    const auto attached = co_await gate.attach(std::move(lease), fiber::quic::QuicStreamType::Bidirectional,
+                                               kStreamCreditStall, fiber::quic::QuicStreamEarlyDataMode::OneRttOnly);
     if (!attached || *attached == nullptr) {
         error = "cannot open stream for " + target.url;
         co_return false;
     }
     fiber::quic::QuicStream &stream = **attached;
     // The lease pins the stream storage across the parked response read.
-    // try_attach_local_stream takes the adopt lease by move, so without this
-    // pin nothing else holds a reference — and the connection retires (and the
-    // destroy callback deletes) a finished stream inside the same receive
-    // callback that posted the reader's resumption. A peer that acks the
-    // request and finishes its response in one datagram then frees the stream
-    // before the reader coroutine runs again (fiber vs nginx multiplexing).
+    // attach takes the adopt lease by move, so without this pin nothing else
+    // holds a reference — and the connection retires (and the destroy callback
+    // deletes) a finished stream inside the same receive callback that posted
+    // the reader's resumption. A peer that acks the request and finishes its
+    // response in one datagram then frees the stream before the reader
+    // coroutine runs again (fiber vs nginx multiplexing).
     fiber::quic::QuicStream::Lease pin = stream.lease();
+
+    // Open the output file only after stream credit is acquired so a 2000-URL
+    // multiplexing fan-out never exceeds RLIMIT_NOFILE while queued.
+    const std::string out_path = out_dir + "/" + download_file_name(target);
+    OutputFile out_file{std::fopen(out_path.c_str(), "wb")};
+    if (out_file.file == nullptr) {
+        error = "cannot open output file: " + out_path;
+        (void) stream.reset(0);
+        co_return false;
+    }
 
     // QuicStream::write returns after the first payload batch; the fin goes
     // out with the final one. The request line is ~30 bytes against a 16 MiB
@@ -280,8 +320,12 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicConnection &connection, const i
         remaining -= *written;
     }
 
-    if (!co_await drain_response(stream, file)) {
+    if (!co_await drain_response(stream, out_file.file)) {
         error = "response read failed for " + target.url;
+        co_return false;
+    }
+    if (!out_file.close()) {
+        error = "output close failed for " + out_path;
         co_return false;
     }
     co_return true;
@@ -330,18 +374,18 @@ fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream::Lease stream
                                            const interop::RequestTarget &target, const std::string &out_dir,
                                            std::string &error) noexcept {
     const std::string out_path = out_dir + "/" + download_file_name(target);
-    std::FILE *file = std::fopen(out_path.c_str(), "wb");
-    if (file == nullptr) {
+    OutputFile out_file{std::fopen(out_path.c_str(), "wb")};
+    if (out_file.file == nullptr) {
         error = "cannot open output file: " + out_path;
         co_return false;
     }
-    struct CloseFile {
-        std::FILE *file;
-        ~CloseFile() { std::fclose(file); }
-    } close_file{file};
 
-    if (!co_await drain_response(*stream_lease, file)) {
+    if (!co_await drain_response(*stream_lease, out_file.file)) {
         error = "response read failed for " + target.url;
+        co_return false;
+    }
+    if (!out_file.close()) {
+        error = "output close failed for " + out_path;
         co_return false;
     }
     co_return true;
@@ -357,7 +401,8 @@ struct HqClientContext {
 };
 
 [[nodiscard]] fiber::quic::QuicConnection::Options make_client_options(fiber::quic::QuicUdpEndpoint &endpoint,
-                                                                       HqClientContext &ctx) noexcept {
+                                                                       HqClientContext &ctx,
+                                                                       HqConnectionOwner &conn_owner) noexcept {
     fiber::quic::QuicConnection::Options options{};
     options.role = fiber::quic::QuicConnectionRole::Client;
     options.local_addr = endpoint.local_addr();
@@ -389,7 +434,9 @@ struct HqClientContext {
     options.ops.on_new_tls_session = on_new_tls_session;
     options.ops.on_new_token = on_new_token;
     options.ops.on_early_data_rejected = on_early_data_rejected;
-    options.owner = &ctx.store;
+    options.ops.on_state_change = on_state_change;
+    options.ops.on_capacity_change = on_capacity_change;
+    options.owner = &conn_owner;
     return options;
 }
 
@@ -445,7 +492,8 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
         error = "client identity allocation failed: " + std::string(fiber::common::io_err_name(identity.error()));
         co_return false;
     }
-    fiber::quic::QuicConnection::Options options = make_client_options(endpoint, ctx);
+    HqConnectionOwner conn_owner{.store = ctx.store, .gate = nullptr};
+    fiber::quic::QuicConnection::Options options = make_client_options(endpoint, ctx, conn_owner);
     options.original_destination_connection_id = identity->original_destination_connection_id;
     options.initial_destination_connection_id = identity->original_destination_connection_id;
     options.remote_connection_id = identity->original_destination_connection_id;
@@ -534,63 +582,31 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
             }
         }
         if (ok) {
-            fiber::async::WaitGroup group;
-            std::string first_error;
-            // Windowed fan-out: never outrun the peer's bidirectional stream
-            // credit. quiche and friends advertise a small initial budget and
-            // replenish it with MAX_STREAMS only as streams retire, so
-            // attaching every multiplexing request at once fails the ones
-            // beyond the budget outright. available_local_stream_slots() only
-            // drops once a spawned request actually runs and attaches, so the
-            // budget is spent locally per launch and re-read only after the
-            // poll suspension lets launches, completions, and MAX_STREAMS
-            // land.
-            std::size_t launched = 0;
-            std::size_t completed = 0;
-            auto launch = [&group, &first_error, &connection, &urls, &ctx, &completed](std::size_t index) {
-                fiber::async::spawn(ctx.loop,
-                                    [&group, &first_error, &connection, &urls, &ctx, &completed,
-                                     index]() -> fiber::async::DetachedTask {
-                                        std::string local_error;
-                                        const bool got = co_await hq_get(*connection, *urls[index], ctx.config.out_dir,
-                                                                         local_error);
-                                        if (!got && first_error.empty()) {
-                                            first_error = local_error;
-                                        }
-                                        ++completed;
-                                        group.done();
-                                    });
-            };
-            auto last_progress = ctx.loop.now();
-            while (launched < urls.size()) {
-                std::uint64_t budget =
-                        connection->available_local_stream_slots(fiber::quic::QuicStreamType::Bidirectional);
-                if (budget > 0) {
-                    last_progress = ctx.loop.now();
+            fiber::quic::QuicLocalStreamGate gate(*connection);
+            conn_owner.gate = &gate;
+            {
+                fiber::async::WaitGroup group;
+                group.add(urls.size());
+                std::string first_error;
+                for (std::size_t index = 0; index < urls.size(); ++index) {
+                    fiber::async::spawn(
+                            ctx.loop,
+                            [&group, &first_error, &gate, &urls, &ctx, index]() -> fiber::async::DetachedTask {
+                                std::string local_error;
+                                const bool got = co_await hq_get(gate, *urls[index], ctx.config.out_dir, local_error);
+                                if (!got && first_error.empty()) {
+                                    first_error = local_error;
+                                }
+                                group.done();
+                            });
                 }
-                while (budget > 0 && launched < urls.size()) {
-                    group.add(1);
-                    --budget;
-                    launch(launched++);
-                }
-                if (launched >= urls.size()) {
-                    break;
-                }
-                const std::size_t done_before = completed;
-                co_await fiber::async::sleep(kCreditPollInterval);
-                if (completed != done_before) {
-                    last_progress = ctx.loop.now();
-                } else if (ctx.loop.now() - last_progress > kStreamCreditStall) {
-                    error = "peer stream credit stalled after " + std::to_string(launched) + " streams";
+                co_await group.join();
+                if (!first_error.empty()) {
+                    error = first_error;
                     ok = false;
-                    break;
                 }
             }
-            co_await group.join();
-            if (!first_error.empty()) {
-                error = first_error;
-                ok = false;
-            }
+            conn_owner.gate = nullptr;
         }
     }
 
@@ -667,15 +683,11 @@ fiber::async::Task<bool> run_hq_client(HqClientContext &ctx, fiber::quic::QuicUd
 fiber::async::Task<bool> h3_get(fiber::http::Http3ClientConnection &connection, const interop::RequestTarget &target,
                                 const std::string &out_dir, std::string &error) noexcept {
     const std::string out_path = out_dir + "/" + download_file_name(target);
-    std::FILE *file = std::fopen(out_path.c_str(), "wb");
-    if (file == nullptr) {
+    OutputFile out_file{std::fopen(out_path.c_str(), "wb")};
+    if (out_file.file == nullptr) {
         error = "cannot open output file: " + out_path;
         co_return false;
     }
-    struct CloseFile {
-        std::FILE *file;
-        ~CloseFile() { std::fclose(file); }
-    } close_file{file};
 
     fiber::mem::BufPool pool;
     fiber::http::ClientHttp3Exchange exchange = connection.open_exchange(pool);
@@ -726,17 +738,34 @@ fiber::async::Task<bool> h3_get(fiber::http::Http3ClientConnection &connection, 
             (void) exchange.abort(chunk.error());
             co_return false;
         }
-        if (!write_chain(file, *chunk)) {
+        if (!write_chain(out_file.file, *chunk)) {
             error = "output write failed for " + out_path;
+            (void) exchange.abort(fiber::common::IoErr::Io);
             co_return false;
         }
         complete = chunk->complete() && exchange.outcome() == fiber::http::Http3RequestOutcome::Complete;
+    }
+    if (!out_file.close()) {
+        error = "output close failed for " + out_path;
+        (void) exchange.abort(fiber::common::IoErr::Io);
+        co_return false;
     }
     co_return true;
 }
 
 fiber::async::Task<bool> run_h3_client(fiber::event::EventLoop &loop, const ClientConfig &config,
-                                       fiber::net::SocketAddress remote, std::string &error) noexcept {
+                                       interop::KeylogWriter &keylog, fiber::net::SocketAddress remote,
+                                       std::string &error) noexcept {
+#if FIBER_ENABLE_QLOG
+    std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+    if (!config.qlog_dir.empty()) {
+        fiber::quic::QuicQlogDirectoryFactory::Options qlog_opts{};
+        qlog_opts.directory = config.qlog_dir;
+        qlog_opts.sample_rate = 1;
+        qlog_opts.async_writer = false;
+        qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(std::move(qlog_opts));
+    }
+#endif
     fiber::quic::QuicUdpEndpoint endpoint(loop);
     fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
     endpoint_options.bind_addr =
@@ -744,7 +773,12 @@ fiber::async::Task<bool> run_h3_client(fiber::event::EventLoop &loop, const Clie
     // An exclusive port: SO_REUSEADDR can let bind(0) select a port already
     // handed to another endpoint and route QUIC replies to the wrong one.
     endpoint_options.udp.reuse_addr = false;
-    endpoint_options.max_connections = config.targets.size() + 4;
+    endpoint_options.max_connections = 8;
+#if FIBER_ENABLE_QLOG
+    if (qlog_factory != nullptr) {
+        endpoint_options.qlog = qlog_factory->factory();
+    }
+#endif
     const auto initialized = endpoint.init(endpoint_options);
     if (!initialized) {
         error = "endpoint init failed: " + std::string(fiber::common::io_err_name(initialized.error()));
@@ -772,12 +806,25 @@ fiber::async::Task<bool> run_h3_client(fiber::event::EventLoop &loop, const Clie
     connect_options.server_name = config.targets.front().host;
     connect_options.handshake_timeout = kConnectTimeout;
     connect_options.allow_insecure = config.insecure;
-    // Pin v1: the default preference {v2, v1} advertises v2 in the QUIC
-    // version_information, and a server supporting both would
-    // compatible-negotiate the connection to v2 — the runner's http3
-    // testcase requires exactly v1 in the server's Initials.
-    connect_options.quic_version_preference[0] = fiber::quic::kQuicVersion1;
-    connect_options.quic_version_preference_count = 1;
+    if (keylog.valid()) {
+        connect_options.keylog = &interop::KeylogWriter::callback;
+        connect_options.keylog_ctx = &keylog;
+    }
+    if (config.versions.count > 0) {
+        connect_options.quic_version = config.versions.versions[0];
+        connect_options.quic_version_preference_count = config.versions.count;
+        for (std::size_t i = 1; i < config.versions.count; ++i) {
+            connect_options.quic_version_preference[i - 1] = config.versions.versions[i];
+        }
+        connect_options.quic_version_preference[config.versions.count - 1] = config.versions.versions[0];
+    } else {
+        // Pin v1: the default preference {v2, v1} advertises v2 in the QUIC
+        // version_information, and a server supporting both would
+        // compatible-negotiate the connection to v2 — the runner's http3
+        // testcase requires exactly v1 in the server's Initials.
+        connect_options.quic_version_preference[0] = fiber::quic::kQuicVersion1;
+        connect_options.quic_version_preference_count = 1;
+    }
     fiber::http::Http3ClientConnection connection(client, connect_options);
     const auto connected = co_await connection.connect();
     if (!connected) {
@@ -850,6 +897,7 @@ void print_usage(std::ostream &out) {
            "  --cipher NAME     TLS 1.3 suite override: chacha20 | aes128gcm |\n"
            "                    aes256gcm (default: engine preference order)\n"
            "  --keylog FILE     NSS key log file ($SSLKEYLOGFILE)\n"
+           "  --qlog-dir DIR    QLog output directory ($QLOGDIR)\n"
            "  --help            show this help\n";
 }
 
@@ -937,6 +985,13 @@ void print_usage(std::ostream &out) {
                 error = "cannot open keylog file: " + std::string(value);
                 return false;
             }
+        } else if (arg == "--qlog-dir") {
+            const char *value = next_value();
+            if (value == nullptr) {
+                error = "--qlog-dir requires a value";
+                return false;
+            }
+            config.qlog_dir = value;
         } else if (arg.starts_with("--")) {
             error = "unknown option: " + std::string(arg);
             return false;
@@ -956,10 +1011,11 @@ void print_usage(std::ostream &out) {
         error = "--mode must be hq-interop or h3";
         return false;
     }
-    if (config.mode == "h3" && (config.key_update || !config.cipher_suites.empty())) {
-        // The hq-only knobs: the h3 path builds its own TLS/connect options
-        // and the runner never combines these testcases with h3.
-        error = "--key-update and --cipher apply to hq-interop mode only";
+    if (config.mode == "h3" && (config.resume || config.zerortt || config.multiconnect || config.key_update ||
+                                !config.cipher_suites.empty())) {
+        // The hq-only knobs: the h3 path builds a single HTTP/3 connection and
+        // the runner never combines these testcases with h3.
+        error = "--resume, --zerortt, --multiconnect, --key-update and --cipher apply to hq-interop mode only";
         return false;
     }
     if (config.multiconnect && (config.resume || config.key_update || !config.cipher_suites.empty())) {
@@ -1019,8 +1075,18 @@ int main(int argc, char **argv) {
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         bool ok = false;
         if (config.mode == "h3") {
-            ok = co_await run_h3_client(loop, config, remote, error);
+            ok = co_await run_h3_client(loop, config, keylog, remote, error);
         } else {
+#if FIBER_ENABLE_QLOG
+            std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory;
+            if (!config.qlog_dir.empty()) {
+                fiber::quic::QuicQlogDirectoryFactory::Options qlog_opts{};
+                qlog_opts.directory = config.qlog_dir;
+                qlog_opts.sample_rate = 1;
+                qlog_opts.async_writer = false;
+                qlog_factory = std::make_unique<fiber::quic::QuicQlogDirectoryFactory>(std::move(qlog_opts));
+            }
+#endif
             fiber::quic::QuicUdpEndpoint endpoint(loop);
             fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
             endpoint_options.bind_addr =
@@ -1030,6 +1096,11 @@ int main(int argc, char **argv) {
             // the wrong one.
             endpoint_options.udp.reuse_addr = false;
             endpoint_options.max_connections = config.targets.size() + 4;
+#if FIBER_ENABLE_QLOG
+            if (qlog_factory != nullptr) {
+                endpoint_options.qlog = qlog_factory->factory();
+            }
+#endif
             const auto initialized = endpoint.init(endpoint_options);
             if (!initialized) {
                 error = "endpoint init failed: " + std::string(fiber::common::io_err_name(initialized.error()));

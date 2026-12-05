@@ -79,6 +79,14 @@ struct RequestTarget {
     std::uint16_t port = 443;
 };
 
+// Parses a decimal TCP/UDP port in [1, 65535].
+[[nodiscard]] bool parse_port(std::string_view text, std::uint16_t &port_out) noexcept;
+
+// Splits "[ipv6][:port]", "host[:port]", or (when allow_bare_ipv6 is true) a
+// bare IPv6 literal. Leaves `port_out` untouched when no port is present.
+[[nodiscard]] bool split_host_port(std::string_view text, std::string_view &host_out, std::uint16_t &port_out,
+                                   bool allow_bare_ipv6, bool allow_empty_host, std::string &error);
+
 // Parses "https://host[:port]/path" (bracketed IPv6 literals included).
 [[nodiscard]] bool parse_request_url(std::string_view url, RequestTarget &out, std::string &error);
 

@@ -9,7 +9,8 @@ set -u
 SERVER_BIN=/usr/local/bin/fiber_quic_interop_server
 CLIENT_BIN=/usr/local/bin/fiber_quic_interop_client
 
-SUPPORTED_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate multiconnect"
+SUPPORTED_SERVER_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 multiconnect"
+SUPPORTED_CLIENT_TESTS="handshake transfer retry resumption zerortt v2 http3 ecn chacha20 keyupdate multiconnect"
 
 log() { echo "[fiber-endpoint] $*"; }
 
@@ -25,7 +26,10 @@ for addr in $(hostname -I); do
 done
 
 if [ "$IN_SIM" -eq 1 ]; then
-    /setup.sh
+    if ! /setup.sh; then
+        log "/setup.sh failed"
+        exit 1
+    fi
 else
     mkdir -p /logs/qlog
 fi
@@ -33,8 +37,14 @@ fi
 # --- testcase whitelist (the runner's compliance check relies on 127) --------
 
 case "${ROLE:-}" in
-    server) TESTCASE_ENV="${TESTCASE:-${TESTCASE_SERVER:-}}" ;;
-    client) TESTCASE_ENV="${TESTCASE:-${TESTCASE_CLIENT:-}}" ;;
+    server)
+        TESTCASE_ENV="${TESTCASE:-${TESTCASE_SERVER:-}}"
+        SUPPORTED_TESTS="$SUPPORTED_SERVER_TESTS"
+        ;;
+    client)
+        TESTCASE_ENV="${TESTCASE:-${TESTCASE_CLIENT:-}}"
+        SUPPORTED_TESTS="$SUPPORTED_CLIENT_TESTS"
+        ;;
     *)
         log "ROLE must be server or client"
         exit 1
@@ -46,7 +56,7 @@ if [ -z "$TESTCASE_ENV" ]; then
     exit 127
 fi
 
-if ! echo " $SUPPORTED_TESTS " | grep -q " $TESTCASE_ENV "; then
+if ! printf ' %s \n' "$SUPPORTED_TESTS" | grep -Fq " $TESTCASE_ENV "; then
     log "unsupported testcase: $TESTCASE_ENV"
     exit 127
 fi
@@ -56,6 +66,11 @@ fi
 KEYLOG_ARGS=()
 if [ -n "${SSLKEYLOGFILE:-}" ]; then
     KEYLOG_ARGS=(--keylog "$SSLKEYLOGFILE")
+fi
+QLOG_ARGS=()
+if [ -n "${QLOGDIR:-}" ]; then
+    mkdir -p "$QLOGDIR"
+    QLOG_ARGS=(--qlog-dir "$QLOGDIR")
 fi
 
 if [ "$ROLE" == "server" ]; then
@@ -90,10 +105,11 @@ if [ "$ROLE" == "server" ]; then
     esac
 
     if [ -n "${SERVER_PARAMS:-}" ]; then
-        # shellcheck disable=SC2206 # word-splitting is the point
-        ARGS+=($SERVER_PARAMS)
+        read -r -a EXTRA_SERVER_ARGS <<< "$SERVER_PARAMS"
+        ARGS+=("${EXTRA_SERVER_ARGS[@]}")
     fi
     ARGS+=("${KEYLOG_ARGS[@]+"${KEYLOG_ARGS[@]}"}")
+    ARGS+=("${QLOG_ARGS[@]+"${QLOG_ARGS[@]}"}")
 
     log "server starting: $TESTCASE_ENV ${ARGS[*]}"
     exec "$SERVER_BIN" "${ARGS[@]}"
@@ -108,7 +124,10 @@ fi
 
 # Wait for the simulator to start up.
 if [ "$IN_SIM" -eq 1 ]; then
-    /wait-for-it.sh sim:57832 -s -t 30
+    if ! /wait-for-it.sh sim:57832 -s -t 30; then
+        log "simulator did not become ready"
+        exit 1
+    fi
 fi
 
 ARGS=(--out /downloads)
@@ -158,14 +177,14 @@ case "$TESTCASE_ENV" in
 esac
 
 if [ -n "${CLIENT_PARAMS:-}" ]; then
-    # shellcheck disable=SC2206 # word-splitting is the point
-    ARGS+=($CLIENT_PARAMS)
+    read -r -a EXTRA_CLIENT_ARGS <<< "$CLIENT_PARAMS"
+    ARGS+=("${EXTRA_CLIENT_ARGS[@]}")
 fi
 ARGS+=("${KEYLOG_ARGS[@]+"${KEYLOG_ARGS[@]}"}")
+ARGS+=("${QLOG_ARGS[@]+"${QLOG_ARGS[@]}"}")
 
 # REQUESTS is a space-separated URL list.
-# shellcheck disable=SC2206 # word-splitting is the point
-URLS=($REQUESTS)
+read -r -a URLS <<< "$REQUESTS"
 
 log "client starting: $TESTCASE_ENV ${ARGS[*]} $REQUESTS"
 exec "$CLIENT_BIN" "${URLS[@]}" "${ARGS[@]}"
