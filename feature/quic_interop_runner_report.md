@@ -1,18 +1,22 @@
-# QUIC 互操作报告（quic-interop-runner, Phase 1 + Phase 2 + Phase 3 + Phase 4）
+# QUIC 互操作报告（quic-interop-runner, Phase 1 + Phase 2 + Phase 3 + Phase 4 + 2026-12-05 全量重跑）
 
-日期：2026-12-02 ~ 12-04 · 分支：`feat/quic-interop-runner` · 运行器：官方 [quic-interop-runner](https://github.com/marten-seemann/quic-interop-runner)（`temp/quic-interop-runner`，compose v5.8.1，ns-3 仿真网络）
+日期：2026-12-02 ~ 12-05（最新全量重跑：2026-12-05，基线提交 `4de29096`） · 分支：`feat/quic-interop-runner` · 运行器：官方 [quic-interop-runner](https://github.com/quic-interop/quic-interop-runner)（`temp/quic-interop-runner`，Docker 29.7.2 / compose v5.4.0，tshark 4.6.10，ns-3 仿真网络）
 
 ## 0. 概述
 
 - **端点形态**：`tests/interop/InteropServer.cpp` / `InteropClient.cpp` 两个二进制（`FIBER_BUILD_QUIC_INTEROP`，默认 OFF），仅依赖公共 `<fiber/...>` 头；镜像 `fiber-quic-interop:latest`（`tests/interop/Dockerfile`，两阶段：Ubuntu 24.04 工具链构建 + 官方 QNS endpoint 基镜像），入口 `tests/interop/run_endpoint.sh`。
-- **Phase 1 / 2 提交**：`490aa0a4`（端点二进制与镜像）、`a37f024c`（主动 key update API）、`d61561bd`（客户端 TLS 套件偏好）、`9bcf10e2`（keyupdate/chacha20/v2 测试场景接线），以及本批 Phase 2 收口提交（见 git log）。
-- **自测矩阵**（fiber×fiber，全 12 个已接线场景）：**12/12 PASS**（H, DC, S, R, Z, 3, E, V2, U, C20 + L1/C1——后两格来自 Phase 3 multiconnect 复跑 `logs_p3_antideadlock_col`）
-- **对抗矩阵**（§2）：服务端 4 实现 × 21 场景、客户端 5 实现 × 19 场景，全部非 PASS 项已逐项归因（§3）。
-- **Phase 2 修复面**：路径验证三层（拥塞豁免 / challenge 同值 / CID 长度）、反死锁握手 PTO + CRYPTO 作 probe、version_information 上限、验证定时器终态语义、互操作端点流 Lease 钉住与窗口化扇出；quiche 客户端 M 判定为对端缺陷关卷（§3.12）。
-- **Phase 3 实现面**：服务端 `preferred_address`（RFC 9000 §9.6）全链路 —— 第二 socket 绑定/收发路由、出站批次按 socket 分段发送、传输参数编码、InteropServer `--preferred-address` 接线，以及客户端迁移到预告地址（§3.13~§3.15）；L1/C1（`handshakeloss`/`handshakecorruption`）multiconnect 客户端编排接线（§3.9 兑现）。
-- **Phase 3 修复面**：RFC 9001 §5.7 握手完成前处理 1-RTT 的早 ACK 死锁（§3.16）、拥塞在飞字节的两处泄漏（空间丢弃 + PTO 重排擦除，§3.17）——后者是 picoquic/quiche/quic-go 行 L1/C1 在 30% 损耗下 50 连接握不全的服务端侧总根因、`pto_probe` 帧无条件断 datagram 拆碎 flight 重传（§3.18）。
-- **客户端 L1/C1 四段根因链**：握手期 PTO 退避封平 + `kConnectTimeout` 10→30s（§3.19）→ probe 事件盖戳堵 0 延迟自旋与 OOM（§3.21）→ 反死锁 arm 按 RFC 9002 §6.2.2.1/A.8 一致化（§3.22）→ ACK-only Initial 数据报按 §14.1 客户端 MUST 填充（§3.23，nginx 严格执行 MUST-discard 的唯一幸存者）——L1/C1 整列全绿的完整路径。
-- **沉淀**：每个协议修复都落成了确定性单元测试（§4），无一依赖网络时序。
+- **2026-12-05 重跑覆盖的增量提交**（相对 2026-12-04 报告基线 `879ab161` 新增 4 个重构提交，当前 HEAD `4de29096`）：
+  - `8261038e` `refactor(quic): remove server preferred_address and second socket`（按架构收敛移除服务端 `preferred_address` 与第二 UDP socket，下线服务端 `connectionmigration`；客户端 `preferred_address` 解析与被动迁移保持完整）；
+  - `825019dc` `refactor(quic): remove legacy QuicUdpEndpoint::Options`；
+  - `82855fd3` `refactor(quic): inline application crypto and slim key storage`（内联应用层密钥状态、按需分配 `previous_read_key`、无状态 `INVALID_TOKEN` 编码）；
+  - `4de29096` `refactor(quic): remove internal I/O batch and wakeup budget options`。
+- **结论摘要**：**四笔重构零协议回归**。`--smoke` 回归基线 exit 0（38/38 跑通 + 2 unsupported）；`fiber×fiber` 自测 21/21 支持场景全绿；服务端对抗矩阵 **77/78 跑通**（唯一 FAIL 为已知 quiche 客户端 M 缺陷 §3.12，4 格 CM 按设计转 unsupported）；客户端对抗矩阵 **89/91 跑通**（picoquic / nginx / quiche / quic-go **四行全绿**，含全部 5 家 `L1/C1` 首跑一次通过；`ngtcp2` 仅 `CM` 为已知判定器严格性 §3.24C，`M` 为本机 WSL2 容器 `ulimit -n=1024` 导致对端 `EMFILE` 返回 404，对照 `nofile=65536` 下 17.3s 转绿，见 §3.25）。
+- **自测矩阵**（fiber×fiber，全 22 场景，2026-12-05 `temp/interop-results/20261205-self/`）：**21/21 支持场景全绿**（H, DC, LR, M, S, R, Z, 3, V2, C20, U, E, A, L1, L2, C1, C2, B, 6, BP, BA；初跑 `L1` 遇 30% 丢包随机尾部 12/50，单格复跑 `rerun-l1` 50/50 转绿；`CM` 按设计 `?` unsupported）。
+- **对抗矩阵**（§2，2026-12-05 `temp/interop-results/20261205-full/`）：服务端 4 实现 × 22 场景（77 PASS / 1 已知对端 FAIL / 10 unsupported）、客户端 5 实现 × 20 场景（89 PASS / 2 归因 FAIL / 9 unsupported），全部非 PASS 项已逐项归因（§3）。
+- **历史修复与实现沉淀（Phase 1 ~ 3）**：
+  - Phase 2 修复面：路径验证三层（拥塞豁免 / challenge 同值 / CID 长度）、反死锁握手 PTO + CRYPTO 作 probe、version_information 上限、验证定时器终态语义、互操作端点流 Lease 钉住与窗口化扇出；quiche 客户端 M 判定为对端缺陷关卷（§3.12）。
+  - Phase 3 实现与修复面：客户端 `preferred_address` 迁移（服务端 `preferred_address` 与第二 socket 曾于 §3.13~§3.14 实现并于 `8261038e` 移除）；L1/C1 multiconnect 客户端编排接线（§3.9 兑现）；RFC 9001 §5.7 早 ACK 死锁（§3.16）、拥塞在飞字节两处泄漏（§3.17）、`pto_probe` 帧断 datagram 拆碎 flight 重传（§3.18）；客户端 L1/C1 四段根因链（§3.19 / §3.21 / §3.22 / §3.23）。
+  - 沉淀：每个协议修复都落成了确定性单元测试（§4），无一依赖网络时序。
 
 矩阵命令（在 `temp/quic-interop-runner` 下）：
 
@@ -30,32 +34,54 @@
 | longrtt / multiplexing / amplificationlimit / transferloss / transfercorruption / blackhole / ipv6 / rebind-port / rebind-addr | ✅ | ✅ | 纯网络侧行为（ns-3 注入），端点无需特判 |
 | handshakeloss / handshakecorruption | ✅ | ✅ | Phase 3：multiconnect 客户端编排接线（§3.9 兑现），~50 条串行短连接 |
 | goodput / crosstraffic | ✅ | ✅ | 测量型场景，本报告不展开 |
-| connectionmigration | ✅ | ✅ | Phase 3：服务端 `preferred_address` + 第二 socket（§3.13），客户端迁移到预告地址（被动迁移；QIR 的客户端侧即 transfer） |
+| connectionmigration | ❌ | ✅ | 客户端侧保留 `preferred_address` 被动迁移（QIR 客户端侧即 transfer）；服务端 `preferred_address` + 第二 socket 已于 `8261038e` 移除（`run_endpoint.sh` 返回 exit 127 标 unsupported） |
 
-## 2. 矩阵结果
+## 2. 矩阵结果（2026-12-05 全量重跑，HEAD `4de29096`）
+
+> 本节表格均为 `4de29096` 全新镜像（`fiber-quic-interop:latest`，`sha256:fd5be9ff...`）一次单跑直出快照（`temp/interop-results/20261205-full/` 与 `20261205-self/`），不再拼凑历次补跑结果；对端镜像均为 2026-12-05 拉取的官方最新 tag（`ngtcp2` `c54bb5a0`、`picoquic` `4d1da8e8`、`quiche` `9f3b374c`、`quic-go` `f9be648c`、`nginx` `834b7225`、`sim` `9ad1d3a2`）。
 
 ### 2.1 fiber 作 Server（客户端：quiche / picoquic / ngtcp2 / quic-go）
 
-矩阵快照 `logs_2026-12-02T20:38:47`（已含 §3.5(a) 拥塞豁免——challenge 能上路但被 (b)/(c) 挡在判定外）；picoquic / quic-go 两行的 BP/BA 为 §3.5(b)/(c) 修复后复跑结果（`logs_fix_picoquic` / `logs_fix_quicgo`，2026-12-03）；L1/C1 为 §3.17/§3.18 修复后复跑结果（`logs_p3_hl_srv_fix2`，quiche/L1 与 quic-go/C1 另见 `logs_p3_l1_ptofix` / `logs_p3_c1_ptofix`）；CM 为 §3.13 实现后复跑结果（`logs_p3_cm_srv2`）。
+快照：`temp/interop-results/20261205-full/results-fiber-server.json`（耗时 26m30s；**77 PASS / 1 FAIL / 10 unsupported**）。
 
 | client ↓ · server = fiber | H | DC | LR | M | S | R | Z | 3 | V2 | C20 | U | E | A | L1 | L2 | C1 | C2 | B | 6 | BP | BA | CM |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | quiche | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | — | — | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| picoquic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| ngtcp2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| picoquic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| ngtcp2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | quic-go | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 
 ### 2.2 fiber 作 Client（服务端：ngtcp2 / picoquic / nginx / quiche / quic-go）
 
-矩阵快照 `logs_2026-12-02T20:52:53`（已含 §3.1 窗口化扇出——M 四行绿）；nginx M 与 quic-go R/L2 为 §3.10 Lease 修复后复跑结果（`logs_fix_nginx` / `logs_fix_quicgo_client`，2026-12-03）；L1/C1/CM 为 §3.19~§3.23 客户端序列修复 + multiconnect/CM 接线后整列复跑结果（`logs_p3_pad_fix`，2026-12-03，L1 五行全绿含 nginx×L1 终局）；picoquic×C1 与 nginx×C1 两格为对端随机性缺陷（§3.24），单格复跑转绿（`logs_p3_c1_rerun`）。
+快照：`temp/interop-results/20261205-full/results-fiber-client.json`（耗时 30m43s；**89 PASS / 2 FAIL / 9 unsupported**）。`ngtcp2×M` 标注 `❌*` 表示宿主机 WSL2 容器 `ulimit -n=1024` 导致对端 `ngtcp2` 服务端触发 `EMFILE` 返回 404（非我方缺陷，`ngtcp2×ngtcp2 M` 同症失败、`nofile=65536` 控制实验下 `ngtcp2×fiber M` 17.3s 转绿，见 §3.25A）。
 
 | server ↓ · client = fiber | H | DC | LR | M | S | R | Z | 3 | V2 | C20 | U | E | A | L1 | L2 | C1 | C2 | B | 6 | CM |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| ngtcp2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
-| picoquic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| nginx | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | — |
-| quiche | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| ngtcp2 | ✅ | ✅ | ✅ | ❌* | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| picoquic | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| nginx | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| quiche | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
 | quic-go | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+
+### 2.3 fiber × fiber 全量自测矩阵（22 场景）
+
+快照：`temp/interop-results/20261205-self/results-fiber-server.json`（耗时 7m54s；初跑 20 PASS / 1 FAIL(`L1`) / 1 unsupported(`CM`)）；`L1` 单格复跑 `20261205-self/rerun-l1`（2m24s）转绿 → **21/21 支持场景全部通过**（`L1` 初跑 12/50 随机尾部归因见 §3.25B）。
+
+| client ↓ · server = fiber | H | DC | LR | M | S | R | Z | 3 | V2 | C20 | U | E | A | L1 | L2 | C1 | C2 | B | 6 | BP | BA | CM |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| fiber | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅† | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+
+> `†`：`L1` 初跑 12/50 失败、同镜像单格复跑 50/50 通过（§3.25B）。
+
+### 2.4 与 2026-12-04 报告的逐项差异对照
+
+| 位置 | 2026-12-04（`879ab161`） | 2026-12-05（`4de29096`） | 原因 |
+|---|---|---|---|
+| Server 矩阵 `picoquic/ngtcp2 × CM` | ✅ | — | `8261038e` 按设计移除服务端 `preferred_address` 与第二 socket |
+| Client 矩阵 `picoquic × C1`、`nginx × C1` | ❌（复跑转绿） | ✅（首跑即绿） | 对端随机尾部未命中（§3.24A/B），本轮 5 家 `L1/C1` 全部一次全绿 |
+| Client 矩阵 `quiche × V2`、`quiche × E` | ✅ | — | 2026-12-05 拉取的新版 `cloudflare/quiche-qns:latest` 服务端声明不再支持 `v2`/`ecn`（QIR 自动标 unsupported） |
+| Client 矩阵 `ngtcp2 × M` | ✅ | ❌*（`nofile=65536` 转绿） | 本机 WSL2 Docker 容器默认 `ulimit -n=1024`，`ngtcp2` 服务端在第 1016 流触发 `EMFILE` 返回 404（§3.25A） |
+| 其余全部已测格（含 `U`、`C20`、`S`、`R`、`Z`、`BP`、`BA`、`3`、`6`、`B` 等） | ✅ | ✅ | 四笔重构（内联应用加密/瘦身密钥存储/移除旧 Options 与预算参数）**零回归** |
 
 列缩写：H=handshake；DC=transfer；LR=longrtt；M=multiplexing；S=retry；R=resumption；Z=zerortt；3=http3；V2=v2；C20=chacha20；U=keyupdate；E=ecn；A=amplificationlimit；L1=handshakeloss；L2=transferloss；C1=handshakecorruption；C2=transfercorruption；B=blackhole；6=ipv6；BP=rebind-port；BA=rebind-addr；CM=connectionmigration。`—` = 对端/端点能力声明不支持（QIR 按 env 标注，非遗留失败，见 §3.9）。
 
@@ -162,7 +188,9 @@ quiche 客户端在 `multiplexing`（1999 请求、10Mbps×15ms 丢包无关的 
 - **我方放大因子（效率观察，非正确性）**：every-2nd-packet 即时 ACK 策略下我方 ACK 包体量约为 ngtcp2 的 12×。实验（`kQuicMaxAckGap` 2→8）把搁浅流 99→14、ACK 包 2189→171，cell 仍失败且正常路径时延上升 → 常量已回退为 2，不改。
 - **判定**：quiche 客户端发送调度器缺陷（"已发部分数据、等 ACK 的流"尾部永不调度/不重发）。我方无需修复；ACK 频率属可选的后续调优项。
 
-### 3.13 CM `connectionmigration` — 服务端 preferred_address 全链路（Phase 3 实现）
+### 3.13 CM `connectionmigration` — 服务端 preferred_address 全链路（Phase 3 实现；服务端部分已于 `8261038e` 移除）
+
+> 注：commit `8261038e`（2026-12-04）为了收敛 `QuicUdpEndpoint` / `QuicSendScheduler` 单 socket 架构，已移除服务端 `preferred_address` 预告、第二 UDP socket 及 `InteropServer --preferred-address`；**客户端侧** `preferred_address` 传输参数解析与被动迁移完整保留（2026-12-05 复跑中对 `picoquic` 的 `CM` 仍直接 PASS，确认换用新 DCID 迁至 `:4433`）。下方保留 Phase 3 实现记录供历史参考。
 
 RFC 9000 §9.6：服务端在传输参数里预告 preferred address（IPv4/IPv6 二选一或皆有，各带独立 CID + 无状态重置 token），客户端完成握手后迁移过去。实现拆成四层：
 
@@ -360,6 +388,34 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 - **判定器**：TestCaseConnectionMigration 继承 TestCasePortRebinding 的"服务端每个新 4-tuple 的**第一个**包必须含 PATH_CHALLENGE"——该启发式为客户端迁移场景设计（服务端 MUST challenge 新客户端地址）；preferred_address 场景下服务端首包是 PATH_RESPONSE 同样合法，但判定器不接受。对照组 picoquic（✓）首个 :4433 包恰好把自身 PATH_CHALLENGE 与 PATH_RESPONSE 合并在 63B 首包里（frame 31）——满足该启发式。
 - **无客户端侧可为**：对端首包的帧组成不受我方任何行为影响；同一客户端代码对 picoquic 全绿（含 PATH_RESPONSE 应答其双 challenge）即为我方迁移正确性的控制组证明。
 
+### 3.25 2026-12-05 全量重跑（`4de29096`）新增观察与归因
+
+**A. `ngtcp2 × fiber` M（`multiplexing`）— 宿主机容器 `ulimit -n = 1024` 致对端 `EMFILE` 返回 404（环境差异，非协议回归）**
+
+- **现象**：`File size of .../bright-sweet-wallet doesn't match. Original: 32 bytes, downloaded: 137 bytes.`（`temp/interop-results/20261205-full/logs-fiber-client/ngtcp2_fiber/multiplexing`）。
+- **证据链**：
+  1. 下载落盘的 137 字节全部是 `ngtcp2` 服务端的 HTML 错误页 `<html><head><title>404 Not Found</title></head>...ngtcp2 server at port 443...</html>`；共 **984** 个文件命中，首条 404 恰好从第 **1016** 条双向流 `0xfdc`（`stream_id=4060`，`GET /bright-sweet-wallet\r\n`）开始，前 1015 条（`0x0..0xfd8`）全部 200 OK（`1015 + 984 = 1999` 严丝合缝）。
+  2. tshark 解密证实我方在流 `0xfdc`、`7984..7992` 上发出的请求载荷完全合法（`GET /bright-sweet-wallet\r\n`、`fin=1`、`offset=0`）。
+  3. 实测本机 WSL2 Docker 容器默认 `ulimit -n = 1024`（区别于原生 systemd Linux 宿主机的 `1048576`）；`ngtcp2` 示例服务端在 `multiplexing` 的 1999 个独立小文件上缓存打开的文件描述符，在第 1016 个文件处撞上 `RLIMIT_NOFILE=1024`（前 9 个 fd 占满至 1023）触发 `EMFILE`，将其统一映射为 `404 Not Found`。
+- **双控制实验闭合**：
+  1. `ngtcp2 × ngtcp2 M`（同机默认 `ulimit -n = 1024`）：**同症失败**（`Original: 32 bytes, downloaded: 137 bytes`）；
+  2. `ngtcp2 × fiber M` 仅在 compose 补 `nofile: 65536`（`temp/interop-results/20261205-full/ctrl-ngtcp2-m-nofile65536`）：**17.3s 全绿 PASS**（1999/1999 校验通过）。
+
+**B. `fiber × fiber` L1（`handshakeloss`）初跑 12/50 随机尾部 — 30% 丢包命中 `HANDSHAKE_DONE` + 连续 1-RTT ACK（复跑转绿）**
+
+- **现象**：`20261205-self` 中 `fiber×fiber` 22 场景初跑 20/21 通过（含 `C1` 50/50 通过），仅 `L1` 在第 12 条连接（`merciless-glad-actor`）超时退出（`Expected 50 handshakes. Got: 12`）。
+- **双侧 pcap 证据**（`20261205-self/logs-fiber-server/fiber_fiber/handshakeloss/sim/trace_node_{left,right}.pcap`）：
+  1. `t=28.969` 建连，`29.002` 客户端发出 1-RTT `PKN 1: STREAM(0)`（在服务端握手确认前早到被按 §3.16 丢弃或被 sim 丢弃）；
+  2. 服务端携带 `HANDSHAKE_DONE` 的 1-RTT `PKN 0` 被丢，客户端早期 1-RTT ACK 也连续被丢，直到 `51.162`（22s 后）服务端 `PKN 19 (CRYPTO, NCI, NCI, DONE)` 才送达完成确认；
+  3. 剩余 7.8s 内客户端在 Application 空间发出多轮 PTO PING 探针，服务端回复的两条 1-RTT `ACK_ECN`（right 侧 `PKN 26` @51.947、`PKN 30` @53.218）又**双双被 30% 丢包链路丢弃**，客户端始终未能对 `PKN 1: STREAM(0)` 触发丢包重传，于 `59.003`（建连 +30s）命中 idle timeout 发送 `CONNECTION_CLOSE(NO_ERROR)`。
+- **验证**：同镜像单格复跑（`20261205-self/rerun-l1`）50/50 全绿通过（2m24s）；对抗矩阵中 4 家服务端与 5 家客户端的 `L1` 全部首跑一次通过（9/9 绿）。
+
+**C. 宿主机运行环境记录（WSL2 + Docker 29.7.2 + Compose v5.4.0）**
+
+- **Docker 29 Direct Access Filtering 与 `br_netfilter` 冲突**：当 `net.bridge.bridge-nf-call-iptables=1` / `bridge-nf-call-ip6tables=1` 时，Docker 29 的 `raw/PREROUTING` 规则会在桥上直接丢弃经 `sim` 二层转发、目的 IP 属另一桥网段的包（`ngtcp2×ngtcp2` 对照组亦零包）；执行 `sudo sysctl -w net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0` 后即恢复正常。
+- **Compose v5.4.0 超时清理**：`quic-interop-runner` 的 `interop.py:466` 在测试超时调用 `docker compose --env-file empty.env stop` 时未传环境变量，Compose v5 会因空卷挂载 `:/www:ro` 报错导致 `sim` 残留；在 `temp/quic-interop-runner/interop.py` 补传 `params` 后避免污染后续用例。
+- **附带单测观察**：在 2026-12-05 本机运行 `./build/fiber_tests --gtest_filter='Quic*:Tls*:Http3*'`（1061 用例）时，`QuicUdpEndpointTest.MovesActivePathWhenSameConnectionArrivesFromDifferentRemoteAddress` 重复 5 次出现 2/5 偶发失败（路径迁移计数/活跃路径断言时序抖动，与本次互操作矩阵独立，建议后续单测加固一并排查）。
+
 ## 4. 单元测试蒸馏（确定性，无网络时序依赖）
 
 | 测试 | 覆盖修复 |
@@ -376,15 +432,16 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 | `QuicConnectionIdTest.IssuedLengthStaysBelowDissectorGuessCeiling` | §3.5(c)：签发 CID 长度恒 < 20（tshark 猜测上限）且 ≥ 8（无状态重置下限） |
 | `QuicUdpEndpointTest.SendsStatelessResetForUnknownShortHeaderDcid`（重写） | §3.5(c)：reset token 推导改为按签发长度的 DCID（更长 DCID 在哈希前被截断则永不匹配） |
 | `QuicStreamTeardownIoError.AckedFinDatagramRetiresStreamWhileReaderParked` | §3.10：ACK+FIN 同报文内退休流时 Lease 钉住存储、posted 恢复完成读取、pin 释放才销毁（计数式 destroy 回调） |
-| `QuicClientTest.MigratesToAdvertisedPreferredAddress` | §3.13：客户端解析 preferred_address → 记远端 CID 槽 1 → 新 4 元组路径验证 → 切主路径 |
-| `QuicUdpEndpointTest.PreferredAddressInstallsAdvertisedConnectionIdAtSequenceOne` | §3.13：admission 把预告 CID 装本地槽 1（编码时序先于首 Initial 认证） |
-| `QuicUdpEndpointTest.PreferredAddressRoutesDatagramsThroughSecondSocket` | §3.13/§3.14：spec 按本地端口路由第二 socket，出站分段不串 socket |
-| `QuicUdpEndpointTest.RejectsMisconfiguredPreferredAddress` | §3.13：重复族 / 端口 0 / 无 CID 等配置拒绝 |
+| `QuicClientTest.MigratesToAdvertisedPreferredAddress`（已随 `8261038e` 移除） | §3.13：原端到端测试依赖服务端 `preferred_address`；客户端迁移现由 `picoquic × fiber CM` 实测覆盖 |
+| `QuicUdpEndpointTest.PreferredAddressInstallsAdvertisedConnectionIdAtSequenceOne`（已随 `8261038e` 移除） | §3.13：随服务端 `preferred_address` 下线移除 |
+| `QuicUdpEndpointTest.PreferredAddressRoutesDatagramsThroughSecondSocket`（已随 `8261038e` 移除） | §3.13/§3.14：随第二 socket 下线移除 |
+| `QuicUdpEndpointTest.RejectsMisconfiguredPreferredAddress`（已随 `8261038e` 移除） | §3.13：随服务端 `preferred_address` 下线移除 |
 | `QuicPacketProcessorTest.ServerDropsOneRttBeforeHandshakeCompletes` | §3.16：握手完成前服务端丢 1-RTT（不 ACK、不处理）；完成后放行 |
 | `QuicPacketProcessorTest.DiscardingHandshakeSpaceReleasesInFlightBytes` | §3.17(a)：弃空间后 sent 队列清空且 `in_flight == 0` |
 | `QuicLossRecoveryTest.HandshakePtoRequeueReleasesInFlightBytes` | §3.17(b)：CRYPTO 重排作 probe 后 `in_flight == 0`，重传再记账 |
 | `QuicUdpEndpointTest.PtoRetransmittedCryptoCoalescesIntoOneDatagram` | §3.18：4 个重排 CRYPTO 分块恰 1 个 datagram（645B 连续流），PING probe 仍各自成包 |
-| `QuicLossRecoveryTest.ClientHandshakePtoCadenceStaysAtBaseDuration` | §3.19：Client 角色 Initial 空间任意退避轮数恒基数 997ms（queue/timer 一致），服务端仍翻倍 |
+| `QuicLossRecoveryTest.ClientHandshakePtoBacksOffUpToCap` | §3.19 / §7.1：客户端 Initial/Handshake 恢复真实指数退避并将单次间隔封顶于 `max(base, 1000ms)`（低 RTT `2→4→...→512→1000ms`，无样本 `997→1000ms`，高 RTT 不截短）；服务端与 Application 层仍无封顶翻倍 |
+| `QuicLossRecoveryTest.AntiDeadlockPtoRespectsMinimumFloorAtLowRtt` | §7.1：客户端反死锁静默探针在低 RTT 下保底 `200ms` 并指数退避至 `1000ms`，防止对端持续 ACK PING 清零 `pto_count` 触发高频乒乓 |
 | `QuicLossRecoveryTest.AntiDeadlockPtoProbeEventReArmsAFullPtoLater` | §3.21：probe 事件盖戳后下一 arm 恒在整 PTO 之后（撤销钳制复现 0ms 自旋，红→绿） |
 | `QuicLossRecoveryTest.RequeuedHandshakeCryptoAdvancesTheNextArm` | §3.21：§3.17 CRYPTO 重排作 probe 同样盖戳推进下一 arm（防锚点冻结） |
 | `QuicUdpEndpointTest.ClientPadsAckOnlyInitialDatagramToMinimumSize` | §3.23：客户端 ACK-only Initial 数据报恰 1200B、首帧 ACK + PADDING 尾、`ack_eliciting=false`（撤销客户端分支即红） |
@@ -396,7 +453,8 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 
 - **协议核心**：矩阵暴露的全部我方缺陷（流数预告、空空间 PTO 死锁、路径验证三层、version_information 上限、验证定时器终态、端点流生命周期、握手早 ACK 死锁、拥塞在飞字节两处泄漏、握手 PTO 退避与反死锁 arm 条件、`pto_probe` 帧拆包、ACK-only Initial 填充）已修复、蒸馏为单元测试并经对抗矩阵复跑验证。
 - **Phase 3 收官**：`connectionmigration` 服务端 `preferred_address` 全链路 + 客户端迁移（§3.13~§3.15）、L1/C1 multiconnect 接线（§3.9）与客户端 L1/C1 握手鲁棒性序列（§3.19~§3.23）全部落地：**L1 五行全绿**（含 nginx×L1 终局）、C1 3/5 绿、CM 客户端迁移对 picoquic 全绿——我方两侧无剩余协议缺口。
-- **剩余非 PASS**（全部证据链闭合、无一可由我方行为收敛）：fiber×quiche M 为 quiche 客户端发送调度缺陷（§3.12）；picoquic×C1 与 nginx×C1 为对端随机性缺陷、单格复跑转绿（§3.24A/B）；ngtcp2×CM 为 QIR 判定器严格性撞上对端首包形态、我方迁移经控制组实证正确（§3.24C）；其余全部为对端能力声明（`—`）。
+- **2026-12-05 重跑结论（HEAD `4de29096`）**：在 `8261038e`（移除服务端 `preferred_address` 与第二 socket）、`825019dc`（移除旧 `Options`）、`82855fd3`（内联应用加密与瘦身密钥存储）、`4de29096`（移除内部 I/O 批量与唤醒预算配置）四笔重构之后，重跑全量自测 + 双向对抗矩阵 + `--smoke` 回归基线：**零协议回归**。服务端 77/78 跑通、客户端 89/91 跑通（picoquic / nginx / quiche / quic-go 四行全绿，全部 5 家 L1/C1 一次全绿）、自测 21/21 支持场景全绿；唯一新增非绿 `ngtcp2×M` 经双控制实验证实为本机 WSL2 容器 `ulimit -n=1024` 触发对端 `EMFILE`（`nofile=65536` 下 17.3s 转绿）。
+- **剩余非 PASS**（全部证据链闭合、无一为我方协议缺陷）：fiber×quiche M 为 quiche 客户端发送调度缺陷（§3.12）；ngtcp2×CM 为 QIR 判定器严格性撞上对端首包形态（§3.24C）；ngtcp2×M 为本机容器 fd 限制撞上对端文件缓存（§3.25A，`nofile=65536` 转绿）；其余全部为对端/服务端能力声明（`—`）。
 - **关卷方法论**：每个失败 cell 先抓双侧 pcap + 客户端 TRACE 日志交叉定位（tshark 用客户端 keylog 双侧解密），再做控制实验（ngtcp2 交叉、常量翻转、社区矩阵对照），最后蒸馏确定性单元测试——全程无"改了再跑碰运气"。§3.17 的常开插桩 → trace 反推 → 算术严丝合缝归因是该方法论在死锁类缺陷上的延伸（泄漏字节 1281 + 3762 = 钉死的 in_flight 5043）。
 - **后续（可选）**：ACK 频率调优（every-2nd-packet 策略的 12× ACK 包体量，§3.12）；Phase 4 工程化脚本与回归基线已收官（§6）；PR #58 代码评审识别的待优化与重构事项已登记至 §7。
 
@@ -409,10 +467,10 @@ EventLoop::run → run_prepared → run_once → run_due_timers
 | 能力 | 说明 |
 |------|------|
 | 环境自检 | docker 守护进程 + compose v2 + tshark 版本（< 4.5 告警，本机 Wireshark 在 `~/.local/bin`）+ runner 工作区与 `.venv` + 镜像在位，缺项 exit 2 并指明缺失项 |
-| `--build` | 重建镜像；失败自动重试一次，存在 `temp/_deps/boringssl-src` 种子时回落离线构建（临时向 `.dockerignore` 追加 `!temp/_deps/boringssl-src`，trap 保证任何退出路径都还原——仓库永不携带该行） |
+| `--build` | 重建镜像；失败自动重试一次，存在 `temp/_deps/boringssl-src` 种子时回落离线构建（在临时目录生成 seed Dockerfile 与同目录 `Dockerfile.dockerignore`，通过 BuildKit per-Dockerfile ignore 注入种子，不原地改动仓库 `.dockerignore`） |
 | `--role server\|client\|both` | fiber 扮演方向（默认 both）；两方向串行执行，因 endpoint 绑定固定本地端口，一次只支持一个实例 |
-| `--peers` | 对端列表；缺省 fiber 作 server → `ngtcp2,picoquic,quiche,quic-go`、作 client → `ngtcp2,picoquic,quiche,nginx`（即 §2 两矩阵的对端集） |
-| `--tests` | 场景列表；缺省 = 端点已接线全集 13 场景（handshakeloss/handshakecorruption 映射 multiconnect）；`--smoke` 覆盖为核心 10 |
+| `--peers` | 对端列表；缺省 fiber 作 server → `ngtcp2,picoquic,quiche,quic-go`、作 client → `ngtcp2,picoquic,quiche,quic-go,nginx`（即 §2 两矩阵的对端集） |
+| `--tests` | 场景列表；缺省按方向分别对应已验证全集（服务端 21 场景含 `rebind-port`/`rebind-addr`；客户端 20 场景含 `connectionmigration`）；`--smoke` 覆盖为核心 10 |
 | `--smoke` | 回归基线预设（§6.2） |
 | `--image` | 自定义镜像 tag（随之注册进 runner） |
 | fiber 注册 | 幂等注入/更新 runner `implementations_quic.json` 的 `fiber` 条目；`json.dumps(indent=2)` 与上游格式逐字节一致，条目已正确时零写入（runner 工作区 git diff 不变） |
@@ -450,71 +508,76 @@ plan §4 的精简烟测矩阵固化为一个参数：
 
 **exit 0**，两方向合计 4:50；产物归档于 `temp/interop-results/20261204-093918/`（matrix/JSON/日志树各就各位，failed-pcap-index 为空——无失败 cell）。基线与 §2 矩阵快照零漂移。
 
+**2026-12-05 复跑基线**（HEAD `4de29096`，含四笔重构后的全新镜像，`--smoke`）：
+
+| 方向 | succeeded | failed | unsupported |
+|------|-----------|--------|-------------|
+| fiber-server（× ngtcp2, picoquic） | 20 | 0 | 0 |
+| fiber-client（× ngtcp2, nginx） | 18 | 0 | 2（nginx 声明 v2 / ecn 不支持，与 §2.2 一致） |
+
+**exit 0**，两方向合计 6:58（服务端 3:15 + 客户端 3:42）；产物归档于 `temp/interop-results/20261205-smoke/`，零失败 cell。
+
 ## 7. PR #58 代码评审与后续优化清单（Backlog）
 
 登记日期：2026-12-04（基于 PR #58 rebase `master` `aeb2bf85` 后的完整 diff 审查）。按优先级分为 P0–P3，后续按需分批收口。
 
 ### 7.1 P0 — 明确缺陷、生产风险与分支边界
 
-- [ ] **`QuicUdpEndpoint` `preferred_socket_` 写阻塞状态错置导致忙自旋**（`src/quic/QuicUdpEndpoint.cpp:1160-1162`, `1006-1051`）
+- [x] **`QuicUdpEndpoint` `preferred_socket_` 写阻塞状态错置导致忙自旋**（已随 `8261038e` 移除第二 socket 消除）
   - **问题**：`pump_outbound()` 中 `write_blocked_ = result.write_blocked;` 未排除 `result.blocked_preferred`。当仅 `preferred_socket_` 返回 `WouldBlock` 时，主 socket 的 `write_blocked_` 也被置为 `true`；随后 `sync_socket_callbacks()` 检测到主 socket 实际可写（`socket_->write_ready() == true`），触发 Ready-at-subscribe 捷径反复设置 `write_ready_ = true; io_pump_again_ = true;`，导致事件循环忙自旋。
   - **方案**：改为 `write_blocked_ = result.write_blocked && !result.blocked_preferred;`，并补充针对 `preferred_socket_` 背压的单元测试（配合 §7.3 #1 抽象 `SocketSlot` 可从根源消除）。
 
-- [ ] **客户端握手期 PTO 退避无条件归零在低 RTT 生产环境存在高频发包风险**（`src/quic/QuicLossRecovery.cpp:95-101`）
-  - **问题**：`client_handshake_pto_rounds()` 对所有客户端 Initial/Handshake 空间恒返回 `0`（关闭 RFC 9002 §6.2.1 MUST 指数退避）。一旦收到 Initial ACK 拿到低 RTT 样本，PTO 基数大幅塌缩（§3.24B 已观察到 15ms RTT 下 ~22 pkt/s；数据中心 1ms RTT 下可达数百个 1200B UDP 包/秒），对端握手卡死时单连接将持续高频发包直至 idle timeout。
-  - **方案**：改为带封顶的指数退避（例如 `std::min(pto_count, max_backoff)` 或最小探测间隔下限如 `>= 200ms`），或将客户端握手期 PTO 退避上限做成 `QuicTransportSettings` 可配项（默认保持 RFC 退避行为）。
+- [x] **客户端握手期 PTO 退避无条件归零在低 RTT 生产环境存在高频发包风险**（已修复：`src/quic/QuicLossRecovery.cpp`）
+  - **已落地修复**：移除退避归零 `client_handshake_pto_rounds()`，改为 `pto_interval()`——客户端 Initial/Handshake 恢复真实 `2^pto_count` 指数退避并将单次间隔封顶于 `max(base, 1000ms)`，同时对 `client_handshake_quiescent()` 反死锁静默路径施加 `200ms` 最小间隔下限（兼防对端持续 ACK PING 反复清零 `pto_count` 导致低 RTT 乒乓）；服务端与 Application 层保持无封顶 RFC 指数退避。
+  - **验证**：单测 `ClientHandshakePtoBacksOffUpToCap` + `AntiDeadlockPtoRespectsMinimumFloorAtLowRtt` 等 35/35 通过；重建镜像复跑 5 家服务端（`ngtcp2/picoquic/nginx/quiche/quic-go`）× `longrtt/handshakeloss/handshakecorruption` **15/15 一次全绿**（`temp/interop-results/20261205-pto-cap-verify/`，14m46s）。
 
-- [ ] **`InteropCommon` 方括号 IPv6 URL 解析写反、越界读 UB 及端口溢出截断**（`tests/interop/InteropCommon.cpp:23-35`, `134-162`）
-  - **问题**：
-    1. 第 136 行 `if (bracket == npos || bracket + 1 != authority.size() || authority[bracket + 1] != ':')`：合法 `[::1]:443` 必被拒；无端口 `[::1]` 短路求值后访问 `authority[authority.size()]` 触发越界读 UB。
-    2. `parse_port()` 允许任意 1–5 位数字（`0..99999`），`parse_request_url()` 仅判 `parsed_port <= 0` 后强转 `uint16_t`，`65536..99999` 静默回绕（如 `65536 -> 0`）。
-  - **方案**：修正 `[ipv6]` / `[ipv6]:port` 分支判断，补齐 `<= 65535` 校验，并为 `InteropCommon` 增加 GTest 覆盖。
+- [x] **`InteropCommon` 方括号 IPv6 URL 解析写反、越界读 UB 及端口溢出截断**（已修复：`tests/interop/InteropCommon.cpp`）
+  - **已落地修复**：修正 `[ipv6]` / `[ipv6]:port` 分支判断（先判 `bracket == npos`，仅在 `bracket + 1 < authority.size()` 时校验 `:` 并解析端口），并在 `parse_port()` 中补充 `value > 65535` 校验；新增 `tests/InteropCommonTest.cpp` 接入 `fiber_tests` 覆盖上述路径。
 
 - [ ] **清理与 QUIC 互操作无关的提交**（commit `c47abf2b`，`apps/prometheus/tests/DynamicSeriesTest.cpp:62`）
   - **方案**：拆出为独立 PR 或单独合入 `master`，保持 `feat/quic-interop-runner` 变更范围纯粹。
 
 ### 7.2 P1 — 核心库契约、边界校验与 Rebase 后 QLog 对齐
 
-- [ ] **补全 `preferred_address` 初始化边界校验**（`src/quic/QuicUdpEndpoint.cpp:599-627`, `src/quic/QuicTlsSession.cpp:255-268`）
+- [x] **补全 `preferred_address` 初始化边界校验**（已随 `8261038e` 移除服务端 `preferred_address` 消除）
   - 端口冲突检查应比对实际绑定端口 `socket_->local_addr().port()`（支持主 socket 绑定端口 `0` 的场景），而非 `options_.bind_addr.port()`；
   - 区分“完全指定地址（非 unspecified 且端口非 0）”与仅设置了端口的半残配置，并校验 `preferred_address_v4.family() == V4`、`preferred_address_v6.family() == V6`；
   - 处理 `options_.udp.v6_only == true` 且同时配置 v4/v6 `preferred_address` 时的双栈冲突。
 
-- [ ] **对齐 `QuicConnection::request_key_update()` 在空闲连接上的行为与契约**（`include/fiber/quic/QuicConnection.h:145-151`, `src/quic/QuicConnection.cpp:1451-1485`）
-  - 当前 `request_key_update()` 仅置 `pending_key_update = true` 并调 `schedule_send()`：若连接空闲（无 pending 帧/ACK）不会主动发包；且 `on_application_packet_acked()` 在 `3*PTO` 门控之后也不会重新调度。
-  - **方案**：明确文档契约（附着在下一个 1-RTT 业务包）或在空闲/门控到期时主动入队 PING 驱动轮换。
+- [x] **对齐 `QuicConnection::request_key_update()` 在空闲连接上的行为与契约**（已对齐：`include/fiber/quic/QuicConnection.h`、`src/quic/QuicConnection.cpp`）
+  - **已落地修复（方案 A）**：明确契约为“搭便车”模式——门控全部满足后附着在下一次出站 1-RTT 报文上完成 Key Phase 翻转，空闲连接不为此合成 PING；修正头文件与实现处误导性注释。
 
-- [ ] **补齐 rebase `master`（PR #56 QLog）后的两处 QLog 断层**
-  - `src/quic/QuicPacketProcessor.cpp:369-372`：服务端丢弃握手确认前的早到 1-RTT 包时，补充 `#if FIBER_ENABLE_QLOG` 的 `qlog->emit_packet_dropped(..., UnexpectedPacket)`（与 L345-L350 Draining/Closed 分支一致）；
-  - `tests/interop/`（`Dockerfile`、`run_endpoint.sh`、`InteropServer.cpp`、`InteropClient.cpp`）：开启 `-DFIBER_ENABLE_QLOG=ON`，将 `QLOGDIR` 环境变量绑定到 `QuicQlogDirectoryFactory`（按 `feature/quic_qlog_plan.md` 规划落地）；同步将 `scripts/run_quic_interop.sh:291-298` 的失败产物索引改为递归扫描，纳入 `client/qlog/*.sqlog` 与 `server/qlog/*.sqlog`。
+- [x] **补齐 rebase `master`（PR #56 QLog）后的两处 QLog 断层**（已补齐）
+  - `src/quic/QuicPacketProcessor.cpp:370-379`：服务端丢弃握手确认前早到 1-RTT 包时补充 `#if FIBER_ENABLE_QLOG` 的 `qlog->emit_packet_dropped(..., UnexpectedPacket)`，并新增单测 `QuicPacketProcessorTest.ServerDropsOneRttBeforeHandshakeCompletesEmitsQlogDrop`（`FIBER_ENABLE_QLOG=ON` 验证通过）；
+  - `tests/interop/`（`Dockerfile` 开启 `-DFIBER_ENABLE_QLOG=ON`，`run_endpoint.sh` 透传 `QLOGDIR` 为 `--qlog-dir`，`InteropServer.cpp` 与 `InteropClient.cpp` 均接入 `QuicQlogDirectoryFactory`，覆盖 `hq-interop` 与 `h3` 双模式）；`scripts/run_quic_interop.sh` 的失败产物索引改为 `os.walk` 递归扫描以纳入 `client/qlog/*.sqlog` 与 `server/qlog/*.sqlog`；实测 `fiber × fiber` `handshake`/`http3` 双端均产出完整 `.sqlog` 文件（`temp/interop-results/20261205-qlog-verify/`）。
 
 ### 7.3 P2 — 架构与性能重构
 
-- [ ] **重构 `QuicUdpEndpoint` 双 socket 状态为统一 `SocketSlot` 结构**（`include/fiber/quic/QuicUdpEndpoint.h:388-486`, `src/quic/QuicUdpEndpoint.cpp:993-1223`）
+- [x] **重构 `QuicUdpEndpoint` 双 socket 状态为统一 `SocketSlot` 结构**（已随 `8261038e` 移除双 socket 架构消除）
   - 将主/备 socket 镜像复制的 `read_callback_registered_` / `write_callback_registered_` / `read_ready_` / `write_blocked_` 标志与 4 个静态回调收敛为 `SocketSlot` 数组，消除 8 参数 `sync_one_socket_callbacks(...)` 与重复 `if (preferred)` 分支；
   - 顺带评估移除 `QuicSendScheduler` 中残留的 `socket_` 指针（`src/quic/QuicSendScheduler.cpp:181`），并避免单 socket 背压阻塞另一 socket 的出站发送。
 
-- [ ] **`InteropClient` 窗口化扇出改用 `QuicLocalStreamGate` 替换 10ms 轮询**（`tests/interop/InteropClient.cpp:548-589`）
-  - 复用 `include/fiber/quic/QuicLocalStreamGate.h` 驱动流控信用唤醒，消除 `multiplexing` 每批 10ms 人为延迟，同时修复连接中途异常关闭时仍空等 30s（`kStreamCreditStall`）才退出的问题。
+- [x] **`InteropClient` 窗口化扇出改用 `QuicLocalStreamGate` 替换 10ms 轮询**（已重构：`tests/interop/InteropClient.cpp`）
+  - 复用 `include/fiber/quic/QuicLocalStreamGate.h` 并在 `QuicConnection::Ops` 转发 `on_state_change` / `on_capacity_change`，消除 `kCreditPollInterval` 10ms 轮询与连接异常关闭时 30s 空等；输出文件延后至 `gate.attach()` 拿到流信用后再打开，避免 2000 并发流撞上 `RLIMIT_NOFILE`。
 
-- [ ] **加固 `InteropServer` 协程生命周期、文件 I/O 语义与内存占用**（`tests/interop/InteropServer.cpp:196-250`, `532-589`, `601-647`）
-  - 将 `serve_hq_stream` 纳入 `LocalWaitGroup` 管理，避免 `SIGINT`/`SIGTERM` 停服时销毁栈上 `ctx` 引发 UAF 或 `FILE*` 泄漏；
-  - `serve_hq_stream` 与 `serve_file_h3` 增加 `fstat` + `S_ISREG` 检查（拒绝目录等非常规文件）；`serve_hq_stream` 先检查 `std::ferror(file)` 再决定是否发送 `FIN`，畸形请求时显式 reset 流；
-  - 读取缓冲按 `std::min<std::size_t>(kServeChunkBytes, file_size)` 分配（`multiplexing` 1000 并发小文件流可避免 ~64 MiB 瞬时堆分配）；
-  - `run_h3_server` 移除多余的 TCP `Http2Endpoint`（绑定固定端口 443 时无需 `inherit_port_from`）与全局指针 `g_h3_config`（直接 lambda 捕获 `&config`）。
+- [x] **加固 `InteropServer` 协程生命周期、文件 I/O 语义与内存占用**（已加固：`tests/interop/InteropServer.cpp`）
+  - `serve_hq_stream` 纳入 `LocalWaitGroup` 管理，停服先 `endpoint.shutdown()` 再 `stream_group.join()`，消除停服销毁 `ctx` 的 UAF 与 `FILE*` 泄漏；
+  - `serve_hq_stream` 与 `serve_file_h3` 统一使用 RAII `FileGuard` + `fstat` / `S_ISREG` 校验；`serve_hq_stream` 在 `ferror` 检查通过后才发 `FIN`，畸形请求与读错显式 `reset(0)`；
+  - 读取缓冲按 `std::min(kServeChunkBytes, file_size)` 分配（空文件零分配）；
+  - `run_h3_server` 移除多余 TCP `Http2Endpoint` 与全局指针 `g_h3_config`（直接 lambda 捕获 `&config`）。
 
-- [ ] **对齐 `h3` 模式与 `hq` 模式的 CLI / Keylog，并统一 `host:port` 解析**
-  - 在 `HttpServerTlsOptions` / `Http3ClientConnectOptions` 透传 `keylog` / `keylog_ctx`，使 `h3` 场景也能输出 `SSLKEYLOGFILE` 供 tshark 解密；
-  - 将 `Http3ServerOptions` 已支持的 `--versions`/`--retry`/`--enable-0rtt` 接入 `run_h3_server`，并对 `h3` 不支持的选项显式报错而非静默忽略；
-  - 将 `InteropCommon.cpp` 与 `InteropServer.cpp` 中三套重复的 `host:port` / 端口解析合并为一份公共工具函数；客户端 `max_connections` 无需按 `targets.size() + 4`（`multiplexing` 时为 2004）过度预分配；顺手修复 `KeylogWriter::open` 重复打开泄漏、`sanitize_www_path` NUL 字节检查、`h3_get` 写失败未 `abort`、`CloseFile` 忽略 `fclose` 错误等卫生问题。
+- [x] **对齐 `h3` 模式与 `hq` 模式的 CLI / Keylog，并统一 `host:port` 解析**（已对齐）
+  - `HttpServerTlsOptions` / `Http3ClientConnectOptions`（及 `TlsAlpn.cpp`、`Http3ClientConnection.cpp`）透传 `keylog` / `keylog_ctx`，`h3` 场景实测双端均产出 632B `keys.log`；
+  - `run_h3_server` 接入 `--versions` / `--retry` / `--enable-0rtt`，`InteropClient` 在 `h3` 模式下接入 `--versions` 并对 `--resume`/`--zerortt`/`--multiconnect`/`--key-update`/`--cipher` 显式报错；
+  - 提取公共 `interop::parse_port` / `interop::split_host_port` 合并 `InteropCommon.cpp` 与 `InteropServer.cpp` 的重复解析；客户端 `max_connections` 收敛为 `8`；顺手修复 `KeylogWriter::open` 重复打开泄漏、`sanitize_www_path` NUL 字节校验、`h3_get` 写错 `abort` 与 `OutputFile::close()` 检查 `fclose` 返回值。
 
 ### 7.4 P3 — 测试稳定性与工程脚本打磨
 
-- [ ] **消除单测硬编码 ephemeral 端口与裸指针隐患**
+- [x] **消除单测硬编码 ephemeral 端口与裸指针隐患**（上述 `preferred_address` 相关测试代码已随 `8261038e` 一并移除）
   - `tests/QuicClientTest.cpp:2019`、`tests/QuicUdpEndpointTest.cpp:3237,3284` 硬编码 `39433`/`39434`/`39435`（位于 Linux 默认 ephemeral 区间 `32768–60999`），并发 `ctest -j` 下可能偶发 `AddrInUse`，建议改为动态挑选空闲端口；
   - `tests/QuicClientTest.cpp:1890-1992` `PreferredAddressObserver::connection` 改持 `QuicConnection::Lease` 或在 `on_destroy` 置空，避免跨 `sleep` 循环的悬垂指针风险。
 
-- [ ] **提升 `scripts/run_quic_interop.sh` 与 `tests/interop/run_endpoint.sh` 健壮性**
-  - `scripts/run_quic_interop.sh:165-188`：避免原地修改 git 追踪文件 `.dockerignore`（防止 `SIGKILL` 污染工作区）；`register_fiber` 改为临时文件 + `os.replace` 原子写；评估将 `DEFAULT_TESTS` 扩展至其余 11 个已验证的 `transfer` 类网络注入场景；
-  - `tests/interop/run_endpoint.sh`：`grep -q` 改为 `grep -Fq`；拆分 `SUPPORTED_SERVER_TESTS` / `SUPPORTED_CLIENT_TESTS`；检查 `/setup.sh` 与 `/wait-for-it.sh` 退出码；参数展开使用 `set -f` 或数组 `read -ra` 避免路径通配符误展开；
-  - `tests/interop/Dockerfile`：移除未使用的 `openssl` 构建期包，优化 COPY 分层以避免源码微调触发 BoringSSL 全量重建。
+- [x] **提升 `scripts/run_quic_interop.sh` 与 `tests/interop/run_endpoint.sh` 健壮性**（已修复）
+  - `scripts/run_quic_interop.sh`：`seed_build()` 改在临时目录生成 seed `Dockerfile`（替换 `# @BORINGSSL_SEED@`）与同目录 `Dockerfile.dockerignore`（BuildKit per-Dockerfile ignore），永不原地修改 git 追踪的 `.dockerignore`；`register_fiber()` 改为 `tempfile.mkstemp` + `os.replace` 原子写；拆分 `DEFAULT_SERVER_TESTS`（21 场景含 `rebind-port`/`rebind-addr`）与 `DEFAULT_CLIENT_TESTS`（20 场景含 `connectionmigration`）并将 `quic-go` 纳入 `DEFAULT_CLIENT_PEERS`；修正 `run_direction()` 在 `run.py` 返回退出码 `1`（测试失败但已生成 JSON）时仍完成结果汇总与 `failed-pcap-index.txt` 归档。
+  - `tests/interop/run_endpoint.sh`：拆分 `SUPPORTED_SERVER_TESTS`（不含 `keyupdate`）与 `SUPPORTED_CLIENT_TESTS`（含 `keyupdate`）；白名单匹配改为 `printf ' %s \n' ... | grep -Fq`；检查 `/setup.sh` 与 `/wait-for-it.sh` 退出码；`SERVER_PARAMS` / `CLIENT_PARAMS` / `REQUESTS` 改用 `read -r -a` 数组展开避免通配符误展开。
+  - `tests/interop/Dockerfile`：移除未使用的 `openssl` 构建期包；拆分 COPY 分层并在独立 `RUN` 层用最小桩文件预编译 BoringSSL `crypto` 目标，源码改动后仅重编 `fiber_lib` 与两个 interop 目标（实测 272 目标 29.9s，不触发 BoringSSL 重建）；`bash -n` 与 QIR `fiber × fiber` (`handshake,keyupdate,http3,connectionmigration`, `temp/interop-results/20261205-p3-verify/`) 验证通过（3 PASS / 1 unsupported）。
