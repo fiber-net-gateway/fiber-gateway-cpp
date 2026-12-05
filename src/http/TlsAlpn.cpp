@@ -35,6 +35,8 @@ net::TlsServerParam make_server_tls_param(const HttpServerTlsOptions &options,
     param.min_version = options.min_version;
     param.max_version = options.max_version;
     param.enable_early_data = options.enable_early_data;
+    param.keylog = options.keylog;
+    param.keylog_ctx = options.keylog_ctx;
     return param;
 }
 
