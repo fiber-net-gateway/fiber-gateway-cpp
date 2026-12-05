@@ -254,18 +254,17 @@ run_tier3() {
     local p pair_idx
     for p in "${protos[@]}"; do
         local case_dir="$run_root/tier3/${p}/handshake_1k"
-        local conns=32
-        local n_req=10000
-        [[ "$p" == "h3" ]] && n_req=4000
+        local n_req=1000
+        [[ "$p" == "h3" ]] && n_req=400
         for pair_idx in $(seq 1 "$pairs"); do
             local ord
             ord="$(pair_order "$pair_idx")"
-            echo ">>> [Tier 3] proto=$p full-handshake n=$n_req c=$conns pair=$pair_idx/$pairs order=$ord"
+            echo ">>> [Tier 3] proto=$p full-handshake n=$n_req c=$n_req pair=$pair_idx/$pairs order=$ord"
             "$script_dir/run_pair.sh" \
                 --out-dir "$case_dir" --pair-id "$pair_idx" --order "$ord" \
                 --tier 3 --proto "$p" --scenario "handshake_1k" \
                 --method GET --path /bench/1k \
-                --tool h2load --threads 4 --conns "$conns" --streams 1 \
+                --tool h2load --threads 4 --conns "$n_req" --streams 1 \
                 --requests "$n_req" --handshake
         done
     done

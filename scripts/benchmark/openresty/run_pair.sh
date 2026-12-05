@@ -167,7 +167,7 @@ run_single_proxy() {
                 --working-directory="$PROJECT_ROOT" \
                 --property="StandardOutput=file:${prefix}.sut.log" \
                 --property="StandardError=file:${prefix}.sut.err" \
-                "$lite_bin_override" --config "$rendered_conf"
+                taskset -c "$SUT_CPUS" "$lite_bin_override" --config "$rendered_conf"
         else
             systemd-run --user --quiet \
                 --unit="$unit_name" \
@@ -179,7 +179,7 @@ run_single_proxy() {
                 --working-directory="$PROJECT_ROOT" \
                 --property="StandardOutput=file:${prefix}.sut.log" \
                 --property="StandardError=file:${prefix}.sut.err" \
-                "$or_bin_override" -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf"
+                taskset -c "$SUT_CPUS" "$or_bin_override" -e "$BENCH_RUNTIME_DIR/logs/openresty-bootstrap.log" -g "daemon off;" -p "$PROJECT_ROOT/" -c "$rendered_conf"
         fi
         sut_pid="$(systemctl --user show "$unit_name" --property=MainPID --value)"
     else
@@ -237,10 +237,19 @@ run_single_proxy() {
             esac
 
             if [[ "$handshake_mode" -eq 1 ]]; then
-                # Short-lived full-handshake mode: 1 request per connection.
+                # Short-lived full-handshake mode: 1 connection & 1 request per client
+                # (avoids RFC 9113/9114-prohibited Connection: close header on H2/H3).
                 local n_req="$total_requests"
-                [[ "$n_req" -gt 0 ]] || n_req=$((conns * 20))
-                cmd+=(-n "$n_req" -m 1 -H "Connection: close")
+                [[ "$n_req" -gt 0 ]] || n_req="$conns"
+                cmd=("$H2LOAD_BIN" -t "$threads" -c "$n_req" -n "$n_req" -m 1)
+                case "$proto" in
+                    h1c|h1s) cmd+=(--h1) ;;
+                    h2)      cmd+=(--alpn-list=h2) ;;
+                    h3)
+                        cmd+=(--h3 --header-table-size=0 --encoder-header-table-size=0)
+                        [[ "$h3_no_gso" -eq 1 ]] && cmd+=(--no-udp-gso)
+                        ;;
+                esac
             else
                 cmd+=(-D "$duration" --warm-up-time="$warmup")
                 if [[ "$target_rps" -gt 0 ]]; then
