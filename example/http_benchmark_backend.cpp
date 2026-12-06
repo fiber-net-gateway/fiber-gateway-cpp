@@ -240,14 +240,15 @@ fiber::async::Task<void> handle_request(fiber::http::HttpExchange &exchange) {
 int main(int argc, char **argv) {
     std::uint16_t port = 19001;
     std::size_t workers = 4;
-    if (argc > 3) {
-        std::cerr << "usage: http_benchmark_backend [port] [workers]\n";
+    fiber::net::IpAddress bind_ip = fiber::net::IpAddress::loopback_v4();
+    if (argc > 4) {
+        std::cerr << "usage: http_benchmark_backend [port] [workers] [host]\n";
         return 1;
     }
     if (argc > 1) {
         auto parsed_port = parse_port(argv[1]);
         if (!parsed_port) {
-            std::cerr << "usage: http_benchmark_backend [port] [workers]\n";
+            std::cerr << "usage: http_benchmark_backend [port] [workers] [host]\n";
             return 1;
         }
         port = *parsed_port;
@@ -255,10 +256,16 @@ int main(int argc, char **argv) {
     if (argc > 2) {
         auto parsed_workers = parse_workers(argv[2]);
         if (!parsed_workers) {
-            std::cerr << "usage: http_benchmark_backend [port] [workers]\n";
+            std::cerr << "usage: http_benchmark_backend [port] [workers] [host]\n";
             return 1;
         }
         workers = *parsed_workers;
+    }
+    if (argc > 3) {
+        if (!fiber::net::IpAddress::parse(argv[3], bind_ip)) {
+            std::cerr << "invalid host address: " << argv[3] << '\n';
+            return 1;
+        }
     }
 
     (void) ::signal(SIGPIPE, SIG_IGN);
@@ -275,7 +282,7 @@ int main(int argc, char **argv) {
     server_options.http1.drain_unread_body = true;
     fiber::http::Server server(accept_loop, handle_request, &worker_group);
     fiber::net::ListenOptions listen_options{};
-    fiber::net::SocketAddress address(fiber::net::IpAddress::loopback_v4(), port);
+    fiber::net::SocketAddress address(bind_ip, port);
     server_options.address = address;
     server_options.listen = listen_options;
     (void) server.add_endpoint<fiber::http::Http2Endpoint>(server_options);
@@ -287,7 +294,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::cout << "benchmark backend listening on 127.0.0.1:" << port << '\n';
+    std::cout << "benchmark backend listening on " << bind_ip.to_string() << ':' << port << '\n';
     fiber::async::spawn(accept_loop, [&server]() -> fiber::async::DetachedTask { co_await server.serve(); });
     accept_loop.run();
 

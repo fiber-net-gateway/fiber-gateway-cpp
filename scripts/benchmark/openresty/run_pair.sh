@@ -208,6 +208,7 @@ run_single_proxy() {
     local cw_pid
     cw_pid="$(start_clockwatch "${prefix}.clockwatch")"
     snapshot_snmp "${prefix}.snmp.before"
+    snapshot_netdev "${prefix}.netdev.before"
     snapshot_sut_proc "$proxy" "$sut_pid" "${prefix}.proc.before.json"
     snapshot_backend_proc "${prefix}.backend.before.json"
     [[ "$used_systemd" -eq 1 ]] && snapshot_cgroup "$unit_name" "${prefix}.cgroup.before"
@@ -256,7 +257,7 @@ run_single_proxy() {
                     # h2load --rps is per-client; divide aggregate target_rps across conns.
                     local per_client_rps
                     per_client_rps="$(python3 -c "print(f'{${target_rps}/${conns}:.4f}')")"
-                    cmd+=(--rps="$per_client_rps")
+                    cmd+=(--rps="$per_client_rps" --log-file="${prefix}.req.tsv")
                 fi
             fi
 
@@ -271,6 +272,44 @@ run_single_proxy() {
 
             echo "CMD: ${cmd[*]}" >"${prefix}.cmd.txt"
             taskset -c "$LOADGEN_CPUS" "${cmd[@]}" >"${prefix}.load.txt" 2>&1 || load_rc=$?
+            if [[ -f "${prefix}.req.tsv" ]]; then
+                python3 - "${prefix}.req.tsv" "${prefix}.lat.json" <<'PY'
+import json, math, sys
+tsv_path, out_path = sys.argv[1], sys.argv[2]
+vals = []
+with open(tsv_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                status = int(parts[1])
+                dur_us = int(parts[2])
+            except ValueError:
+                continue
+            if 200 <= status < 300 and dur_us >= 0:
+                vals.append(dur_us)
+vals.sort()
+n = len(vals)
+def pct(p):
+    if n == 0:
+        return None
+    idx = min(n - 1, max(0, int(math.ceil(p * n)) - 1))
+    return vals[idx] / 1000.0
+summary = {
+    "count": n,
+    "p50_ms": pct(0.50),
+    "p90_ms": pct(0.90),
+    "p95_ms": pct(0.95),
+    "p99_ms": pct(0.99),
+    "p999_ms": pct(0.999),
+    "max_ms": (vals[-1] / 1000.0) if n else None,
+    "mean_ms": (sum(vals) / n / 1000.0) if n else None,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+PY
+                rm -f "${prefix}.req.tsv"
+            fi
             ;;
         wrk)
             [[ -x "$WRK_BIN" ]] || fail "wrk not found at $WRK_BIN"
@@ -297,6 +336,44 @@ run_single_proxy() {
             fi
             echo "CMD: ${cmd[*]}" >"${prefix}.cmd.txt"
             taskset -c "$LOADGEN_CPUS" "${cmd[@]}" >"${prefix}.load.txt" 2>&1 || load_rc=$?
+            if [[ -f "${prefix}.req.tsv" ]]; then
+                python3 - "${prefix}.req.tsv" "${prefix}.lat.json" <<'PY'
+import json, math, sys
+tsv_path, out_path = sys.argv[1], sys.argv[2]
+vals = []
+with open(tsv_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                status = int(parts[1])
+                dur_us = int(parts[2])
+            except ValueError:
+                continue
+            if 200 <= status < 300 and dur_us >= 0:
+                vals.append(dur_us)
+vals.sort()
+n = len(vals)
+def pct(p):
+    if n == 0:
+        return None
+    idx = min(n - 1, max(0, int(math.ceil(p * n)) - 1))
+    return vals[idx] / 1000.0
+summary = {
+    "count": n,
+    "p50_ms": pct(0.50),
+    "p90_ms": pct(0.90),
+    "p95_ms": pct(0.95),
+    "p99_ms": pct(0.99),
+    "p999_ms": pct(0.999),
+    "max_ms": (vals[-1] / 1000.0) if n else None,
+    "mean_ms": (sum(vals) / n / 1000.0) if n else None,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+PY
+                rm -f "${prefix}.req.tsv"
+            fi
             ;;
         h3client)
             [[ -x "$H3_CLIENT_BIN" ]] || fail "http3_benchmark_client not found at $H3_CLIENT_BIN"
@@ -325,6 +402,44 @@ run_single_proxy() {
             cmd+=("$url")
             echo "CMD: ${cmd[*]}" >"${prefix}.cmd.txt"
             taskset -c "$LOADGEN_CPUS" "${cmd[@]}" >"${prefix}.load.txt" 2>&1 || load_rc=$?
+            if [[ -f "${prefix}.req.tsv" ]]; then
+                python3 - "${prefix}.req.tsv" "${prefix}.lat.json" <<'PY'
+import json, math, sys
+tsv_path, out_path = sys.argv[1], sys.argv[2]
+vals = []
+with open(tsv_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                status = int(parts[1])
+                dur_us = int(parts[2])
+            except ValueError:
+                continue
+            if 200 <= status < 300 and dur_us >= 0:
+                vals.append(dur_us)
+vals.sort()
+n = len(vals)
+def pct(p):
+    if n == 0:
+        return None
+    idx = min(n - 1, max(0, int(math.ceil(p * n)) - 1))
+    return vals[idx] / 1000.0
+summary = {
+    "count": n,
+    "p50_ms": pct(0.50),
+    "p90_ms": pct(0.90),
+    "p95_ms": pct(0.95),
+    "p99_ms": pct(0.99),
+    "p999_ms": pct(0.999),
+    "max_ms": (vals[-1] / 1000.0) if n else None,
+    "mean_ms": (sum(vals) / n / 1000.0) if n else None,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+PY
+                rm -f "${prefix}.req.tsv"
+            fi
             ;;
         *)
             fail "unsupported --tool '$tool'"
@@ -338,6 +453,7 @@ run_single_proxy() {
     snapshot_sut_proc "$proxy" "$sut_pid" "${prefix}.proc.after.json"
     snapshot_backend_proc "${prefix}.backend.after.json"
     snapshot_snmp "${prefix}.snmp.after"
+    snapshot_netdev "${prefix}.netdev.after"
 
     kill "$cw_pid" 2>/dev/null || true
     wait "$cw_pid" 2>/dev/null || true
@@ -355,7 +471,7 @@ run_single_proxy() {
     python3 - "$prefix" "$pair_id" "$order" "$tier" "$proto" "$scenario" "$proxy" "$tool" \
         "$method" "$req_path" "$threads" "$conns" "$streams" "$target_rps" "$handshake_mode" \
         "$duration" "$warmup" "$WORKERS" "$quic_gso" "$steal_mode" "$load_rc" "$start_ns" "$end_ns" "$used_systemd" <<'PY'
-import json, sys
+import json, os, sys
 (prefix, pair_id, order, tier, proto, scenario, proxy, tool,
  method, req_path, threads, conns, streams, target_rps, handshake_mode,
  duration, warmup, workers, quic_gso, steal_mode, load_rc, start_ns, end_ns, used_systemd) = sys.argv[1:]
@@ -381,6 +497,8 @@ meta = {
     "steal_mode": steal_mode,
     "load_exit_code": int(load_rc),
     "wall_elapsed_sec": (int(end_ns) - int(start_ns)) / 1e9,
+    "sut_host": os.environ.get("SUT_HOST", ""),
+    "backend_host": os.environ.get("BACKEND_HOST", ""),
     "used_systemd_cgroup": bool(int(used_systemd)),
 }
 with open(f"{prefix}.meta.json", "w", encoding="utf-8") as f:

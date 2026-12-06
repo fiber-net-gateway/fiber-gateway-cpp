@@ -17,11 +17,40 @@ H3_CLIENT_BIN="${H3_CLIENT_BIN:-$PROJECT_ROOT/build-bench-openresty/example/http
 H2LOAD_BIN="${H2LOAD_BIN:-$BENCH_TOOLS_DIR/bin/h2load}"
 WRK_BIN="${WRK_BIN:-$BENCH_TOOLS_DIR/bin/wrk}"
 
-SUT_HOST="${SUT_HOST:-127.0.0.1}"
-SUT_HTTP_PORT="${SUT_HTTP_PORT:-18080}"
-SUT_TLS_PORT="${SUT_TLS_PORT:-18443}"
-BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
-BACKEND_PORT="${BACKEND_PORT:-19001}"
+# Detect WSL2 networkingMode=mirrored where 127.0.0.1 is hijacked onto the
+# Hyper-V virtual NIC loopback0 (MTU 1500, ~560 MiB/s cap). In that mode,
+# 127.0.0.2 still picks src=127.0.0.1 so return packets still hit loopback0;
+# only a local non-127 IPv4 whose forward+return route is `local <ip> dev lo ... src <ip>`
+# stays purely on Linux kernel loopback (MTU 65536).
+detect_default_bench_host() {
+    if command -v ip >/dev/null 2>&1; then
+        local route_127
+        route_127="$(ip route get 127.0.0.1 ipproto tcp 2>/dev/null || true)"
+        if grep -q 'dev loopback0' <<<"$route_127"; then
+            local cand
+            # Prefer private host-only bridge IPs (e.g. docker0 172.17.0.1) over LAN IPs.
+            for cand in $(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $2, $4}' | awk '
+                $1 ~ /^(docker|br-)/ { print "0", $2; next }
+                { print "1", $2 }
+            ' | sort | awk '{print $2}'); do
+                local r
+                r="$(ip route get "$cand" ipproto tcp 2>/dev/null || true)"
+                if grep -q "local ${cand} dev lo" <<<"$r" && grep -q "src ${cand}" <<<"$r"; then
+                    echo "$cand"
+                    return 0
+                fi
+            done
+        fi
+    fi
+    echo "127.0.0.1"
+}
+
+DEFAULT_BENCH_HOST="$(detect_default_bench_host)"
+export SUT_HOST="${SUT_HOST:-$DEFAULT_BENCH_HOST}"
+export SUT_HTTP_PORT="${SUT_HTTP_PORT:-18080}"
+export SUT_TLS_PORT="${SUT_TLS_PORT:-18443}"
+export BACKEND_HOST="${BACKEND_HOST:-$DEFAULT_BENCH_HOST}"
+export BACKEND_PORT="${BACKEND_PORT:-19001}"
 
 SUT_CPUS="${SUT_CPUS:-0,2,4,6}"
 SUT_CPU_QUOTA="${SUT_CPU_QUOTA:-400%}"
@@ -133,6 +162,14 @@ text = re.sub(r"listen\s+[^;\s]+:18080;", f"listen {sut_host}:{http_port};", tex
 text = re.sub(r"listen\s+[^;\s]+:18443\s+ssl\s+http3;", f"listen {sut_host}:{tls_port} ssl http3;", text)
 text = re.sub(r"server\s+127\.0\.0\.1:19001;", f"server {be_host}:{be_port};", text)
 
+def ensure_server_name(match):
+    names = match.group(1).split()
+    if sut_host not in names:
+        names.append(sut_host)
+    return "server_name " + " ".join(names) + ";"
+
+text = re.sub(r"server_name\s+([^;]+);", ensure_server_name, text)
+
 def abs_directive(match):
     key, rel = match.group(1), match.group(2)
     if os.path.isabs(rel):
@@ -169,6 +206,14 @@ text = re.sub(r"listen\s+[^;\s]+:18443\s+ssl;", f"listen {sut_host}:{tls_port} s
 text = re.sub(r"listen\s+[^;\s]+:18443\s+quic\s+reuseport;", f"listen {sut_host}:{tls_port} quic reuseport;", text)
 text = re.sub(r"server\s+127\.0\.0\.1:19001;", f"server {be_host}:{be_port};", text)
 
+def ensure_server_name(match):
+    names = match.group(1).split()
+    if sut_host not in names:
+        names.append(sut_host)
+    return "server_name " + " ".join(names) + ";"
+
+text = re.sub(r"server_name\s+([^;]+);", ensure_server_name, text)
+
 def abs_ssl(match):
     key, rel = match.group(1), match.group(2)
     if os.path.isabs(rel):
@@ -187,6 +232,13 @@ snapshot_snmp() {
     local out="$1"
     if [[ -r /proc/net/snmp ]]; then
         cp /proc/net/snmp "$out"
+    fi
+}
+
+snapshot_netdev() {
+    local out="$1"
+    if [[ -r /proc/net/dev ]]; then
+        cp /proc/net/dev "$out"
     fi
 }
 
@@ -321,6 +373,8 @@ capture_environment_snapshot() {
         echo "git_branch=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
         echo "git_dirty=$(git -C "$PROJECT_ROOT" status --porcelain 2>/dev/null | wc -l)"
         echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "sut_host=$SUT_HOST"
+        echo "backend_host=$BACKEND_HOST"
         echo "sut_cpus=$SUT_CPUS"
         echo "sut_cpu_quota=$SUT_CPU_QUOTA"
         echo "loadgen_cpus=$LOADGEN_CPUS"
@@ -329,6 +383,18 @@ capture_environment_snapshot() {
         echo "duration=$DURATION"
         echo "warmup=$WARMUP"
     } >"$env_dir/run_env.txt"
+    if command -v ip >/dev/null 2>&1; then
+        {
+            echo "# ip route get 127.0.0.1 ipproto tcp"
+            ip route get 127.0.0.1 ipproto tcp 2>&1 || true
+            echo "# ip route get $SUT_HOST ipproto tcp"
+            ip route get "$SUT_HOST" ipproto tcp 2>&1 || true
+            echo "# ip route get $SUT_HOST ipproto udp"
+            ip route get "$SUT_HOST" ipproto udp 2>&1 || true
+            echo "# ip route get $BACKEND_HOST ipproto tcp"
+            ip route get "$BACKEND_HOST" ipproto tcp 2>&1 || true
+        } >"$env_dir/routing.txt"
+    fi
     {
         for bin in "$LITE_BIN" "$OPENRESTY_BIN" "$OPENRESTY_BSSL_BIN" "$BACKEND_BIN" "$H2LOAD_BIN" "$H3_CLIENT_BIN"; do
             if [[ -x "$bin" ]]; then

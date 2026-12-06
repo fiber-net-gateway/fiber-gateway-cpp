@@ -90,7 +90,7 @@ resolve_load_params() {
         h2)
             if [[ "$is_huge" -eq 1 ]]; then echo "h2load 4 16 4"
             elif [[ "$is_large" -eq 1 ]]; then echo "h2load 4 16 8"
-            else echo "h2load 4 32 16"; fi
+            else echo "h2load 4 32 8"; fi
             ;;
         h3)
             # Ensure >= 4*WORKERS independent UDP source ports to avoid SO_REUSEPORT lottery.
@@ -251,7 +251,8 @@ PY
 run_tier3() {
     local protos_str="${protos_csv:-h1s,h2,h3}"
     IFS=',' read -r -a protos <<<"$protos_str"
-    local p pair_idx
+    local p pair_idx proto_idx=0
+    local base_tls_port="$SUT_TLS_PORT"
     for p in "${protos[@]}"; do
         local case_dir="$run_root/tier3/${p}/handshake_1k"
         local n_req=1000
@@ -259,14 +260,22 @@ run_tier3() {
         for pair_idx in $(seq 1 "$pairs"); do
             local ord
             ord="$(pair_order "$pair_idx")"
-            echo ">>> [Tier 3] proto=$p full-handshake n=$n_req c=$n_req pair=$pair_idx/$pairs order=$ord"
-            "$script_dir/run_pair.sh" \
+            # Rotate TLS port per pair on TCP handshakes so consecutive 1000-conn bursts
+            # stay below narrow ephemeral port ranges (e.g. 4096 ports) while keeping
+            # both proxies in each AB/BA pair on the exact same port.
+            local pair_tls_port="$base_tls_port"
+            if [[ "$p" != "h3" ]]; then
+                pair_tls_port=$(( base_tls_port + proto_idx * 20 + (pair_idx - 1) * 2 ))
+            fi
+            echo ">>> [Tier 3] proto=$p full-handshake n=$n_req c=$n_req port=$pair_tls_port pair=$pair_idx/$pairs order=$ord"
+            SUT_TLS_PORT="$pair_tls_port" "$script_dir/run_pair.sh" \
                 --out-dir "$case_dir" --pair-id "$pair_idx" --order "$ord" \
                 --tier 3 --proto "$p" --scenario "handshake_1k" \
                 --method GET --path /bench/1k \
                 --tool h2load --threads 4 --conns "$n_req" --streams 1 \
                 --requests "$n_req" --handshake
         done
+        proto_idx=$(( proto_idx + 1 ))
     done
 }
 

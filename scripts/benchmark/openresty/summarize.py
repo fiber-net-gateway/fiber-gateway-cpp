@@ -78,8 +78,12 @@ def parse_h2load(path: str) -> Dict[str, Any]:
         "mean_ms": None,
         "p50_ms": None,
         "p90_ms": None,
+        "p95_ms": None,
         "p99_ms": None,
+        "p999_ms": None,
         "max_ms": None,
+        "connect_p50_ms": None,
+        "connect_p99_ms": None,
     }
     if not os.path.isfile(path):
         return res
@@ -111,13 +115,37 @@ def parse_h2load(path: str) -> Dict[str, Any]:
     if m:
         res["non_2xx"] = int(m.group(2)) + int(m.group(3)) + int(m.group(4))
 
+    # nghttp2 >= 1.65 tabular output: min max median p95 p99 mean sd +/- sd
     m = re.search(
-        r"time for request:\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)",
+        r"^request\s*:\s*([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+"
+        r"([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)",
         text,
+        re.MULTILINE,
     )
     if m:
         res["max_ms"] = parse_time_ms(m.group(3), m.group(4))
-        res["mean_ms"] = parse_time_ms(m.group(5), m.group(6))
+        res["p50_ms"] = parse_time_ms(m.group(5), m.group(6))
+        res["p95_ms"] = parse_time_ms(m.group(7), m.group(8))
+        res["p99_ms"] = parse_time_ms(m.group(9), m.group(10))
+        res["mean_ms"] = parse_time_ms(m.group(11), m.group(12))
+    else:
+        m = re.search(
+            r"time for request:\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)",
+            text,
+        )
+        if m:
+            res["max_ms"] = parse_time_ms(m.group(3), m.group(4))
+            res["mean_ms"] = parse_time_ms(m.group(5), m.group(6))
+
+    cm = re.search(
+        r"^connect\s*:\s*([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)\s+"
+        r"([0-9.]+)(us|ms|s)\s+([0-9.]+)(us|ms|s)",
+        text,
+        re.MULTILINE,
+    )
+    if cm:
+        res["connect_p50_ms"] = parse_time_ms(cm.group(5), cm.group(6))
+        res["connect_p99_ms"] = parse_time_ms(cm.group(9), cm.group(10))
 
     return res
 
@@ -134,8 +162,12 @@ def parse_wrk(path: str) -> Dict[str, Any]:
         "mean_ms": None,
         "p50_ms": None,
         "p90_ms": None,
+        "p95_ms": None,
         "p99_ms": None,
+        "p999_ms": None,
         "max_ms": None,
+        "connect_p50_ms": None,
+        "connect_p99_ms": None,
     }
     if not os.path.isfile(path):
         return res
@@ -187,24 +219,55 @@ def parse_h3client(json_path: str) -> Dict[str, Any]:
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     summary = data.get("summary", data)
-    res["rps"] = summary.get("rps") or summary.get("achieved_rps")
-    if summary.get("goodput_bytes_per_sec") is not None:
+    res["rps"] = summary.get("requests_per_second") or summary.get("rps") or summary.get("achieved_rps")
+    if summary.get("mib_per_second") is not None:
+        res["goodput_mibs"] = float(summary["mib_per_second"])
+    elif summary.get("goodput_bytes_per_sec") is not None:
         res["goodput_mibs"] = float(summary["goodput_bytes_per_sec"]) / (1024.0 * 1024.0)
-    res["elapsed_sec"] = summary.get("measured_seconds") or summary.get("duration_sec")
+    if summary.get("measurement_elapsed_ms") is not None:
+        res["elapsed_sec"] = float(summary["measurement_elapsed_ms"]) / 1000.0
+    else:
+        res["elapsed_sec"] = summary.get("measured_seconds") or summary.get("duration_sec")
     res["succeeded"] = int(summary.get("succeeded", 0))
     res["failed"] = int(summary.get("failed", 0))
     res["total"] = res["succeeded"] + res["failed"]
-    lat = data.get("latency_ms", summary.get("latency_ms", {}))
-    if isinstance(lat, dict):
-        res["p50_ms"] = lat.get("p50")
-        res["p90_ms"] = lat.get("p90")
-        res["p99_ms"] = lat.get("p99")
-        res["max_ms"] = lat.get("max")
-        res["mean_ms"] = lat.get("mean")
-    net = data.get("network", {})
-    if isinstance(net, dict):
-        res["client_dropped_datagrams"] = int(net.get("dropped_datagrams", 0))
+    lat = data.get("latency", {}).get("total") if isinstance(data.get("latency"), dict) else None
+    if isinstance(lat, dict) and "p50_us" in lat:
+        res["p50_ms"] = lat.get("p50_us") / 1000.0 if lat.get("p50_us") is not None else None
+        res["p90_ms"] = lat.get("p90_us") / 1000.0 if lat.get("p90_us") is not None else None
+        res["p99_ms"] = lat.get("p99_us") / 1000.0 if lat.get("p99_us") is not None else None
+        res["p999_ms"] = lat.get("p999_us") / 1000.0 if lat.get("p999_us") is not None else None
+        res["max_ms"] = lat.get("max_us") / 1000.0 if lat.get("max_us") is not None else None
+    else:
+        lat2 = data.get("latency_ms", summary.get("latency_ms", {}))
+        if isinstance(lat2, dict):
+            res["p50_ms"] = lat2.get("p50")
+            res["p90_ms"] = lat2.get("p90")
+            res["p99_ms"] = lat2.get("p99")
+            res["max_ms"] = lat2.get("max")
+            res["mean_ms"] = lat2.get("mean")
+    ep = data.get("endpoint", data.get("network", {}))
+    if isinstance(ep, dict):
+        res["client_dropped_datagrams"] = int(ep.get("dropped_datagrams", 0))
     return res
+
+
+def parse_netdev(path: str) -> Dict[str, Tuple[int, int]]:
+    out: Dict[str, Tuple[int, int]] = {}
+    if not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if ":" not in line:
+                continue
+            dev, rest = line.split(":", 1)
+            parts = rest.split()
+            if len(parts) >= 9:
+                try:
+                    out[dev.strip()] = (int(parts[0]), int(parts[8]))
+                except ValueError:
+                    pass
+    return out
 
 
 def parse_snmp(path: str) -> Dict[str, int]:
@@ -316,6 +379,13 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
     tool = meta["tool"]
     if tool == "h2load":
         perf = parse_h2load(f"{prefix}.load.txt")
+        lat_json = f"{prefix}.lat.json"
+        if os.path.isfile(lat_json):
+            with open(lat_json, "r", encoding="utf-8") as f:
+                ld = json.load(f)
+            for k in ("p50_ms", "p90_ms", "p95_ms", "p99_ms", "p999_ms", "max_ms", "mean_ms"):
+                if ld.get(k) is not None:
+                    perf[k] = ld[k]
     elif tool == "wrk":
         perf = parse_wrk(f"{prefix}.load.txt")
     else:
@@ -335,11 +405,26 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
     )
     rss_peak_mib = cg_peak_mib if cg_peak_mib is not None else proc_d["rss_mib"]
 
-    # Approximate total requests across warmup+measure for cpu_us_per_req if warmup > 0.
-    total_cpu_window = max(measured_dur + nom_warm, 1e-6)
+    # Compute CPU us/req accurately across each tool's measurement window:
+    # - handshake mode: exact succeeded requests (no warmup)
+    # - h2load timed mode: `finished in` already covers warmup + duration
+    # - wrk/h3client: measured_dur covers measurement phase only
     cpu_us_per_req = None
-    if cpu_usec is not None and perf["rps"] and perf["rps"] > 0:
-        cpu_us_per_req = cpu_usec / (perf["rps"] * total_cpu_window)
+    if cpu_usec is not None:
+        if meta.get("handshake_mode") and perf.get("succeeded", 0) > 0:
+            cpu_us_per_req = cpu_usec / float(perf["succeeded"])
+        elif perf["rps"] and perf["rps"] > 0:
+            total_cpu_window = measured_dur if tool == "h2load" else max(measured_dur + nom_warm, 1e-6)
+            cpu_us_per_req = cpu_usec / (perf["rps"] * max(total_cpu_window, 1e-6))
+
+    nd_b = parse_netdev(f"{prefix}.netdev.before")
+    nd_a = parse_netdev(f"{prefix}.netdev.after")
+    loopback0_bytes = 0
+    if "loopback0" in nd_b and "loopback0" in nd_a:
+        loopback0_bytes = (nd_a["loopback0"][0] - nd_b["loopback0"][0]) + (nd_a["loopback0"][1] - nd_b["loopback0"][1])
+    lo_bytes = 0
+    if "lo" in nd_b and "lo" in nd_a:
+        lo_bytes = nd_a["lo"][0] - nd_b["lo"][0]
 
     snmp_b = parse_snmp(f"{prefix}.snmp.before")
     snmp_a = parse_snmp(f"{prefix}.snmp.after")
@@ -393,6 +478,8 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
         "udp_rcvbuf_errors": udp_rcv_err,
         "udp_sndbuf_errors": udp_snd_err,
         "tcp_retrans": tcp_retrans,
+        "loopback0_bytes": loopback0_bytes,
+        "lo_rx_bytes": lo_bytes,
         "clock_step_sec": clock_step,
         "valid": len(reasons) == 0,
         "invalid_reasons": reasons,
@@ -474,12 +561,19 @@ def main() -> int:
             "openresty_goodput_mibs": med([x["goodput_mibs"] for x in or_v]),
             "lite_cpu_us_req": med([x["cpu_us_per_req"] for x in lite_v]),
             "openresty_cpu_us_req": med([x["cpu_us_per_req"] for x in or_v]),
-            "lite_p99_ms": med([x["p99_ms"] or x["mean_ms"] for x in lite_v]),
-            "openresty_p99_ms": med([x["p99_ms"] or x["mean_ms"] for x in or_v]),
+            "lite_p50_ms": med([x.get("p50_ms") for x in lite_v]),
+            "openresty_p50_ms": med([x.get("p50_ms") for x in or_v]),
+            "lite_p95_ms": med([x.get("p95_ms") for x in lite_v]),
+            "openresty_p95_ms": med([x.get("p95_ms") for x in or_v]),
+            "lite_p99_ms": med([x.get("p99_ms") or x.get("mean_ms") for x in lite_v]),
+            "openresty_p99_ms": med([x.get("p99_ms") or x.get("mean_ms") for x in or_v]),
+            "lite_p999_ms": med([x.get("p999_ms") for x in lite_v]),
+            "openresty_p999_ms": med([x.get("p999_ms") for x in or_v]),
             "lite_rss_mib": med([x["rss_peak_mib"] for x in lite_v]),
             "openresty_rss_mib": med([x["rss_peak_mib"] for x in or_v]),
             "lite_rps_per_worker": med([x["rps_per_worker"] for x in lite_v]),
             "openresty_rps_per_worker": med([x["rps_per_worker"] for x in or_v]),
+            "max_loopback0_bytes": max((x.get("loopback0_bytes", 0) for x in items), default=0),
             "invalid_notes": sorted({
                 f"{x['proxy']}#p{x['pair_id']}({','.join(x['invalid_reasons'])})"
                 for x in items if not x["valid"]
@@ -517,19 +611,36 @@ def main() -> int:
     for tier_num in sorted({r["tier"] for r in summary_rows}):
         md.append(f"## Tier {tier_num}")
         md.append("")
-        md.append(
-            "| 协议 | 场景 | 有效(L/OR) | lite RPS | OR RPS | 比值(L/OR) | lite MiB/s | OR MiB/s | lite µs/req | OR µs/req | lite RSS | OR RSS |"
-        )
-        md.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-        for r in [x for x in summary_rows if x["tier"] == tier_num]:
-            ratio_str = f"**{r['ratio_median']:.2f}×**" if r["ratio_median"] is not None else "-"
+        if tier_num == 2:
             md.append(
-                f"| {r['proto']} | {r['scenario']} | {r['lite_valid']} / {r['openresty_valid']} "
-                f"| {fmt(r['lite_rps_median'], 0)} | {fmt(r['openresty_rps_median'], 0)} | {ratio_str} "
-                f"| {fmt(r['lite_goodput_mibs'], 1)} | {fmt(r['openresty_goodput_mibs'], 1)} "
-                f"| {fmt(r['lite_cpu_us_req'], 1)} | {fmt(r['openresty_cpu_us_req'], 1)} "
-                f"| {fmt(r['lite_rss_mib'], 1, ' MiB')} | {fmt(r['openresty_rss_mib'], 1, ' MiB')} |"
+                "| 协议 | 场景 | 有效(L/OR) | lite RPS | OR RPS | lite p50 | OR p50 | lite p95 | OR p95 | lite p99 | OR p99 | lite p999 | OR p999 | lite µs/req | OR µs/req |"
             )
+            md.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for r in [x for x in summary_rows if x["tier"] == tier_num]:
+                md.append(
+                    f"| {r['proto']} | {r['scenario']} | {r['lite_valid']} / {r['openresty_valid']} "
+                    f"| {fmt(r['lite_rps_median'], 0)} | {fmt(r['openresty_rps_median'], 0)} "
+                    f"| {fmt(r['lite_p50_ms'], 2, 'ms')} | {fmt(r['openresty_p50_ms'], 2, 'ms')} "
+                    f"| {fmt(r['lite_p95_ms'], 2, 'ms')} | {fmt(r['openresty_p95_ms'], 2, 'ms')} "
+                    f"| {fmt(r['lite_p99_ms'], 2, 'ms')} | {fmt(r['openresty_p99_ms'], 2, 'ms')} "
+                    f"| {fmt(r['lite_p999_ms'], 2, 'ms')} | {fmt(r['openresty_p999_ms'], 2, 'ms')} "
+                    f"| {fmt(r['lite_cpu_us_req'], 1)} | {fmt(r['openresty_cpu_us_req'], 1)} |"
+                )
+        else:
+            md.append(
+                "| 协议 | 场景 | 有效(L/OR) | lite RPS | OR RPS | 比值(L/OR) | lite MiB/s | OR MiB/s | lite p99 | OR p99 | lite µs/req | OR µs/req | lite RSS | OR RSS |"
+            )
+            md.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for r in [x for x in summary_rows if x["tier"] == tier_num]:
+                ratio_str = f"**{r['ratio_median']:.2f}×**" if r["ratio_median"] is not None else "-"
+                md.append(
+                    f"| {r['proto']} | {r['scenario']} | {r['lite_valid']} / {r['openresty_valid']} "
+                    f"| {fmt(r['lite_rps_median'], 0)} | {fmt(r['openresty_rps_median'], 0)} | {ratio_str} "
+                    f"| {fmt(r['lite_goodput_mibs'], 1)} | {fmt(r['openresty_goodput_mibs'], 1)} "
+                    f"| {fmt(r['lite_p99_ms'], 2, 'ms')} | {fmt(r['openresty_p99_ms'], 2, 'ms')} "
+                    f"| {fmt(r['lite_cpu_us_req'], 1)} | {fmt(r['openresty_cpu_us_req'], 1)} "
+                    f"| {fmt(r['lite_rss_mib'], 1, ' MiB')} | {fmt(r['openresty_rss_mib'], 1, ' MiB')} |"
+                )
         md.append("")
 
         # H3 per-worker normalized table if any H3 rows exist.
