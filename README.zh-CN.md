@@ -37,37 +37,45 @@ Fiber Gateway 在仓库内自研了从底层到应用层的完整数据面：Lin
 
 ## 性能基准
 
-端到端反向代理基准测试对比 [`apps/lite_nginx`](apps/lite_nginx/README.md)、**Nginx 1.31.1 (QUIC)** 与 **OpenResty 1.25.3.2**：同机 16 vCPU / 32 GiB Ubuntu Linux，严格绑核（`backend 0-3`、`proxy 4-9`、`loadgen 10-15`），`Release + LTO + Clang 20 + libc++`，全流程零失败请求、零 UDP 丢包。
+端到端反向代理与可编程网关基准测试对比 [`apps/lite_nginx`](apps/lite_nginx/README.md) 与 **OpenResty 1.31.9.1**（Nginx 1.31.9 核心 + LuaJIT + OpenSSL 3.5.10 + `--with-http_v3_module`）：同等 cgroup v2 CPU 配额（`WORKERS=2`、`CPUQuota=200%`、严格绑核）、`Release + LTO + Clang 22`、一致 TLS 1.3 套件（`TLS_AES_128_GCM_SHA256`）、流式 `proxy_request_buffering off`，主压测客户端为第三方独立 `h2load`（`nghttp2/1.69.0`，含 `ngtcp2 + nghttp3`）。在纯 Linux 内核 `lo`（`172.17.0.1`，规避 WSL2 mirrored `loopback0` 劫持）下实测，主表所有格均为 0 失败请求、0 UDP 丢包（3 对 AB/BA 中位数）。
 
-### HTTP/2 反向代理（TLS 1.3，`h2load -t6 -c32 -m16 -D20s`）
+### 全协议反向代理吞吐对比（Tier 1，双核预算）
 
-| 场景 | `lite_nginx` RPS | Nginx RPS | OpenResty RPS | 对比 Nginx | 对比 OpenResty |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GET 1 KiB | **200,725** | 116,829 | 134,317 | **1.72×** | **1.49×** |
-| GET 64 KiB | **24,596** | 11,765 | 8,745 | **2.09×** | **2.81×** |
-| GET 1 MiB | **2,048** | 831 | 591 | **2.46×** | **3.47×** |
-| POST echo 1 MiB | **1,006** | 383 | 279 | **2.63×** | **3.60×** |
+| 协议 | 场景 | `lite_nginx` RPS (MiB/s) | OpenResty 1.31.9.1 RPS (MiB/s) | 比值 (L/OR) | CPU µs/req (L / OR) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **HTTP/1.1** (H1c) | GET 1 KiB | 61,524 *(64.8)* | **76,420** *(87.0)* | 0.81× *（已知小包开销待优化）* | 32.2 / 25.9 |
+| **HTTP/1.1** (H1c) | GET 64 KiB | **32,742** *(2,048.0)* | 15,869 *(994.4)* | **2.06×** | **60.3** / 124.4 |
+| **HTTP/1.1** (H1c) | GET 1 MiB | **4,595** *(4,597.8)* | 1,245 *(1,249.3)* | **3.72×** | **428.7** / 1,602.8 |
+| **HTTP/1.1** (H1c) | POST echo 1 MiB | **3,068** *(3,072.0)* | 964 *(963.7)* | **3.19×** | **644.5** / 2,060.4 |
+| **HTTPS/1.1** (H1s) | GET 1 KiB | 59,737 *(64.8)* | **67,234** *(76.6)* | 0.89× | 32.9 / 29.7 |
+| **HTTPS/1.1** (H1s) | GET 64 KiB | **31,658** *(1,986.6)* | 12,958 *(812.0)* | **2.47×** | **61.8** / 153.8 |
+| **HTTPS/1.1** (H1s) | GET 1 MiB | **3,977** *(3,973.1)* | 897 *(896.9)* | **4.43×** | **494.7** / 2,212.1 |
+| **HTTPS/1.1** (H1s) | POST echo 1 MiB | **2,129** *(2,129.9)* | 698 *(698.3)* | **3.05×** | **931.2** / 2,835.3 |
+| **HTTP/2** (TLS 1.3) | GET 1 KiB | **123,445** *(129.2)* | 85,351 *(90.8)* | **1.46×** | **15.8** / 23.4 |
+| **HTTP/2** (TLS 1.3) | GET 64 KiB | **29,170** *(1,822.7)* | 12,772 *(801.1)* | **2.30×** | **67.9** / 156.0 |
+| **HTTP/2** (TLS 1.3) | GET 1 MiB | **3,193** *(3,194.9)* | 917 *(918.8)* | **3.47×** | **617.9** / 2,170.8 |
+| **HTTP/2** (TLS 1.3) | POST echo 1 MiB | **1,384** *(1,382.4)* | 637 *(634.5)* | **2.17×** | **1,432.8** / 3,131.1 |
+| **HTTP/3** (QUIC, 0 丢包) | GET 1 KiB | **73,563** *(75.6)* | 40,380 *(42.4)* | **1.82×** | **26.0** / 48.7 |
+| **HTTP/3** (QUIC, 0 丢包) | GET 64 KiB | **26,297** *(1,648.6)* | 18,978 *(1,187.8)* | **1.39×** | **74.1** / 102.9 |
+| **HTTP/3** (QUIC, 0 丢包) | GET 1 MiB | **2,486** *(2,488.3)* | 2,240 *(2,242.6)* | **1.11×** | **784.6** / 877.0 |
+| **HTTP/3** (QUIC, 0 丢包) | POST echo 1 KiB | **55,523** *(57.0)* | 39,009 *(41.0)* | **1.44×** | **35.4** / 50.3 |
 
-### HTTP/3 反向代理（QUIC，每活跃 worker 归一化 RPS，0 丢包）
+### 可编程网关脚本路径（Tier 4：Fiber 协程脚本 VM vs OpenResty LuaJIT）
 
-| 场景 | `lite_nginx` RPS/worker | Nginx RPS/worker | 对比 Nginx |
-| --- | ---: | ---: | ---: |
-| GET 1 KiB | **38,734** | 26,915 | **1.44×** |
-| GET 64 KiB | **6,930** | 3,068 | **2.26×** |
-| GET 1 MiB | **516** | 210 | **2.46×** |
-| POST echo 1 MiB | **265** | 94 | **2.82×** |
+| 协议 | 场景 | `lite_nginx` RPS | OpenResty LuaJIT RPS | 比值 (L/OR) | RSS 峰值 (L / OR) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **H1c** | 本地 256 B JSON（`s1_local_json`） | **145,899** | 129,075 | **1.10×** | **7.4** / 13.9 MiB |
+| **H2** | 本地 256 B JSON（`s1_local_json`） | **346,698** | 158,536 | **2.19×** | 14.6 / 13.8 MiB |
+| **H2** | 5 规则检测 + SHA-256 签名 + 反代（`s3`） | **80,816** | 64,711 | **1.23×** | **14.4** / 18.8 MiB |
+| **H3** | 本地 256 B JSON（`s1_local_json`） | **239,161** | 154,406 | **1.54×** | **8.4** / 16.2 MiB |
+| **H3** | 5 规则检测 + SHA-256 签名 + 反代（`s3`） | **58,068** | 33,553 | **1.73×** | **8.5** / 16.9 MiB |
 
-### HTTP/1.1 反向代理（明文，`wrk -t6 -c256 -d20s`）
-
-| 场景 | `lite_nginx` RPS | Nginx RPS | OpenResty RPS | 对比 Nginx |
-| --- | ---: | ---: | ---: | ---: |
-| GET 1 KiB | 155,129 | **237,373** | **237,814** | 0.65× *（已知小包每层开销待优化）* |
-| GET 64 KiB | 81,519 | **96,752** | **96,855** | 0.84× |
-| GET 1 MiB | 10,136 | 10,184 | 10,065 | 1.00× *（带宽封顶）* |
-| POST echo 1 MiB | **6,187** | 2,233 | 2,253 | **2.77×** |
+- **固定速率开环尾延迟（Tier 2）**：在相同 70%–85% 固定到达速率下，`lite_nginx` 在 64 KiB 场景实现 **4×–23× 更低 P99** 且 CPU 省 45%–63%（如 `H2 GET 64 KiB @ 70%`：`0.61 ms` vs `2.68 ms`；`H2 POST echo 64 KiB @ 70%`：`0.94 ms` vs `20.61 ms`；`H1s POST echo 64 KiB @ 85%`：`0.77 ms` vs `17.98 ms`）。
+- **完整 1-RTT 握手（Tier 3，禁用会话复用）**：`lite_nginx` 单握手 CPU 全协议省 **11%–15%**（H1s `609` vs `715 µs`、H2 `683` vs `766 µs`、H3 `877` vs `1,004 µs`，p99 `7.59` vs `11.66 ms`）。
+- **同源密码库消融（Tier 5，A1）**：将 OpenResty 切换为与 `lite_nginx` 字节级同源的 Release BoringSSL 后，`lite_nginx` 仍在 `H2 GET 64 KiB`（**2.01×**）、`H2 GET 1 MiB`（**2.79×**）与 `H3 GET 64 KiB`（**1.29×**）保持纯协议栈领先，`H3 GET 1 MiB` 收敛至 `0.95×`。
 
 > [!NOTE]
-> 完整测试方法、延迟分布、单机环境局限说明以及可复现压测脚本见 [feature/all_benchmark_8.md](feature/all_benchmark_8.md) 与 [`scripts/benchmark/all/`](scripts/benchmark/all/)。
+> 完整 56 格全报文矩阵（`0 B`–`4 MiB`）、开环尾延迟曲线、单变量消融、WSL2 单机口径边界（含 `rmem_max=208 KiB` 下的 H3 大体量上行与 H1c `<= 4 KiB` 小包差距）及可复现脚本见 [feature/openresty_benchmark_report_20261206.md](feature/openresty_benchmark_report_20261206.md)、[feature/openresty_h1_h2_h3_benchmark_plan.md](feature/openresty_h1_h2_h3_benchmark_plan.md) 与 [`scripts/benchmark/openresty/`](scripts/benchmark/openresty/)；早期原生 Ubuntu 对比 Nginx 1.31.1 & OpenResty 1.25.3.2 报告归档于 [feature/all_benchmark_8.md](feature/all_benchmark_8.md)。
 
 ---
 
@@ -335,7 +343,7 @@ target_link_libraries(my_gateway PRIVATE
 - [HTTP/1 连接池](docs/http1-connection-pool.md) · [HTTP/2 连接池](docs/http2-connection-pool.md)
 - [Happy Eyeballs TCP 连接器](docs/happy-eyeballs-connector.md) · [TLS 客户端证书身份](docs/tls-client-identity.md)
 - [TLS、QUIC 与正则模糊测试](fuzz/README.md) · [OpenSSL 互操作测试矩阵](scripts/interop/openssl_matrix.sh)
-- [全协议压测报告（#8）](feature/all_benchmark_8.md)
+- [OpenResty 1.31.9.1 全协议压测报告（2026-12）](feature/openresty_benchmark_report_20261206.md) · [压测方案](feature/openresty_h1_h2_h3_benchmark_plan.md) · [历史全协议压测报告（#8）](feature/all_benchmark_8.md)
 - 模块设计：[正则引擎](feature/regex.md) · [QUIC 客户端](feature/quic_client.md) · [QUIC v2 与版本协商](feature/quic_v2.md) · [HTTP/3 客户端](feature/http3_client.md) · [Nacos ConfigService](feature/nacos_config_service.md) · [Nacos NamingService](feature/nacos_naming_service.md) · [Prometheus 指标](feature/prometheus_cpp_metrics_design.md)
 
 ## 项目状态

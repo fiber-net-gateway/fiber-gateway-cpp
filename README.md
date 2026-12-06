@@ -37,37 +37,45 @@ Fiber Gateway implements its full data plane in-tree — from Linux `epoll` and 
 
 ## Benchmarks
 
-End-to-end reverse proxy measurements comparing [`apps/lite_nginx`](apps/lite_nginx/README.md) against **Nginx 1.31.1 (QUIC)** and **OpenResty 1.25.3.2** on the same 16 vCPU / 32 GiB Ubuntu Linux host with identical core pinning (`backend 0-3`, `proxy 4-9`, `loadgen 10-15`), `Release + LTO + Clang 20 + libc++`, and zero failed requests or UDP packet drops across all runs.
+End-to-end reverse proxy and programmable gateway measurements comparing [`apps/lite_nginx`](apps/lite_nginx/README.md) against **OpenResty 1.31.9.1** (Nginx 1.31.9 core + LuaJIT + OpenSSL 3.5.10 + `--with-http_v3_module`) under equal cgroup v2 CPU budgets (`WORKERS=2`, `CPUQuota=200%`, strict core pinning), `Release + LTO + Clang 22`, identical TLS 1.3 cipher (`TLS_AES_128_GCM_SHA256`), streaming `proxy_request_buffering off`, and independent third-party `h2load` (`nghttp2/1.69.0` with `ngtcp2 + nghttp3`). Measured on pure Linux kernel `lo` (`172.17.0.1`, bypassing WSL2 mirrored `loopback0`) with 0 failed requests and 0 UDP packet drops across all main-table cells (median of 3 AB/BA pairs).
 
-### HTTP/2 Reverse Proxy (TLS 1.3, `h2load -t6 -c32 -m16 -D20s`)
+### Reverse Proxy Across All Protocols (Tier 1, 2-Core Budget)
 
-| Workload | `lite_nginx` RPS | Nginx RPS | OpenResty RPS | vs Nginx | vs OpenResty |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GET 1 KiB | **200,725** | 116,829 | 134,317 | **1.72×** | **1.49×** |
-| GET 64 KiB | **24,596** | 11,765 | 8,745 | **2.09×** | **2.81×** |
-| GET 1 MiB | **2,048** | 831 | 591 | **2.46×** | **3.47×** |
-| POST echo 1 MiB | **1,006** | 383 | 279 | **2.63×** | **3.60×** |
+| Protocol | Workload | `lite_nginx` RPS (MiB/s) | OpenResty 1.31.9.1 RPS (MiB/s) | Ratio (L/OR) | CPU µs/req (L / OR) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **HTTP/1.1** (H1c) | GET 1 KiB | 61,524 *(64.8)* | **76,420** *(87.0)* | 0.81× *(known small-req gap)* | 32.2 / 25.9 |
+| **HTTP/1.1** (H1c) | GET 64 KiB | **32,742** *(2,048.0)* | 15,869 *(994.4)* | **2.06×** | **60.3** / 124.4 |
+| **HTTP/1.1** (H1c) | GET 1 MiB | **4,595** *(4,597.8)* | 1,245 *(1,249.3)* | **3.72×** | **428.7** / 1,602.8 |
+| **HTTP/1.1** (H1c) | POST echo 1 MiB | **3,068** *(3,072.0)* | 964 *(963.7)* | **3.19×** | **644.5** / 2,060.4 |
+| **HTTPS/1.1** (H1s) | GET 1 KiB | 59,737 *(64.8)* | **67,234** *(76.6)* | 0.89× | 32.9 / 29.7 |
+| **HTTPS/1.1** (H1s) | GET 64 KiB | **31,658** *(1,986.6)* | 12,958 *(812.0)* | **2.47×** | **61.8** / 153.8 |
+| **HTTPS/1.1** (H1s) | GET 1 MiB | **3,977** *(3,973.1)* | 897 *(896.9)* | **4.43×** | **494.7** / 2,212.1 |
+| **HTTPS/1.1** (H1s) | POST echo 1 MiB | **2,129** *(2,129.9)* | 698 *(698.3)* | **3.05×** | **931.2** / 2,835.3 |
+| **HTTP/2** (TLS 1.3) | GET 1 KiB | **123,445** *(129.2)* | 85,351 *(90.8)* | **1.46×** | **15.8** / 23.4 |
+| **HTTP/2** (TLS 1.3) | GET 64 KiB | **29,170** *(1,822.7)* | 12,772 *(801.1)* | **2.30×** | **67.9** / 156.0 |
+| **HTTP/2** (TLS 1.3) | GET 1 MiB | **3,193** *(3,194.9)* | 917 *(918.8)* | **3.47×** | **617.9** / 2,170.8 |
+| **HTTP/2** (TLS 1.3) | POST echo 1 MiB | **1,384** *(1,382.4)* | 637 *(634.5)* | **2.17×** | **1,432.8** / 3,131.1 |
+| **HTTP/3** (QUIC, 0 drop) | GET 1 KiB | **73,563** *(75.6)* | 40,380 *(42.4)* | **1.82×** | **26.0** / 48.7 |
+| **HTTP/3** (QUIC, 0 drop) | GET 64 KiB | **26,297** *(1,648.6)* | 18,978 *(1,187.8)* | **1.39×** | **74.1** / 102.9 |
+| **HTTP/3** (QUIC, 0 drop) | GET 1 MiB | **2,486** *(2,488.3)* | 2,240 *(2,242.6)* | **1.11×** | **784.6** / 877.0 |
+| **HTTP/3** (QUIC, 0 drop) | POST echo 1 KiB | **55,523** *(57.0)* | 39,009 *(41.0)* | **1.44×** | **35.4** / 50.3 |
 
-### HTTP/3 Reverse Proxy (QUIC, per-worker normalized RPS, 0 drops)
+### Programmable Gateway Scripts (Tier 4: Fiber Script VM vs OpenResty LuaJIT)
 
-| Workload | `lite_nginx` RPS/worker | Nginx RPS/worker | vs Nginx |
-| --- | ---: | ---: | ---: |
-| GET 1 KiB | **38,734** | 26,915 | **1.44×** |
-| GET 64 KiB | **6,930** | 3,068 | **2.26×** |
-| GET 1 MiB | **516** | 210 | **2.46×** |
-| POST echo 1 MiB | **265** | 94 | **2.82×** |
+| Protocol | Scenario | `lite_nginx` RPS | OpenResty LuaJIT RPS | Ratio (L/OR) | RSS Peak (L / OR) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **H1c** | Local 256 B JSON (`s1_local_json`) | **145,899** | 129,075 | **1.10×** | **7.4** / 13.9 MiB |
+| **H2** | Local 256 B JSON (`s1_local_json`) | **346,698** | 158,536 | **2.19×** | 14.6 / 13.8 MiB |
+| **H2** | 5-Rule Check + SHA-256 Sign + Proxy (`s3`) | **80,816** | 64,711 | **1.23×** | **14.4** / 18.8 MiB |
+| **H3** | Local 256 B JSON (`s1_local_json`) | **239,161** | 154,406 | **1.54×** | **8.4** / 16.2 MiB |
+| **H3** | 5-Rule Check + SHA-256 Sign + Proxy (`s3`) | **58,068** | 33,553 | **1.73×** | **8.5** / 16.9 MiB |
 
-### HTTP/1.1 Reverse Proxy (Plaintext, `wrk -t6 -c256 -d20s`)
-
-| Workload | `lite_nginx` RPS | Nginx RPS | OpenResty RPS | vs Nginx |
-| --- | ---: | ---: | ---: | ---: |
-| GET 1 KiB | 155,129 | **237,373** | **237,814** | 0.65× *(known small-request gap)* |
-| GET 64 KiB | 81,519 | **96,752** | **96,855** | 0.84× |
-| GET 1 MiB | 10,136 | 10,184 | 10,065 | 1.00× *(bandwidth-bound)* |
-| POST echo 1 MiB | **6,187** | 2,233 | 2,253 | **2.77×** |
+- **Open-Loop Tail Latency (Tier 2, fixed RPS)**: At 70–85% of common capacity, `lite_nginx` achieves **4×–23× lower P99** with 45%–63% less CPU on 64 KiB workloads (e.g., `H2 GET 64 KiB @ 70%`: `0.61 ms` vs `2.68 ms`; `H2 POST echo 64 KiB @ 70%`: `0.94 ms` vs `20.61 ms`; `H1s POST echo 64 KiB @ 85%`: `0.77 ms` vs `17.98 ms`).
+- **Full 1-RTT Handshakes (Tier 3, resumption disabled)**: `lite_nginx` uses **11%–15% less CPU per handshake** across H1s (`609` vs `715 µs`), H2 (`683` vs `766 µs`), and H3 (`877` vs `1,004 µs`, p99 `7.59` vs `11.66 ms`).
+- **Crypto-Parity Ablation (Tier 5, A1)**: Linking OpenResty against the exact same Release BoringSSL still leaves `lite_nginx` ahead by **2.01×** (`H2 GET 64 KiB`), **2.79×** (`H2 GET 1 MiB`), and **1.29×** (`H3 GET 64 KiB`), with `H3 GET 1 MiB` converging to `0.95×`.
 
 > [!NOTE]
-> Full methodology, latency distributions, single-host caveats (including why HTTP/1.1 1 KiB currently trails Nginx and why HTTP/3 is normalized per active worker), and reproducible scripts are published in [feature/all_benchmark_8.md](feature/all_benchmark_8.md) and [`scripts/benchmark/all/`](scripts/benchmark/all/).
+> Full 56-cell matrix (`0 B`–`4 MiB`), open-loop latency curves, ablations, single-host WSL2 caveats (including H3 bulk POST under `rmem_max=208 KiB` and the H1c `<= 4 KiB` small-request gap), and reproducible scripts are published in [feature/openresty_benchmark_report_20261206.md](feature/openresty_benchmark_report_20261206.md), [feature/openresty_h1_h2_h3_benchmark_plan.md](feature/openresty_h1_h2_h3_benchmark_plan.md), and [`scripts/benchmark/openresty/`](scripts/benchmark/openresty/). Earlier native Linux comparisons against Nginx 1.31.1 & OpenResty 1.25.3.2 remain archived in [feature/all_benchmark_8.md](feature/all_benchmark_8.md).
 
 ---
 
@@ -335,7 +343,7 @@ See [apps/README.md](apps/README.md) for module layout and CMake conventions.
 - [HTTP/1 connection pool](docs/http1-connection-pool.md) · [HTTP/2 connection pool](docs/http2-connection-pool.md)
 - [Happy Eyeballs TCP connector](docs/happy-eyeballs-connector.md) · [TLS client certificate identity](docs/tls-client-identity.md)
 - [TLS, QUIC, and regex fuzzing](fuzz/README.md) · [OpenSSL interoperability matrix](scripts/interop/openssl_matrix.sh)
-- [Full-protocol benchmark report (#8)](feature/all_benchmark_8.md)
+- [Full-protocol benchmark report vs OpenResty 1.31.9.1 (2026-12)](feature/openresty_benchmark_report_20261206.md) · [Benchmark plan](feature/openresty_h1_h2_h3_benchmark_plan.md) · [Prior benchmark report (#8)](feature/all_benchmark_8.md)
 - Design notes: [Regex engine](feature/regex.md) · [QUIC client](feature/quic_client.md) · [QUIC v2 & version negotiation](feature/quic_v2.md) · [HTTP/3 client](feature/http3_client.md) · [Nacos ConfigService](feature/nacos_config_service.md) · [Nacos NamingService](feature/nacos_naming_service.md) · [Prometheus metrics](feature/prometheus_cpp_metrics_design.md)
 
 ## Project Status
