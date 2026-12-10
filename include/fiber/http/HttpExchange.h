@@ -110,9 +110,9 @@ public:
     //    prefers unparsed_uri wholesale and takes the query suffix from it
     //    (HttpProxyCore.h request_target_view, ProxyHandler raw_query_suffix);
     //    a new path must stay origin-form; route matching is not re-run.
-    // 5. Timing: mutate before the first $header script access
-    //    (ScriptExchangeCtx materializes the header object once). $path /
-    //    $query / $req.uri read live per access.
+    // 5. Timing: mutate before the first $header / $req.host script access
+    //    (ScriptExchangeCtx materializes the header object and caches the
+    //    normalized host once). $path / $query / $req.uri read live per access.
     // 6. request_trailers() intentionally has no non-const overload: the
     //    parser appends to it while the request body is being read.
     [[nodiscard]] HttpHeaders &request_headers() noexcept { return request_headers_; }

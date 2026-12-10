@@ -24,6 +24,7 @@ private:
         ReqMethod,
         ReqPath,
         ReqQuery,
+        ReqHost,
         ConnRemoteAddr,
         ConnRemotePort,
         ConnHttpVersion,

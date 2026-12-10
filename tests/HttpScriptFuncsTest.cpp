@@ -166,6 +166,7 @@ struct ClientResult {
 struct ClientRequest {
     fiber::http::HttpMethod method = fiber::http::HttpMethod::Get;
     std::string target;
+    std::optional<std::string> host = "localhost";
     std::vector<std::pair<std::string, std::string>> headers;
     std::optional<std::string> body;
 };
@@ -184,7 +185,9 @@ DetachedTask run_http1_client(fiber::event::EventLoop *loop, std::uint16_t port,
 
     fiber::mem::BufPool pool;
     fiber::http::HttpHeaders headers(pool);
-    headers.set("host", "localhost");
+    if (req.host.has_value()) {
+        headers.set("host", *req.host);
+    }
     for (const auto &[name, value]: req.headers) {
         headers.add(name, value); // add: repeated names must reach the server as duplicates
     }
@@ -1238,7 +1241,7 @@ TEST(RouteVarTest, SharedExtensionUsesCurrentRouteInfoBeforeCallableCache) {
 }
 
 TEST(RouteVarTest, ReqFieldCompileTimeExistence) {
-    for (std::string_view field: {"uri", "method", "path", "query"}) {
+    for (std::string_view field: {"uri", "method", "path", "query", "host"}) {
         std::string src = "resp.sendJson(200, $req.";
         src += field;
         src += ");";
@@ -1256,11 +1259,12 @@ TEST(RouteVarTest, ExchangeFieldsCompileWithoutRouteScopeOrPackageSlots) {
     library.add_ext_ops(&exchange_extension, fiber::http_script::ExchangeConstExtension::ops());
 
     auto compiled = fiber::script::compile_script(
-            library, "return [$req.uri, $req.method, $req.path, $req.query, $conn.scheme, $conn.http_version];");
+            library,
+            "return [$req.uri, $req.method, $req.path, $req.query, $req.host, $conn.scheme, $conn.http_version];");
     ASSERT_TRUE(compiled.has_value()) << compiled.error().message;
 
     auto route_compiled = compile_route_script(
-            "return [$req.uri, $req.method, $req.path, $req.query, $conn.scheme, $conn.http_version];", {});
+            "return [$req.uri, $req.method, $req.path, $req.query, $req.host, $conn.scheme, $conn.http_version];", {});
     ASSERT_TRUE(route_compiled.ok) << route_compiled.error;
     ASSERT_NE(route_compiled.const_package, nullptr);
     EXPECT_TRUE(route_compiled.const_package->empty());
@@ -1360,6 +1364,120 @@ TEST(RouteVarTest, ExchangeStringsBorrowRequestMemoryAndCacheRemoteAddress) {
     req.target = "/native";
     ClientResult result = s.request(std::move(req));
     EXPECT_EQ(result.status_code, 204);
+    s.stop();
+}
+
+TEST(RouteVarTest, ReqHostNormalizesAndCachesSeparatelyFromRawHeader) {
+    ServerFixture s;
+    auto compiled = compile_route_script("resp.sendJson(200, {host: $req.host, raw: $header.host});", {});
+    ASSERT_TRUE(compiled.ok) << compiled.error;
+    s.start(make_route_script_handler(compiled, "/*"));
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/upper";
+        req.host = "Example.COM.:8443";
+        ClientResult result = s.request(std::move(req));
+        EXPECT_EQ(result.status_code, 200) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"host\":\"example.com\"")) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"raw\":\"Example.COM.:8443\"")) << result.body;
+    }
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/ipv6";
+        req.host = "[2001:DB8::1]:8080";
+        ClientResult result = s.request(std::move(req));
+        EXPECT_EQ(result.status_code, 200) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"host\":\"[2001:db8::1]\"")) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"raw\":\"[2001:DB8::1]:8080\"")) << result.body;
+    }
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/missing";
+        req.host = std::nullopt;
+        ClientResult result = s.request(std::move(req));
+        EXPECT_EQ(result.status_code, 200) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"host\":\"\"")) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"raw\":null")) << result.body;
+    }
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/invalid";
+        req.host = "bad host:99999";
+        ClientResult result = s.request(std::move(req));
+        EXPECT_EQ(result.status_code, 200) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"host\":\"\"")) << result.body;
+        EXPECT_TRUE(contains(result.body, "\"raw\":\"bad host:99999\"")) << result.body;
+    }
+
+    s.stop();
+}
+
+TEST(RouteVarTest, ReqHostZeroCopyForLowercaseAndCachesNormalizedCopy) {
+    fiber::script::std_lib::StdLibrary library;
+    fiber::http_script::ExchangeConstExtension exchange_extension;
+    library.add_ext_ops(&exchange_extension, fiber::http_script::ExchangeConstExtension::ops());
+    const auto *host_constant = library.resolve_constant("$req", "host");
+    ASSERT_NE(host_constant, nullptr);
+
+    ServerFixture s;
+    s.start([host_constant](fiber::http::HttpExchange &exchange) -> Task<void> {
+        fiber::script::GcHeap heap;
+        fiber::http_script::ScriptExchangeCtx context{
+                exchange, heap, fiber::http_script::ScriptConnectionInfo{.scheme = "http", .tls = false}};
+        fiber::script::Library::HostCallFrame frame(heap, fiber::script::JsValue::make_undefined(), &context);
+
+        auto first = host_constant->constant(host_constant->userdata, frame);
+        auto second = host_constant->constant(host_constant->userdata, frame);
+        EXPECT_TRUE(first.is_success());
+        EXPECT_TRUE(second.is_success());
+        if (!first.is_success() || !second.is_success()) {
+            (void) co_await context.write_empty(500);
+            co_return;
+        }
+        EXPECT_TRUE(fiber::script::js_value_is_borrowed_string(first.value()));
+        EXPECT_TRUE(fiber::script::js_value_is_borrowed_string(second.value()));
+        const fiber::script::NativeStr first_str = fiber::script::js_value_native_string(first.value());
+        const fiber::script::NativeStr second_str = fiber::script::js_value_native_string(second.value());
+        EXPECT_EQ(first_str.data, second_str.data);
+        EXPECT_EQ(first_str.len, second_str.len);
+        EXPECT_EQ(std::string_view(first_str.data, first_str.len), "example.com");
+
+        EXPECT_NE(exchange.host_header(), nullptr);
+        if (exchange.host_header() != nullptr) {
+            if (exchange.uri().path == "/lower") {
+                EXPECT_EQ(first_str.data, exchange.host_header()->value_view().data());
+            } else {
+                EXPECT_NE(first_str.data, exchange.host_header()->value_view().data());
+            }
+        }
+
+        (void) co_await context.write_empty(204);
+    });
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/lower";
+        req.host = "example.com:8080";
+        EXPECT_EQ(s.request(std::move(req)).status_code, 204);
+    }
+
+    {
+        ClientRequest req;
+        req.method = fiber::http::HttpMethod::Get;
+        req.target = "/upper";
+        req.host = "Example.COM:8080";
+        EXPECT_EQ(s.request(std::move(req)).status_code, 204);
+    }
+
     s.stop();
 }
 

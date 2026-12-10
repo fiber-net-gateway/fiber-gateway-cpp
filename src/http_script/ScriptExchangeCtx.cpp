@@ -9,6 +9,7 @@
 #include <fiber/http/HttpBodySpec.h>
 #include <fiber/http/HttpExchangeIo.h>
 #include <fiber/http/HttpHeaderHash.h>
+#include <fiber/http/HttpHost.h>
 #include <fiber/script/JsValue.h>
 #include <fiber/script/gc/GcInternal.h>
 #include <fiber/script/json/JsValueEncode.h>
@@ -108,6 +109,31 @@ ScriptExchangeCtx::ScriptExchangeCtx(fiber::http::HttpExchange &exchange, fiber:
     request_body_(request_body), pending_headers_(exchange.pool()) {
     FIBER_ASSERT(request_body_.valid());
     FIBER_ASSERT(response_writer_.valid());
+}
+
+fiber::script::AbiResult ScriptExchangeCtx::host_constant() noexcept {
+    if (!fiber::script::js_value_is_undefined(host_constant_)) {
+        return fiber::script::AbiResult::success(host_constant_);
+    }
+
+    const fiber::http::HttpHeaders::HeaderField *host = exchange_.host_header();
+    if (host == nullptr) {
+        host_constant_ = native_string_value({});
+        return fiber::script::AbiResult::success(host_constant_);
+    }
+
+    std::string_view normalized;
+    const fiber::common::IoErr err =
+            fiber::http::http_normalize_host(host->value_view(), normalized, &exchange_.pool());
+    if (err == fiber::common::IoErr::NoMem) {
+        return fiber::script::AbiResult::abort(fiber::script::ScriptAbortReason::OutOfMemory);
+    }
+    if (err != fiber::common::IoErr::None) {
+        host_constant_ = native_string_value({});
+        return fiber::script::AbiResult::success(host_constant_);
+    }
+    host_constant_ = native_string_value(normalized);
+    return fiber::script::AbiResult::success(host_constant_);
 }
 
 fiber::script::AbiResult ScriptExchangeCtx::remote_address_constant() noexcept {

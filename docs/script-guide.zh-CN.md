@@ -1048,6 +1048,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;   // 不含 '?'
+    host: string;    // 规范化后的 Host 头（ASCII 小写、去 :port 与单个末尾 '.'；缺失或非法时为 ""）
 };
 
 declare const $conn: {
@@ -1079,8 +1080,8 @@ resp.sendJson(200, {
 - `$path`、`$query`、`$header`、`$cookie` 和 `$context` 的 package 名都会转成 ASCII 小写并把 `-` 转成 `_`，再进行匹配和去重。例如 `$header.x_forwarded_for` 匹配 `X-Forwarded-For`，`$query.foo_bar` 也可匹配 query key `Foo-Bar`。两个归一化后相同的名称共享一个槽。
 - 点号后的 key 必须是脚本标识符，不能写 `$query["a.b"]`。需要精确区分大小写、连字符/下划线，或包含其他特殊字符时，应使用 `req.getQuery("...")`、`req.getHeader("...")` 或 `req.getCookie("...")`。
 - 动态槽初始为 `null`：缺失的 path/query/header/cookie/context 都返回 `null`。重复 query 取最后一个匹配值；重复 header 和 cookie 取第一个匹配值；path/context 由宿主绑定。
-- `$req.uri` 与 `req.getUri()` 相同；`$req.query` 不含 `?`。`$conn.remote_addr` 在地址转换失败时为 `null`，其他 `$req`/`$conn` 值直接来自当前 exchange，不进入 `ConstPackage`。
-- 这些读取没有脚本副作用，也没有可捕获异常。宿主未调用 `prepare_constants()`、使用了不匹配的 package，或未传 context 时会产生 `InvalidState` abort；准备动态值时内存不足由宿主初始化流程报告，首次格式化 `$conn.remote_addr` 的请求池分配失败则产生 `OutOfMemory` abort。
+- `$req.uri` 与 `req.getUri()` 相同；`$req.query` 不含 `?`；`$req.host` 对请求 `Host` 头做规范化（去掉 `:port`、ASCII 转小写、去掉单个末尾 `.`、保留 IPv6 方括号 `[...]`，缺失或非法时返回 `""`，区别于返回原始头值的 `$header.host`）。`$conn.remote_addr` 在地址转换失败时为 `null`，其他 `$req`/`$conn` 值直接来自当前 exchange，不进入 `ConstPackage`。
+- 这些读取没有脚本副作用，也没有可捕获异常。宿主未调用 `prepare_constants()`、使用了不匹配的 package，或未传 context 时会产生 `InvalidState` abort；准备动态值时内存不足由宿主初始化流程报告，首次规范化 `$req.host` 或格式化 `$conn.remote_addr` 的请求池分配失败则产生 `OutOfMemory` abort。
 
 编译单元中的动态名称由 `ConstPackage::Builder` 去重并分配连续 index。运行期必须先用最终的不可变 `ConstPackage` 准备请求槽位，再绑定路由和 context 值；完整 C++ 顺序见 8.2。
 

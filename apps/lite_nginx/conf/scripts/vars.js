@@ -11,7 +11,7 @@
 //   $header.<key>  - a request header (case-insensitive, '-' matches '_'); e.g.
 //                    $header.x_forwarded_for reads X-Forwarded-For.
 //   $cookie.<key>  - a request cookie (same normalization as $header).
-//   $req.<field>   - one of uri / method / path / query (fixed set; unknown = compile error).
+//   $req.<field>   - one of uri / method / path / query / host (fixed set; unknown = compile error).
 //   $conn.<field>  - one of remote_addr / remote_port / http_version / scheme / tls.
 //
 // Absent values resolve to null (not an error).
@@ -28,5 +28,6 @@ resp.sendJson(200, {
     uri: $req.uri,
     method: $req.method,
     path: $req.path,
-    queryStr: $req.query
+    queryStr: $req.query,
+    host: $req.host
 });

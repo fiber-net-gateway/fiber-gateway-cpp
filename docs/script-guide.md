@@ -1060,6 +1060,7 @@ declare const $req: {
     method: string;
     path: string;
     query: string;   // without '?'
+    host: string;    // normalized Host header (lowercased, no :port or trailing '.'; "" if absent/invalid)
 };
 
 declare const $conn: {
@@ -1091,8 +1092,8 @@ Resolution rules:
 - Package names in `$path`, `$query`, `$header`, `$cookie`, and `$context` are ASCII-lowercased and convert `-` to `_` before matching/deduplication. Thus `$header.x_forwarded_for` matches `X-Forwarded-For`, and `$query.foo_bar` can match query key `Foo-Bar`. Names with the same normalized form share a slot.
 - The key after `.` must be a script identifier; `$query["a.b"]` is not supported. Use `req.getQuery("...")`, `req.getHeader("...")`, or `req.getCookie("...")` when exact case, punctuation, or `-` versus `_` matters.
 - Dynamic slots start as `null`: a missing path/query/header/cookie/context value returns `null`. Repeated query values keep the last match; repeated headers/cookies keep the first match. The host binds path/context values.
-- `$req.uri` matches `req.getUri()`, and `$req.query` excludes `?`. `$conn.remote_addr` is `null` if address conversion fails. Other `$req`/`$conn` fields read directly from the exchange and do not enter the `ConstPackage`.
-- Reads have no script side effects or catchable exceptions. Missing `prepare_constants()`, package identity mismatch, or missing context causes `InvalidState`; memory failure while preparing dynamic values is reported by the host initialization path, while request-pool failure during first formatting of `$conn.remote_addr` aborts with `OutOfMemory`.
+- `$req.uri` matches `req.getUri()`, and `$req.query` excludes `?`. `$req.host` normalizes the `Host` header (strips `:port`, ASCII-lowercases, strips a single trailing `.`, preserves IPv6 brackets `[...]`, and returns `""` when absent or invalid; unlike `$header.host`, which exposes the raw header value). `$conn.remote_addr` is `null` if address conversion fails. Other `$req`/`$conn` fields read directly from the exchange and do not enter the `ConstPackage`.
+- Reads have no script side effects or catchable exceptions. Missing `prepare_constants()`, package identity mismatch, or missing context causes `InvalidState`; memory failure while preparing dynamic values is reported by the host initialization path, while request-pool failure during first normalization of `$req.host` or first formatting of `$conn.remote_addr` aborts with `OutOfMemory`.
 
 `ConstPackage::Builder` deduplicates dynamic names and assigns compact indexes. At request time, prepare slots from the final immutable package before binding route/context values; see section 8.2.
 

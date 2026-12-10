@@ -80,6 +80,8 @@ const ExchangeConstExtension::HostCallable *ExchangeConstExtension::resolve_cons
             field = Field::ReqPath;
         } else if (key == "query") {
             field = Field::ReqQuery;
+        } else if (key == "host") {
+            field = Field::ReqHost;
         } else {
             return nullptr;
         }
@@ -119,6 +121,8 @@ fiber::script::AbiResult ExchangeConstExtension::constant_fn(void *userdata, con
             return native_string(context->exchange_.uri().path);
         case Field::ReqQuery:
             return native_string(context->exchange_.uri().query);
+        case Field::ReqHost:
+            return context->host_constant();
         case Field::ConnRemoteAddr:
             return context->remote_address_constant();
         case Field::ConnRemotePort:

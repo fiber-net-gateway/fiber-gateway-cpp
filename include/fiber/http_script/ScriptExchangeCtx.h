@@ -180,6 +180,7 @@ private:
     fiber::script::JsValue build_query() noexcept;
     fiber::script::JsValue build_headers() noexcept;
     fiber::script::JsValue build_cookies() noexcept;
+    fiber::script::AbiResult host_constant() noexcept;
     fiber::script::AbiResult remote_address_constant() noexcept;
 
     [[nodiscard]] const ConstantEntry *cache_find(std::uint64_t hash, ConstType type,
@@ -214,6 +215,10 @@ private:
     fiber::script::ValueHandle query_root_{};
     fiber::script::ValueHandle headers_root_{};
     fiber::script::ValueHandle cookies_root_{};
+    // Undefined until first use. A valid host is a native string borrowing the Host
+    // header buffer (when already lowercase) or exchange.pool() (when lowercased);
+    // absent or invalid Host is cached as empty string, while OOM remains retryable.
+    fiber::script::JsValue host_constant_{};
     // Undefined until first use. A successful conversion is a native string backed by
     // exchange.pool(); conversion failure is cached as Null, while OOM remains retryable.
     fiber::script::JsValue remote_addr_constant_{};

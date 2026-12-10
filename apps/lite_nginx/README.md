@@ -391,8 +391,10 @@ compile time and bound by index at runtime -- see `conf/scripts/vars.js`):
 Fixed exchange constants are resolved by a separate immutable extension and read directly from
 the current request without package slots:
 
-- `$req.<field>` - one of `uri` / `method` / `path` / `query` (fixed set; unknown = compile
-  error). `query` is the raw query string (empty when absent).
+- `$req.<field>` - one of `uri` / `method` / `path` / `query` / `host` (fixed set; unknown = compile
+  error). `query` is the raw query string (empty when absent). `host` is the normalized request
+  `Host` header (ASCII-lowercased, without `:port` or a single trailing `.`, preserving IPv6
+  brackets `[...]`, and `""` when absent or invalid).
 - `$conn.<field>` - one of `remote_addr` / `remote_port` / `http_version` / `scheme` / `tls`.
   These values describe the accepted downstream connection and are also available to access-log
   templates. Exchange-owned strings are borrowed without copying; `remote_addr` is formatted and
