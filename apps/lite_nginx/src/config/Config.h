@@ -131,6 +131,35 @@ struct GzipSettings {
     int compression_level = 1;
 };
 
+struct MimeTypeMapping {
+    std::string extension;
+    std::string mime_type;
+};
+
+inline constexpr std::size_t kDefaultStaticReadChunkSize = static_cast<std::size_t>(32) * 1024;
+inline constexpr std::size_t kMinStaticReadChunkSize = static_cast<std::size_t>(4) * 1024;
+inline constexpr std::size_t kMaxStaticReadChunkSize = static_cast<std::size_t>(4) * 1024 * 1024;
+inline constexpr std::size_t kMaxMimeExtensionLength = 32;
+
+struct StaticSettings {
+    std::string default_type = "application/octet-stream";
+    std::vector<MimeTypeMapping> mime_types;
+    std::string cache_control;
+    std::chrono::milliseconds send_timeout{60000};
+    std::size_t read_chunk_size = kDefaultStaticReadChunkSize;
+};
+
+struct StaticFileCandidateConfig {
+    std::string source;
+    bool is_template = false;
+};
+
+struct StaticFileConfig {
+    SourceLocation location;
+    std::string root_dir;
+    std::vector<StaticFileCandidateConfig> candidates;
+};
+
 struct ListenAddress {
     SourceLocation location;
     std::string host;
@@ -191,6 +220,7 @@ struct AccessLogConfig {
 enum class LocationKind : unsigned char {
     Proxy,
     Script,
+    StaticFile,
 };
 
 // A script request's GC heap is capped here unless configured otherwise; 0 means unlimited.
@@ -206,8 +236,10 @@ struct LocationConfig {
     ProxyPassTarget proxy_pass;
     std::optional<RewritePathConfig> rewrite_path;
     std::string script_file;
+    StaticFileConfig static_file;
     ProxySettings proxy;
     GzipSettings gzip;
+    StaticSettings static_settings;
     std::size_t client_max_body_size = 0;
     std::size_t script_max_heap_size = kDefaultScriptMaxHeapSize;
     bool reuse_connection = true;
@@ -222,6 +254,7 @@ struct ServerConfig {
     std::string certificate_key;
     ProxySettings proxy_defaults;
     GzipSettings gzip;
+    StaticSettings static_settings;
     std::size_t client_max_body_size = 0;
     std::size_t script_max_heap_size = kDefaultScriptMaxHeapSize;
     std::vector<LocationConfig> locations;
@@ -235,6 +268,8 @@ struct HttpConfig {
     std::vector<ServerConfig> servers;
     ConnectionPoolConfig connection_pool;
     GzipSettings gzip;
+    StaticSettings static_settings;
+    std::size_t file_io_threads = 0;
     std::size_t client_max_body_size = 0;
     std::size_t script_max_heap_size = kDefaultScriptMaxHeapSize;
     std::string quic_qlog_dir;

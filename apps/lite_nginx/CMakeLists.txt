@@ -22,6 +22,10 @@ add_library(lite_nginx_core STATIC
     "${CMAKE_CURRENT_LIST_DIR}/src/runtime/RequestBodyLimiter.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/runtime/RuntimeBuilder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/runtime/ServerLauncher.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/static_file/FileThreadPool.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/static_file/MimeTypes.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/static_file/StaticFileHandler.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/static_file/TpFile.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/upstream/ConnectionPool.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/upstream/UpstreamConnection.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/upstream/UpstreamRegistry.cpp")
@@ -50,7 +54,8 @@ if (FIBER_BUILD_TESTS AND (GTest_FOUND OR TARGET GTest::gtest_main))
 
     add_executable(lite_nginx_tests
         "${CMAKE_CURRENT_LIST_DIR}/tests/LiteNginxConfigTest.cpp"
-        "${CMAKE_CURRENT_LIST_DIR}/tests/LiteNginxRuntimeTest.cpp")
+        "${CMAKE_CURRENT_LIST_DIR}/tests/LiteNginxRuntimeTest.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/tests/StaticFileTest.cpp")
     target_link_libraries(lite_nginx_tests PRIVATE lite_nginx_core fiber_zlib_reference_objects GTest::gtest_main)
     target_include_directories(lite_nginx_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src")
     target_compile_definitions(lite_nginx_tests PRIVATE
