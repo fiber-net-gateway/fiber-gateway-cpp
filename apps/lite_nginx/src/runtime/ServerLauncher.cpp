@@ -40,6 +40,9 @@
 
 #include "../logging/AccessLogger.h"
 #include "../proxy/ProxyHandler.h"
+#include "../static_file/FileThreadPool.h"
+#include "../static_file/StaticFileHandler.h"
+#include "../static_file/TpFile.h"
 #include "../upstream/ConnectionPool.h"
 #include "../upstream/UpstreamRegistry.h"
 #include "DnsService.h"
@@ -361,9 +364,12 @@ public:
     RequestDispatcher(std::shared_ptr<const RuntimeConfig> runtime,
                       std::shared_ptr<upstream::UpstreamRegistry> upstreams, upstream::ConnectionPool &connection_pool,
                       DnsService &dns, fiber::http_script::HttpScriptServices *script_services,
+                      static_file::FileThreadPool *file_thread_pool,
+                      std::vector<std::shared_ptr<const static_file::RootDirHandle>> static_roots,
                       logging::AccessLogger access_logger) noexcept :
         runtime_(std::move(runtime)), upstreams_(std::move(upstreams)), proxy_(*upstreams_, connection_pool, dns),
-        script_services_(script_services), access_logger_(std::move(access_logger)) {}
+        static_file_(file_thread_pool, std::move(static_roots)), script_services_(script_services),
+        access_logger_(std::move(access_logger)) {}
 
     fiber::async::Task<void> handle(std::uint32_t listener_index, fiber::http::HttpExchange &exchange) const {
         logging::RequestLogContext log_context{
@@ -428,14 +434,22 @@ private:
         }
         const fiber::http_script::ScriptRequestBody request_body =
                 fiber::http_script::make_script_request_body(body_limiter);
-        if (location.script) {
-            assert(location.const_package != nullptr);
-            co_await run_script(exchange, response_scope.writer(), *location.script, log_context.path_vars,
-                                script_services_, log_context, request_body, body_limiter,
-                                location.script_max_heap_size);
-        } else {
-            co_await proxy_.handle(exchange, response_scope.writer(), request_body.pipe_reader(), listener, location,
-                                   log_context.path_vars, script_services_, log_context);
+        switch (location.kind) {
+            case LocationHandlerKind::Script:
+                assert(location.script != nullptr);
+                assert(location.const_package != nullptr);
+                co_await run_script(exchange, response_scope.writer(), *location.script, log_context.path_vars,
+                                    script_services_, log_context, request_body, body_limiter,
+                                    location.script_max_heap_size);
+                break;
+            case LocationHandlerKind::StaticFile:
+                co_await static_file_.handle(exchange, response_scope.writer(), listener, location,
+                                             log_context.path_vars, script_services_, log_context);
+                break;
+            case LocationHandlerKind::Proxy:
+                co_await proxy_.handle(exchange, response_scope.writer(), request_body.pipe_reader(), listener,
+                                       location, log_context.path_vars, script_services_, log_context);
+                break;
         }
         if (body_limiter.exceeded() && !exchange.response_stats().header_sent) {
             co_await send_plain_response(exchange, response_scope.writer(), 413, kPayloadTooLargeBody, &listener,
@@ -446,6 +460,7 @@ private:
     std::shared_ptr<const RuntimeConfig> runtime_;
     std::shared_ptr<upstream::UpstreamRegistry> upstreams_;
     proxy::ProxyHandler proxy_;
+    static_file::StaticFileHandler static_file_;
     fiber::http_script::HttpScriptServices *script_services_;
     logging::AccessLogger access_logger_;
 };
@@ -492,8 +507,30 @@ std::expected<void, RuntimeError> ServerLauncher::start(const RuntimeConfig &run
     }
     script_services_ = std::make_unique<HttpScriptServicesImpl>(*upstreams_, *connection_pool_, *dns_);
 
+    std::vector<std::shared_ptr<const static_file::RootDirHandle>> static_roots;
+    if (!runtime_->static_roots.empty()) {
+        static_roots.reserve(runtime_->static_roots.size());
+        for (std::size_t i = 0; i < runtime_->static_roots.size(); ++i) {
+            auto dir_res = static_file::RootDirHandle::open(runtime_->static_roots[i]);
+            if (!dir_res) {
+                const config::SourceLocation loc = i < runtime_->static_root_locations.size()
+                                                           ? runtime_->static_root_locations[i]
+                                                           : config::SourceLocation{};
+                const std::string root_path = runtime_->static_roots[i];
+                close();
+                return std::unexpected(
+                        make_error(loc, "failed to open static_file root directory '" + root_path +
+                                                "': " + std::string(fiber::common::io_err_name(dir_res.error()))));
+            }
+            static_roots.push_back(std::move(*dir_res));
+        }
+        file_thread_pool_ = std::make_unique<static_file::FileThreadPool>(runtime_->file_io_threads);
+        file_thread_pool_->start();
+    }
+
     auto dispatcher = std::make_shared<RequestDispatcher>(runtime_, upstreams_, *connection_pool_, *dns_,
-                                                          script_services_.get(), std::move(access_logger));
+                                                          script_services_.get(), file_thread_pool_.get(),
+                                                          std::move(static_roots), std::move(access_logger));
 
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     if (!runtime_->quic_qlog_dir.empty() && runtime_->quic_qlog_sample_rate != 0) {
@@ -624,6 +661,12 @@ void ServerLauncher::close() {
     if (connection_pool_) {
         connection_pool_->shutdown();
         connection_pool_.reset();
+    }
+
+    // Drain file I/O worker tasks and their EventLoop callbacks before stopping worker loops.
+    if (file_thread_pool_) {
+        file_thread_pool_->shutdown();
+        file_thread_pool_.reset();
     }
 
     if (worker_group_) {

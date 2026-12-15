@@ -1,0 +1,665 @@
+#include "StaticFileHandler.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <fiber/common/Assert.h>
+#include <fiber/common/IoError.h>
+#include <fiber/common/mem/IoBuf.h>
+#include <fiber/common/mem/IoBufChain.h>
+#include <fiber/http/HttpBodySpec.h>
+#include <fiber/http/HttpCommon.h>
+#include <fiber/http/HttpHeaders.h>
+#include <fiber/http_script/ScriptExchangeCtx.h>
+#include <fiber/log/Log.h>
+#include <fiber/script/JsGc.h>
+#include <fiber/script/JsValue.h>
+#include <fiber/script/std/NodeText.h>
+
+#include "MimeTypes.h"
+
+namespace fiber::lite_nginx::static_file {
+namespace {
+
+constexpr std::string_view kForbiddenBody = "403 Forbidden\n";
+constexpr std::string_view kNotFoundBody = "404 Not Found\n";
+constexpr std::string_view kMethodNotAllowedBody = "405 Method Not Allowed\n";
+constexpr std::string_view kRangeNotSatisfiableBody = "416 Range Not Satisfiable\n";
+constexpr std::string_view kInternalErrorBody = "500 Internal Server Error\n";
+
+DEFINE_LOGGER(LOG_STATIC, "lite_nginx.static_file");
+
+std::string_view trim_ows(std::string_view value) noexcept {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+bool ascii_equal_ci(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        char a = lhs[i];
+        char b = rhs[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void apply_http3_alt_svc(const runtime::ListenerRuntime &listener, fiber::http::HttpHeaders &headers) {
+    if (listener.http3 && !listener.http3_alt_svc.empty()) {
+        headers.set("Alt-Svc", listener.http3_alt_svc);
+    }
+}
+
+fiber::async::Task<void> send_error_response(fiber::http::HttpExchange &exchange,
+                                             fiber::http::HttpResponseWriter response, int status_code,
+                                             std::string_view body, const runtime::ListenerRuntime &listener,
+                                             std::string_view extra_header_name = {},
+                                             std::string_view extra_header_value = {}, std::string_view reason = {}) {
+    fiber::http::HttpHeaders headers(exchange.pool());
+    headers.set("Content-Type", "text/plain");
+    if (!extra_header_name.empty()) {
+        headers.set(extra_header_name, extra_header_value);
+    }
+    apply_http3_alt_svc(listener, headers);
+
+    const bool has_body = exchange.response_has_body(status_code) && !body.empty();
+    auto header_res = co_await response.send_header({
+            .kind = fiber::http::OutgoingHeaderKind::Final,
+            .status_code = status_code,
+            .reason = reason,
+            .headers = &headers,
+            .body = fiber::http::HttpBodySpec::ContentLength(body.size()),
+            .end_stream = !has_body,
+    });
+    if (!header_res || !has_body) {
+        co_return;
+    }
+    (void) co_await response.write_all(reinterpret_cast<const std::uint8_t *>(body.data()), body.size(), true);
+}
+
+std::string_view format_http_date(std::int64_t epoch_sec, char (&buf)[40]) noexcept {
+    static constexpr std::array<const char *, 7> kWeekdays{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr std::array<const char *, 12> kMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const time_t t = static_cast<time_t>(epoch_sec);
+    struct tm gmt{};
+    if (::gmtime_r(&t, &gmt) == nullptr) {
+        return {};
+    }
+    if (gmt.tm_wday < 0 || gmt.tm_wday >= 7 || gmt.tm_mon < 0 || gmt.tm_mon >= 12) {
+        return {};
+    }
+    const int written =
+            std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %02d:%02d:%02d GMT", kWeekdays[gmt.tm_wday], gmt.tm_mday,
+                          kMonths[gmt.tm_mon], gmt.tm_year + 1900, gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
+    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(buf)) {
+        return {};
+    }
+    return {buf, static_cast<std::size_t>(written)};
+}
+
+int parse_month(std::string_view mon) noexcept {
+    static constexpr std::array<std::string_view, 12> kMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    for (int i = 0; i < 12; ++i) {
+        if (mon == kMonths[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+bool parse_fixed_digits(std::string_view text, std::size_t count, int &out) noexcept {
+    if (text.size() != count) {
+        return false;
+    }
+    int value = 0;
+    for (char ch: text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        value = value * 10 + (ch - '0');
+    }
+    out = value;
+    return true;
+}
+
+bool is_leap_year(int year) noexcept { return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0); }
+
+int days_in_month(int year, int month) noexcept {
+    static constexpr std::array<int, 12> kDays{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month == 2 && is_leap_year(year)) {
+        return 29;
+    }
+    return kDays[month - 1];
+}
+
+// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+std::int64_t days_from_civil(std::int64_t year, unsigned month, unsigned day) noexcept {
+    year -= (month <= 2) ? 1 : 0;
+    const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - (era * 400));
+    const unsigned doy = (((153 * (month + (month > 2 ? static_cast<unsigned>(-3) : 9U))) + 2) / 5) + day - 1;
+    const unsigned doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
+    return (era * 146097) + static_cast<std::int64_t>(doe) - 719468;
+}
+
+std::optional<std::int64_t> civil_to_epoch(int year, int month, int day, int hour, int minute, int second) noexcept {
+    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) || hour < 0 ||
+        hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) {
+        return std::nullopt;
+    }
+    const std::int64_t clamped_second = second == 60 ? 59 : second;
+    const std::int64_t days =
+            days_from_civil(static_cast<std::int64_t>(year), static_cast<unsigned>(month), static_cast<unsigned>(day));
+    return (days * 86400) + (static_cast<std::int64_t>(hour) * 3600) + (static_cast<std::int64_t>(minute) * 60) +
+           clamped_second;
+}
+
+// Parses RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, and asctime).
+std::optional<std::int64_t> parse_http_date(std::string_view value) noexcept {
+    value = trim_ows(value);
+    int day = 0;
+    int month = 0;
+    int year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 chars)
+    if (value.size() == 29 && value[3] == ',' && value[4] == ' ' && value[7] == ' ' && value[11] == ' ' &&
+        value[16] == ' ' && value[19] == ':' && value[22] == ':' && value[25] == ' ' && value.substr(26) == "GMT") {
+        month = parse_month(value.substr(8, 3));
+        if (month != 0 && parse_fixed_digits(value.substr(5, 2), 2, day) &&
+            parse_fixed_digits(value.substr(12, 4), 4, year) && parse_fixed_digits(value.substr(17, 2), 2, hour) &&
+            parse_fixed_digits(value.substr(20, 2), 2, minute) && parse_fixed_digits(value.substr(23, 2), 2, second)) {
+            return civil_to_epoch(year, month, day, hour, minute, second);
+        }
+        return std::nullopt;
+    }
+
+    // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+    const std::size_t comma = value.find(',');
+    if (comma != std::string_view::npos && comma + 2 < value.size() && value[comma + 1] == ' ') {
+        const std::string_view rest = value.substr(comma + 2);
+        if (rest.size() == 22 && rest[2] == '-' && rest[6] == '-' && rest[9] == ' ' && rest[12] == ':' &&
+            rest[15] == ':' && rest[18] == ' ' && rest.substr(19) == "GMT") {
+            month = parse_month(rest.substr(3, 3));
+            int year2 = 0;
+            if (month != 0 && parse_fixed_digits(rest.substr(0, 2), 2, day) &&
+                parse_fixed_digits(rest.substr(7, 2), 2, year2) && parse_fixed_digits(rest.substr(10, 2), 2, hour) &&
+                parse_fixed_digits(rest.substr(13, 2), 2, minute) &&
+                parse_fixed_digits(rest.substr(16, 2), 2, second)) {
+                year = year2 >= 70 ? (1900 + year2) : (2000 + year2);
+                return civil_to_epoch(year, month, day, hour, minute, second);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // asctime: "Sun Nov  6 08:49:37 1994" (24 chars)
+    if (value.size() == 24 && value[3] == ' ' && value[7] == ' ' && value[10] == ' ' && value[13] == ':' &&
+        value[16] == ':' && value[19] == ' ') {
+        month = parse_month(value.substr(4, 3));
+        const std::string_view day_view = value[8] == ' ' ? value.substr(9, 1) : value.substr(8, 2);
+        if (month != 0 && parse_fixed_digits(day_view, day_view.size(), day) &&
+            parse_fixed_digits(value.substr(11, 2), 2, hour) && parse_fixed_digits(value.substr(14, 2), 2, minute) &&
+            parse_fixed_digits(value.substr(17, 2), 2, second) && parse_fixed_digits(value.substr(20, 4), 4, year)) {
+            return civil_to_epoch(year, month, day, hour, minute, second);
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::string_view format_etag(const FileMeta &meta, char (&buf)[48]) noexcept {
+    char *cur = buf;
+    *cur++ = '"';
+    const std::uint64_t mtime_u = static_cast<std::uint64_t>(meta.mtime_sec);
+    auto r1 = std::to_chars(cur, buf + sizeof(buf) - 2, mtime_u, 16);
+    if (r1.ec != std::errc{}) {
+        return {};
+    }
+    cur = r1.ptr;
+    *cur++ = '-';
+    auto r2 = std::to_chars(cur, buf + sizeof(buf) - 1, meta.size, 16);
+    if (r2.ec != std::errc{}) {
+        return {};
+    }
+    cur = r2.ptr;
+    *cur++ = '"';
+    return {buf, static_cast<std::size_t>(cur - buf)};
+}
+
+bool weak_etag_equal(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.starts_with("W/")) {
+        lhs.remove_prefix(2);
+    }
+    if (rhs.starts_with("W/")) {
+        rhs.remove_prefix(2);
+    }
+    return !lhs.empty() && lhs == rhs;
+}
+
+bool if_none_match_matches(const fiber::http::HttpHeaders &headers, std::string_view current_etag,
+                           bool &header_present) noexcept {
+    header_present = false;
+    for (const auto &field: headers.get_all("if-none-match")) {
+        header_present = true;
+        std::string_view remaining = trim_ows(field.value_view());
+        if (remaining == "*") {
+            return true;
+        }
+        while (!remaining.empty()) {
+            remaining = trim_ows(remaining);
+            if (remaining.empty()) {
+                break;
+            }
+            if (remaining.front() == ',') {
+                remaining.remove_prefix(1);
+                continue;
+            }
+            std::size_t end = 0;
+            bool in_quotes = false;
+            while (end < remaining.size()) {
+                const char ch = remaining[end];
+                if (ch == '"') {
+                    in_quotes = !in_quotes;
+                } else if (ch == ',' && !in_quotes) {
+                    break;
+                }
+                ++end;
+            }
+            const std::string_view token = trim_ows(remaining.substr(0, end));
+            if (token == "*" || weak_etag_equal(token, current_etag)) {
+                return true;
+            }
+            if (end >= remaining.size()) {
+                break;
+            }
+            remaining.remove_prefix(end + 1);
+        }
+    }
+    return false;
+}
+
+bool if_range_matches(std::string_view if_range, std::string_view current_etag, std::int64_t mtime_sec) noexcept {
+    if_range = trim_ows(if_range);
+    if (if_range.empty()) {
+        return false;
+    }
+    // RFC 9110 §13.1.5: ETag uses strong comparison (weak ETags never match).
+    if (if_range.front() == '"' || if_range.starts_with("W/")) {
+        if (if_range.starts_with("W/")) {
+            return false;
+        }
+        return if_range == current_etag;
+    }
+    auto parsed = parse_http_date(if_range);
+    return parsed.has_value() && *parsed == mtime_sec;
+}
+
+enum class RangeParseStatus : std::uint8_t {
+    None,
+    Valid,
+    Unsatisfiable,
+};
+
+struct ByteRange {
+    RangeParseStatus status = RangeParseStatus::None;
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+};
+
+bool parse_u64(std::string_view text, std::uint64_t &out) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    std::uint64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+ByteRange parse_single_byte_range(std::string_view header_value, std::uint64_t file_size) noexcept {
+    header_value = trim_ows(header_value);
+    const std::size_t eq = header_value.find('=');
+    if (eq == std::string_view::npos || !ascii_equal_ci(header_value.substr(0, eq), "bytes")) {
+        return {};
+    }
+    const std::string_view spec = trim_ows(header_value.substr(eq + 1));
+    if (spec.empty() || spec.find(',') != std::string_view::npos) {
+        return {};
+    }
+    const std::size_t dash = spec.find('-');
+    if (dash == std::string_view::npos || spec.find('-', dash + 1) != std::string_view::npos) {
+        return {};
+    }
+    const std::string_view start_str = trim_ows(spec.substr(0, dash));
+    const std::string_view end_str = trim_ows(spec.substr(dash + 1));
+
+    if (start_str.empty()) {
+        // Suffix range: "-N"
+        std::uint64_t suffix = 0;
+        if (!parse_u64(end_str, suffix)) {
+            return {};
+        }
+        if (suffix == 0 || file_size == 0) {
+            return {.status = RangeParseStatus::Unsatisfiable};
+        }
+        const std::uint64_t first = suffix >= file_size ? 0 : (file_size - suffix);
+        return {.status = RangeParseStatus::Valid, .first = first, .last = file_size - 1};
+    }
+
+    std::uint64_t first = 0;
+    if (!parse_u64(start_str, first)) {
+        return {};
+    }
+
+    if (end_str.empty()) {
+        // Open-ended range: "first-"
+        if (first >= file_size) {
+            return {.status = RangeParseStatus::Unsatisfiable};
+        }
+        return {.status = RangeParseStatus::Valid, .first = first, .last = file_size - 1};
+    }
+
+    std::uint64_t last = 0;
+    if (!parse_u64(end_str, last)) {
+        return {};
+    }
+    if (first > last) {
+        return {};
+    }
+    if (first >= file_size) {
+        return {.status = RangeParseStatus::Unsatisfiable};
+    }
+    if (last >= file_size) {
+        last = file_size - 1;
+    }
+    return {.status = RangeParseStatus::Valid, .first = first, .last = last};
+}
+
+bool evaluate_candidates(fiber::http::HttpExchange &exchange, const runtime::LocationRuntime &location,
+                         const std::vector<std::pair<std::string_view, std::string_view>> &path_vars,
+                         fiber::http_script::HttpScriptServices *services,
+                         fiber::http_script::ScriptConnectionInfo connection, std::vector<std::string> &out) {
+    const auto &candidates = location.static_file.candidates;
+    out.clear();
+    out.reserve(candidates.size());
+
+    if (!location.static_file.has_templates) {
+        for (const auto &candidate: candidates) {
+            out.push_back(candidate.literal);
+        }
+        return true;
+    }
+
+    fiber::script::GcHeap heap(exchange.pool());
+    fiber::http_script::ScriptExchangeCtx ctx{exchange, heap, connection};
+    ctx.set_path_vars(path_vars);
+    ctx.set_services(services);
+
+    for (const auto &candidate: candidates) {
+        if (!candidate.template_script) {
+            out.push_back(candidate.literal);
+            continue;
+        }
+        auto result = candidate.template_script->exec_sync(fiber::script::JsValue::make_undefined(), &ctx, heap);
+        if (!result.is_success()) {
+            return false;
+        }
+        std::string_view view;
+        if (!fiber::script::std_lib::string_utf8_view(result.value(), view)) {
+            return false;
+        }
+        out.emplace_back(view.data(), view.size());
+    }
+    return true;
+}
+
+} // namespace
+
+StaticFileHandler::StaticFileHandler(FileThreadPool *pool,
+                                     std::vector<std::shared_ptr<const RootDirHandle>> roots) noexcept :
+    pool_(pool), roots_(std::move(roots)) {}
+
+fiber::async::Task<void>
+StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::HttpResponseWriter response,
+                          const runtime::ListenerRuntime &listener, const runtime::LocationRuntime &location,
+                          const std::vector<std::pair<std::string_view, std::string_view>> &path_vars,
+                          fiber::http_script::HttpScriptServices *services,
+                          const logging::RequestLogContext &log_context) const {
+    if (exchange.method() != fiber::http::HttpMethod::Get && exchange.method() != fiber::http::HttpMethod::Head) {
+        co_await send_error_response(exchange, response, 405, kMethodNotAllowedBody, listener, "Allow", "GET, HEAD");
+        co_return;
+    }
+
+    if (pool_ == nullptr || location.static_file.root_index >= roots_.size() ||
+        !roots_[location.static_file.root_index]) {
+        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
+        co_return;
+    }
+
+    std::vector<std::string> evaluated_candidates;
+    if (!evaluate_candidates(exchange, location, path_vars, services, log_context.connection, evaluated_candidates)) {
+        LOG(LOG_STATIC, ERROR) << "request_id=" << log_context.request_id
+                               << " static_file template evaluation failed location="
+                               << fiber::log::quoted(location.pattern);
+        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
+        co_return;
+    }
+
+    auto opened = co_await TpFile::open_first_beneath(*pool_, roots_[location.static_file.root_index],
+                                                      std::move(evaluated_candidates));
+    switch (opened.status) {
+        case StaticOpenStatus::Found:
+            break;
+        case StaticOpenStatus::NotFound:
+            co_await send_error_response(exchange, response, 404, kNotFoundBody, listener);
+            co_return;
+        case StaticOpenStatus::Forbidden:
+            co_await send_error_response(exchange, response, 403, kForbiddenBody, listener);
+            co_return;
+        case StaticOpenStatus::IoError:
+            LOG(LOG_STATIC, WARN) << "request_id=" << log_context.request_id
+                                  << " static_file open failed error=" << fiber::common::io_err_name(opened.error);
+            co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
+            co_return;
+    }
+
+    TpFile file = std::move(opened.file);
+    const FileMeta meta = file.meta();
+
+    char etag_buf[48];
+    const std::string_view etag = format_etag(meta, etag_buf);
+    char last_modified_buf[40];
+    const std::string_view last_modified = format_http_date(meta.mtime_sec, last_modified_buf);
+
+    // Conditional request evaluation (RFC 9110 §13.1).
+    bool has_if_none_match = false;
+    bool not_modified = false;
+    if (!etag.empty() && if_none_match_matches(exchange.request_headers(), etag, has_if_none_match)) {
+        not_modified = true;
+    } else if (!has_if_none_match) {
+        const std::string_view ims = exchange.header("if-modified-since");
+        if (!ims.empty()) {
+            const auto ims_sec = parse_http_date(ims);
+            if (ims_sec.has_value() && meta.mtime_sec <= *ims_sec) {
+                not_modified = true;
+            }
+        }
+    }
+
+    if (not_modified) {
+        fiber::http::HttpHeaders headers(exchange.pool());
+        if (!etag.empty()) {
+            headers.set("ETag", etag);
+        }
+        if (!last_modified.empty()) {
+            headers.set("Last-Modified", last_modified);
+        }
+        if (!location.static_file.cache_control.empty()) {
+            headers.set("Cache-Control", location.static_file.cache_control);
+        }
+        apply_http3_alt_svc(listener, headers);
+        (void) co_await response.send_header(
+                {
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 304,
+                        .headers = &headers,
+                        .body = fiber::http::HttpBodySpec::None(),
+                        .end_stream = true,
+                },
+                location.static_file.send_timeout);
+        co_return;
+    }
+
+    // Single-range evaluation (RFC 9110 §14).
+    int status_code = 200;
+    std::uint64_t range_start = 0;
+    std::uint64_t content_length = meta.size;
+    std::uint64_t range_end = meta.size > 0 ? meta.size - 1 : 0;
+
+    if (const auto *range_hdr = exchange.range_header(); range_hdr != nullptr) {
+        bool allow_range = true;
+        if (const auto *if_range_hdr = exchange.if_range_header(); if_range_hdr != nullptr) {
+            allow_range = if_range_matches(if_range_hdr->value_view(), etag, meta.mtime_sec);
+        }
+        if (allow_range) {
+            const ByteRange parsed_range = parse_single_byte_range(range_hdr->value_view(), meta.size);
+            if (parsed_range.status == RangeParseStatus::Unsatisfiable) {
+                char cr_buf[64];
+                const int cr_len = std::snprintf(cr_buf, sizeof(cr_buf), "bytes */%llu",
+                                                 static_cast<unsigned long long>(meta.size));
+                const std::string_view cr_view = (cr_len > 0 && static_cast<std::size_t>(cr_len) < sizeof(cr_buf))
+                                                         ? std::string_view(cr_buf, static_cast<std::size_t>(cr_len))
+                                                         : std::string_view("bytes */0");
+                co_await send_error_response(exchange, response, 416, kRangeNotSatisfiableBody, listener,
+                                             "Content-Range", cr_view, "Range Not Satisfiable");
+                co_return;
+            }
+            if (parsed_range.status == RangeParseStatus::Valid) {
+                status_code = 206;
+                range_start = parsed_range.first;
+                range_end = parsed_range.last;
+                content_length = (range_end - range_start) + 1;
+            }
+        }
+    }
+
+    const std::string_view mime_type =
+            resolve_mime_type(opened.matched_path, location.static_file.mime_types, location.static_file.default_type);
+
+    fiber::http::HttpHeaders headers(exchange.pool());
+    headers.set("Content-Type", mime_type);
+    headers.set("Accept-Ranges", "bytes");
+    if (!etag.empty()) {
+        headers.set("ETag", etag);
+    }
+    if (!last_modified.empty()) {
+        headers.set("Last-Modified", last_modified);
+    }
+    if (!location.static_file.cache_control.empty()) {
+        headers.set("Cache-Control", location.static_file.cache_control);
+    }
+    if (status_code == 206) {
+        char cr_buf[96];
+        const int cr_len = std::snprintf(
+                cr_buf, sizeof(cr_buf), "bytes %llu-%llu/%llu", static_cast<unsigned long long>(range_start),
+                static_cast<unsigned long long>(range_end), static_cast<unsigned long long>(meta.size));
+        if (cr_len > 0 && static_cast<std::size_t>(cr_len) < sizeof(cr_buf)) {
+            headers.set("Content-Range", std::string_view(cr_buf, static_cast<std::size_t>(cr_len)));
+        }
+    }
+    apply_http3_alt_svc(listener, headers);
+
+    const bool send_body = exchange.response_has_body(status_code) && content_length > 0;
+    const std::string_view reason = status_code == 206 ? std::string_view("Partial Content") : std::string_view{};
+    auto header_res = co_await response.send_header(
+            {
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = status_code,
+                    .reason = reason,
+                    .headers = &headers,
+                    .body = fiber::http::HttpBodySpec::ContentLength(content_length),
+                    .end_stream = !send_body,
+            },
+            location.static_file.send_timeout);
+    if (!header_res || !send_body) {
+        co_return;
+    }
+
+    if (range_start != 0) {
+        file.seek(range_start);
+    }
+
+    const std::size_t configured_chunk = location.static_file.read_chunk_size;
+    const std::size_t aligned_chunk = configured_chunk > fiber::mem::kIoBufControlBlockSize
+                                              ? configured_chunk - fiber::mem::kIoBufControlBlockSize
+                                              : configured_chunk;
+
+    std::uint64_t remaining = content_length;
+    while (remaining > 0) {
+        const std::size_t to_read =
+                static_cast<std::size_t>(std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(aligned_chunk)));
+        auto read_res = co_await file.read(to_read);
+        if (!read_res) {
+            LOG(LOG_STATIC, WARN) << "request_id=" << log_context.request_id
+                                  << " static_file read failed error=" << fiber::common::io_err_name(read_res.error());
+            (void) response.abort(read_res.error());
+            co_return;
+        }
+        fiber::mem::IoBuf buf = std::move(*read_res);
+        if (buf.readable() == 0) {
+            // File was truncated below its stat size while streaming.
+            (void) response.abort(fiber::common::IoErr::Io);
+            co_return;
+        }
+        if (buf.readable() > remaining) {
+            buf.uncommit(buf.readable() - static_cast<std::size_t>(remaining));
+        }
+        remaining -= buf.readable();
+
+        fiber::mem::IoBufChain chain;
+        if (!chain.append(std::move(buf))) {
+            (void) response.abort(fiber::common::IoErr::NoMem);
+            co_return;
+        }
+        if (remaining == 0) {
+            chain.mark_complete();
+        }
+        auto write_res = co_await response.write_all(std::move(chain), location.static_file.send_timeout);
+        if (!write_res) {
+            co_return;
+        }
+    }
+}
+
+} // namespace fiber::lite_nginx::static_file

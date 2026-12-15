@@ -120,12 +120,42 @@ struct GzipRuntime {
     int compression_level = 1;
 };
 
+struct StaticFileCandidateRuntime {
+    std::string literal;
+    std::shared_ptr<fiber::script::Script> template_script;
+};
+
+struct StaticMimeTypeRuntime {
+    std::string extension;
+    std::string mime_type;
+};
+
+struct StaticFileRuntime {
+    std::string root_dir;
+    std::uint32_t root_index = 0;
+    std::vector<StaticFileCandidateRuntime> candidates;
+    std::string default_type = "application/octet-stream";
+    // Sorted by extension for O(log N) binary search.
+    std::vector<StaticMimeTypeRuntime> mime_types;
+    std::string cache_control;
+    std::chrono::milliseconds send_timeout{60000};
+    std::size_t read_chunk_size = static_cast<std::size_t>(32) * 1024;
+    bool has_templates = false;
+};
+
+enum class LocationHandlerKind : std::uint8_t {
+    Proxy,
+    Script,
+    StaticFile,
+};
+
 struct LocationRuntime {
     config::SourceLocation location;
     // The location pattern, fed verbatim to RoutePathMatcher: a bare pattern matches exactly
     // that path, `:name` captures one segment, and `*name`/`*` is a trailing wildcard (so `/*`
     // is the catch-all and `/` matches only the root path).
     std::string pattern;
+    LocationHandlerKind kind = LocationHandlerKind::Proxy;
     std::string default_host_header;
     RewritePathRuntime rewrite_path;
     fiber::http::HeaderMap<std::uint8_t> skip_headers;
@@ -135,6 +165,7 @@ struct LocationRuntime {
     std::chrono::milliseconds send_timeout{60000};
     ProxyBufferingRuntime buffering;
     GzipRuntime gzip;
+    StaticFileRuntime static_file;
     std::size_t client_max_body_size = 0;
     std::size_t script_max_heap_size = 0;
     std::uint32_t upstream_index = 0;
@@ -184,11 +215,14 @@ struct ListenerRuntime {
 
 struct RuntimeConfig {
     std::size_t worker_processes = 1;
+    std::size_t file_io_threads = 2;
     AccessLogId access_log = kDisabledAccessLog;
     std::vector<AccessLogRuntime> access_logs;
     std::vector<UpstreamRuntime> upstreams;
     std::vector<ServerRuntime> servers;
     std::vector<ListenerRuntime> listeners;
+    std::vector<std::string> static_roots;
+    std::vector<config::SourceLocation> static_root_locations;
     ConnectionPoolRuntime connection_pool;
     GzipRuntime gzip;
     std::string quic_qlog_dir;

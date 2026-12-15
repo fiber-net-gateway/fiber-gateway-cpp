@@ -230,6 +230,8 @@ struct LocationRouteDefiner {
 std::expected<RuntimeConfig, RuntimeError> RuntimeBuilder::build(const config::MainConfig &config) {
     RuntimeConfig runtime;
     runtime.worker_processes = config.worker_processes;
+    runtime.file_io_threads = config.http.file_io_threads != 0 ? config.http.file_io_threads
+                                                               : std::clamp<std::size_t>(config.worker_processes, 2, 4);
     runtime.gzip = make_gzip_runtime(config.http.gzip);
     const std::vector<std::string> no_path_vars;
     auto http_access_log = compile_access_log(runtime, config.http.access_log, kDisabledAccessLog, no_path_vars);
@@ -287,6 +289,9 @@ std::expected<RuntimeConfig, RuntimeError> RuntimeBuilder::build(const config::M
     std::unordered_map<std::string, std::uint32_t> direct_upstream_indices;
     direct_upstream_indices.reserve((config.http.servers.size() * 2) + 4);
 
+    std::unordered_map<std::string, std::uint32_t> static_root_indices;
+    static_root_indices.reserve(8);
+
     std::unordered_map<std::string, config::SourceLocation> seen_server_names;
     seen_server_names.reserve(config.http.servers.size() * 2);
 
@@ -322,6 +327,7 @@ std::expected<RuntimeConfig, RuntimeError> RuntimeBuilder::build(const config::M
                 LocationRuntime runtime_location;
                 runtime_location.location = location.location;
                 runtime_location.pattern = location.pattern;
+                runtime_location.kind = LocationHandlerKind::Script;
                 runtime_location.gzip = make_gzip_runtime(location.gzip);
                 runtime_location.client_max_body_size = location.client_max_body_size;
                 runtime_location.script_max_heap_size = location.script_max_heap_size;
@@ -360,6 +366,115 @@ std::expected<RuntimeConfig, RuntimeError> RuntimeBuilder::build(const config::M
                 if (!runtime_location.const_package) {
                     return std::unexpected(make_error(location.location, "failed to build script constants"));
                 }
+                runtime_server.locations.push_back(std::move(runtime_location));
+                continue;
+            }
+
+            if (location.kind == config::LocationKind::StaticFile) {
+                LocationRuntime runtime_location;
+                runtime_location.location = location.static_file.location;
+                runtime_location.pattern = location.pattern;
+                runtime_location.kind = LocationHandlerKind::StaticFile;
+                runtime_location.gzip = make_gzip_runtime(location.gzip);
+                runtime_location.client_max_body_size = location.client_max_body_size;
+                runtime_location.script_max_heap_size = location.script_max_heap_size;
+                const std::uint32_t location_index = static_cast<std::uint32_t>(runtime_server.locations.size());
+
+                std::vector<std::string> path_var_names;
+                route_definer.path_var_names_out = &path_var_names;
+                auto added = matcher_builder.add_route(runtime_location.pattern,
+                                                       LocationRoutePayload{.location_index = location_index});
+                if (!added) {
+                    route_definer.path_var_names_out = nullptr;
+                    return std::unexpected(make_error(location.location, std::move(added.error().message)));
+                }
+                route_definer.path_var_names_out = nullptr;
+
+                auto location_access_log =
+                        compile_access_log(runtime, location.access_log, runtime_server.access_log, path_var_names);
+                if (!location_access_log) {
+                    return std::unexpected(location_access_log.error());
+                }
+                runtime_location.access_log = *location_access_log;
+
+                std::uint32_t root_index = 0;
+                auto root_it = static_root_indices.find(location.static_file.root_dir);
+                if (root_it == static_root_indices.end()) {
+                    root_index = static_cast<std::uint32_t>(runtime.static_roots.size());
+                    static_root_indices.emplace(location.static_file.root_dir, root_index);
+                    runtime.static_roots.push_back(location.static_file.root_dir);
+                    runtime.static_root_locations.push_back(location.static_file.location);
+                } else {
+                    root_index = root_it->second;
+                }
+
+                runtime_location.static_file.root_dir = location.static_file.root_dir;
+                runtime_location.static_file.root_index = root_index;
+                runtime_location.static_file.default_type = location.static_settings.default_type;
+                runtime_location.static_file.cache_control = location.static_settings.cache_control;
+                runtime_location.static_file.send_timeout = location.static_settings.send_timeout;
+                runtime_location.static_file.read_chunk_size = location.static_settings.read_chunk_size;
+                runtime_location.static_file.mime_types.reserve(location.static_settings.mime_types.size());
+                for (const auto &mapping: location.static_settings.mime_types) {
+                    runtime_location.static_file.mime_types.push_back(StaticMimeTypeRuntime{
+                            .extension = mapping.extension,
+                            .mime_type = mapping.mime_type,
+                    });
+                }
+                std::sort(runtime_location.static_file.mime_types.begin(),
+                          runtime_location.static_file.mime_types.end(),
+                          [](const StaticMimeTypeRuntime &left, const StaticMimeTypeRuntime &right) {
+                              return left.extension < right.extension;
+                          });
+
+                bool has_template = false;
+                for (const auto &candidate: location.static_file.candidates) {
+                    if (candidate.is_template) {
+                        has_template = true;
+                        break;
+                    }
+                }
+                runtime_location.static_file.has_templates = has_template;
+
+                std::unique_ptr<fiber::http_script::ConstPackage::Builder> constants;
+                std::unique_ptr<fiber::http_script::RouteScriptExtension::CompileScope> compile_scope;
+                if (has_template) {
+                    ensure_script_library(runtime);
+                    constants = std::make_unique<fiber::http_script::ConstPackage::Builder>();
+                    compile_scope = std::make_unique<fiber::http_script::RouteScriptExtension::CompileScope>(
+                            *runtime.route_script_extension, *constants, path_var_names, false);
+                }
+
+                runtime_location.static_file.candidates.reserve(location.static_file.candidates.size());
+                for (const auto &candidate: location.static_file.candidates) {
+                    StaticFileCandidateRuntime runtime_candidate;
+                    runtime_candidate.literal = candidate.source;
+                    if (candidate.is_template) {
+                        auto compiled =
+                                fiber::script::compile_template_string(*runtime.script_library, candidate.source);
+                        if (!compiled) {
+                            return std::unexpected(
+                                    make_error(location.static_file.location,
+                                               "static_file template compile error: " + compiled.error().message));
+                        }
+                        if (compiled->contains_async()) {
+                            return std::unexpected(make_error(location.static_file.location,
+                                                              "static_file template must be synchronous"));
+                        }
+                        runtime_candidate.template_script =
+                                std::make_shared<fiber::script::Script>(std::move(*compiled));
+                    }
+                    runtime_location.static_file.candidates.push_back(std::move(runtime_candidate));
+                }
+
+                if (has_template) {
+                    runtime_location.const_package = constants->build();
+                    if (!runtime_location.const_package) {
+                        return std::unexpected(
+                                make_error(location.static_file.location, "failed to build static_file constants"));
+                    }
+                }
+
                 runtime_server.locations.push_back(std::move(runtime_location));
                 continue;
             }

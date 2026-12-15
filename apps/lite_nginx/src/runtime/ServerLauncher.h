@@ -24,6 +24,10 @@ class ConnectionPool;
 class UpstreamRegistry;
 } // namespace fiber::lite_nginx::upstream
 
+namespace fiber::lite_nginx::static_file {
+class FileThreadPool;
+} // namespace fiber::lite_nginx::static_file
+
 namespace fiber::lite_nginx::runtime {
 
 class DnsService;
@@ -56,6 +60,7 @@ private:
     std::unique_ptr<upstream::ConnectionPool> connection_pool_{};
     std::unique_ptr<DnsService> dns_{};
     std::unique_ptr<HttpScriptServicesImpl> script_services_{};
+    std::unique_ptr<static_file::FileThreadPool> file_thread_pool_{};
     std::unique_ptr<fiber::event::EventLoopGroup> worker_group_;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     std::unique_ptr<fiber::quic::QuicQlogDirectoryFactory> qlog_factory_;

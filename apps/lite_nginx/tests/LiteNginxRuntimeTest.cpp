@@ -5648,7 +5648,7 @@ http {
 )",
                                                                             "mutual_exclusive.conf");
     ASSERT_FALSE(config.has_value());
-    EXPECT_NE(config.error().message.find("only one of proxy_pass or script_file"), std::string::npos);
+    EXPECT_NE(config.error().message.find("only one of proxy_pass, script_file, or static_file"), std::string::npos);
 }
 
 TEST(LiteNginxRuntimeTest, ScriptFileLocationResolvesPathVar) {

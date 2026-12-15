@@ -10,8 +10,8 @@ is intentional and affects both supported syntax and matching behavior.
 
 ## Status
 
-- Config parsing, semantic validation, runtime compilation, and reverse proxy
-  forwarding are implemented.
+- Config parsing, semantic validation, runtime compilation, reverse proxy
+  forwarding, script execution, and static file serving are implemented.
 - The current executable can bind configured listeners, select `server` by
   exact `Host`, match `location`, and proxy to upstream HTTP/1.1 backends.
 - Named upstreams support round-robin peer selection. Direct and named targets
@@ -86,6 +86,9 @@ Validate a custom config file:
   channel is aborted.
 - Support request/response streaming instead of whole-body buffering.
 - Optionally gzip eligible responses across downstream HTTP/1.1, HTTP/2, and HTTP/3.
+- Serve static files with multi-candidate fallback, MIME resolution,
+  conditional caching (`ETag`/`Last-Modified`/`304`), byte-range responses
+  (`206`/`416`), and async thread-pool streaming.
 - Map upstream connect/read/write failures into standard gateway errors.
 
 ## Supported Configuration Syntax
@@ -109,8 +112,9 @@ Supported lexical rules:
 
 ### File Paths and `include`
 
-Paths referenced by a config directive - `script_file`, `certificate`,
-`certificate_key`, and the target of `include` - are resolved as:
+Paths referenced by a config directive - `script_file`, `static_file` root
+directory, `certificate`, `certificate_key`, and the target of `include` - are
+resolved as:
 
 - **Absolute** paths (leading `/`) are used as-is.
 - **Relative** paths are resolved against the directory of the config file that
@@ -144,6 +148,13 @@ Top level:
 - `gzip on|off;`, `gzip_types <mime-type>...;`, `gzip_min_length <size>;`, and
   `gzip_comp_level <1..9>;` - response compression settings inherited independently by
   `server` and `location`.
+- `file_io_threads <n>;` - worker thread count for the async static-file I/O pool
+  (started only when at least one `static_file` location is configured; defaults to
+  `clamp(worker_processes, 2, 4)`).
+- `default_type <mime-type>;`, `types { <mime-type> <ext>...; }`,
+  `static_cache_control <value>|off;`, `static_send_timeout <duration>;`, and
+  `static_read_chunk_size <size>;` - static-file settings inherited by `server` and
+  `location`.
 - `listen <port>;`
 - `listen <port> ssl;`
 - `listen <port> ssl http3;`
@@ -185,6 +196,9 @@ Top level:
 - `script_max_heap_size <size>;`
 - `gzip on|off;`, `gzip_types <mime-type>...;`, `gzip_min_length <size>;`, and
   `gzip_comp_level <1..9>;`
+- `default_type <mime-type>;`, `types { <mime-type> <ext>...; }`,
+  `static_cache_control <value>|off;`, `static_send_timeout <duration>;`, and
+  `static_read_chunk_size <size>;`
 - `server_name <name> [name ...];`
 - `certificate <path>;`
 - `certificate_key <path>;`
@@ -218,7 +232,13 @@ Top level:
 - `proxy_buffering on|off;`
 - `proxy_buffering <buffer-size> <low-water>;`
 - `script_file <path>;` - handle the request with a compiled script instead of proxying
-  (mutually exclusive with `proxy_pass`).
+  (mutually exclusive with `proxy_pass` and `static_file`).
+- `static_file <root_dir> <file_path> [fallback_path ...];` - serve a regular file
+  beneath the static directory `<root_dir>`, trying each candidate path in order
+  (mutually exclusive with `proxy_pass` and `script_file`).
+- `default_type <mime-type>;`, `types { <mime-type> <ext>...; }`,
+  `static_cache_control <value>|off;`, `static_send_timeout <duration>;`, and
+  `static_read_chunk_size <size>;`
 
 `proxy_read_timeout` (default `60s`) is shared by upstream response reads and
 client request-body reads while forwarding a `proxy_pass` upload. An upstream
@@ -289,9 +309,65 @@ without waiting for the gzip output buffer to fill. `gzip_static`, `gunzip`, `gz
 `gzip_disable`, `gzip_proxied`, and `gzip_vary` are not supported.
 
 Gzip is an application-owned response-writer decorator. The dispatcher passes the same explicit
-writer through generated responses, scripts, `http.proxyPass`, direct proxying, and body piping;
-the shared `HttpExchange` and its HTTP/1.1, HTTP/2, and HTTP/3 transports remain unaware of gzip
-and receive only the transformed headers and bytes.
+writer through generated responses, scripts, `http.proxyPass`, direct proxying, static files, and
+body piping; the shared `HttpExchange` and its HTTP/1.1, HTTP/2, and HTTP/3 transports remain
+unaware of gzip and receive only the transformed headers and bytes.
+
+### Static File Serving
+
+A `static_file` location serves regular files from a fixed root directory using one or more
+candidate relative paths:
+
+```nginx
+location /docs/*tail {
+    static_file ./public/docs "${$path.tail}" "${$path.tail}/index.html";
+}
+
+location /*tail {
+    static_file ./dist "${$path.tail}" "${$path.tail}/index.html" "index.html";
+    static_cache_control "public, max-age=300";
+}
+```
+
+- **Root directory**: the first argument must be a static path (no variables). Relative paths
+  resolve against the directory of the config file containing the directive. Root directories are
+  deduplicated and pre-opened as `O_DIRECTORY` descriptors at server startup (`--check-config`
+  validates syntax and templates without requiring the directories to exist yet).
+- **Candidate paths & fallback**: each argument after `<root_dir>` may be a literal or a
+  synchronous `${...}` script template (compiled with `RouteScriptExtension`, so `$path.<name>`
+  captures are checked at compile time). Candidates are tried in order: the first existing regular
+  file (`S_ISREG`) is served. Missing files, empty paths, and directories advance to the next
+  candidate; if none match, `404 Not Found` is returned. This single mechanism covers direct
+  lookups, directory index files (`"${$path.tail}/index.html"`), conditional JS expressions, and
+  SPA fallback (`"index.html"`).
+- **Path containment & security**: each evaluated candidate strips leading `/` and collapses
+  repeated `/`, and immediately rejects NUL bytes or `..` segments with `403 Forbidden` without
+  falling back to later candidates. File opens run relative to the pre-opened root `dirfd` using
+  Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (automatically falling back to
+  component-wise `openat(..., O_NOFOLLOW)` if `openat2` is unavailable). Symlinks escaping the
+  root directory, permission errors (`EACCES`), and non-regular files (such as FIFOs or devices,
+  opened with `O_NONBLOCK` to avoid blocking) return `403 Forbidden`.
+- **HTTP methods & headers**: only `GET` and `HEAD` are allowed; other methods return
+  `405 Method Not Allowed` with `Allow: GET, HEAD`. `HEAD` returns full headers and
+  `Content-Length` without reading file data.
+- **MIME types**: resolved from the actually matched file's extension (case-insensitive) via an
+  inherited `types { <mime-type> <ext>...; }` override map, then a built-in table of common web
+  types, falling back to `default_type` (default `application/octet-stream`).
+- **Caching & conditional requests**: responses include `ETag` (`"<hex-mtime>-<hex-size>"`),
+  `Last-Modified` (IMF-fixdate), `Accept-Ranges: bytes`, and optional `Cache-Control` via
+  `static_cache_control` (`off` clears an inherited value). `If-None-Match` (weak comparison,
+  including `*` and gzip-weakened `W/"..."` tags) takes precedence over `If-Modified-Since` per
+  RFC 9110 and returns `304 Not Modified`.
+- **Byte ranges & gzip**: single byte ranges (`Range: bytes=start-end`, `bytes=start-`,
+  `bytes=-suffix`) with optional `If-Range` (strong ETag or exact HTTP-date) return
+  `206 Partial Content` with `Content-Range`, or `416 Range Not Satisfiable` (`Content-Range:
+  bytes */<size>`) when unsatisfiable. When `gzip` is enabled, eligible `200` responses compress
+  transparently (weakening the strong ETag and stripping `Accept-Ranges`), while `206` and `304`
+  bypass compression automatically.
+- **Async I/O & streaming**: blocking file operations (`openat2`, `fstat`, `pread`) run on an
+  internal `FileThreadPool` (`file_io_threads`) so worker event loops (including HTTP/2 and HTTP/3
+  QUIC timers) never block on disk I/O. Bodies stream in fixed chunks (`static_read_chunk_size`,
+  default `32k`, range `4k`..`4m`) with `static_send_timeout` (default `60s`) and backpressure.
 
 ## Logging
 
@@ -449,6 +525,9 @@ The directive target is either a named upstream (`@backend` / `backend`) or an a
   IP literal (no server name for SNI) is not supported.
 - `rewrite_path` accepts a literal absolute path or a synchronous `${...}` template.
   Its result must be a valid absolute URI path and cannot contain `?` or `#`.
+- `static_file` requires a static root directory (no variables) followed by one or more literal or
+  synchronous `${...}` relative path candidates. Multi-range `Range` headers fall back to `200 OK`,
+  and directory listing (`autoindex`) is not supported.
 - Script constants in `${...}` are supported only by directives documented as templates; nginx
   variables are not interpreted.
 - `listen` is only valid in the `http` block.
@@ -486,6 +565,7 @@ proxy_pass https://example.com;
 rewrite_path "/v2/items/${$path.id}";
 reuse_connection off;
 proxy_set_header Host backend.internal;
+static_file ./public "${$path.tail}" "${$path.tail}/index.html";
 ```
 
 Examples that are not valid in V1:
@@ -497,6 +577,8 @@ proxy_pass upstream://backend$request_uri;
 proxy_pass http://example.com/api;
 proxy_pass https://10.0.0.1:8443;   # https needs a hostname for SNI
 rewrite_path relative/path;
+static_file "/srv/${$path.tenant}" "${$path.file}";  # root directory must be static
+static_file ./public;                                # missing file path candidate
 location ~ ^/api/ { }
 location @named { }
 rewrite ^/a/(.*)$ /b/$1 last;
@@ -601,6 +683,7 @@ apps/lite_nginx/
     config/
     runtime/
     proxy/
+    static_file/
     upstream/
   tests/
 ```
@@ -614,8 +697,10 @@ apps/lite_nginx/
   dispatch.
 - `src/proxy/`: proxy request forwarding, response relay, header filtering, and
   error mapping.
+- `src/static_file/`: async file I/O thread pool (`FileThreadPool`, `TpFile`),
+  MIME resolution, and static file HTTP handler.
 - `src/upstream/`: upstream registry, peer selection, and keepalive pool access.
-- `tests/`: config/runtime/proxy tests.
+- `tests/`: config/runtime/proxy/static-file tests.
 
 ## Module Responsibilities
 
@@ -623,6 +708,8 @@ apps/lite_nginx/
 - `config/`: lexer, parser, directive AST, semantic validation.
 - `runtime/`: immutable compiled config, server/location matching, and response writers.
 - `proxy/`: request forwarding, response relay, header filtering, error mapping.
+- `static_file/`: thread-pool async file open/read, root-directory containment,
+  MIME mapping, conditional caching, byte-range serving, and chunked streaming.
 - `upstream/`: upstream registry, peer selection, and connection pool access.
 
 ## Current Example
@@ -662,6 +749,11 @@ http {
         location /files/*tail {
             proxy_pass upstream://backend;
             proxy_buffering off;
+        }
+
+        location /static/*tail {
+            static_file ./public "${$path.tail}" "${$path.tail}/index.html";
+            static_cache_control "public, max-age=300";
         }
     }
 }
