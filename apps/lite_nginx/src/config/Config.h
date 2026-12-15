@@ -139,6 +139,7 @@ struct MimeTypeMapping {
 inline constexpr std::size_t kDefaultStaticReadChunkSize = static_cast<std::size_t>(32) * 1024;
 inline constexpr std::size_t kMinStaticReadChunkSize = static_cast<std::size_t>(4) * 1024;
 inline constexpr std::size_t kMaxStaticReadChunkSize = static_cast<std::size_t>(4) * 1024 * 1024;
+inline constexpr std::size_t kMaxMimeExtensionLength = 32;
 
 struct StaticSettings {
     std::string default_type = "application/octet-stream";

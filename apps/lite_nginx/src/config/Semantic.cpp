@@ -413,7 +413,7 @@ void upsert_mime_type(std::vector<MimeTypeMapping> &mappings, std::string extens
 }
 
 bool valid_mime_extension(std::string_view ext) noexcept {
-    if (ext.empty()) {
+    if (ext.empty() || ext.size() > kMaxMimeExtensionLength) {
         return false;
     }
     for (char ch: ext) {
@@ -482,6 +482,10 @@ std::expected<bool, ConfigError> apply_static_directive(StaticSettingsBuilder &s
         } else {
             if (directive.args[0].empty()) {
                 return std::unexpected(make_error(directive, "static_cache_control must not be empty"));
+            }
+            if (directive.args[0].find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+                return std::unexpected(
+                        make_error(directive, "static_cache_control must not contain CR, LF, or NUL bytes"));
             }
             settings.cache_control = directive.args[0];
         }

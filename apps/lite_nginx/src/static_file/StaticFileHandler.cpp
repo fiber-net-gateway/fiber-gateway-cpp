@@ -3,13 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
-#include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <limits>
 #include <optional>
-#include <string>
 #include <string_view>
+#include <utility>
 
 #include <fiber/common/Assert.h>
 #include <fiber/common/IoError.h>
@@ -76,6 +77,7 @@ void apply_http3_alt_svc(const runtime::ListenerRuntime &listener, fiber::http::
 fiber::async::Task<void> send_error_response(fiber::http::HttpExchange &exchange,
                                              fiber::http::HttpResponseWriter response, int status_code,
                                              std::string_view body, const runtime::ListenerRuntime &listener,
+                                             std::chrono::milliseconds send_timeout,
                                              std::string_view extra_header_name = {},
                                              std::string_view extra_header_value = {}, std::string_view reason = {}) {
     fiber::http::HttpHeaders headers(exchange.pool());
@@ -86,39 +88,109 @@ fiber::async::Task<void> send_error_response(fiber::http::HttpExchange &exchange
     apply_http3_alt_svc(listener, headers);
 
     const bool has_body = exchange.response_has_body(status_code) && !body.empty();
-    auto header_res = co_await response.send_header({
-            .kind = fiber::http::OutgoingHeaderKind::Final,
-            .status_code = status_code,
-            .reason = reason,
-            .headers = &headers,
-            .body = fiber::http::HttpBodySpec::ContentLength(body.size()),
-            .end_stream = !has_body,
-    });
+    auto header_res = co_await response.send_header(
+            {
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = status_code,
+                    .reason = reason,
+                    .headers = &headers,
+                    .body = fiber::http::HttpBodySpec::ContentLength(body.size()),
+                    .end_stream = !has_body,
+            },
+            send_timeout);
     if (!header_res || !has_body) {
         co_return;
     }
-    (void) co_await response.write_all(reinterpret_cast<const std::uint8_t *>(body.data()), body.size(), true);
+    (void) co_await response.write_all(reinterpret_cast<const std::uint8_t *>(body.data()), body.size(), true,
+                                       send_timeout);
+}
+
+void write_2digits(char *dst, int value) noexcept {
+    dst[0] = static_cast<char>('0' + ((value / 10) % 10));
+    dst[1] = static_cast<char>('0' + (value % 10));
+}
+
+void write_4digits(char *dst, int value) noexcept {
+    dst[0] = static_cast<char>('0' + ((value / 1000) % 10));
+    dst[1] = static_cast<char>('0' + ((value / 100) % 10));
+    dst[2] = static_cast<char>('0' + ((value / 10) % 10));
+    dst[3] = static_cast<char>('0' + (value % 10));
 }
 
 std::string_view format_http_date(std::int64_t epoch_sec, char (&buf)[40]) noexcept {
-    static constexpr std::array<const char *, 7> kWeekdays{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    static constexpr std::array<const char *, 12> kMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static constexpr std::array<std::string_view, 7> kWeekdays{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr std::array<std::string_view, 12> kMonths{"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const time_t t = static_cast<time_t>(epoch_sec);
     struct tm gmt{};
     if (::gmtime_r(&t, &gmt) == nullptr) {
         return {};
     }
-    if (gmt.tm_wday < 0 || gmt.tm_wday >= 7 || gmt.tm_mon < 0 || gmt.tm_mon >= 12) {
+    const int year = gmt.tm_year + 1900;
+    if (gmt.tm_wday < 0 || gmt.tm_wday >= 7 || gmt.tm_mon < 0 || gmt.tm_mon >= 12 || year < 0 || year > 9999 ||
+        gmt.tm_mday < 0 || gmt.tm_mday > 99 || gmt.tm_hour < 0 || gmt.tm_hour > 99 || gmt.tm_min < 0 ||
+        gmt.tm_min > 99 || gmt.tm_sec < 0 || gmt.tm_sec > 99) {
         return {};
     }
-    const int written =
-            std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %02d:%02d:%02d GMT", kWeekdays[gmt.tm_wday], gmt.tm_mday,
-                          kMonths[gmt.tm_mon], gmt.tm_year + 1900, gmt.tm_hour, gmt.tm_min, gmt.tm_sec);
-    if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(buf)) {
+
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 chars)
+    const std::string_view wday = kWeekdays[gmt.tm_wday];
+    const std::string_view mon = kMonths[gmt.tm_mon];
+    std::memcpy(buf, wday.data(), 3);
+    buf[3] = ',';
+    buf[4] = ' ';
+    write_2digits(buf + 5, gmt.tm_mday);
+    buf[7] = ' ';
+    std::memcpy(buf + 8, mon.data(), 3);
+    buf[11] = ' ';
+    write_4digits(buf + 12, year);
+    buf[16] = ' ';
+    write_2digits(buf + 17, gmt.tm_hour);
+    buf[19] = ':';
+    write_2digits(buf + 20, gmt.tm_min);
+    buf[22] = ':';
+    write_2digits(buf + 23, gmt.tm_sec);
+    std::memcpy(buf + 25, " GMT", 4);
+    return {buf, 29};
+}
+
+std::string_view format_content_range_unsatisfiable(std::uint64_t total_size, char (&buf)[64]) noexcept {
+    static constexpr std::string_view kPrefix = "bytes */";
+    std::memcpy(buf, kPrefix.data(), kPrefix.size());
+    const auto [ptr, ec] = std::to_chars(buf + kPrefix.size(), buf + sizeof(buf), total_size);
+    if (ec != std::errc{}) {
+        return "bytes */0";
+    }
+    return {buf, static_cast<std::size_t>(ptr - buf)};
+}
+
+std::string_view format_content_range(std::uint64_t start, std::uint64_t end, std::uint64_t total_size,
+                                      char (&buf)[96]) noexcept {
+    static constexpr std::string_view kPrefix = "bytes ";
+    char *cur = buf;
+    char *const limit = buf + sizeof(buf);
+    std::memcpy(cur, kPrefix.data(), kPrefix.size());
+    cur += kPrefix.size();
+
+    auto r1 = std::to_chars(cur, limit, start);
+    if (r1.ec != std::errc{} || r1.ptr >= limit) {
         return {};
     }
-    return {buf, static_cast<std::size_t>(written)};
+    cur = r1.ptr;
+    *cur++ = '-';
+
+    auto r2 = std::to_chars(cur, limit, end);
+    if (r2.ec != std::errc{} || r2.ptr >= limit) {
+        return {};
+    }
+    cur = r2.ptr;
+    *cur++ = '/';
+
+    auto r3 = std::to_chars(cur, limit, total_size);
+    if (r3.ec != std::errc{}) {
+        return {};
+    }
+    return {buf, static_cast<std::size_t>(r3.ptr - buf)};
 }
 
 int parse_month(std::string_view mon) noexcept {
@@ -141,7 +213,7 @@ bool parse_fixed_digits(std::string_view text, std::size_t count, int &out) noex
         if (ch < '0' || ch > '9') {
             return false;
         }
-        value = value * 10 + (ch - '0');
+        value = (value * 10) + (ch - '0');
     }
     out = value;
     return true;
@@ -354,7 +426,7 @@ ByteRange parse_single_byte_range(std::string_view header_value, std::uint64_t f
         return {};
     }
     const std::string_view spec = trim_ows(header_value.substr(eq + 1));
-    if (spec.empty() || spec.find(',') != std::string_view::npos) {
+    if (spec.empty() || spec.contains(',')) {
         return {};
     }
     const std::size_t dash = spec.find('-');
@@ -409,26 +481,30 @@ ByteRange parse_single_byte_range(std::string_view header_value, std::uint64_t f
 bool evaluate_candidates(fiber::http::HttpExchange &exchange, const runtime::LocationRuntime &location,
                          const std::vector<std::pair<std::string_view, std::string_view>> &path_vars,
                          fiber::http_script::HttpScriptServices *services,
-                         fiber::http_script::ScriptConnectionInfo connection, std::vector<std::string> &out) {
+                         fiber::http_script::ScriptConnectionInfo connection, StaticCandidateBatch &out) {
     const auto &candidates = location.static_file.candidates;
     out.clear();
-    out.reserve(candidates.size());
 
     if (!location.static_file.has_templates) {
         for (const auto &candidate: candidates) {
-            out.push_back(candidate.literal);
+            if (!out.push_back(candidate.literal)) {
+                return false;
+            }
         }
         return true;
     }
 
     fiber::script::GcHeap heap(exchange.pool());
+    heap.set_max_bytes(location.script_max_heap_size);
     fiber::http_script::ScriptExchangeCtx ctx{exchange, heap, connection};
     ctx.set_path_vars(path_vars);
     ctx.set_services(services);
 
     for (const auto &candidate: candidates) {
         if (!candidate.template_script) {
-            out.push_back(candidate.literal);
+            if (!out.push_back(candidate.literal)) {
+                return false;
+            }
             continue;
         }
         auto result = candidate.template_script->exec_sync(fiber::script::JsValue::make_undefined(), &ctx, heap);
@@ -439,7 +515,9 @@ bool evaluate_candidates(fiber::http::HttpExchange &exchange, const runtime::Loc
         if (!fiber::script::std_lib::string_utf8_view(result.value(), view)) {
             return false;
         }
-        out.emplace_back(view.data(), view.size());
+        if (!out.push_back(view)) {
+            return false;
+        }
     }
     return true;
 }
@@ -456,23 +534,24 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
                           const std::vector<std::pair<std::string_view, std::string_view>> &path_vars,
                           fiber::http_script::HttpScriptServices *services,
                           const logging::RequestLogContext &log_context) const {
+    const std::chrono::milliseconds send_timeout = location.static_file.send_timeout;
+
     if (exchange.method() != fiber::http::HttpMethod::Get && exchange.method() != fiber::http::HttpMethod::Head) {
-        co_await send_error_response(exchange, response, 405, kMethodNotAllowedBody, listener, "Allow", "GET, HEAD");
+        co_await send_error_response(exchange, response, 405, kMethodNotAllowedBody, listener, send_timeout, "Allow",
+                                     "GET, HEAD");
         co_return;
     }
 
-    if (pool_ == nullptr || location.static_file.root_index >= roots_.size() ||
-        !roots_[location.static_file.root_index]) {
-        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
-        co_return;
-    }
+    FIBER_ASSERT(pool_ != nullptr);
+    FIBER_ASSERT(location.static_file.root_index < roots_.size());
+    FIBER_ASSERT(roots_[location.static_file.root_index] != nullptr);
 
-    std::vector<std::string> evaluated_candidates;
+    StaticCandidateBatch evaluated_candidates;
     if (!evaluate_candidates(exchange, location, path_vars, services, log_context.connection, evaluated_candidates)) {
         LOG(LOG_STATIC, ERROR) << "request_id=" << log_context.request_id
                                << " static_file template evaluation failed location="
                                << fiber::log::quoted(location.pattern);
-        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
+        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, send_timeout);
         co_return;
     }
 
@@ -482,15 +561,15 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         case StaticOpenStatus::Found:
             break;
         case StaticOpenStatus::NotFound:
-            co_await send_error_response(exchange, response, 404, kNotFoundBody, listener);
+            co_await send_error_response(exchange, response, 404, kNotFoundBody, listener, send_timeout);
             co_return;
         case StaticOpenStatus::Forbidden:
-            co_await send_error_response(exchange, response, 403, kForbiddenBody, listener);
+            co_await send_error_response(exchange, response, 403, kForbiddenBody, listener, send_timeout);
             co_return;
         case StaticOpenStatus::IoError:
             LOG(LOG_STATIC, WARN) << "request_id=" << log_context.request_id
                                   << " static_file open failed error=" << fiber::common::io_err_name(opened.error);
-            co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener);
+            co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, send_timeout);
             co_return;
     }
 
@@ -556,12 +635,8 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
             const ByteRange parsed_range = parse_single_byte_range(range_hdr->value_view(), meta.size);
             if (parsed_range.status == RangeParseStatus::Unsatisfiable) {
                 char cr_buf[64];
-                const int cr_len = std::snprintf(cr_buf, sizeof(cr_buf), "bytes */%llu",
-                                                 static_cast<unsigned long long>(meta.size));
-                const std::string_view cr_view = (cr_len > 0 && static_cast<std::size_t>(cr_len) < sizeof(cr_buf))
-                                                         ? std::string_view(cr_buf, static_cast<std::size_t>(cr_len))
-                                                         : std::string_view("bytes */0");
-                co_await send_error_response(exchange, response, 416, kRangeNotSatisfiableBody, listener,
+                const std::string_view cr_view = format_content_range_unsatisfiable(meta.size, cr_buf);
+                co_await send_error_response(exchange, response, 416, kRangeNotSatisfiableBody, listener, send_timeout,
                                              "Content-Range", cr_view, "Range Not Satisfiable");
                 co_return;
             }
@@ -574,8 +649,8 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         }
     }
 
-    const std::string_view mime_type =
-            resolve_mime_type(opened.matched_path, location.static_file.mime_types, location.static_file.default_type);
+    const std::string_view mime_type = resolve_mime_type_by_extension(
+            opened.matched_ext.view(), location.static_file.mime_types, location.static_file.default_type);
 
     fiber::http::HttpHeaders headers(exchange.pool());
     headers.set("Content-Type", mime_type);
@@ -591,11 +666,9 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
     }
     if (status_code == 206) {
         char cr_buf[96];
-        const int cr_len = std::snprintf(
-                cr_buf, sizeof(cr_buf), "bytes %llu-%llu/%llu", static_cast<unsigned long long>(range_start),
-                static_cast<unsigned long long>(range_end), static_cast<unsigned long long>(meta.size));
-        if (cr_len > 0 && static_cast<std::size_t>(cr_len) < sizeof(cr_buf)) {
-            headers.set("Content-Range", std::string_view(cr_buf, static_cast<std::size_t>(cr_len)));
+        const std::string_view cr_view = format_content_range(range_start, range_end, meta.size, cr_buf);
+        if (!cr_view.empty()) {
+            headers.set("Content-Range", cr_view);
         }
     }
     apply_http3_alt_svc(listener, headers);
@@ -611,7 +684,7 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
                     .body = fiber::http::HttpBodySpec::ContentLength(content_length),
                     .end_stream = !send_body,
             },
-            location.static_file.send_timeout);
+            send_timeout);
     if (!header_res || !send_body) {
         co_return;
     }
@@ -625,11 +698,12 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
                                               ? configured_chunk - fiber::mem::kIoBufControlBlockSize
                                               : configured_chunk;
 
+    fiber::mem::IoBuf reusable_buf;
     std::uint64_t remaining = content_length;
     while (remaining > 0) {
         const std::size_t to_read =
                 static_cast<std::size_t>(std::min<std::uint64_t>(remaining, static_cast<std::uint64_t>(aligned_chunk)));
-        auto read_res = co_await file.read(to_read);
+        auto read_res = co_await file.read(to_read, std::exchange(reusable_buf, {}));
         if (!read_res) {
             LOG(LOG_STATIC, WARN) << "request_id=" << log_context.request_id
                                   << " static_file read failed error=" << fiber::common::io_err_name(read_res.error());
@@ -647,6 +721,11 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         }
         remaining -= buf.readable();
 
+        fiber::mem::IoBuf keep;
+        if (remaining > 0) {
+            keep = buf;
+        }
+
         fiber::mem::IoBufChain chain;
         if (!chain.append(std::move(buf))) {
             (void) response.abort(fiber::common::IoErr::NoMem);
@@ -655,9 +734,12 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         if (remaining == 0) {
             chain.mark_complete();
         }
-        auto write_res = co_await response.write_all(std::move(chain), location.static_file.send_timeout);
+        auto write_res = co_await response.write_all(std::move(chain), send_timeout);
         if (!write_res) {
             co_return;
+        }
+        if (keep && keep.unique()) {
+            reusable_buf = std::move(keep);
         }
     }
 }

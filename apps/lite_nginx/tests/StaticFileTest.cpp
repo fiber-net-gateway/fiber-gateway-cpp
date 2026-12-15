@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -399,7 +400,10 @@ TEST(StaticFileTpFileTest, RejectsOverlappingReadsWithBusy) {
     fiber::event::EventLoop loop;
     fiber::common::IoErr second_err = fiber::common::IoErr::None;
     std::size_t winner_index = 99;
+    std::promise<void> done;
+    auto done_future = done.get_future();
 
+    std::thread loop_thread([&]() { loop.run(); });
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         auto opened = co_await TpFile::open(pool, file_path.string());
         EXPECT_TRUE(opened.has_value());
@@ -417,12 +421,19 @@ TEST(StaticFileTpFileTest, RejectsOverlappingReadsWithBusy) {
                     second_err = res.error();
                 }
             }
+            // Moving TpFile after canceling an in-flight read must not assert even if the
+            // background worker has not finished unwinding pread() yet.
+            TpFile moved = std::move(file);
+            EXPECT_TRUE(moved.valid());
         }
-        loop.stop();
+        done.set_value();
     });
 
-    loop.run();
+    done_future.wait();
+    // Drain pool while the EventLoop is still running so canceled callbacks execute cleanly.
     pool.shutdown();
+    loop.stop();
+    loop_thread.join();
 
     EXPECT_EQ(winner_index, 1U);
     EXPECT_EQ(second_err, fiber::common::IoErr::Busy);
@@ -437,6 +448,10 @@ TEST(StaticFileTpFileTest, AwaiterDestructionCancelsCleanlyUnderStress) {
     pool.start();
 
     fiber::event::EventLoop loop;
+    std::promise<void> done;
+    auto done_future = done.get_future();
+
+    std::thread loop_thread([&]() { loop.run(); });
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         auto root_res = RootDirHandle::open(tmp.path.string());
         EXPECT_TRUE(root_res.has_value());
@@ -455,21 +470,25 @@ TEST(StaticFileTpFileTest, AwaiterDestructionCancelsCleanlyUnderStress) {
                         []() { return fiber::async::sleep(0ms); });
             }
 
-            // Open a file, start a ReadAwaiter, and immediately cancel & destroy both ReadAwaiter and TpFile.
+            // Open a file, start a ReadAwaiter, and immediately cancel & move/destroy TpFile.
             auto opened = co_await TpFile::open(pool, file_path.string());
             EXPECT_TRUE(opened.has_value());
             if (opened) {
                 TpFile file = std::move(*opened);
                 (void) co_await fiber::async::when_any([&]() { return file.read(65536); },
                                                        []() { return fiber::async::sleep(0ms); });
+                TpFile moved = std::move(file);
+                EXPECT_TRUE(moved.valid());
             }
         }
-        loop.stop();
+        done.set_value();
     });
 
-    loop.run();
-    // Must drain all canceled in-flight ops cleanly with no UAF or leaks.
+    done_future.wait();
+    // Drain all canceled in-flight ops while loop_thread is still running (no deadlock, UAF, or leaks).
     pool.shutdown();
+    loop.stop();
+    loop_thread.join();
 }
 
 // --- Config & RuntimeBuilder tests ---
@@ -606,6 +625,32 @@ TEST(StaticFileConfigTest, RejectsInvalidStaticFileConfigs) {
         auto rt = RuntimeBuilder::build(*cfg);
         EXPECT_FALSE(rt.has_value());
     }
+    // Overlong MIME extension (> 32 chars) rejected at semantic validation
+    {
+        auto cfg = ConfigLoader::load_from_string(R"(
+            http {
+                listen 8080;
+                types {
+                    application/x-long aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+                }
+                server {
+                    server_name localhost;
+                    location /*tail { static_file /tmp "${$path.tail}"; }
+                }
+            }
+        )",
+                                                  "long_ext.conf");
+        EXPECT_FALSE(cfg.has_value());
+    }
+    // CR/LF inside static_cache_control rejected
+    {
+        auto cfg = ConfigLoader::load_from_string(
+                "http {\n  listen 8080;\n  server {\n    server_name localhost;\n"
+                "    location /*tail {\n      static_file /tmp \"${$path.tail}\";\n"
+                "      static_cache_control \"public\r\nX-Injected: 1\";\n    }\n  }\n}\n",
+                "crlf_cache_control.conf");
+        EXPECT_FALSE(cfg.has_value());
+    }
 }
 
 TEST(StaticFileRuntimeTest, StartupFailsIfRootDirMissing) {
@@ -704,10 +749,20 @@ TEST(StaticFileRuntimeTest, ServesFilesFallbackHead405MimeAndCacheControl) {
         EXPECT_EQ(r.body, "<h1>Root Index</h1>");
     }
 
-    // 4. Strict 404 when no fallback matches
+    // 4. Strict 404 when no fallback matches (including trailing slash on regular file)
     {
         auto r = send_request(harness.port(),
                               "GET /strict/missing.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 404 Not Found");
+    }
+    {
+        auto r = send_request(harness.port(),
+                              "GET /strict/app.js/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 404 Not Found");
+    }
+    {
+        auto r = send_request(harness.port(),
+                              "GET /strict/app.js/. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_EQ(r.status_line, "HTTP/1.1 404 Not Found");
     }
 
@@ -760,8 +815,36 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
     fs::create_symlink(secret, root / "escape_link.txt", ec);
     ASSERT_FALSE(ec) << ec.message();
 
+    fs::create_symlink("ok.txt", root / "in_root_link.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    const fs::path exec_only_dir = root / "exec_only";
+    write_bytes(exec_only_dir / "index.html", "exec-only-index");
+    ASSERT_EQ(::chmod(exec_only_dir.c_str(), 0111), 0);
+    struct ChmodRestore {
+        fs::path dir;
+        ~ChmodRestore() { (void) ::chmod(dir.c_str(), 0755); }
+    } chmod_restore{exec_only_dir};
+
     const fs::path fifo_path = root / "named_pipe";
     ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0644), 0);
+
+    const fs::path sock_path = root / "test.sock";
+    const int unix_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(unix_fd, 0);
+    struct UnixSocketGuard {
+        int fd = -1;
+        ~UnixSocketGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } unix_guard{unix_fd};
+    sockaddr_un un_addr{};
+    un_addr.sun_family = AF_UNIX;
+    ASSERT_LT(sock_path.string().size(), sizeof(un_addr.sun_path));
+    std::memcpy(un_addr.sun_path, sock_path.c_str(), sock_path.string().size() + 1);
+    ASSERT_EQ(::bind(unix_fd, reinterpret_cast<sockaddr *>(&un_addr), sizeof(un_addr)), 0);
 
     const std::uint16_t port = reserve_loopback_port();
     ASSERT_NE(port, 0);
@@ -776,7 +859,7 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
                        "    location /*tail {\n"
                        "      static_file \"" +
                        root.string() +
-                       "\" \"${$path.tail}\" \"fallback.txt\";\n"
+                       "\" \"${$path.tail}\" \"${$path.tail}/index.html\" \"fallback.txt\";\n"
                        "    }\n"
                        "  }\n}\n";
 
@@ -788,10 +871,14 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
     StaticRuntimeHarness harness(*rt);
     ASSERT_NE(harness.port(), 0);
 
-    // 1. Traversal via $query must return 403 and NOT fall back to fallback.txt
+    // 1. Traversal via $query (with or without trailing slash) must return 403 and NOT fall back
     {
         auto r = send_request(harness.port(),
                               "GET /q?f=../secret.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
+    }
+    {
+        auto r = send_request(harness.port(), "GET /q?f=../ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
     }
 
@@ -802,16 +889,41 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
         EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
     }
 
-    // 3. FIFO must NOT hang and must return 403
+    // 3. FIFO and Unix domain socket must NOT hang/500 and must return 403
     {
         auto r = send_request(harness.port(),
                               "GET /named_pipe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
     }
+    {
+        auto r =
+                send_request(harness.port(), "GET /test.sock HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
+    }
 
-    // 4. Legitimate file still succeeds
+    // 4. Execute-only (0111) directory still advances to its index.html fallback
+    {
+        auto r =
+                send_request(harness.port(), "GET /exec_only HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(r.body, "exec-only-index");
+    }
+    {
+        auto r = send_request(harness.port(),
+                              "GET /exec_only/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(r.body, "exec-only-index");
+    }
+
+    // 5. Legitimate file and in-root symlink succeed
     {
         auto r = send_request(harness.port(), "GET /ok.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(r.body, "safe");
+    }
+    {
+        auto r = send_request(harness.port(),
+                              "GET /in_root_link.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
         EXPECT_EQ(r.body, "safe");
     }

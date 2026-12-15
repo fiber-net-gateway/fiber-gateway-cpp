@@ -5,13 +5,14 @@
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <new>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
-#if defined(__linux__)
+#ifdef __linux__
 #include <sys/syscall.h>
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
@@ -36,13 +37,25 @@ enum class PathNormStatus : std::uint8_t {
     Ok,
     Empty,
     Invalid,
+    TooLong,
 };
 
-PathNormStatus normalize_relative_path(std::string_view input, std::string &out) {
-    out.clear();
-    if (input.find('\0') != std::string_view::npos) {
+#ifdef O_PATH
+constexpr int kOpenDirSearchFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+constexpr int kOpenDirSearchFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+#endif
+
+PathNormStatus normalize_relative_path(std::string_view input, char *out_buf, std::size_t out_cap,
+                                       std::size_t &out_len) noexcept {
+    out_len = 0;
+    if (input.contains('\0')) {
         return PathNormStatus::Invalid;
     }
+
+    const bool trailing_slash = !input.empty() && input.back() == '/';
+    bool last_seg_was_dot = false;
+    bool too_long = false;
 
     std::size_t pos = 0;
     while (pos < input.size()) {
@@ -58,17 +71,62 @@ PathNormStatus normalize_relative_path(std::string_view input, std::string &out)
         pos = end;
 
         if (seg == ".") {
+            last_seg_was_dot = true;
             continue;
         }
         if (seg == "..") {
             return PathNormStatus::Invalid;
         }
-        if (!out.empty()) {
-            out.push_back('/');
+        last_seg_was_dot = false;
+
+        if (too_long) {
+            // Keep scanning remaining segments so a trailing ".." still returns Invalid (403).
+            continue;
         }
-        out.append(seg.data(), seg.size());
+        const std::size_t sep = out_len > 0 ? 1 : 0;
+        if (seg.size() > out_cap || out_len + sep + seg.size() >= out_cap) {
+            too_long = true;
+            continue;
+        }
+        if (sep != 0) {
+            out_buf[out_len++] = '/';
+        }
+        std::memcpy(out_buf + out_len, seg.data(), seg.size());
+        out_len += seg.size();
     }
-    return out.empty() ? PathNormStatus::Empty : PathNormStatus::Ok;
+
+    if (too_long) {
+        out_len = 0;
+        return PathNormStatus::TooLong;
+    }
+    if (out_len == 0 || trailing_slash || last_seg_was_dot) {
+        out_len = 0;
+        return PathNormStatus::Empty;
+    }
+    out_buf[out_len] = '\0';
+    return PathNormStatus::Ok;
+}
+
+void extract_lower_extension(std::string_view file_path, MatchedExtension &out) noexcept {
+    out.length = 0;
+    const std::size_t slash = file_path.rfind('/');
+    const std::string_view base = slash == std::string_view::npos ? file_path : file_path.substr(slash + 1);
+    const std::size_t dot = base.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= base.size()) {
+        return;
+    }
+    const std::string_view raw_ext = base.substr(dot + 1);
+    if (raw_ext.empty() || raw_ext.size() > config::kMaxMimeExtensionLength) {
+        return;
+    }
+    for (std::size_t i = 0; i < raw_ext.size(); ++i) {
+        char ch = raw_ext[i];
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        out.data[i] = ch;
+    }
+    out.length = static_cast<std::uint8_t>(raw_ext.size());
 }
 
 FileMeta stat_to_meta(const struct stat &st) noexcept {
@@ -80,7 +138,42 @@ FileMeta stat_to_meta(const struct stat &st) noexcept {
     return meta;
 }
 
-int open_beneath_fallback(int root_fd, std::string_view rel_path) noexcept {
+#if defined(FIBER_HAS_LINUX_OPENAT2) && defined(SYS_openat2)
+enum class Openat2Support : std::uint8_t {
+    Unknown,
+    Supported,
+    Unsupported,
+};
+
+bool is_openat2_supported(int root_fd) noexcept {
+    static std::atomic<Openat2Support> support{Openat2Support::Unknown};
+    const Openat2Support cur = support.load(std::memory_order_acquire);
+    if (cur != Openat2Support::Unknown) {
+        return cur == Openat2Support::Supported;
+    }
+    struct open_how how{};
+#ifdef O_PATH
+    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+    how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    const long fd = ::syscall(SYS_openat2, root_fd, ".", &how, sizeof(how));
+    if (fd >= 0) {
+        ::close(static_cast<int>(fd));
+        support.store(Openat2Support::Supported, std::memory_order_release);
+        return true;
+    }
+    if (errno == ENOSYS || errno == EPERM) {
+        support.store(Openat2Support::Unsupported, std::memory_order_release);
+        return false;
+    }
+    // Transient errors (e.g. EMFILE) do not permanently disable openat2.
+    return false;
+}
+#endif
+
+int open_beneath_fallback(int root_fd, std::string_view rel_path, bool dir_only) noexcept {
     int cur_fd = root_fd;
     bool own_cur = false;
     std::size_t pos = 0;
@@ -101,10 +194,10 @@ int open_beneath_fallback(int root_fd, std::string_view rel_path) noexcept {
         seg_buf[seg.size()] = '\0';
 
         int next_fd = -1;
-        if (is_last) {
+        if (is_last && !dir_only) {
             next_fd = ::openat(cur_fd, seg_buf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         } else {
-            next_fd = ::openat(cur_fd, seg_buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            next_fd = ::openat(cur_fd, seg_buf, kOpenDirSearchFlags);
         }
         const int saved_errno = errno;
         if (own_cur) {
@@ -126,24 +219,43 @@ int open_beneath_fallback(int root_fd, std::string_view rel_path) noexcept {
     return -1;
 }
 
-int open_beneath_fd(int root_fd, const std::string &rel_path) noexcept {
+int open_beneath_fd(int root_fd, const char *rel_path, std::size_t rel_len) noexcept {
 #if defined(FIBER_HAS_LINUX_OPENAT2) && defined(SYS_openat2)
-    static std::atomic<bool> openat2_unsupported{false};
-    if (!openat2_unsupported.load(std::memory_order_relaxed)) {
+    if (is_openat2_supported(root_fd)) {
         struct open_how how{};
         how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
         how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
-        const long fd = ::syscall(SYS_openat2, root_fd, rel_path.c_str(), &how, sizeof(how));
-        if (fd >= 0) {
-            return static_cast<int>(fd);
-        }
-        if (errno != ENOSYS && errno != EPERM) {
-            return -1;
-        }
-        openat2_unsupported.store(true, std::memory_order_relaxed);
+        const long fd = ::syscall(SYS_openat2, root_fd, rel_path, &how, sizeof(how));
+        return fd >= 0 ? static_cast<int>(fd) : -1;
     }
 #endif
-    return open_beneath_fallback(root_fd, rel_path);
+    return open_beneath_fallback(root_fd, {rel_path, rel_len}, false);
+}
+
+bool is_beneath_directory(int root_fd, const char *rel_path, std::size_t rel_len) noexcept {
+#if defined(FIBER_HAS_LINUX_OPENAT2) && defined(SYS_openat2)
+    if (is_openat2_supported(root_fd)) {
+        struct open_how how{};
+#ifdef O_PATH
+        how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+        how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK;
+#endif
+        how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+        const long fd = ::syscall(SYS_openat2, root_fd, rel_path, &how, sizeof(how));
+        if (fd >= 0) {
+            ::close(static_cast<int>(fd));
+            return true;
+        }
+        return false;
+    }
+#endif
+    const int fd = open_beneath_fallback(root_fd, {rel_path, rel_len}, true);
+    if (fd >= 0) {
+        ::close(fd);
+        return true;
+    }
+    return false;
 }
 
 void cancel_status(std::atomic<OpStatus> &status) noexcept {
@@ -167,10 +279,106 @@ void cancel_status(std::atomic<OpStatus> &status) noexcept {
 
 } // namespace
 
+void StaticCandidateBatch::clear() noexcept {
+    inline_len_ = 0;
+    heap_data_.clear();
+    using_heap_data_ = false;
+    heap_entries_.clear();
+    count_ = 0;
+}
+
+bool StaticCandidateBatch::push_back(std::string_view candidate) noexcept {
+    const std::size_t current_size = using_heap_data_ ? heap_data_.size() : inline_len_;
+    if (candidate.size() > std::numeric_limits<std::uint32_t>::max() ||
+        current_size > std::numeric_limits<std::uint32_t>::max() - candidate.size()) {
+        return false;
+    }
+
+    const Entry entry{
+            .offset = static_cast<std::uint32_t>(current_size),
+            .length = static_cast<std::uint32_t>(candidate.size()),
+    };
+
+    if (!using_heap_data_) {
+        if (inline_len_ + candidate.size() <= kInlineDataCapacity) {
+            if (!candidate.empty()) {
+                std::memcpy(inline_data_.data() + inline_len_, candidate.data(), candidate.size());
+                inline_len_ += candidate.size();
+            }
+        } else {
+            heap_data_.reserve(inline_len_ + candidate.size());
+            heap_data_.assign(inline_data_.data(), inline_len_);
+            heap_data_.append(candidate.data(), candidate.size());
+            using_heap_data_ = true;
+        }
+    } else {
+        heap_data_.append(candidate.data(), candidate.size());
+    }
+
+    if (count_ < kInlineMaxEntries) {
+        inline_entries_[count_] = entry;
+    } else {
+        if (count_ == kInlineMaxEntries) {
+            heap_entries_.reserve(kInlineMaxEntries * 2);
+            heap_entries_.assign(inline_entries_.begin(), inline_entries_.end());
+        }
+        heap_entries_.push_back(entry);
+    }
+    ++count_;
+    return true;
+}
+
+std::string_view StaticCandidateBatch::at(std::size_t index) const noexcept {
+    FIBER_ASSERT(index < count_);
+    const Entry entry = count_ <= kInlineMaxEntries ? inline_entries_[index] : heap_entries_[index];
+    return {data_ptr() + entry.offset, entry.length};
+}
+
+struct TpFile::ReadOp : FileThreadPool::Task {
+    fiber::event::EventLoop::NotifyEntry notify{};
+    FileThreadPool *pool = nullptr;
+    fiber::event::EventLoop *caller_loop = nullptr;
+    ReadAwaiter *awaiter = nullptr;
+    std::coroutine_handle<> continuation{};
+    SharedFile *handle = nullptr;
+    std::uint64_t offset = 0;
+    std::size_t size = 0;
+    fiber::mem::IoBuf reuse_buf{};
+    std::atomic<OpStatus> status{OpStatus::Running};
+    fiber::common::IoErr err = fiber::common::IoErr::None;
+    fiber::mem::IoBuf result_buf{};
+
+    void reset(FileThreadPool &p, fiber::event::EventLoop &loop, ReadAwaiter &w, std::coroutine_handle<> cont,
+               SharedFile *file_handle, std::uint64_t read_offset, std::size_t read_size,
+               fiber::mem::IoBuf reuse) noexcept {
+        run = &ReadOp::run_worker;
+        next = nullptr;
+        pool = &p;
+        caller_loop = &loop;
+        awaiter = &w;
+        continuation = cont;
+        handle = file_handle;
+        offset = read_offset;
+        size = read_size;
+        reuse_buf = std::move(reuse);
+        status.store(OpStatus::Running, std::memory_order_relaxed);
+        err = fiber::common::IoErr::None;
+        result_buf = fiber::mem::IoBuf{};
+    }
+
+    void request_cancel() noexcept { cancel_status(status); }
+    void finish_canceled() noexcept;
+    static void run_worker(FileThreadPool::Task *base) noexcept;
+    static void on_notify(ReadOp *op) noexcept;
+};
+
 struct TpFile::SharedFile {
     std::atomic<std::uint32_t> refs{1};
     int fd = -1;
     std::atomic<bool> in_flight{false};
+    // Embedded single-slot ReadOp; guarded exclusively by `in_flight` so
+    // streaming multi-chunk reads perform zero ReadOp heap allocations.
+    ReadOp read_op{};
 
     explicit SharedFile(int open_fd) noexcept : fd(open_fd) {}
 
@@ -186,6 +394,100 @@ struct TpFile::SharedFile {
         }
     }
 };
+
+void TpFile::ReadOp::finish_canceled() noexcept {
+    result_buf = fiber::mem::IoBuf{};
+    reuse_buf = fiber::mem::IoBuf{};
+    SharedFile *file_handle = std::exchange(handle, nullptr);
+    FileThreadPool *owner_pool = pool;
+    file_handle->in_flight.store(false, std::memory_order_release);
+    file_handle->release();
+    owner_pool->finish_op();
+}
+
+void TpFile::ReadOp::run_worker(FileThreadPool::Task *base) noexcept {
+    auto *op = static_cast<ReadOp *>(base);
+    if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
+        op->finish_canceled();
+        return;
+    }
+
+    fiber::mem::IoBuf buf = std::move(op->reuse_buf);
+    if (buf && buf.unique() && buf.capacity() >= op->size) {
+        buf.reset();
+    } else {
+        buf = fiber::mem::IoBuf::allocate(op->size);
+    }
+
+    if (!buf) {
+        op->err = fiber::common::IoErr::NoMem;
+    } else {
+        std::size_t total = 0;
+        while (total < op->size) {
+            if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
+                buf = fiber::mem::IoBuf{};
+                op->finish_canceled();
+                return;
+            }
+            const ssize_t n = ::pread(op->handle->fd, buf.writable_data() + total, op->size - total,
+                                      static_cast<off_t>(op->offset + total));
+            if (n > 0) {
+                total += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n == 0) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            op->err = fiber::common::io_err_from_errno(errno);
+            buf = fiber::mem::IoBuf{};
+            break;
+        }
+        if (op->err == fiber::common::IoErr::None) {
+            buf.commit(total);
+            op->result_buf = std::move(buf);
+        }
+    }
+
+    OpStatus expected = OpStatus::Running;
+    if (op->status.compare_exchange_strong(expected, OpStatus::ResumeQueued, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        op->caller_loop->post<ReadOp, &ReadOp::notify, &ReadOp::on_notify>(*op);
+        return;
+    }
+
+    FIBER_ASSERT(expected == OpStatus::Canceled);
+    op->finish_canceled();
+}
+
+void TpFile::ReadOp::on_notify(ReadOp *op) noexcept {
+    FIBER_ASSERT(op != nullptr);
+    FIBER_ASSERT(op->caller_loop->in_loop());
+
+    OpStatus expected = OpStatus::ResumeQueued;
+    if (op->status.compare_exchange_strong(expected, OpStatus::Resumed, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        ReadAwaiter *w = op->awaiter;
+        auto cont = std::exchange(op->continuation, {});
+        fiber::mem::IoBuf buf = std::move(op->result_buf);
+        op->reuse_buf = fiber::mem::IoBuf{};
+        const fiber::common::IoErr err = op->err;
+        SharedFile *file_handle = std::exchange(op->handle, nullptr);
+        FileThreadPool *owner_pool = op->pool;
+        w->deliver_result(err, std::move(buf));
+        file_handle->in_flight.store(false, std::memory_order_release);
+        file_handle->release();
+        FIBER_ASSERT(cont);
+        cont.resume();
+        owner_pool->finish_op();
+        return;
+    }
+
+    FIBER_ASSERT(expected == OpStatus::Canceled);
+    op->finish_canceled();
+}
 
 fiber::common::IoResult<std::shared_ptr<const RootDirHandle>> RootDirHandle::open(const std::string &path) noexcept {
     if (path.empty()) {
@@ -297,9 +599,9 @@ struct TpFile::OpenOp : FileThreadPool::Task {
             w->deliver_result(err, file_handle, meta);
             FileThreadPool *owner_pool = op->pool;
             delete op;
-            owner_pool->finish_op();
             FIBER_ASSERT(cont);
             cont.resume();
+            owner_pool->finish_op();
             return;
         }
 
@@ -315,17 +617,17 @@ struct TpFile::OpenBeneathOp : FileThreadPool::Task {
     OpenBeneathAwaiter *awaiter = nullptr;
     std::coroutine_handle<> continuation{};
     std::shared_ptr<const RootDirHandle> root_dir;
-    std::vector<std::string> candidates;
+    StaticCandidateBatch candidates;
     std::atomic<OpStatus> status{OpStatus::Running};
     StaticOpenStatus open_status = StaticOpenStatus::NotFound;
     SharedFile *result_handle = nullptr;
     FileMeta result_meta{};
     std::size_t matched_index = 0;
-    std::string matched_path;
+    MatchedExtension matched_ext{};
     fiber::common::IoErr err = fiber::common::IoErr::None;
 
     OpenBeneathOp(FileThreadPool &p, fiber::event::EventLoop &loop, OpenBeneathAwaiter &w, std::coroutine_handle<> cont,
-                  std::shared_ptr<const RootDirHandle> dir, std::vector<std::string> cands) noexcept :
+                  std::shared_ptr<const RootDirHandle> dir, StaticCandidateBatch cands) noexcept :
         pool(&p), caller_loop(&loop), awaiter(&w), continuation(cont), root_dir(std::move(dir)),
         candidates(std::move(cands)) {
         run = &OpenBeneathOp::run_worker;
@@ -352,30 +654,36 @@ struct TpFile::OpenBeneathOp : FileThreadPool::Task {
 
         op->open_status = StaticOpenStatus::NotFound;
         op->err = fiber::common::IoErr::None;
-        std::string normalized;
+        char norm_buf[PATH_MAX];
 
         for (std::size_t i = 0; i < op->candidates.size(); ++i) {
             if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
                 op->destroy_and_finish();
                 return;
             }
-            const PathNormStatus norm = normalize_relative_path(op->candidates[i], normalized);
+            std::size_t norm_len = 0;
+            const PathNormStatus norm =
+                    normalize_relative_path(op->candidates.at(i), norm_buf, sizeof(norm_buf), norm_len);
             if (norm == PathNormStatus::Invalid) {
                 op->open_status = StaticOpenStatus::Forbidden;
                 op->err = fiber::common::IoErr::Permission;
                 break;
             }
-            if (norm == PathNormStatus::Empty) {
+            if (norm == PathNormStatus::Empty || norm == PathNormStatus::TooLong) {
                 continue;
             }
 
-            const int fd = open_beneath_fd(op->root_dir->fd(), normalized);
+            const int fd = open_beneath_fd(op->root_dir->fd(), norm_buf, norm_len);
             if (fd < 0) {
                 const int err_no = errno;
                 if (err_no == ENOENT || err_no == ENOTDIR || err_no == EISDIR || err_no == ENAMETOOLONG) {
                     continue;
                 }
-                if (err_no == EXDEV || err_no == ELOOP || err_no == EACCES) {
+                if (err_no == EACCES && is_beneath_directory(op->root_dir->fd(), norm_buf, norm_len)) {
+                    // Execute-only (0111) directory: advance to fallback candidates (e.g. index.html).
+                    continue;
+                }
+                if (err_no == EXDEV || err_no == ELOOP || err_no == EACCES || err_no == EPERM || err_no == ENXIO) {
                     op->open_status = StaticOpenStatus::Forbidden;
                     op->err = fiber::common::io_err_from_errno(err_no);
                     break;
@@ -414,7 +722,7 @@ struct TpFile::OpenBeneathOp : FileThreadPool::Task {
             op->result_handle = shared;
             op->result_meta = stat_to_meta(st);
             op->matched_index = i;
-            op->matched_path = std::move(normalized);
+            extract_lower_extension({norm_buf, norm_len}, op->matched_ext);
             op->err = fiber::common::IoErr::None;
             break;
         }
@@ -443,126 +751,14 @@ struct TpFile::OpenBeneathOp : FileThreadPool::Task {
             const StaticOpenStatus st = op->open_status;
             const FileMeta meta = op->result_meta;
             const std::size_t idx = op->matched_index;
-            std::string matched = std::move(op->matched_path);
+            const MatchedExtension ext = op->matched_ext;
             const fiber::common::IoErr err = op->err;
-            w->deliver_result(st, file_handle, meta, idx, std::move(matched), err);
+            w->deliver_result(st, file_handle, meta, idx, ext, err);
             FileThreadPool *owner_pool = op->pool;
             delete op;
-            owner_pool->finish_op();
             FIBER_ASSERT(cont);
             cont.resume();
-            return;
-        }
-
-        FIBER_ASSERT(expected == OpStatus::Canceled);
-        op->destroy_and_finish();
-    }
-};
-
-struct TpFile::ReadOp : FileThreadPool::Task {
-    fiber::event::EventLoop::NotifyEntry notify{};
-    FileThreadPool *pool = nullptr;
-    fiber::event::EventLoop *caller_loop = nullptr;
-    ReadAwaiter *awaiter = nullptr;
-    std::coroutine_handle<> continuation{};
-    SharedFile *handle = nullptr;
-    std::uint64_t offset = 0;
-    std::size_t size = 0;
-    std::atomic<OpStatus> status{OpStatus::Running};
-    fiber::common::IoErr err = fiber::common::IoErr::None;
-    fiber::mem::IoBuf result_buf{};
-
-    ReadOp(FileThreadPool &p, fiber::event::EventLoop &loop, ReadAwaiter &w, std::coroutine_handle<> cont,
-           SharedFile *file_handle, std::uint64_t read_offset, std::size_t read_size) noexcept :
-        pool(&p), caller_loop(&loop), awaiter(&w), continuation(cont), handle(file_handle), offset(read_offset),
-        size(read_size) {
-        run = &ReadOp::run_worker;
-        handle->retain();
-    }
-
-    void request_cancel() noexcept { cancel_status(status); }
-
-    void destroy_and_finish() noexcept {
-        result_buf = fiber::mem::IoBuf{};
-        handle->in_flight.store(false, std::memory_order_release);
-        handle->release();
-        handle = nullptr;
-        FileThreadPool *owner_pool = pool;
-        delete this;
-        owner_pool->finish_op();
-    }
-
-    static void run_worker(FileThreadPool::Task *base) noexcept {
-        auto *op = static_cast<ReadOp *>(base);
-        if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
-            op->destroy_and_finish();
-            return;
-        }
-
-        fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(op->size);
-        if (!buf) {
-            op->err = fiber::common::IoErr::NoMem;
-        } else {
-            std::size_t total = 0;
-            while (total < op->size) {
-                if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
-                    buf = fiber::mem::IoBuf{};
-                    op->destroy_and_finish();
-                    return;
-                }
-                const ssize_t n = ::pread(op->handle->fd, buf.writable_data() + total, op->size - total,
-                                          static_cast<off_t>(op->offset + total));
-                if (n > 0) {
-                    total += static_cast<std::size_t>(n);
-                    continue;
-                }
-                if (n == 0) {
-                    break;
-                }
-                if (errno == EINTR) {
-                    continue;
-                }
-                op->err = fiber::common::io_err_from_errno(errno);
-                buf = fiber::mem::IoBuf{};
-                break;
-            }
-            if (op->err == fiber::common::IoErr::None) {
-                buf.commit(total);
-                op->result_buf = std::move(buf);
-            }
-        }
-
-        OpStatus expected = OpStatus::Running;
-        if (op->status.compare_exchange_strong(expected, OpStatus::ResumeQueued, std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
-            op->caller_loop->post<ReadOp, &ReadOp::notify, &ReadOp::on_notify>(*op);
-            return;
-        }
-
-        FIBER_ASSERT(expected == OpStatus::Canceled);
-        op->destroy_and_finish();
-    }
-
-    static void on_notify(ReadOp *op) noexcept {
-        FIBER_ASSERT(op != nullptr);
-        FIBER_ASSERT(op->caller_loop->in_loop());
-
-        OpStatus expected = OpStatus::ResumeQueued;
-        if (op->status.compare_exchange_strong(expected, OpStatus::Resumed, std::memory_order_acq_rel,
-                                               std::memory_order_acquire)) {
-            ReadAwaiter *w = op->awaiter;
-            auto cont = std::exchange(op->continuation, {});
-            fiber::mem::IoBuf buf = std::move(op->result_buf);
-            const fiber::common::IoErr err = op->err;
-            w->deliver_result(err, std::move(buf));
-            op->handle->in_flight.store(false, std::memory_order_release);
-            op->handle->release();
-            op->handle = nullptr;
-            FileThreadPool *owner_pool = op->pool;
-            delete op;
             owner_pool->finish_op();
-            FIBER_ASSERT(cont);
-            cont.resume();
             return;
         }
 
@@ -576,9 +772,7 @@ TpFile::TpFile(FileThreadPool &pool, SharedFile *handle, FileMeta meta) noexcept
 
 TpFile::TpFile(TpFile &&other) noexcept :
     pool_(std::exchange(other.pool_, nullptr)), handle_(std::exchange(other.handle_, nullptr)), meta_(other.meta_),
-    offset_(std::exchange(other.offset_, 0)) {
-    FIBER_ASSERT(handle_ == nullptr || !handle_->in_flight.load(std::memory_order_acquire));
-}
+    offset_(std::exchange(other.offset_, 0)) {}
 
 TpFile &TpFile::operator=(TpFile &&other) noexcept {
     if (this == &other) {
@@ -589,7 +783,6 @@ TpFile &TpFile::operator=(TpFile &&other) noexcept {
     handle_ = std::exchange(other.handle_, nullptr);
     meta_ = other.meta_;
     offset_ = std::exchange(other.offset_, 0);
-    FIBER_ASSERT(handle_ == nullptr || !handle_->in_flight.load(std::memory_order_acquire));
     return *this;
 }
 
@@ -609,11 +802,41 @@ TpFile::OpenAwaiter TpFile::open(FileThreadPool &pool, std::string path) noexcep
 
 TpFile::OpenBeneathAwaiter TpFile::open_first_beneath(FileThreadPool &pool,
                                                       std::shared_ptr<const RootDirHandle> root_dir,
-                                                      std::vector<std::string> candidates) noexcept {
+                                                      StaticCandidateBatch candidates) noexcept {
     return {pool, std::move(root_dir), std::move(candidates)};
 }
 
-TpFile::ReadAwaiter TpFile::read(std::size_t size) noexcept { return {*this, size}; }
+TpFile::OpenBeneathAwaiter TpFile::open_first_beneath(FileThreadPool &pool,
+                                                      std::shared_ptr<const RootDirHandle> root_dir,
+                                                      std::span<const std::string_view> candidates) noexcept {
+    StaticCandidateBatch batch;
+    bool pack_failed = false;
+    for (std::string_view candidate: candidates) {
+        if (!batch.push_back(candidate)) {
+            pack_failed = true;
+            break;
+        }
+    }
+    return {pool, std::move(root_dir), std::move(batch), pack_failed};
+}
+
+TpFile::OpenBeneathAwaiter TpFile::open_first_beneath(FileThreadPool &pool,
+                                                      std::shared_ptr<const RootDirHandle> root_dir,
+                                                      const std::vector<std::string> &candidates) noexcept {
+    StaticCandidateBatch batch;
+    bool pack_failed = false;
+    for (const std::string &candidate: candidates) {
+        if (!batch.push_back(candidate)) {
+            pack_failed = true;
+            break;
+        }
+    }
+    return {pool, std::move(root_dir), std::move(batch), pack_failed};
+}
+
+TpFile::ReadAwaiter TpFile::read(std::size_t size, fiber::mem::IoBuf reuse_buf) noexcept {
+    return {*this, size, std::move(reuse_buf)};
+}
 
 TpFile::OpenAwaiter::OpenAwaiter(FileThreadPool &pool, std::string path) noexcept :
     pool_(&pool), path_(std::move(path)) {}
@@ -678,8 +901,8 @@ void TpFile::OpenAwaiter::deliver_result(fiber::common::IoErr err, TpFile::Share
 }
 
 TpFile::OpenBeneathAwaiter::OpenBeneathAwaiter(FileThreadPool &pool, std::shared_ptr<const RootDirHandle> root_dir,
-                                               std::vector<std::string> candidates) noexcept :
-    pool_(&pool), root_dir_(std::move(root_dir)), candidates_(std::move(candidates)) {}
+                                               StaticCandidateBatch candidates, bool pack_failed) noexcept :
+    pool_(&pool), root_dir_(std::move(root_dir)), candidates_(std::move(candidates)), pack_failed_(pack_failed) {}
 
 TpFile::OpenBeneathAwaiter::~OpenBeneathAwaiter() noexcept {
     if (op_ != nullptr) {
@@ -693,6 +916,12 @@ TpFile::OpenBeneathAwaiter::~OpenBeneathAwaiter() noexcept {
 }
 
 bool TpFile::OpenBeneathAwaiter::await_ready() noexcept {
+    if (pack_failed_) {
+        status_ = StaticOpenStatus::IoError;
+        err_ = fiber::common::IoErr::NoMem;
+        completed_ = true;
+        return true;
+    }
     if (!root_dir_ || root_dir_->fd() < 0) {
         status_ = StaticOpenStatus::IoError;
         err_ = fiber::common::IoErr::Invalid;
@@ -734,7 +963,7 @@ TpFile::BeneathOpenOutcome TpFile::OpenBeneathAwaiter::await_resume() noexcept {
     BeneathOpenOutcome outcome;
     outcome.status = status_;
     outcome.matched_index = matched_index_;
-    outcome.matched_path = std::move(matched_path_);
+    outcome.matched_ext = matched_ext_;
     outcome.error = err_;
     if (status_ == StaticOpenStatus::Found) {
         FIBER_ASSERT(result_handle_ != nullptr);
@@ -745,19 +974,20 @@ TpFile::BeneathOpenOutcome TpFile::OpenBeneathAwaiter::await_resume() noexcept {
 }
 
 void TpFile::OpenBeneathAwaiter::deliver_result(StaticOpenStatus status, TpFile::SharedFile *file_handle, FileMeta meta,
-                                                std::size_t matched_index, std::string matched_path,
+                                                std::size_t matched_index, MatchedExtension matched_ext,
                                                 fiber::common::IoErr err) noexcept {
     op_ = nullptr;
     status_ = status;
     result_handle_ = file_handle;
     result_meta_ = meta;
     matched_index_ = matched_index;
-    matched_path_ = std::move(matched_path);
+    matched_ext_ = matched_ext;
     err_ = err;
     completed_ = true;
 }
 
-TpFile::ReadAwaiter::ReadAwaiter(TpFile &file, std::size_t size) noexcept : file_(&file), size_(size) {}
+TpFile::ReadAwaiter::ReadAwaiter(TpFile &file, std::size_t size, fiber::mem::IoBuf reuse_buf) noexcept :
+    file_(&file), size_(size), reuse_buf_(std::move(reuse_buf)) {}
 
 TpFile::ReadAwaiter::~ReadAwaiter() noexcept {
     if (op_ != nullptr) {
@@ -795,18 +1025,16 @@ bool TpFile::ReadAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept
         return false;
     }
 
-    op_ = new (std::nothrow) ReadOp(*file_->pool_, *loop, *this, handle, file_->handle_, file_->offset_, size_);
-    if (op_ == nullptr) {
-        file_->handle_->in_flight.store(false, std::memory_order_release);
-        err_ = fiber::common::IoErr::NoMem;
-        completed_ = true;
-        return false;
-    }
+    SharedFile *shared = file_->handle_;
+    shared->retain();
+    op_ = &shared->read_op;
+    op_->reset(*file_->pool_, *loop, *this, handle, shared, file_->offset_, size_, std::move(reuse_buf_));
     if (!file_->pool_->try_submit(*op_)) {
-        op_->handle->in_flight.store(false, std::memory_order_release);
-        op_->handle->release();
-        delete op_;
+        op_->reuse_buf = fiber::mem::IoBuf{};
+        op_->handle = nullptr;
         op_ = nullptr;
+        shared->in_flight.store(false, std::memory_order_release);
+        shared->release();
         err_ = fiber::common::IoErr::Canceled;
         completed_ = true;
         return false;

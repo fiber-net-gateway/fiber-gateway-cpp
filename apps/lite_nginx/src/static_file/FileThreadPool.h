@@ -1,8 +1,10 @@
 #ifndef FIBER_LITE_NGINX_STATIC_FILE_FILE_THREAD_POOL_H
 #define FIBER_LITE_NGINX_STATIC_FILE_FILE_THREAD_POOL_H
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 
 #include <fiber/async/ThreadGroup.h>
@@ -27,6 +29,9 @@ public:
     // Rejects new submissions, drains all queued tasks, joins worker threads,
     // and waits until every active operation calls finish_op() (including any
     // EventLoop completion callback already posted).
+    // Precondition: every EventLoop that still has pending completion callbacks
+    // from this pool must remain running until shutdown() returns, otherwise
+    // shutdown() will block indefinitely waiting for those callbacks to run.
     void shutdown() noexcept;
 
     [[nodiscard]] bool try_submit(Task &task) noexcept;
@@ -37,6 +42,9 @@ public:
 private:
     void worker_loop() noexcept;
 
+    static constexpr std::uint64_t kStoppingBit = std::uint64_t{1} << 63;
+    static constexpr std::uint64_t kCountMask = kStoppingBit - 1;
+
     std::size_t thread_count_ = 0;
     fiber::async::ThreadGroup threads_;
     std::mutex mutex_;
@@ -44,7 +52,8 @@ private:
     std::condition_variable drain_cv_;
     Task *head_ = nullptr;
     Task *tail_ = nullptr;
-    std::size_t active_ops_ = 0;
+    // Bit 63: stopping flag; bits 0..62: active operation count.
+    std::atomic<std::uint64_t> active_state_{0};
     bool started_ = false;
     bool stopping_ = false;
 };

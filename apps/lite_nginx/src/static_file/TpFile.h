@@ -1,11 +1,14 @@
 #ifndef FIBER_LITE_NGINX_STATIC_FILE_TP_FILE_H
 #define FIBER_LITE_NGINX_STATIC_FILE_TP_FILE_H
 
+#include <array>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fiber/common/IoError.h>
@@ -14,6 +17,7 @@
 #include <fiber/common/mem/IoBuf.h>
 #include <fiber/event/EventLoop.h>
 
+#include "../config/Config.h"
 #include "FileThreadPool.h"
 
 namespace fiber::lite_nginx::static_file {
@@ -23,6 +27,49 @@ struct FileMeta {
     std::int64_t mtime_sec = 0;
     std::int64_t mtime_nsec = 0;
     std::uint64_t inode = 0;
+};
+
+struct MatchedExtension {
+    std::array<char, config::kMaxMimeExtensionLength> data{};
+    std::uint8_t length = 0;
+
+    [[nodiscard]] std::string_view view() const noexcept { return {data.data(), length}; }
+};
+
+// Compact candidate list with inline storage for the common case (<= 4 paths,
+// <= 256 total bytes) so static_file lookups avoid per-request heap churn.
+class StaticCandidateBatch {
+public:
+    static constexpr std::size_t kInlineDataCapacity = 256;
+    static constexpr std::size_t kInlineMaxEntries = 4;
+
+    struct Entry {
+        std::uint32_t offset = 0;
+        std::uint32_t length = 0;
+    };
+
+    StaticCandidateBatch() noexcept = default;
+
+    void clear() noexcept;
+    [[nodiscard]] bool push_back(std::string_view candidate) noexcept;
+
+    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+    [[nodiscard]] std::string_view at(std::size_t index) const noexcept;
+
+private:
+    [[nodiscard]] const char *data_ptr() const noexcept {
+        return using_heap_data_ ? heap_data_.data() : inline_data_.data();
+    }
+
+    std::array<char, kInlineDataCapacity> inline_data_{};
+    std::size_t inline_len_ = 0;
+    std::string heap_data_;
+    bool using_heap_data_ = false;
+
+    std::array<Entry, kInlineMaxEntries> inline_entries_{};
+    std::vector<Entry> heap_entries_;
+    std::size_t count_ = 0;
 };
 
 class RootDirHandle : public fiber::common::NonCopyable, public fiber::common::NonMovable {
@@ -61,9 +108,15 @@ public:
     [[nodiscard]] static OpenAwaiter open(FileThreadPool &pool, std::string path) noexcept;
     [[nodiscard]] static OpenBeneathAwaiter open_first_beneath(FileThreadPool &pool,
                                                                std::shared_ptr<const RootDirHandle> root_dir,
-                                                               std::vector<std::string> candidates) noexcept;
+                                                               StaticCandidateBatch candidates) noexcept;
+    [[nodiscard]] static OpenBeneathAwaiter open_first_beneath(FileThreadPool &pool,
+                                                               std::shared_ptr<const RootDirHandle> root_dir,
+                                                               std::span<const std::string_view> candidates) noexcept;
+    [[nodiscard]] static OpenBeneathAwaiter open_first_beneath(FileThreadPool &pool,
+                                                               std::shared_ptr<const RootDirHandle> root_dir,
+                                                               const std::vector<std::string> &candidates) noexcept;
 
-    [[nodiscard]] ReadAwaiter read(std::size_t size) noexcept;
+    [[nodiscard]] ReadAwaiter read(std::size_t size, fiber::mem::IoBuf reuse_buf = {}) noexcept;
 
     void seek(std::uint64_t offset) noexcept { offset_ = offset; }
     void close() noexcept;
@@ -94,7 +147,7 @@ struct TpFile::BeneathOpenOutcome {
     StaticOpenStatus status = StaticOpenStatus::NotFound;
     TpFile file{};
     std::size_t matched_index = 0;
-    std::string matched_path;
+    MatchedExtension matched_ext{};
     fiber::common::IoErr error = fiber::common::IoErr::None;
 };
 
@@ -125,7 +178,7 @@ private:
 class TpFile::OpenBeneathAwaiter : public fiber::common::NonCopyable, public fiber::common::NonMovable {
 public:
     OpenBeneathAwaiter(FileThreadPool &pool, std::shared_ptr<const RootDirHandle> root_dir,
-                       std::vector<std::string> candidates) noexcept;
+                       StaticCandidateBatch candidates, bool pack_failed = false) noexcept;
     ~OpenBeneathAwaiter() noexcept;
 
     [[nodiscard]] bool await_ready() noexcept;
@@ -137,24 +190,25 @@ private:
     friend struct TpFile::OpenBeneathOp;
 
     void deliver_result(StaticOpenStatus status, TpFile::SharedFile *file_handle, FileMeta meta,
-                        std::size_t matched_index, std::string matched_path, fiber::common::IoErr err) noexcept;
+                        std::size_t matched_index, MatchedExtension matched_ext, fiber::common::IoErr err) noexcept;
 
     FileThreadPool *pool_ = nullptr;
     std::shared_ptr<const RootDirHandle> root_dir_;
-    std::vector<std::string> candidates_;
+    StaticCandidateBatch candidates_;
     OpenBeneathOp *op_ = nullptr;
     StaticOpenStatus status_ = StaticOpenStatus::NotFound;
     TpFile::SharedFile *result_handle_ = nullptr;
     FileMeta result_meta_{};
     std::size_t matched_index_ = 0;
-    std::string matched_path_;
+    MatchedExtension matched_ext_{};
     fiber::common::IoErr err_ = fiber::common::IoErr::None;
+    bool pack_failed_ = false;
     bool completed_ = false;
 };
 
 class TpFile::ReadAwaiter : public fiber::common::NonCopyable, public fiber::common::NonMovable {
 public:
-    ReadAwaiter(TpFile &file, std::size_t size) noexcept;
+    ReadAwaiter(TpFile &file, std::size_t size, fiber::mem::IoBuf reuse_buf = {}) noexcept;
     ~ReadAwaiter() noexcept;
 
     [[nodiscard]] bool await_ready() noexcept;
@@ -169,6 +223,7 @@ private:
 
     TpFile *file_ = nullptr;
     std::size_t size_ = 0;
+    fiber::mem::IoBuf reuse_buf_{};
     ReadOp *op_ = nullptr;
     fiber::common::IoErr err_ = fiber::common::IoErr::None;
     fiber::mem::IoBuf result_buf_{};

@@ -13,7 +13,7 @@ FileThreadPool::~FileThreadPool() { shutdown(); }
 
 void FileThreadPool::start() {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::scoped_lock lock(mutex_);
         FIBER_ASSERT(!started_);
         FIBER_ASSERT(!stopping_);
         started_ = true;
@@ -24,13 +24,15 @@ void FileThreadPool::start() {
 void FileThreadPool::shutdown() noexcept {
     bool should_join = false;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::scoped_lock lock(mutex_);
         if (!started_) {
             stopping_ = true;
+            active_state_.fetch_or(kStoppingBit, std::memory_order_acq_rel);
             return;
         }
         if (!stopping_) {
             stopping_ = true;
+            active_state_.fetch_or(kStoppingBit, std::memory_order_acq_rel);
             should_join = true;
         }
     }
@@ -39,32 +41,48 @@ void FileThreadPool::shutdown() noexcept {
         threads_.join();
     }
     std::unique_lock<std::mutex> lock(mutex_);
-    drain_cv_.wait(lock, [this]() noexcept { return active_ops_ == 0; });
+    drain_cv_.wait(lock,
+                   [this]() noexcept { return (active_state_.load(std::memory_order_acquire) & kCountMask) == 0; });
 }
 
 bool FileThreadPool::try_submit(Task &task) noexcept {
     FIBER_ASSERT(task.run != nullptr);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!started_ || stopping_) {
-        return false;
+    {
+        std::scoped_lock lock(mutex_);
+        if (!started_ || stopping_) {
+            return false;
+        }
+        const std::uint64_t prev = active_state_.fetch_add(1, std::memory_order_relaxed);
+        FIBER_ASSERT((prev & kCountMask) < kCountMask);
+        task.next = nullptr;
+        if (tail_ != nullptr) {
+            tail_->next = &task;
+        } else {
+            head_ = &task;
+        }
+        tail_ = &task;
     }
-    ++active_ops_;
-    task.next = nullptr;
-    if (tail_ != nullptr) {
-        tail_->next = &task;
-    } else {
-        head_ = &task;
-    }
-    tail_ = &task;
     queue_cv_.notify_one();
     return true;
 }
 
 void FileThreadPool::finish_op() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    FIBER_ASSERT(active_ops_ > 0);
-    --active_ops_;
-    if (stopping_ && active_ops_ == 0) {
+    // Fast path: when not stopping, decrement lock-free so EventLoop threads
+    // never contend on mutex_ in steady state.
+    std::uint64_t cur = active_state_.load(std::memory_order_acquire);
+    while ((cur & kStoppingBit) == 0) {
+        FIBER_ASSERT((cur & kCountMask) > 0);
+        if (active_state_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
+
+    // Stopping path: hold mutex_ across the decrement and notify so shutdown()
+    // cannot observe zero and destroy *this before notify_all() completes.
+    std::scoped_lock lock(mutex_);
+    const std::uint64_t prev = active_state_.fetch_sub(1, std::memory_order_acq_rel);
+    FIBER_ASSERT((prev & kCountMask) > 0);
+    if ((prev & kCountMask) == 1) {
         drain_cv_.notify_all();
     }
 }

@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 
+#include "../config/Config.h"
+
 namespace fiber::lite_nginx::static_file {
 namespace {
 
@@ -101,15 +103,41 @@ std::string_view extract_extension(std::string_view file_path) noexcept {
 
 } // namespace
 
+std::string_view resolve_mime_type_by_extension(std::string_view lower_ext,
+                                                std::span<const runtime::StaticMimeTypeRuntime> overrides,
+                                                std::string_view default_type) noexcept {
+    if (lower_ext.empty() || lower_ext.size() > config::kMaxMimeExtensionLength) {
+        return default_type;
+    }
+
+    if (!overrides.empty()) {
+        auto it = std::lower_bound(overrides.begin(), overrides.end(), lower_ext,
+                                   [](const runtime::StaticMimeTypeRuntime &entry, std::string_view key) noexcept {
+                                       return entry.extension < key;
+                                   });
+        if (it != overrides.end() && it->extension == lower_ext) {
+            return it->mime_type;
+        }
+    }
+
+    const auto *builtin = std::lower_bound(
+            kBuiltinMimeTypes.begin(), kBuiltinMimeTypes.end(), lower_ext,
+            [](const BuiltinMimeEntry &entry, std::string_view key) noexcept { return entry.ext < key; });
+    if (builtin != kBuiltinMimeTypes.end() && builtin->ext == lower_ext) {
+        return builtin->mime;
+    }
+    return default_type;
+}
+
 std::string_view resolve_mime_type(std::string_view file_path,
                                    std::span<const runtime::StaticMimeTypeRuntime> overrides,
                                    std::string_view default_type) noexcept {
     const std::string_view raw_ext = extract_extension(file_path);
-    if (raw_ext.empty() || raw_ext.size() > 32) {
+    if (raw_ext.empty() || raw_ext.size() > config::kMaxMimeExtensionLength) {
         return default_type;
     }
 
-    char lower_buf[32];
+    char lower_buf[config::kMaxMimeExtensionLength];
     for (std::size_t i = 0; i < raw_ext.size(); ++i) {
         char ch = raw_ext[i];
         if (ch >= 'A' && ch <= 'Z') {
@@ -117,25 +145,7 @@ std::string_view resolve_mime_type(std::string_view file_path,
         }
         lower_buf[i] = ch;
     }
-    const std::string_view ext(lower_buf, raw_ext.size());
-
-    if (!overrides.empty()) {
-        auto it = std::lower_bound(overrides.begin(), overrides.end(), ext,
-                                   [](const runtime::StaticMimeTypeRuntime &entry, std::string_view key) noexcept {
-                                       return entry.extension < key;
-                                   });
-        if (it != overrides.end() && it->extension == ext) {
-            return it->mime_type;
-        }
-    }
-
-    const auto *builtin = std::lower_bound(
-            kBuiltinMimeTypes.begin(), kBuiltinMimeTypes.end(), ext,
-            [](const BuiltinMimeEntry &entry, std::string_view key) noexcept { return entry.ext < key; });
-    if (builtin != kBuiltinMimeTypes.end() && builtin->ext == ext) {
-        return builtin->mime;
-    }
-    return default_type;
+    return resolve_mime_type_by_extension({lower_buf, raw_ext.size()}, overrides, default_type);
 }
 
 } // namespace fiber::lite_nginx::static_file
