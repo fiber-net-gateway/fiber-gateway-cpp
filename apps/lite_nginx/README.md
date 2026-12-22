@@ -344,12 +344,14 @@ location /*tail {
   repeated `/`, and immediately rejects NUL bytes or `..` segments with `403 Forbidden` without
   falling back to later candidates. File opens run relative to the pre-opened root `dirfd` using
   Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (automatically falling back to
-  component-wise `openat(..., O_NOFOLLOW)` if `openat2` is unavailable). Symlinks escaping the
+  component-wise `openat(..., O_NOFOLLOW)` if `openat2` is unavailable, in which case all symlinks
+  including in-root symlinks return `403 Forbidden`). Symlinks escaping the
   root directory, permission errors (`EACCES`), and non-regular files (such as FIFOs or devices,
   opened with `O_NONBLOCK` to avoid blocking) return `403 Forbidden`.
 - **HTTP methods & headers**: only `GET` and `HEAD` are allowed; other methods return
-  `405 Method Not Allowed` with `Allow: GET, HEAD`. `HEAD` returns full headers and
-  `Content-Length` without reading file data.
+  `405 Method Not Allowed` with `Allow: GET, HEAD`. `HEAD` returns matching response headers
+  without reading file data (omitting `Content-Length` when the corresponding `GET` would be
+  gzip-compressed).
 - **MIME types**: resolved from the actually matched file's extension (case-insensitive) via an
   inherited `types { <mime-type> <ext>...; }` override map, then a built-in table of common web
   types, falling back to `default_type` (default `application/octet-stream`).
@@ -362,8 +364,8 @@ location /*tail {
   `bytes=-suffix`) with optional `If-Range` (strong ETag or exact HTTP-date) return
   `206 Partial Content` with `Content-Range`, or `416 Range Not Satisfiable` (`Content-Range:
   bytes */<size>`) when unsatisfiable. When `gzip` is enabled, eligible `200` responses compress
-  transparently (weakening the strong ETag and stripping `Accept-Ranges`), while `206` and `304`
-  bypass compression automatically.
+  transparently (weakening the strong ETag and stripping `Accept-Ranges`), while `206` bypasses
+  compression and `304`/`HEAD` emit consistent `ETag`, `Vary`, and length metadata.
 - **Async I/O & streaming**: blocking file operations (`openat2`, `fstat`, `pread`) run on an
   internal `FileThreadPool` (`file_io_threads`) so worker event loops (including HTTP/2 and HTTP/3
   QUIC timers) never block on disk I/O. Bodies stream in fixed chunks (`static_read_chunk_size`,

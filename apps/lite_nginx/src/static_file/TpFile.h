@@ -38,7 +38,7 @@ struct MatchedExtension {
 
 // Compact candidate list with inline storage for the common case (<= 4 paths,
 // <= 256 total bytes) so static_file lookups avoid per-request heap churn.
-class StaticCandidateBatch {
+class StaticCandidateBatch : public fiber::common::NonCopyable {
 public:
     static constexpr std::size_t kInlineDataCapacity = 256;
     static constexpr std::size_t kInlineMaxEntries = 4;
@@ -49,6 +49,9 @@ public:
     };
 
     StaticCandidateBatch() noexcept = default;
+    StaticCandidateBatch(StaticCandidateBatch &&other) noexcept;
+    StaticCandidateBatch &operator=(StaticCandidateBatch &&other) noexcept;
+    ~StaticCandidateBatch() noexcept;
 
     void clear() noexcept;
     [[nodiscard]] bool push_back(std::string_view candidate) noexcept;
@@ -58,17 +61,21 @@ public:
     [[nodiscard]] std::string_view at(std::size_t index) const noexcept;
 
 private:
+    [[nodiscard]] bool ensure_data_capacity(std::size_t needed) noexcept;
+    [[nodiscard]] bool ensure_entry_capacity(std::size_t needed) noexcept;
     [[nodiscard]] const char *data_ptr() const noexcept {
-        return using_heap_data_ ? heap_data_.data() : inline_data_.data();
+        return heap_data_ != nullptr ? heap_data_ : inline_data_.data();
     }
 
     std::array<char, kInlineDataCapacity> inline_data_{};
     std::size_t inline_len_ = 0;
-    std::string heap_data_;
-    bool using_heap_data_ = false;
+    char *heap_data_ = nullptr;
+    std::size_t heap_data_size_ = 0;
+    std::size_t heap_data_cap_ = 0;
 
     std::array<Entry, kInlineMaxEntries> inline_entries_{};
-    std::vector<Entry> heap_entries_;
+    Entry *heap_entries_ = nullptr;
+    std::size_t heap_entries_cap_ = 0;
     std::size_t count_ = 0;
 };
 

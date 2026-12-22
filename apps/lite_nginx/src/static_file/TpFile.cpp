@@ -279,18 +279,161 @@ void cancel_status(std::atomic<OpStatus> &status) noexcept {
 
 } // namespace
 
+StaticCandidateBatch::StaticCandidateBatch(StaticCandidateBatch &&other) noexcept :
+    inline_len_(std::exchange(other.inline_len_, 0)), heap_data_(std::exchange(other.heap_data_, nullptr)),
+    heap_data_size_(std::exchange(other.heap_data_size_, 0)), heap_data_cap_(std::exchange(other.heap_data_cap_, 0)),
+    heap_entries_(std::exchange(other.heap_entries_, nullptr)),
+    heap_entries_cap_(std::exchange(other.heap_entries_cap_, 0)), count_(std::exchange(other.count_, 0)) {
+    if (heap_data_ == nullptr && inline_len_ > 0) {
+        std::memcpy(inline_data_.data(), other.inline_data_.data(), inline_len_);
+    }
+    if (heap_entries_ == nullptr && count_ > 0) {
+        std::memcpy(inline_entries_.data(), other.inline_entries_.data(), count_ * sizeof(Entry));
+    }
+}
+
+StaticCandidateBatch &StaticCandidateBatch::operator=(StaticCandidateBatch &&other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    delete[] heap_data_;
+    delete[] heap_entries_;
+    inline_len_ = std::exchange(other.inline_len_, 0);
+    heap_data_ = std::exchange(other.heap_data_, nullptr);
+    heap_data_size_ = std::exchange(other.heap_data_size_, 0);
+    heap_data_cap_ = std::exchange(other.heap_data_cap_, 0);
+    heap_entries_ = std::exchange(other.heap_entries_, nullptr);
+    heap_entries_cap_ = std::exchange(other.heap_entries_cap_, 0);
+    count_ = std::exchange(other.count_, 0);
+    if (heap_data_ == nullptr && inline_len_ > 0) {
+        std::memcpy(inline_data_.data(), other.inline_data_.data(), inline_len_);
+    }
+    if (heap_entries_ == nullptr && count_ > 0) {
+        std::memcpy(inline_entries_.data(), other.inline_entries_.data(), count_ * sizeof(Entry));
+    }
+    return *this;
+}
+
+StaticCandidateBatch::~StaticCandidateBatch() noexcept {
+    delete[] heap_data_;
+    delete[] heap_entries_;
+}
+
 void StaticCandidateBatch::clear() noexcept {
     inline_len_ = 0;
-    heap_data_.clear();
-    using_heap_data_ = false;
-    heap_entries_.clear();
+    heap_data_size_ = 0;
     count_ = 0;
 }
 
+bool StaticCandidateBatch::ensure_data_capacity(std::size_t needed) noexcept {
+    if (heap_data_ == nullptr) {
+        if (needed <= kInlineDataCapacity) {
+            return true;
+        }
+        std::size_t new_cap = kInlineDataCapacity * 2;
+        while (new_cap < needed) {
+            if (new_cap > std::numeric_limits<std::size_t>::max() / 2) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        auto *buf = new (std::nothrow) char[new_cap];
+        if (buf == nullptr) {
+            return false;
+        }
+        if (inline_len_ > 0) {
+            std::memcpy(buf, inline_data_.data(), inline_len_);
+        }
+        heap_data_ = buf;
+        heap_data_size_ = inline_len_;
+        heap_data_cap_ = new_cap;
+        inline_len_ = 0;
+        return true;
+    }
+
+    if (needed <= heap_data_cap_) {
+        return true;
+    }
+    std::size_t new_cap = heap_data_cap_ > 0 ? heap_data_cap_ : kInlineDataCapacity * 2;
+    while (new_cap < needed) {
+        if (new_cap > std::numeric_limits<std::size_t>::max() / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+    auto *buf = new (std::nothrow) char[new_cap];
+    if (buf == nullptr) {
+        return false;
+    }
+    if (heap_data_size_ > 0) {
+        std::memcpy(buf, heap_data_, heap_data_size_);
+    }
+    delete[] heap_data_;
+    heap_data_ = buf;
+    heap_data_cap_ = new_cap;
+    return true;
+}
+
+bool StaticCandidateBatch::ensure_entry_capacity(std::size_t needed) noexcept {
+    if (heap_entries_ == nullptr) {
+        if (needed <= kInlineMaxEntries) {
+            return true;
+        }
+        std::size_t new_cap = kInlineMaxEntries * 2;
+        while (new_cap < needed) {
+            if (new_cap > std::numeric_limits<std::size_t>::max() / 2) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        auto *entries = new (std::nothrow) Entry[new_cap];
+        if (entries == nullptr) {
+            return false;
+        }
+        if (count_ > 0) {
+            std::memcpy(entries, inline_entries_.data(), count_ * sizeof(Entry));
+        }
+        heap_entries_ = entries;
+        heap_entries_cap_ = new_cap;
+        return true;
+    }
+
+    if (needed <= heap_entries_cap_) {
+        return true;
+    }
+    std::size_t new_cap = heap_entries_cap_ > 0 ? heap_entries_cap_ : kInlineMaxEntries * 2;
+    while (new_cap < needed) {
+        if (new_cap > std::numeric_limits<std::size_t>::max() / 2) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2;
+    }
+    auto *entries = new (std::nothrow) Entry[new_cap];
+    if (entries == nullptr) {
+        return false;
+    }
+    if (count_ > 0) {
+        std::memcpy(entries, heap_entries_, count_ * sizeof(Entry));
+    }
+    delete[] heap_entries_;
+    heap_entries_ = entries;
+    heap_entries_cap_ = new_cap;
+    return true;
+}
+
 bool StaticCandidateBatch::push_back(std::string_view candidate) noexcept {
-    const std::size_t current_size = using_heap_data_ ? heap_data_.size() : inline_len_;
+    const std::size_t current_size = heap_data_ != nullptr ? heap_data_size_ : inline_len_;
     if (candidate.size() > std::numeric_limits<std::uint32_t>::max() ||
-        current_size > std::numeric_limits<std::uint32_t>::max() - candidate.size()) {
+        current_size > std::numeric_limits<std::uint32_t>::max() - candidate.size() ||
+        count_ == std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+
+    if (!ensure_data_capacity(current_size + candidate.size()) || !ensure_entry_capacity(count_ + 1)) {
         return false;
     }
 
@@ -299,30 +442,20 @@ bool StaticCandidateBatch::push_back(std::string_view candidate) noexcept {
             .length = static_cast<std::uint32_t>(candidate.size()),
     };
 
-    if (!using_heap_data_) {
-        if (inline_len_ + candidate.size() <= kInlineDataCapacity) {
-            if (!candidate.empty()) {
-                std::memcpy(inline_data_.data() + inline_len_, candidate.data(), candidate.size());
-                inline_len_ += candidate.size();
-            }
-        } else {
-            heap_data_.reserve(inline_len_ + candidate.size());
-            heap_data_.assign(inline_data_.data(), inline_len_);
-            heap_data_.append(candidate.data(), candidate.size());
-            using_heap_data_ = true;
+    if (heap_data_ != nullptr) {
+        if (!candidate.empty()) {
+            std::memcpy(heap_data_ + heap_data_size_, candidate.data(), candidate.size());
+            heap_data_size_ += candidate.size();
         }
-    } else {
-        heap_data_.append(candidate.data(), candidate.size());
+    } else if (!candidate.empty()) {
+        std::memcpy(inline_data_.data() + inline_len_, candidate.data(), candidate.size());
+        inline_len_ += candidate.size();
     }
 
-    if (count_ < kInlineMaxEntries) {
-        inline_entries_[count_] = entry;
+    if (heap_entries_ != nullptr) {
+        heap_entries_[count_] = entry;
     } else {
-        if (count_ == kInlineMaxEntries) {
-            heap_entries_.reserve(kInlineMaxEntries * 2);
-            heap_entries_.assign(inline_entries_.begin(), inline_entries_.end());
-        }
-        heap_entries_.push_back(entry);
+        inline_entries_[count_] = entry;
     }
     ++count_;
     return true;
@@ -330,7 +463,7 @@ bool StaticCandidateBatch::push_back(std::string_view candidate) noexcept {
 
 std::string_view StaticCandidateBatch::at(std::size_t index) const noexcept {
     FIBER_ASSERT(index < count_);
-    const Entry entry = count_ <= kInlineMaxEntries ? inline_entries_[index] : heap_entries_[index];
+    const Entry entry = heap_entries_ != nullptr ? heap_entries_[index] : inline_entries_[index];
     return {data_ptr() + entry.offset, entry.length};
 }
 
@@ -412,42 +545,53 @@ void TpFile::ReadOp::run_worker(FileThreadPool::Task *base) noexcept {
         return;
     }
 
-    fiber::mem::IoBuf buf = std::move(op->reuse_buf);
-    if (buf && buf.unique() && buf.capacity() >= op->size) {
-        buf.reset();
+    constexpr auto kMaxOff = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+    if (op->offset > kMaxOff) {
+        op->reuse_buf = fiber::mem::IoBuf{};
+        op->err = fiber::common::IoErr::Invalid;
     } else {
-        buf = fiber::mem::IoBuf::allocate(op->size);
-    }
+        fiber::mem::IoBuf buf = std::move(op->reuse_buf);
+        if (buf && buf.unique() && buf.capacity() >= op->size) {
+            buf.reset();
+        } else {
+            buf = fiber::mem::IoBuf::allocate(op->size);
+        }
 
-    if (!buf) {
-        op->err = fiber::common::IoErr::NoMem;
-    } else {
-        std::size_t total = 0;
-        while (total < op->size) {
-            if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
+        if (!buf) {
+            op->err = fiber::common::IoErr::NoMem;
+        } else {
+            std::size_t total = 0;
+            while (total < op->size) {
+                if (op->status.load(std::memory_order_acquire) == OpStatus::Canceled) {
+                    buf = fiber::mem::IoBuf{};
+                    op->finish_canceled();
+                    return;
+                }
+                if (static_cast<std::uint64_t>(total) > kMaxOff - op->offset) {
+                    op->err = fiber::common::IoErr::Invalid;
+                    buf = fiber::mem::IoBuf{};
+                    break;
+                }
+                const ssize_t n = ::pread(op->handle->fd, buf.writable_data() + total, op->size - total,
+                                          static_cast<off_t>(op->offset + total));
+                if (n > 0) {
+                    total += static_cast<std::size_t>(n);
+                    continue;
+                }
+                if (n == 0) {
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                op->err = fiber::common::io_err_from_errno(errno);
                 buf = fiber::mem::IoBuf{};
-                op->finish_canceled();
-                return;
-            }
-            const ssize_t n = ::pread(op->handle->fd, buf.writable_data() + total, op->size - total,
-                                      static_cast<off_t>(op->offset + total));
-            if (n > 0) {
-                total += static_cast<std::size_t>(n);
-                continue;
-            }
-            if (n == 0) {
                 break;
             }
-            if (errno == EINTR) {
-                continue;
+            if (op->err == fiber::common::IoErr::None) {
+                buf.commit(total);
+                op->result_buf = std::move(buf);
             }
-            op->err = fiber::common::io_err_from_errno(errno);
-            buf = fiber::mem::IoBuf{};
-            break;
-        }
-        if (op->err == fiber::common::IoErr::None) {
-            buf.commit(total);
-            op->result_buf = std::move(buf);
         }
     }
 

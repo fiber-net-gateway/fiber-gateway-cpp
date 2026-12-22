@@ -68,6 +68,175 @@ bool ascii_equal_ci(std::string_view lhs, std::string_view rhs) noexcept {
     return true;
 }
 
+template<typename Callback>
+void for_each_comma_token(std::string_view value, Callback &&callback) noexcept {
+    while (!value.empty()) {
+        const std::size_t comma = value.find(',');
+        callback(trim_ows(value.substr(0, comma)));
+        if (comma == std::string_view::npos) {
+            return;
+        }
+        value.remove_prefix(comma + 1);
+    }
+}
+
+int parse_quality(std::string_view value) noexcept {
+    value = trim_ows(value);
+    if (value.empty() || (value.front() != '0' && value.front() != '1')) {
+        return -1;
+    }
+    const int whole = value.front() - '0';
+    value.remove_prefix(1);
+    if (value.empty()) {
+        return whole * 1000;
+    }
+    if (value.front() != '.') {
+        return -1;
+    }
+    value.remove_prefix(1);
+    if (value.size() > 3) {
+        return -1;
+    }
+    int fraction = 0;
+    int scale = 100;
+    for (char ch: value) {
+        if (ch < '0' || ch > '9') {
+            return -1;
+        }
+        if (whole == 1 && ch != '0') {
+            return -1;
+        }
+        fraction += (ch - '0') * scale;
+        scale /= 10;
+    }
+    return (whole * 1000) + fraction;
+}
+
+int coding_quality(std::string_view item) noexcept {
+    const std::size_t semicolon = item.find(';');
+    if (semicolon == std::string_view::npos) {
+        return 1000;
+    }
+    item.remove_prefix(semicolon + 1);
+    while (!item.empty()) {
+        const std::size_t next = item.find(';');
+        const std::string_view parameter = trim_ows(item.substr(0, next));
+        const std::size_t equal = parameter.find('=');
+        if (equal != std::string_view::npos && ascii_equal_ci(trim_ows(parameter.substr(0, equal)), "q")) {
+            const int quality = parse_quality(parameter.substr(equal + 1));
+            return quality < 0 ? 0 : quality;
+        }
+        if (next == std::string_view::npos) {
+            break;
+        }
+        item.remove_prefix(next + 1);
+    }
+    return 1000;
+}
+
+bool request_accepts_gzip(const fiber::http::HttpExchange &exchange) noexcept {
+    if (exchange.accept_encoding_header() == nullptr) {
+        return false;
+    }
+    int gzip_quality = -1;
+    int wildcard_quality = -1;
+    for (const auto &field: exchange.request_headers().get_all("accept-encoding")) {
+        for_each_comma_token(field.value_view(), [&](std::string_view item) noexcept {
+            const std::size_t semicolon = item.find(';');
+            const std::string_view coding = trim_ows(item.substr(0, semicolon));
+            const int quality = coding_quality(item);
+            if (ascii_equal_ci(coding, "gzip")) {
+                gzip_quality = std::max(gzip_quality, quality);
+            } else if (coding == "*") {
+                wildcard_quality = std::max(wildcard_quality, quality);
+            }
+        });
+    }
+    return gzip_quality >= 0 ? gzip_quality > 0 : wildcard_quality > 0;
+}
+
+bool value_contains_directive(std::string_view value, std::string_view directive) noexcept {
+    bool found = false;
+    for_each_comma_token(value, [&](std::string_view item) noexcept {
+        const std::size_t equal = item.find('=');
+        if (ascii_equal_ci(trim_ows(item.substr(0, equal)), directive)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+bool headers_contain_directive(const fiber::http::HttpHeaders &headers, std::string_view name,
+                               std::string_view directive) noexcept {
+    for (const auto &field: headers.get_all(name)) {
+        if (value_contains_directive(field.value_view(), directive)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gzip_matches_content_type(std::string_view content_type, const runtime::GzipRuntime &gzip) noexcept {
+    if (gzip.any_type) {
+        return true;
+    }
+    const std::size_t semicolon = content_type.find(';');
+    content_type = trim_ows(content_type.substr(0, semicolon));
+    if (content_type.empty()) {
+        return false;
+    }
+    if (!gzip.types.empty()) {
+        return std::ranges::any_of(
+                gzip.types, [&](const std::string &type) noexcept { return ascii_equal_ci(content_type, type); });
+    }
+    return ascii_equal_ci(content_type, "text/html");
+}
+
+struct GzipHeaderPlan {
+    bool would_gzip = false;
+    bool add_vary = false;
+};
+
+// Mirrors fiber::http::GzipResponseWriter's eligibility policy so 304 and HEAD
+// responses (which GzipResponseWriter bypasses) emit consistent validators,
+// Vary, and Content-Length metadata.
+GzipHeaderPlan evaluate_gzip_plan(const fiber::http::HttpExchange &exchange, const runtime::GzipRuntime &gzip,
+                                  int status_code, std::uint64_t body_length, std::string_view content_type,
+                                  std::string_view cache_control) noexcept {
+    const bool status_ok = status_code == 200 || status_code == 403 || status_code == 404;
+    const bool intrinsic = gzip.enabled && status_ok && body_length > 0 && body_length >= gzip.min_length &&
+                           !value_contains_directive(cache_control, "no-transform") &&
+                           gzip_matches_content_type(content_type, gzip);
+    if (!intrinsic) {
+        return {};
+    }
+    const bool active = !headers_contain_directive(exchange.request_headers(), "cache-control", "no-transform") &&
+                        request_accepts_gzip(exchange);
+    return {.would_gzip = active, .add_vary = true};
+}
+
+std::string_view format_weak_etag(std::string_view strong_etag, char (&buf)[50]) noexcept {
+    if (strong_etag.empty() || strong_etag.size() + 2 > sizeof(buf)) {
+        return {};
+    }
+    buf[0] = 'W';
+    buf[1] = '/';
+    std::memcpy(buf + 2, strong_etag.data(), strong_etag.size());
+    return {buf, strong_etag.size() + 2};
+}
+
+bool has_single_header(const fiber::http::HttpHeaders &headers, std::string_view name) noexcept {
+    std::size_t count = 0;
+    for (const auto &field: headers.get_all(name)) {
+        (void) field;
+        ++count;
+        if (count > 1) {
+            return false;
+        }
+    }
+    return count == 1;
+}
+
 void apply_http3_alt_svc(const runtime::ListenerRuntime &listener, fiber::http::HttpHeaders &headers) {
     if (listener.http3 && !listener.http3_alt_svc.empty()) {
         headers.set("Alt-Svc", listener.http3_alt_svc);
@@ -77,7 +246,7 @@ void apply_http3_alt_svc(const runtime::ListenerRuntime &listener, fiber::http::
 fiber::async::Task<void> send_error_response(fiber::http::HttpExchange &exchange,
                                              fiber::http::HttpResponseWriter response, int status_code,
                                              std::string_view body, const runtime::ListenerRuntime &listener,
-                                             std::chrono::milliseconds send_timeout,
+                                             const runtime::GzipRuntime &gzip, std::chrono::milliseconds send_timeout,
                                              std::string_view extra_header_name = {},
                                              std::string_view extra_header_value = {}, std::string_view reason = {}) {
     fiber::http::HttpHeaders headers(exchange.pool());
@@ -88,13 +257,25 @@ fiber::async::Task<void> send_error_response(fiber::http::HttpExchange &exchange
     apply_http3_alt_svc(listener, headers);
 
     const bool has_body = exchange.response_has_body(status_code) && !body.empty();
+    fiber::http::HttpBodySpec body_spec = fiber::http::HttpBodySpec::ContentLength(body.size());
+    if (exchange.method() == fiber::http::HttpMethod::Head) {
+        const GzipHeaderPlan head_gzip = evaluate_gzip_plan(exchange, gzip, status_code, body.size(), "text/plain", {});
+        if (head_gzip.would_gzip) {
+            headers.set("Content-Encoding", "gzip");
+            headers.set("Vary", "Accept-Encoding");
+            body_spec = fiber::http::HttpBodySpec::None();
+        } else if (head_gzip.add_vary) {
+            headers.set("Vary", "Accept-Encoding");
+        }
+    }
+
     auto header_res = co_await response.send_header(
             {
                     .kind = fiber::http::OutgoingHeaderKind::Final,
                     .status_code = status_code,
                     .reason = reason,
                     .headers = &headers,
-                    .body = fiber::http::HttpBodySpec::ContentLength(body.size()),
+                    .body = body_spec,
                     .end_stream = !has_body,
             },
             send_timeout);
@@ -537,8 +718,8 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
     const std::chrono::milliseconds send_timeout = location.static_file.send_timeout;
 
     if (exchange.method() != fiber::http::HttpMethod::Get && exchange.method() != fiber::http::HttpMethod::Head) {
-        co_await send_error_response(exchange, response, 405, kMethodNotAllowedBody, listener, send_timeout, "Allow",
-                                     "GET, HEAD");
+        co_await send_error_response(exchange, response, 405, kMethodNotAllowedBody, listener, location.gzip,
+                                     send_timeout, "Allow", "GET, HEAD");
         co_return;
     }
 
@@ -551,7 +732,8 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         LOG(LOG_STATIC, ERROR) << "request_id=" << log_context.request_id
                                << " static_file template evaluation failed location="
                                << fiber::log::quoted(location.pattern);
-        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, send_timeout);
+        co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, location.gzip,
+                                     send_timeout);
         co_return;
     }
 
@@ -561,20 +743,24 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         case StaticOpenStatus::Found:
             break;
         case StaticOpenStatus::NotFound:
-            co_await send_error_response(exchange, response, 404, kNotFoundBody, listener, send_timeout);
+            co_await send_error_response(exchange, response, 404, kNotFoundBody, listener, location.gzip, send_timeout);
             co_return;
         case StaticOpenStatus::Forbidden:
-            co_await send_error_response(exchange, response, 403, kForbiddenBody, listener, send_timeout);
+            co_await send_error_response(exchange, response, 403, kForbiddenBody, listener, location.gzip,
+                                         send_timeout);
             co_return;
         case StaticOpenStatus::IoError:
             LOG(LOG_STATIC, WARN) << "request_id=" << log_context.request_id
                                   << " static_file open failed error=" << fiber::common::io_err_name(opened.error);
-            co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, send_timeout);
+            co_await send_error_response(exchange, response, 500, kInternalErrorBody, listener, location.gzip,
+                                         send_timeout);
             co_return;
     }
 
     TpFile file = std::move(opened.file);
     const FileMeta meta = file.meta();
+    const std::string_view mime_type = resolve_mime_type_by_extension(
+            opened.matched_ext.view(), location.static_file.mime_types, location.static_file.default_type);
 
     char etag_buf[48];
     const std::string_view etag = format_etag(meta, etag_buf);
@@ -597,15 +783,24 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
     }
 
     if (not_modified) {
+        const GzipHeaderPlan gzip_plan = evaluate_gzip_plan(exchange, location.gzip, 200, meta.size, mime_type,
+                                                            location.static_file.cache_control);
         fiber::http::HttpHeaders headers(exchange.pool());
+        char weak_etag_buf[50];
         if (!etag.empty()) {
-            headers.set("ETag", etag);
+            const std::string_view response_etag = gzip_plan.would_gzip ? format_weak_etag(etag, weak_etag_buf) : etag;
+            if (!response_etag.empty()) {
+                headers.set("ETag", response_etag);
+            }
         }
         if (!last_modified.empty()) {
             headers.set("Last-Modified", last_modified);
         }
         if (!location.static_file.cache_control.empty()) {
             headers.set("Cache-Control", location.static_file.cache_control);
+        }
+        if (gzip_plan.add_vary) {
+            headers.set("Vary", "Accept-Encoding");
         }
         apply_http3_alt_svc(listener, headers);
         (void) co_await response.send_header(
@@ -616,7 +811,7 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
                         .body = fiber::http::HttpBodySpec::None(),
                         .end_stream = true,
                 },
-                location.static_file.send_timeout);
+                send_timeout);
         co_return;
     }
 
@@ -626,18 +821,20 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
     std::uint64_t content_length = meta.size;
     std::uint64_t range_end = meta.size > 0 ? meta.size - 1 : 0;
 
-    if (const auto *range_hdr = exchange.range_header(); range_hdr != nullptr) {
+    if (const auto *range_hdr = exchange.range_header();
+        range_hdr != nullptr && has_single_header(exchange.request_headers(), "range")) {
         bool allow_range = true;
         if (const auto *if_range_hdr = exchange.if_range_header(); if_range_hdr != nullptr) {
-            allow_range = if_range_matches(if_range_hdr->value_view(), etag, meta.mtime_sec);
+            allow_range = has_single_header(exchange.request_headers(), "if-range") &&
+                          if_range_matches(if_range_hdr->value_view(), etag, meta.mtime_sec);
         }
         if (allow_range) {
             const ByteRange parsed_range = parse_single_byte_range(range_hdr->value_view(), meta.size);
             if (parsed_range.status == RangeParseStatus::Unsatisfiable) {
                 char cr_buf[64];
                 const std::string_view cr_view = format_content_range_unsatisfiable(meta.size, cr_buf);
-                co_await send_error_response(exchange, response, 416, kRangeNotSatisfiableBody, listener, send_timeout,
-                                             "Content-Range", cr_view, "Range Not Satisfiable");
+                co_await send_error_response(exchange, response, 416, kRangeNotSatisfiableBody, listener, location.gzip,
+                                             send_timeout, "Content-Range", cr_view, "Range Not Satisfiable");
                 co_return;
             }
             if (parsed_range.status == RangeParseStatus::Valid) {
@@ -649,20 +846,35 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
         }
     }
 
-    const std::string_view mime_type = resolve_mime_type_by_extension(
-            opened.matched_ext.view(), location.static_file.mime_types, location.static_file.default_type);
+    const bool is_head = exchange.method() == fiber::http::HttpMethod::Head;
+    const GzipHeaderPlan head_gzip_plan =
+            is_head ? evaluate_gzip_plan(exchange, location.gzip, status_code, content_length, mime_type,
+                                         location.static_file.cache_control)
+                    : GzipHeaderPlan{};
 
     fiber::http::HttpHeaders headers(exchange.pool());
     headers.set("Content-Type", mime_type);
-    headers.set("Accept-Ranges", "bytes");
+    if (!head_gzip_plan.would_gzip) {
+        headers.set("Accept-Ranges", "bytes");
+    }
+    char weak_etag_buf[50];
     if (!etag.empty()) {
-        headers.set("ETag", etag);
+        const std::string_view response_etag = head_gzip_plan.would_gzip ? format_weak_etag(etag, weak_etag_buf) : etag;
+        if (!response_etag.empty()) {
+            headers.set("ETag", response_etag);
+        }
     }
     if (!last_modified.empty()) {
         headers.set("Last-Modified", last_modified);
     }
     if (!location.static_file.cache_control.empty()) {
         headers.set("Cache-Control", location.static_file.cache_control);
+    }
+    if (head_gzip_plan.would_gzip) {
+        headers.set("Content-Encoding", "gzip");
+    }
+    if (head_gzip_plan.add_vary) {
+        headers.set("Vary", "Accept-Encoding");
     }
     if (status_code == 206) {
         char cr_buf[96];
@@ -674,6 +886,9 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
     apply_http3_alt_svc(listener, headers);
 
     const bool send_body = exchange.response_has_body(status_code) && content_length > 0;
+    const fiber::http::HttpBodySpec body_spec = head_gzip_plan.would_gzip
+                                                        ? fiber::http::HttpBodySpec::None()
+                                                        : fiber::http::HttpBodySpec::ContentLength(content_length);
     const std::string_view reason = status_code == 206 ? std::string_view("Partial Content") : std::string_view{};
     auto header_res = co_await response.send_header(
             {
@@ -681,7 +896,7 @@ StaticFileHandler::handle(fiber::http::HttpExchange &exchange, fiber::http::Http
                     .status_code = status_code,
                     .reason = reason,
                     .headers = &headers,
-                    .body = fiber::http::HttpBodySpec::ContentLength(content_length),
+                    .body = body_spec,
                     .end_stream = !send_body,
             },
             send_timeout);

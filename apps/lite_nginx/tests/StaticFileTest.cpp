@@ -6,9 +6,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
@@ -19,6 +21,14 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/syscall.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#define FIBER_TEST_HAS_LINUX_OPENAT2 1
+#endif
+#endif
 
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
@@ -49,8 +59,30 @@ using fiber::lite_nginx::runtime::RuntimeConfig;
 using fiber::lite_nginx::runtime::ServerLauncher;
 using fiber::lite_nginx::static_file::FileThreadPool;
 using fiber::lite_nginx::static_file::RootDirHandle;
+using fiber::lite_nginx::static_file::StaticCandidateBatch;
 using fiber::lite_nginx::static_file::StaticOpenStatus;
 using fiber::lite_nginx::static_file::TpFile;
+
+bool runtime_supports_openat2(const fs::path &dir) noexcept {
+#if defined(FIBER_TEST_HAS_LINUX_OPENAT2) && defined(SYS_openat2)
+    const int dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return false;
+    }
+    struct open_how how{};
+    how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    const long fd = ::syscall(SYS_openat2, dir_fd, ".", &how, sizeof(how));
+    ::close(dir_fd);
+    if (fd >= 0) {
+        ::close(static_cast<int>(fd));
+        return true;
+    }
+#else
+    (void) dir;
+#endif
+    return false;
+}
 
 struct TempDir {
     fs::path path;
@@ -491,6 +523,67 @@ TEST(StaticFileTpFileTest, AwaiterDestructionCancelsCleanlyUnderStress) {
     loop_thread.join();
 }
 
+TEST(StaticFileTpFileTest, RejectsSeekOffsetOverflow) {
+    TempDir tmp("tpfile_seek_overflow");
+    const fs::path file_path = tmp.path / "sample.txt";
+    write_bytes(file_path, "hello world");
+
+    FileThreadPool pool(1);
+    pool.start();
+
+    fiber::event::EventLoop loop;
+    fiber::common::IoErr overflow_err = fiber::common::IoErr::None;
+
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        auto opened = co_await TpFile::open(pool, file_path.string());
+        EXPECT_TRUE(opened.has_value());
+        if (opened) {
+            TpFile file = std::move(*opened);
+            file.seek(std::numeric_limits<std::uint64_t>::max());
+            auto res = co_await file.read(16);
+            EXPECT_FALSE(res.has_value());
+            if (!res) {
+                overflow_err = res.error();
+            }
+        }
+        loop.stop();
+    });
+
+    loop.run();
+    pool.shutdown();
+
+    EXPECT_EQ(overflow_err, fiber::common::IoErr::Invalid);
+}
+
+TEST(StaticFileTpFileTest, StaticCandidateBatchMoveLeavesSourceEmptyAndReusable) {
+    StaticCandidateBatch batch;
+    const std::string long_entry(150, 'a');
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(batch.push_back(long_entry + std::to_string(i)));
+    }
+    ASSERT_EQ(batch.size(), 6U);
+
+    StaticCandidateBatch moved(std::move(batch));
+    EXPECT_EQ(moved.size(), 6U);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(moved.at(static_cast<std::size_t>(i)), long_entry + std::to_string(i));
+    }
+
+    // Moved-from batch must be valid empty and safely reusable.
+    EXPECT_TRUE(batch.empty()); // NOLINT(bugprone-use-after-move) intentionally verifying moved-from invariant
+    EXPECT_EQ(batch.size(), 0U);
+    ASSERT_TRUE(batch.push_back("reused.txt"));
+    ASSERT_EQ(batch.size(), 1U);
+    EXPECT_EQ(batch.at(0), "reused.txt");
+
+    StaticCandidateBatch assigned;
+    ASSERT_TRUE(assigned.push_back("old.txt"));
+    assigned = std::move(moved);
+    EXPECT_EQ(assigned.size(), 6U);
+    EXPECT_EQ(assigned.at(5), long_entry + "5");
+    EXPECT_TRUE(moved.empty()); // NOLINT(bugprone-use-after-move) intentionally verifying moved-from invariant
+}
+
 // --- Config & RuntimeBuilder tests ---
 
 TEST(StaticFileConfigTest, ParsesStaticFileAndInheritedDirectives) {
@@ -915,7 +1008,8 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
         EXPECT_EQ(r.body, "exec-only-index");
     }
 
-    // 5. Legitimate file and in-root symlink succeed
+    // 5. Legitimate file succeeds; in-root symlink succeeds when openat2 is available
+    // (or returns 403 under O_NOFOLLOW fallback when openat2 is unavailable/blocked).
     {
         auto r = send_request(harness.port(), "GET /ok.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
@@ -924,8 +1018,12 @@ TEST(StaticFileRuntimeTest, EnforcesSecurityBoundaries) {
     {
         auto r = send_request(harness.port(),
                               "GET /in_root_link.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
-        EXPECT_EQ(r.body, "safe");
+        if (runtime_supports_openat2(root)) {
+            EXPECT_EQ(r.status_line, "HTTP/1.1 200 OK");
+            EXPECT_EQ(r.body, "safe");
+        } else {
+            EXPECT_EQ(r.status_line, "HTTP/1.1 403 Forbidden");
+        }
     }
 }
 
@@ -933,6 +1031,7 @@ TEST(StaticFileRuntimeTest, SupportsConditionalRequestsRangeIfRangeGzipAndLargeF
     TempDir tmp("e2e_proto");
     write_bytes(tmp.path / "hello.txt", "0123456789abcdefghijklmnopqrstuvwxyz");
     write_bytes(tmp.path / "empty.txt", "");
+    write_bytes(tmp.path / "opaque.bin", std::string(128, 'B'));
 
     // Large compressible file > 3 chunks (chunk size 16k -> ~96 KiB)
     std::string large_html;
@@ -1090,12 +1189,106 @@ TEST(StaticFileRuntimeTest, SupportsConditionalRequestsRangeIfRangeGzipAndLargeF
         ASSERT_TRUE(inflated.ok);
         EXPECT_EQ(inflated.output, large_html);
 
-        // Sending back the weakened gzip ETag in If-None-Match yields 304
-        auto r304 =
+        // Multiple Range headers fall back to 200 OK (same as comma-separated multi-range).
+        auto multi_range = send_request(harness.port(), "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+                                                        "Range: bytes=0-4\r\nRange: bytes=10-14\r\n"
+                                                        "Connection: close\r\n\r\n");
+        EXPECT_EQ(multi_range.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(multi_range.body, "0123456789abcdefghijklmnopqrstuvwxyz");
+
+        // Multiple If-Range headers are malformed and fall back to 200 OK.
+        auto multi_if_range =
+                send_request(harness.port(), "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n"
+                                             "If-Range: " +
+                                                     etag + "\r\nIf-Range: " + etag + "\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(multi_if_range.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(multi_if_range.body, "0123456789abcdefghijklmnopqrstuvwxyz");
+
+        // Sending back the weakened gzip ETag in If-None-Match yields 304 with consistent
+        // weak ETag and Vary: Accept-Encoding.
+        auto r304_gzip =
                 send_request(harness.port(), "GET /large.html HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n"
                                              "If-None-Match: " +
                                                      weak_etag + "\r\nConnection: close\r\n\r\n");
-        EXPECT_EQ(r304.status_line, "HTTP/1.1 304 Not Modified");
+        EXPECT_EQ(r304_gzip.status_line, "HTTP/1.1 304 Not Modified");
+        EXPECT_EQ(r304_gzip.header("ETag"), weak_etag);
+        EXPECT_EQ(r304_gzip.header("Vary"), "Accept-Encoding");
+
+        // Revalidating the same compressible file without Accept-Encoding keeps strong ETag
+        // and still emits Vary: Accept-Encoding (matching 200 GET).
+        const std::string strong_large_etag = weak_etag.substr(2);
+        auto r304_plain = send_request(
+                harness.port(), "GET /large.html HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: " + strong_large_etag +
+                                        "\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r304_plain.status_line, "HTTP/1.1 304 Not Modified");
+        EXPECT_EQ(r304_plain.header("ETag"), strong_large_etag);
+        EXPECT_EQ(r304_plain.header("Vary"), "Accept-Encoding");
+
+        // Revalidating with Cache-Control: no-transform does not weaken ETag.
+        auto r304_notransform =
+                send_request(harness.port(), "GET /large.html HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n"
+                                             "Cache-Control: no-transform\r\nIf-None-Match: " +
+                                                     strong_large_etag + "\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(r304_notransform.status_line, "HTTP/1.1 304 Not Modified");
+        EXPECT_EQ(r304_notransform.header("ETag"), strong_large_etag);
+        EXPECT_EQ(r304_notransform.header("Vary"), "Accept-Encoding");
+
+        // Non-compressible file 304 keeps strong ETag and omits Vary.
+        auto bin_base = send_request(harness.port(),
+                                     "GET /opaque.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        ASSERT_EQ(bin_base.status_line, "HTTP/1.1 200 OK");
+        auto bin_304 =
+                send_request(harness.port(), "GET /opaque.bin HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n"
+                                             "If-None-Match: " +
+                                                     bin_base.header("ETag") + "\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(bin_304.status_line, "HTTP/1.1 304 Not Modified");
+        EXPECT_EQ(bin_304.header("ETag"), bin_base.header("ETag"));
+        EXPECT_TRUE(bin_304.header("Vary").empty());
+
+        // HEAD on compressible file with Accept-Encoding: gzip omits uncompressed Content-Length
+        // and matches GET's gzip metadata (Content-Encoding, Vary, weak ETag, no Accept-Ranges).
+        auto head_gzip =
+                send_request(harness.port(), "HEAD /large.html HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n"
+                                             "Connection: close\r\n\r\n");
+        EXPECT_EQ(head_gzip.status_line, "HTTP/1.1 200 OK");
+        EXPECT_TRUE(head_gzip.header("Content-Length").empty());
+        EXPECT_TRUE(head_gzip.header("Accept-Ranges").empty());
+        EXPECT_EQ(head_gzip.header("Content-Encoding"), "gzip");
+        EXPECT_EQ(head_gzip.header("Vary"), "Accept-Encoding");
+        EXPECT_EQ(head_gzip.header("ETag"), weak_etag);
+        EXPECT_TRUE(head_gzip.body.empty());
+
+        // HEAD without Accept-Encoding (or gzip;q=0) keeps uncompressed Content-Length,
+        // strong ETag, Accept-Ranges, and Vary: Accept-Encoding.
+        auto head_plain = send_request(harness.port(),
+                                       "HEAD /large.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(head_plain.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(head_plain.header("Content-Length"), std::to_string(large_html.size()));
+        EXPECT_EQ(head_plain.header("Accept-Ranges"), "bytes");
+        EXPECT_TRUE(head_plain.header("Content-Encoding").empty());
+        EXPECT_EQ(head_plain.header("Vary"), "Accept-Encoding");
+        EXPECT_EQ(head_plain.header("ETag"), strong_large_etag);
+        EXPECT_TRUE(head_plain.body.empty());
+
+        auto head_q0 = send_request(harness.port(), "HEAD /large.html HTTP/1.1\r\nHost: localhost\r\n"
+                                                    "Accept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n");
+        EXPECT_EQ(head_q0.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(head_q0.header("Content-Length"), std::to_string(large_html.size()));
+        EXPECT_TRUE(head_q0.header("Content-Encoding").empty());
+        EXPECT_EQ(head_q0.header("Vary"), "Accept-Encoding");
+        EXPECT_EQ(head_q0.header("ETag"), strong_large_etag);
+        EXPECT_TRUE(head_q0.body.empty());
+
+        // HEAD with Range returns 206 uncompressed range metadata even when Accept-Encoding: gzip is set.
+        auto head_range = send_request(harness.port(), "HEAD /hello.txt HTTP/1.1\r\nHost: localhost\r\n"
+                                                       "Range: bytes=0-9\r\nAccept-Encoding: gzip\r\n"
+                                                       "Connection: close\r\n\r\n");
+        EXPECT_EQ(head_range.status_line, "HTTP/1.1 206 Partial Content");
+        EXPECT_EQ(head_range.header("Content-Length"), "10");
+        EXPECT_EQ(head_range.header("Content-Range"), "bytes 0-9/36");
+        EXPECT_TRUE(head_range.header("Content-Encoding").empty());
+        EXPECT_EQ(head_range.header("ETag"), etag);
+        EXPECT_TRUE(head_range.body.empty());
     }
 }
 
