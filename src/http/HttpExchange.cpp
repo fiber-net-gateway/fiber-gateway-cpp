@@ -1,5 +1,6 @@
 #include <fiber/http/HttpExchange.h>
 
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -11,6 +12,23 @@
 namespace fiber::http {
 
 namespace {
+
+std::atomic<std::uint64_t> g_next_http_connection_id{1};
+
+bool copy_view_to_pool(mem::BufPool &pool, std::string_view src, std::string_view &dst) noexcept {
+    if (src.empty()) {
+        dst = {};
+        return true;
+    }
+    auto *mem = static_cast<char *>(pool.alloc(src.size(), alignof(char)));
+    if (mem == nullptr) {
+        dst = {};
+        return false;
+    }
+    std::memcpy(mem, src.data(), src.size());
+    dst = {mem, src.size()};
+    return true;
+}
 
 enum class RequestHeaderRefKind : std::uint8_t {
     Host,
@@ -52,12 +70,38 @@ const HeaderMap<RequestHeaderRefKind> &request_header_ref_map() noexcept {
 
 } // namespace
 
-HttpExchange::HttpExchange(net::SocketAddress remote_addr) :
-    request_headers_(pool_), request_trailers_(pool_), remote_addr_(remote_addr) {}
+std::uint64_t next_http_connection_id() noexcept {
+    return g_next_http_connection_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+HttpExchange::HttpExchange(net::SocketAddress remote_addr) : request_headers_(pool_), request_trailers_(pool_) {
+    connection_info_.remote_addr = remote_addr;
+}
 
 HttpExchange::~HttpExchange() { FIBER_ASSERT(response_channel_waiter_ == nullptr); }
 
 std::string_view HttpExchange::header(std::string_view name) const noexcept { return request_headers_.get(name); }
+
+bool HttpExchange::init_connection_info(const HttpConnectionInfo &info, std::uint64_t connection_requests,
+                                        std::uint64_t stream_id) noexcept {
+    connection_info_ = info;
+    connection_requests_ = connection_requests;
+    stream_id_ = stream_id;
+    if (!connection_info_.has_tls) {
+        connection_info_.tls = HttpTlsInfo{};
+        return true;
+    }
+    std::string_view sni;
+    std::string_view alpn;
+    if (!copy_view_to_pool(pool_, info.tls.sni, sni) || !copy_view_to_pool(pool_, info.tls.alpn, alpn)) {
+        connection_info_.tls.sni = {};
+        connection_info_.tls.alpn = {};
+        return false;
+    }
+    connection_info_.tls.sni = sni;
+    connection_info_.tls.alpn = alpn;
+    return true;
+}
 
 void HttpExchange::set_io(HttpExchangeIo *io) noexcept {
     if (io != nullptr) {

@@ -1271,8 +1271,16 @@ TEST(RouteVarTest, ExchangeFieldsCompileWithoutRouteScopeOrPackageSlots) {
 }
 
 TEST(RouteVarTest, ConnectionFieldCompileTimeExistence) {
-    for (std::string_view field: {"remote_addr", "remote_port", "http_version", "scheme", "tls"}) {
+    for (std::string_view field: {"remote_addr", "remote_port", "local_addr", "local_port", "id", "requests",
+                                  "stream_id", "transport", "http_version", "scheme", "tls"}) {
         std::string src = "resp.sendJson(200, $conn.";
+        src += field;
+        src += ");";
+        auto compiled = compile_route_script(src, {});
+        EXPECT_TRUE(compiled.ok) << field << ": " << compiled.error;
+    }
+    for (std::string_view field: {"version", "cipher", "sni", "alpn", "session_resumed", "early_data"}) {
+        std::string src = "resp.sendJson(200, $tls.";
         src += field;
         src += ");";
         auto compiled = compile_route_script(src, {});
@@ -1281,13 +1289,21 @@ TEST(RouteVarTest, ConnectionFieldCompileTimeExistence) {
     auto bad = compile_route_script("resp.sendJson(200, $conn.bogus);", {});
     EXPECT_FALSE(bad.ok);
     EXPECT_NE(bad.error.find("constant not found"), std::string::npos) << bad.error;
+    auto bad_tls = compile_route_script("resp.sendJson(200, $tls.bogus);", {});
+    EXPECT_FALSE(bad_tls.ok);
+    EXPECT_NE(bad_tls.error.find("constant not found"), std::string::npos) << bad_tls.error;
 }
 
 TEST(RouteVarTest, ConnectionFieldsDescribeDownstreamConnection) {
     ServerFixture s;
-    auto compiled = compile_route_script("resp.sendJson(200, {addr: $conn.remote_addr, port: $conn.remote_port, "
-                                         "version: $conn.http_version, scheme: $conn.scheme, tls: $conn.tls});",
-                                         {});
+    auto compiled = compile_route_script(
+            "resp.sendJson(200, {addr: $conn.remote_addr, port: $conn.remote_port, "
+            "localAddr: $conn.local_addr, localPort: $conn.local_port, id: $conn.id, "
+            "requests: $conn.requests, streamId: $conn.stream_id, transport: $conn.transport, "
+            "version: $conn.http_version, scheme: $conn.scheme, tls: $conn.tls, "
+            "tlsVersion: $tls.version, tlsCipher: $tls.cipher, tlsSni: $tls.sni, "
+            "tlsAlpn: $tls.alpn, tlsResumed: $tls.session_resumed, tlsEarlyData: $tls.early_data});",
+            {});
     ASSERT_TRUE(compiled.ok) << compiled.error;
     s.start(make_route_script_handler(compiled, "/*"));
 
@@ -1299,9 +1315,20 @@ TEST(RouteVarTest, ConnectionFieldsDescribeDownstreamConnection) {
     EXPECT_EQ(result.status_code, 200) << result.body;
     EXPECT_TRUE(contains(result.body, "\"addr\":\"127.0.0.1\"")) << result.body;
     EXPECT_TRUE(contains(result.body, "\"port\":")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"localAddr\":\"127.0.0.1\"")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"localPort\":" + std::to_string(s.port))) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"requests\":1")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"streamId\":0")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"transport\":\"tcp\"")) << result.body;
     EXPECT_TRUE(contains(result.body, "\"version\":\"HTTP/1.1\"")) << result.body;
     EXPECT_TRUE(contains(result.body, "\"scheme\":\"http\"")) << result.body;
     EXPECT_TRUE(contains(result.body, "\"tls\":false")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsVersion\":null")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsCipher\":null")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsSni\":null")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsAlpn\":null")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsResumed\":null")) << result.body;
+    EXPECT_TRUE(contains(result.body, "\"tlsEarlyData\":null")) << result.body;
     s.stop();
 }
 

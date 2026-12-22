@@ -12,7 +12,9 @@
 //                    $header.x_forwarded_for reads X-Forwarded-For.
 //   $cookie.<key>  - a request cookie (same normalization as $header).
 //   $req.<field>   - one of uri / method / path / query / host (fixed set; unknown = compile error).
-//   $conn.<field>  - one of remote_addr / remote_port / http_version / scheme / tls.
+//   $conn.<field>  - one of remote_addr / remote_port / local_addr / local_port / id /
+//                    requests / stream_id / transport / http_version / scheme / tls.
+//   $tls.<field>   - one of version / cipher / sni / alpn / session_resumed / early_data.
 //
 // Absent values resolve to null (not an error).
 //

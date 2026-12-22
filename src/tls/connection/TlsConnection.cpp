@@ -45,9 +45,16 @@ TlsConnection::TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) 
     read_cipher_(std::move(state.read_cipher)), write_cipher_(std::move(state.write_cipher)),
     own_secret_(std::move(role == TlsConnectionRole::Client ? state.client_app_secret : state.server_app_secret)),
     peer_secret_(std::move(role == TlsConnectionRole::Client ? state.server_app_secret : state.client_app_secret)),
-    version_(state.version), suite_(state.suite) {
+    version_(state.version), suite_(state.suite), session_resumed_(state.session_resumed),
+    early_data_accepted_(state.early_data_accepted) {
     alpn_len_ = state.alpn_len;
-    std::memcpy(alpn_.data(), state.alpn.data(), state.alpn_len);
+    if (alpn_len_ > 0) {
+        std::memcpy(alpn_.data(), state.alpn.data(), alpn_len_);
+    }
+    sni_len_ = state.sni_len;
+    if (sni_len_ > 0) {
+        std::memcpy(sni_.data(), state.sni.data(), sni_len_);
+    }
     // Role picks which app secret is ours (write-side rekey base) — the
     // ciphers themselves are already endpoint-oriented by the engines' move.
 }
@@ -534,5 +541,16 @@ bool TlsConnection::peer_closed() const noexcept { return peer_closed_; }
 bool TlsConnection::failed() const noexcept { return failed_; }
 
 std::span<const std::uint8_t> TlsConnection::alpn() const noexcept { return {alpn_.data(), alpn_len_}; }
+
+TlsInfoView TlsConnection::info() const noexcept {
+    return TlsInfoView{
+            .version = version_,
+            .cipher = suite_,
+            .sni = {sni_.data(), sni_len_},
+            .alpn = {reinterpret_cast<const char *>(alpn_.data()), alpn_len_},
+            .session_resumed = session_resumed_,
+            .early_data_accepted = early_data_accepted_,
+    };
+}
 
 } // namespace fiber::tls

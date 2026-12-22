@@ -74,8 +74,8 @@ private:
     enum class BodyRecvState : std::uint8_t;
     class HeaderBlockParser;
 
-    ServerHttp3Request(Http3ServerConnection &conn, const Http3ServerOptions &http_options, const HttpHandler &handler,
-                       std::shared_ptr<const HttpHandler> handler_owner = {}) noexcept;
+    ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn, const Http3ServerOptions &http_options,
+                       const HttpHandler &handler, std::shared_ptr<const HttpHandler> handler_owner = {}) noexcept;
 
     static void destroy_owner(void *owner, quic::QuicStream &stream) noexcept;
 

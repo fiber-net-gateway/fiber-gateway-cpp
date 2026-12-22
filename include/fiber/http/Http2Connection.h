@@ -22,6 +22,7 @@
 #include "Http2Protocol.h"
 #include "Http2Stream.h"
 #include "Http2StreamTable.h"
+#include "HttpConnectionInfo.h"
 #include "HttpHeaderLimits.h"
 #include "HttpTransport.h"
 
@@ -173,8 +174,10 @@ public:
         FIBER_ASSERT(transport_ != nullptr);
         return *transport_;
     }
+    [[nodiscard]] std::uint64_t connection_id() const noexcept { return connection_id_; }
 
 protected:
+    [[nodiscard]] std::uint64_t next_peer_request_number() noexcept { return ++peer_request_count_; }
     Http2Stream *find_stream(std::uint32_t stream_id) noexcept;
     const Http2Stream *find_stream(std::uint32_t stream_id) const noexcept;
     void update_connection_send_window(std::int32_t delta) noexcept;
@@ -478,6 +481,8 @@ private:
     std::uint32_t next_local_stream_id_ = 0;
     std::size_t peer_active_stream_count_ = 0;
     std::size_t local_active_stream_count_ = 0;
+    std::uint64_t connection_id_ = next_http_connection_id();
+    std::uint64_t peer_request_count_ = 0;
     std::int32_t conn_recv_window_remaining_ = 65535;
     std::uint32_t conn_recv_window_target_ = 65535;
     std::int32_t peer_initial_stream_send_window_ = 65535;

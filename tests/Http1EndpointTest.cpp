@@ -602,4 +602,86 @@ TEST(Http1EndpointTest, ConcurrentAcceptAndStopReleasesEveryConnection) {
     group.join();
 }
 
+TEST(Http1EndpointTest, ExposesConnectionInfoForPlaintextKeepAliveRequests) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    struct Observed {
+        fiber::net::SocketAddress local_addr{};
+        fiber::net::SocketAddress remote_addr{};
+        std::uint64_t connection_id = 0;
+        std::uint64_t connection_requests = 0;
+        std::uint64_t stream_id = 0;
+        fiber::http::HttpTransportKind transport = fiber::http::HttpTransportKind::Unknown;
+        bool is_tls = false;
+        bool has_tls_info = false;
+        std::string scheme;
+    };
+
+    std::mutex mutex;
+    std::vector<Observed> observed;
+    auto running = start_server(
+            group, Http1Endpoint::Options{
+                           .handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                               {
+                                   std::lock_guard<std::mutex> lock(mutex);
+                                   observed.push_back(Observed{
+                                           .local_addr = exchange.local_addr(),
+                                           .remote_addr = exchange.remote_addr(),
+                                           .connection_id = exchange.connection_id(),
+                                           .connection_requests = exchange.connection_requests(),
+                                           .stream_id = exchange.stream_id(),
+                                           .transport = exchange.connection_info().transport,
+                                           .is_tls = exchange.is_tls(),
+                                           .has_tls_info = exchange.tls_info() != nullptr,
+                                           .scheme = std::string(exchange.scheme()),
+                                   });
+                               }
+                               co_await write_text(exchange, 200, "ok");
+                               co_return;
+                           },
+                   });
+    ASSERT_NE(running.server, nullptr);
+    ASSERT_NE(running.port, 0);
+
+    int first_client = connect_to(running.port);
+    ASSERT_GE(first_client, 0);
+    set_recv_timeout(first_client, 5s);
+    ASSERT_TRUE(send_all(first_client, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    EXPECT_NE(recv_until(first_client, "ok").find("200"), std::string::npos);
+    ASSERT_TRUE(send_all(first_client, "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    EXPECT_NE(recv_all(first_client).find("ok"), std::string::npos);
+    ::close(first_client);
+
+    int second_client = connect_to(running.port);
+    ASSERT_GE(second_client, 0);
+    set_recv_timeout(second_client, 5s);
+    ASSERT_TRUE(send_all(second_client, "GET /third HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    EXPECT_NE(recv_all(second_client).find("ok"), std::string::npos);
+    ::close(second_client);
+
+    running.stop_and_join();
+    group.stop();
+    group.join();
+
+    ASSERT_EQ(observed.size(), 3U);
+    for (const Observed &item: observed) {
+        EXPECT_EQ(item.local_addr.ip(), fiber::net::IpAddress::loopback_v4());
+        EXPECT_EQ(item.local_addr.port(), running.port);
+        EXPECT_EQ(item.remote_addr.ip(), fiber::net::IpAddress::loopback_v4());
+        EXPECT_NE(item.remote_addr.port(), 0);
+        EXPECT_GT(item.connection_id, 0U);
+        EXPECT_EQ(item.stream_id, 0U);
+        EXPECT_EQ(item.transport, fiber::http::HttpTransportKind::Tcp);
+        EXPECT_FALSE(item.is_tls);
+        EXPECT_FALSE(item.has_tls_info);
+        EXPECT_TRUE(item.scheme.empty());
+    }
+    EXPECT_EQ(observed[0].connection_id, observed[1].connection_id);
+    EXPECT_EQ(observed[0].connection_requests, 1U);
+    EXPECT_EQ(observed[1].connection_requests, 2U);
+    EXPECT_NE(observed[2].connection_id, observed[0].connection_id);
+    EXPECT_EQ(observed[2].connection_requests, 1U);
+}
+
 } // namespace

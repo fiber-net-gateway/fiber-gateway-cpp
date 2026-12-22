@@ -221,8 +221,8 @@ enum class ServerHttp3Request::BodyRecvState : std::uint8_t {
     Error,
 };
 
-ServerHttp3Request::ServerHttp3Request(Http3ServerConnection &conn, const Http3ServerOptions &http_options,
-                                       const HttpHandler &handler,
+ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn,
+                                       const Http3ServerOptions &http_options, const HttpHandler &handler,
                                        std::shared_ptr<const HttpHandler> handler_owner) noexcept :
     quic_lease_(conn.quic().lease()), stream_(this, &ServerHttp3Request::destroy_owner),
     exchange_(conn.quic().remote_addr()), handler_(&handler), handler_owner_(std::move(handler_owner)),
@@ -237,13 +237,30 @@ ServerHttp3Request::ServerHttp3Request(Http3ServerConnection &conn, const Http3S
     extended_connect_enabled_(conn.local_settings().enable_connect_protocol) {
     // HTTP/3 request bodies are stream-delimited when Content-Length is absent.
     exchange_.request_body_spec_ = HttpBodySpec::Stream();
+
+    HttpConnectionInfo conn_info{};
+    conn_info.local_addr = conn.quic().local_addr();
+    conn_info.remote_addr = conn.quic().remote_addr();
+    conn_info.connection_id = conn.connection_id();
+    conn_info.transport = HttpTransportKind::Quic;
+    if (auto tls = conn.quic().tls().tls_info(); tls.has_value()) {
+        conn_info.has_tls = true;
+        conn_info.tls = HttpTlsInfo{
+                .version = tls->version,
+                .cipher = tls->cipher,
+                .sni = tls->sni,
+                .alpn = tls->alpn,
+                .session_resumed = tls->session_resumed,
+                .early_data_accepted = tls->early_data_accepted,
+        };
+    }
+    (void) exchange_.init_connection_info(conn_info, conn.next_request_number(), stream_id);
 }
 
 quic::QuicStream::Lease ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
                                                    const Http3ServerOptions &http_options,
                                                    const HttpHandler &handler) noexcept {
-    (void) stream_id;
-    auto *request = new (std::nothrow) ServerHttp3Request(conn, http_options, handler);
+    auto *request = new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, handler);
     if (request == nullptr) {
         return {};
     }
@@ -253,12 +270,12 @@ quic::QuicStream::Lease ServerHttp3Request::create(std::uint64_t stream_id, Http
 quic::QuicStream::Lease ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
                                                    const Http3ServerOptions &http_options,
                                                    std::shared_ptr<const HttpHandler> handler) noexcept {
-    (void) stream_id;
     if (!handler) {
         return {};
     }
     const HttpHandler *handler_ptr = handler.get();
-    auto *request = new (std::nothrow) ServerHttp3Request(conn, http_options, *handler_ptr, std::move(handler));
+    auto *request =
+            new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, *handler_ptr, std::move(handler));
     if (request == nullptr) {
         return {};
     }
@@ -935,6 +952,22 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
     if (handler_ == nullptr) {
         stream_.close(error_value(Http3ErrorCode::InternalError));
         co_return;
+    }
+
+    if (conn_ != nullptr && !exchange_.is_tls()) {
+        if (auto tls = conn_->quic().tls().tls_info(); tls.has_value()) {
+            HttpConnectionInfo conn_info = exchange_.connection_info();
+            conn_info.has_tls = true;
+            conn_info.tls = HttpTlsInfo{
+                    .version = tls->version,
+                    .cipher = tls->cipher,
+                    .sni = tls->sni,
+                    .alpn = tls->alpn,
+                    .session_resumed = tls->session_resumed,
+                    .early_data_accepted = tls->early_data_accepted,
+            };
+            (void) exchange_.init_connection_info(conn_info, exchange_.connection_requests(), exchange_.stream_id());
+        }
     }
 
     exchange_.set_io(this);

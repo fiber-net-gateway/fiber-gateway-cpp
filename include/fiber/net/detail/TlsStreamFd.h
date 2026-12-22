@@ -76,6 +76,8 @@ public:
     [[nodiscard]] fiber::event::EventLoop &loop() const noexcept;
     // The negotiated protocol (stable until close() or destruction).
     [[nodiscard]] std::string_view selected_alpn() const noexcept;
+    // Borrowed metadata view of the active TLS connection (invalidated by close() or destruction).
+    [[nodiscard]] std::optional<tls::TlsInfoView> tls_info() const noexcept;
     [[nodiscard]] bool handshake_done() const noexcept;
     [[nodiscard]] bool terminal() const noexcept { return stream_fd_.terminal(); }
     [[nodiscard]] bool peer_closed() const noexcept { return stream_fd_.peer_closed(); }

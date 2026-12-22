@@ -75,6 +75,8 @@ private:
     common::IntrusiveListHook worker_hook_{};
 
     // Loop-affine state: every mutation happens on loop_.
+    std::uint64_t connection_id_ = 0;
+    std::uint64_t request_count_ = 0;
     bool draining_ = false;
     bool idle_ = false;
     bool finished_ = false;

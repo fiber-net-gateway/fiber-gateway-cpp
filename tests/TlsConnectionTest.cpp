@@ -1475,3 +1475,85 @@ TEST(TlsConnectionTest, BoringSsl12AppAndSealedCloseNotify) {
         EXPECT_EQ(SSL_ERROR_ZERO_RETURN, SSL_get_error(client->ssl(), 0));
     });
 }
+
+TEST(TlsConnectionTest, MetadataViewAndNginxStyleNames) {
+    EXPECT_EQ(fiber::tls::tls_protocol_version_name(TlsProtocolVersion::Ssl30), "SSLv3");
+    EXPECT_EQ(fiber::tls::tls_protocol_version_name(TlsProtocolVersion::Tls10), "TLSv1");
+    EXPECT_EQ(fiber::tls::tls_protocol_version_name(TlsProtocolVersion::Tls11), "TLSv1.1");
+    EXPECT_EQ(fiber::tls::tls_protocol_version_name(TlsProtocolVersion::Tls12), "TLSv1.2");
+    EXPECT_EQ(fiber::tls::tls_protocol_version_name(TlsProtocolVersion::Tls13), "TLSv1.3");
+
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::TlsAes128GcmSha256), "TLS_AES_128_GCM_SHA256");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::TlsAes256GcmSha384), "TLS_AES_256_GCM_SHA384");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::TlsChacha20Poly1305Sha256),
+              "TLS_CHACHA20_POLY1305_SHA256");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheEcdsaAes128GcmSha256),
+              "ECDHE-ECDSA-AES128-GCM-SHA256");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheEcdsaAes256GcmSha384),
+              "ECDHE-ECDSA-AES256-GCM-SHA384");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheRsaAes128GcmSha256),
+              "ECDHE-RSA-AES128-GCM-SHA256");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheRsaAes256GcmSha384),
+              "ECDHE-RSA-AES256-GCM-SHA384");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheEcdsaChacha20Poly1305),
+              "ECDHE-ECDSA-CHACHA20-POLY1305");
+    EXPECT_EQ(fiber::tls::tls_cipher_suite_name(TlsCipherSuiteId::EcdheRsaChacha20Poly1305),
+              "ECDHE-RSA-CHACHA20-POLY1305");
+
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        // TLS 1.3 handshake with SNI and ALPN.
+        {
+            auto client = BoringClient::make(BoringClientOptions{.tls12_only = false});
+            ASSERT_NE(nullptr, client);
+            ASSERT_EQ(1, SSL_set_tlsext_host_name(client->ssl(), "example.com"));
+            static const unsigned char kH2Alpn[] = "\x02h2";
+            ASSERT_EQ(0, SSL_set_alpn_protos(client->ssl(), kH2Alpn, sizeof(kH2Alpn) - 1));
+
+            ServerMaterial material;
+            TlsServerConfig cfg = material.config();
+            static constexpr std::string_view kServerAlpn[] = {"h2", "http/1.1"};
+            cfg.alpn = kServerAlpn;
+            TlsServerHandshakeEngine engine(cfg, nullptr, nullptr);
+            ASSERT_TRUE(drive(*client, engine));
+
+            TlsConnectedState state = engine.take_state();
+            TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+            const fiber::tls::TlsInfoView info = conn.info();
+            EXPECT_EQ(info.version, TlsProtocolVersion::Tls13);
+            EXPECT_EQ(info.version_name(), "TLSv1.3");
+            EXPECT_EQ(info.cipher_name(), SSL_CIPHER_get_name(SSL_get_current_cipher(client->ssl())));
+            EXPECT_EQ(info.sni, "example.com");
+            EXPECT_EQ(info.alpn, "h2");
+            EXPECT_FALSE(info.session_resumed);
+            EXPECT_FALSE(info.early_data_accepted);
+        }
+
+        // TLS 1.2 handshake with SNI and ALPN.
+        {
+            auto client = BoringClient::make(BoringClientOptions{.tls12_only = true});
+            ASSERT_NE(nullptr, client);
+            ASSERT_EQ(1, SSL_set_tlsext_host_name(client->ssl(), "example.com"));
+            static const unsigned char kH1Alpn[] = "\x08"
+                                                   "http/1.1";
+            ASSERT_EQ(0, SSL_set_alpn_protos(client->ssl(), kH1Alpn, sizeof(kH1Alpn) - 1));
+
+            ServerMaterial material;
+            TlsServerConfig cfg = material.config();
+            static constexpr std::string_view kServerAlpn[] = {"http/1.1"};
+            cfg.alpn = kServerAlpn;
+            TlsServerHandshakeEngine engine(cfg, nullptr, nullptr);
+            ASSERT_TRUE(drive(*client, engine));
+
+            TlsConnectedState state = engine.take_state();
+            TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+            const fiber::tls::TlsInfoView info = conn.info();
+            EXPECT_EQ(info.version, TlsProtocolVersion::Tls12);
+            EXPECT_EQ(info.version_name(), "TLSv1.2");
+            EXPECT_EQ(info.cipher_name(), SSL_CIPHER_get_name(SSL_get_current_cipher(client->ssl())));
+            EXPECT_EQ(info.sni, "example.com");
+            EXPECT_EQ(info.alpn, "http/1.1");
+            EXPECT_FALSE(info.session_resumed);
+            EXPECT_FALSE(info.early_data_accepted);
+        }
+    });
+}

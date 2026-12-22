@@ -6698,4 +6698,127 @@ http {
     EXPECT_NE(proxied_request.find("X-Raw-Host: Example.COM.:8080\r\n"), std::string::npos) << proxied_request;
 }
 
+TEST(LiteNginxRuntimeTest, WritesConnectionAndTlsMetadataInAccessLogAndRouteScript) {
+    TestLoggingScope logging_scope;
+    TestPemFile cert("tls-meta-cert", kSelfSignedCertPem);
+    TestPemFile key("tls-meta-key", kSelfSignedKeyPem);
+    TestLogFile access_file;
+    TestScriptFile script("tls_meta_script",
+                          "resp.sendJson(200, {"
+                          "local_addr: $conn.local_addr, local_port: $conn.local_port, "
+                          "remote_addr: $conn.remote_addr, id: $conn.id, requests: $conn.requests, "
+                          "stream_id: $conn.stream_id, transport: $conn.transport, "
+                          "scheme: $conn.scheme, tls: $conn.tls, "
+                          "version: $tls.version, cipher: $tls.cipher, sni: $tls.sni, "
+                          "alpn: $tls.alpn, resumed: $tls.session_resumed, early_data: $tls.early_data});");
+    ASSERT_TRUE(cert.ok());
+    ASSERT_TRUE(key.ok());
+    ASSERT_TRUE(access_file.valid());
+    ASSERT_TRUE(script.ok());
+
+    const std::uint16_t port = reserve_loopback_port();
+    ASSERT_NE(port, 0);
+
+    std::string config_text = R"(
+worker_processes 1;
+logging {
+    appender access_file {
+        type file;
+        path ACCESS_PATH;
+        min_level info;
+        max_level info;
+    }
+    logger lite_nginx.access {
+        level info;
+        appender access_file;
+        additive off;
+    }
+    root_logger {
+        level warn;
+        appender access_file;
+    }
+}
+http {
+    listen 127.0.0.1:LISTEN_PORT ssl;
+    access_log lite_nginx.access "local=${$conn.local_addr}:${$conn.local_port} remote=${$conn.remote_addr} conn_id=${$conn.id} conn_reqs=${$conn.requests} stream=${$conn.stream_id} transport=${$conn.transport} proto=${$conn.http_version} scheme=${$conn.scheme} tls=${$conn.tls} tls_ver=${$tls.version} tls_cipher=${$tls.cipher} tls_sni=${$tls.sni} tls_alpn=${$tls.alpn} tls_resumed=${$tls.session_resumed} tls_early=${$tls.early_data} status=${$access.status}";
+
+    server {
+        server_name localhost;
+        certificate CERT_FILE;
+        certificate_key KEY_FILE;
+        location /* { script_file SCRIPT_PATH; }
+    }
+}
+)";
+    config_text.replace(config_text.find("ACCESS_PATH"), sizeof("ACCESS_PATH") - 1, access_file.path());
+    config_text.replace(config_text.find("LISTEN_PORT"), sizeof("LISTEN_PORT") - 1, std::to_string(port));
+    config_text.replace(config_text.find("CERT_FILE"), sizeof("CERT_FILE") - 1, cert.path());
+    config_text.replace(config_text.find("KEY_FILE"), sizeof("KEY_FILE") - 1, key.path());
+    config_text.replace(config_text.find("SCRIPT_PATH"), sizeof("SCRIPT_PATH") - 1, script.path());
+
+    auto config = ConfigLoader::load_from_string(config_text, "tls_meta_runtime.conf");
+    ASSERT_TRUE(config.has_value()) << config.error().message;
+    auto log_config = fiber::lite_nginx::logging::LoggingBuilder::build(*config);
+    ASSERT_TRUE(log_config.has_value()) << log_config.error().message;
+    auto initialized = fiber::log::LoggerManager::global().initialize(std::move(*log_config));
+    ASSERT_TRUE(initialized.has_value()) << initialized.error().message;
+    auto runtime = RuntimeBuilder::build(*config);
+    ASSERT_TRUE(runtime.has_value()) << runtime.error().message;
+
+    Http2GzipOutcome outcome;
+    std::future_status client_status = std::future_status::timeout;
+    {
+        RuntimeHarness harness(*runtime);
+        fiber::event::EventLoopGroup client_group(1);
+        client_group.start();
+        std::promise<Http2GzipOutcome> client_promise;
+        auto client_future = client_promise.get_future();
+        fiber::async::spawn(client_group.at(0), [&]() {
+            return run_http2_gzip_client(&client_group.at(0), harness.port(), &client_promise);
+        });
+
+        client_status = client_future.wait_for(5s);
+        if (client_status == std::future_status::ready) {
+            outcome = client_future.get();
+        }
+        client_group.stop();
+        client_group.join();
+    }
+
+    ASSERT_EQ(client_status, std::future_status::ready);
+    EXPECT_EQ(outcome.error, fiber::common::IoErr::None);
+    EXPECT_EQ(outcome.status_code, 200);
+    EXPECT_NE(outcome.body.find("\"local_addr\":\"127.0.0.1\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"local_port\":" + std::to_string(port)), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"remote_addr\":\"127.0.0.1\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"requests\":1"), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"stream_id\":1"), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"transport\":\"tls\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"scheme\":\"https\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"tls\":true"), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"version\":\"TLSv1.3\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"cipher\":\"TLS_"), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"sni\":\"localhost\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"alpn\":\"h2\""), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"resumed\":false"), std::string::npos) << outcome.body;
+    EXPECT_NE(outcome.body.find("\"early_data\":false"), std::string::npos) << outcome.body;
+
+    const std::string access = access_file.read();
+    EXPECT_NE(access.find("local=127.0.0.1:" + std::to_string(port)), std::string::npos) << access;
+    EXPECT_NE(access.find("remote=127.0.0.1"), std::string::npos) << access;
+    EXPECT_NE(access.find("conn_reqs=1"), std::string::npos) << access;
+    EXPECT_NE(access.find("stream=1"), std::string::npos) << access;
+    EXPECT_NE(access.find("transport=tls"), std::string::npos) << access;
+    EXPECT_NE(access.find("proto=HTTP/2"), std::string::npos) << access;
+    EXPECT_NE(access.find("scheme=https"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls=true"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_ver=TLSv1.3"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_cipher=TLS_"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_sni=localhost"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_alpn=h2"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_resumed=false"), std::string::npos) << access;
+    EXPECT_NE(access.find("tls_early=false"), std::string::npos) << access;
+    EXPECT_NE(access.find("status=200"), std::string::npos) << access;
+}
+
 } // namespace

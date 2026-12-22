@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -32,6 +33,7 @@ public:
     [[nodiscard]] fiber::event::EventLoop &loop() const noexcept;
     [[nodiscard]] const SocketAddress &remote_addr() const noexcept;
     [[nodiscard]] std::string_view selected_alpn() const noexcept;
+    [[nodiscard]] std::optional<tls::TlsInfoView> tls_info() const noexcept;
     [[nodiscard]] bool handshake_done() const noexcept;
     [[nodiscard]] bool terminal() const noexcept;
     [[nodiscard]] bool peer_closed() const noexcept;

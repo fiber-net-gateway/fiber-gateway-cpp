@@ -85,14 +85,43 @@ fiber::script::JsValue native_string_value(std::string_view value) noexcept {
 constexpr std::size_t kInitialConstantCacheCapacity = 8;
 constexpr std::size_t kConstantCacheMinFreeQuarter = 4; // grow when free slots < capacity/4
 
+ScriptConnectionInfo default_connection_info(const fiber::http::HttpExchange &exchange) noexcept {
+    const bool is_tls = exchange.is_tls() || exchange.scheme() == "https";
+    std::string_view scheme = exchange.scheme();
+    if (scheme.empty() && exchange.connection_info().transport != fiber::http::HttpTransportKind::Unknown) {
+        scheme = is_tls ? std::string_view("https") : std::string_view("http");
+    }
+    return ScriptConnectionInfo{
+            .scheme = scheme,
+            .tls = is_tls,
+    };
+}
+
+fiber::script::AbiResult format_address_constant(fiber::mem::BufPool &pool, const fiber::net::SocketAddress &addr,
+                                                 fiber::script::JsValue &slot) noexcept {
+    if (!fiber::script::js_value_is_undefined(slot)) {
+        return fiber::script::AbiResult::success(slot);
+    }
+
+    std::array<char, fiber::net::IpAddress::kMaxTextLen> buffer{};
+    std::string_view text = addr.ip().to_string_view(buffer);
+    if (text.empty()) {
+        slot = fiber::script::JsValue::make_null();
+        return fiber::script::AbiResult::success(slot);
+    }
+
+    std::string_view value = copy_to_pool(pool, text);
+    if (value.data() == nullptr) {
+        return fiber::script::AbiResult::abort(fiber::script::ScriptAbortReason::OutOfMemory);
+    }
+    slot = fiber::script::JsValue::make_native_string(value.data(), value.size());
+    return fiber::script::AbiResult::success(slot);
+}
+
 } // namespace
 
 ScriptExchangeCtx::ScriptExchangeCtx(fiber::http::HttpExchange &exchange, fiber::script::GcHeap &heap) noexcept :
-    ScriptExchangeCtx(exchange, heap,
-                      ScriptConnectionInfo{
-                              .scheme = exchange.scheme(),
-                              .tls = exchange.scheme() == "https",
-                      }) {}
+    ScriptExchangeCtx(exchange, heap, default_connection_info(exchange)) {}
 
 ScriptExchangeCtx::ScriptExchangeCtx(fiber::http::HttpExchange &exchange, fiber::script::GcHeap &heap,
                                      ScriptConnectionInfo connection) noexcept :
@@ -137,23 +166,11 @@ fiber::script::AbiResult ScriptExchangeCtx::host_constant() noexcept {
 }
 
 fiber::script::AbiResult ScriptExchangeCtx::remote_address_constant() noexcept {
-    if (!fiber::script::js_value_is_undefined(remote_addr_constant_)) {
-        return fiber::script::AbiResult::success(remote_addr_constant_);
-    }
+    return format_address_constant(exchange_.pool(), exchange_.remote_addr(), remote_addr_constant_);
+}
 
-    std::array<char, fiber::net::IpAddress::kMaxTextLen> buffer{};
-    std::string_view text = exchange_.remote_addr().ip().to_string_view(buffer);
-    if (text.empty()) {
-        remote_addr_constant_ = fiber::script::JsValue::make_null();
-        return fiber::script::AbiResult::success(remote_addr_constant_);
-    }
-
-    std::string_view value = copy_to_pool(exchange_.pool(), text);
-    if (value.data() == nullptr) {
-        return fiber::script::AbiResult::abort(fiber::script::ScriptAbortReason::OutOfMemory);
-    }
-    remote_addr_constant_ = fiber::script::JsValue::make_native_string(value.data(), value.size());
-    return fiber::script::AbiResult::success(remote_addr_constant_);
+fiber::script::AbiResult ScriptExchangeCtx::local_address_constant() noexcept {
+    return format_address_constant(exchange_.pool(), exchange_.local_addr(), local_addr_constant_);
 }
 
 fiber::script::JsValue ScriptExchangeCtx::query() noexcept {

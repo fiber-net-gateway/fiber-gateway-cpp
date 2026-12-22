@@ -84,7 +84,7 @@ Http1HeaderParseBufferOptions header_parse_buffer_options(const Http1ServerOptio
 Http1Connection::Http1Connection(std::unique_ptr<HttpTransport> transport, const HttpHandler &handler,
                                  Http1ServerOptions options, std::shared_ptr<const HttpHandler> handler_owner) :
     loop_(event::EventLoop::current()), transport_(std::move(transport)), handler_(&handler),
-    handler_owner_(std::move(handler_owner)), options_(options) {}
+    handler_owner_(std::move(handler_owner)), options_(options), connection_id_(next_http_connection_id()) {}
 
 Http1Connection::~Http1Connection() {
     if (transport_ && transport_->valid() && loop_.in_loop()) {
@@ -396,6 +396,26 @@ fiber::async::Task<void> Http1Connection::run() {
             break;
         }
         if (*parse_result != ParseCode::Ok) {
+            break;
+        }
+
+        HttpConnectionInfo conn_info{};
+        conn_info.local_addr = transport_->local_addr();
+        conn_info.remote_addr = transport_->remote_addr();
+        conn_info.connection_id = connection_id_;
+        conn_info.transport = transport_->is_tls() ? HttpTransportKind::Tls : HttpTransportKind::Tcp;
+        if (auto tls = transport_->tls_info(); tls.has_value()) {
+            conn_info.has_tls = true;
+            conn_info.tls = HttpTlsInfo{
+                    .version = tls->version,
+                    .cipher = tls->cipher,
+                    .sni = tls->sni,
+                    .alpn = tls->alpn,
+                    .session_resumed = tls->session_resumed,
+                    .early_data_accepted = tls->early_data_accepted,
+            };
+        }
+        if (!exchange.init_connection_info(conn_info, ++request_count_, 0)) {
             break;
         }
 

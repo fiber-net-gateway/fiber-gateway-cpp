@@ -1,5 +1,6 @@
 #include "Tls12ServerHandshake.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -674,6 +675,12 @@ void Tls12ServerHandshake::finish_1_2() noexcept {
     state_.read_cipher = std::move(ctx_.read_cipher());
     state_.write_cipher = std::move(ctx_.write_cipher());
     state_.tls12_master = std::move(master12_);
+    const std::string_view sni = hello_.view.server_name;
+    const std::size_t sni_len = std::min(sni.size(), kTlsMaxSniLen);
+    if (sni_len > 0) {
+        std::memcpy(state_.sni.data(), sni.data(), sni_len);
+    }
+    state_.sni_len = static_cast<std::uint16_t>(sni_len);
     state_.session_resumed = resumed12_;
     state_.early_data_accepted = false;
     state_.peer_chain = std::move(peer_chain_);

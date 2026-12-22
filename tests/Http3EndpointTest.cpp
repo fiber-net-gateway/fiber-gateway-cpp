@@ -1802,4 +1802,106 @@ TEST(Http3EndpointTest, GracefulShutdownCompletesWhenClientHoldsHalfOpenRequestS
     client_group.join();
 }
 
+TEST(Http3EndpointTest, ExposesConnectionAndTlsInfoForHttp3Requests) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(1);
+    fiber::event::EventLoopGroup client_group(1);
+    group.start();
+    client_group.start();
+
+    struct Observed {
+        fiber::net::SocketAddress local_addr{};
+        fiber::net::SocketAddress remote_addr{};
+        std::uint64_t connection_id = 0;
+        std::uint64_t connection_requests = 0;
+        std::uint64_t stream_id = 0;
+        fiber::http::HttpTransportKind transport = fiber::http::HttpTransportKind::Unknown;
+        bool is_tls = false;
+        std::string version_name;
+        std::string cipher_name;
+        std::string sni;
+        std::string alpn;
+        bool session_resumed = false;
+        std::string scheme;
+    };
+
+    std::mutex mutex;
+    std::vector<Observed> observed;
+    RunningServer running;
+    running.server = std::make_unique<Server>(group.at(0), fiber::http::HttpHandler{});
+    running.endpoint = running.server->add_endpoint<Http3Endpoint>(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                Observed item{};
+                item.local_addr = exchange.local_addr();
+                item.remote_addr = exchange.remote_addr();
+                item.connection_id = exchange.connection_id();
+                item.connection_requests = exchange.connection_requests();
+                item.stream_id = exchange.stream_id();
+                item.transport = exchange.connection_info().transport;
+                item.is_tls = exchange.is_tls();
+                item.scheme = std::string(exchange.scheme());
+                if (const auto *tls_info = exchange.tls_info(); tls_info != nullptr) {
+                    item.version_name = std::string(tls_info->version_name());
+                    item.cipher_name = std::string(tls_info->cipher_name());
+                    item.sni = std::string(tls_info->sni);
+                    item.alpn = std::string(tls_info->alpn);
+                    item.session_resumed = tls_info->session_resumed;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    observed.push_back(std::move(item));
+                }
+                co_await write_text(exchange, 200, "h3-meta");
+                co_return;
+            },
+    });
+    ASSERT_NE(running.endpoint, nullptr);
+    ASSERT_TRUE(running.server->start().has_value());
+    spawn_serve(running, group.at(0));
+
+    const fiber::net::SocketAddress server_addr = running.endpoint->local_addr();
+    ASSERT_NE(server_addr.port(), 0);
+
+    std::promise<ClientResult> client_promise;
+    auto client_future = client_promise.get_future();
+    const std::string cert_path = tls.cert.path();
+    fiber::async::spawn(client_group.at(0), [&client_group, server_addr, cert_path, &client_promise]() {
+        return run_http3_client(&client_group.at(0), server_addr, cert_path, &client_promise);
+    });
+
+    ASSERT_EQ(client_future.wait_for(5s), std::future_status::ready);
+    ClientResult result = client_future.get();
+    EXPECT_TRUE(result.connected);
+    EXPECT_EQ(result.error, fiber::common::IoErr::None);
+    EXPECT_EQ(result.status, 200);
+    EXPECT_EQ(result.body, "h3-meta");
+
+    running.stop_and_join();
+    group.stop();
+    group.join();
+    client_group.stop();
+    client_group.join();
+
+    ASSERT_EQ(observed.size(), 1U);
+    EXPECT_EQ(observed[0].local_addr.ip(), fiber::net::IpAddress::loopback_v4());
+    EXPECT_EQ(observed[0].local_addr.port(), server_addr.port());
+    EXPECT_EQ(observed[0].remote_addr.ip(), fiber::net::IpAddress::loopback_v4());
+    EXPECT_NE(observed[0].remote_addr.port(), 0);
+    EXPECT_GT(observed[0].connection_id, 0U);
+    EXPECT_EQ(observed[0].connection_requests, 1U);
+    EXPECT_EQ(observed[0].stream_id, 0U);
+    EXPECT_EQ(observed[0].transport, fiber::http::HttpTransportKind::Quic);
+    EXPECT_TRUE(observed[0].is_tls);
+    EXPECT_EQ(observed[0].version_name, "TLSv1.3");
+    EXPECT_TRUE(observed[0].cipher_name.starts_with("TLS_")) << observed[0].cipher_name;
+    EXPECT_EQ(observed[0].sni, "localhost");
+    EXPECT_EQ(observed[0].alpn, "h3");
+    EXPECT_FALSE(observed[0].session_resumed);
+    EXPECT_EQ(observed[0].scheme, "https");
+}
+
 } // namespace

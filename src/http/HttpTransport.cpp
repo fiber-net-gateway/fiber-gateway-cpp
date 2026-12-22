@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <sys/socket.h>
 #include <sys/uio.h>
 
 #include <fiber/async/Timeout.h>
@@ -16,6 +17,16 @@ namespace fiber::http {
 namespace {
 
 constexpr int kMaxIov = 16;
+
+net::SocketAddress resolve_socket_local_addr(int fd) noexcept {
+    sockaddr_storage storage{};
+    socklen_t len = sizeof(storage);
+    net::SocketAddress local{};
+    if (fd >= 0 && ::getsockname(fd, reinterpret_cast<sockaddr *>(&storage), &len) == 0) {
+        (void) net::SocketAddress::from_sockaddr(reinterpret_cast<const sockaddr *>(&storage), len, local);
+    }
+    return local;
+}
 
 std::chrono::steady_clock::time_point make_deadline(std::chrono::milliseconds timeout) noexcept {
     if (timeout == std::chrono::milliseconds::max()) {
@@ -70,11 +81,12 @@ common::IoResult<std::unique_ptr<TcpTransport>> TcpTransport::create(event::Even
     if (option_err != common::IoErr::None) {
         return std::unexpected(option_err);
     }
-    return std::unique_ptr<TcpTransport>(new TcpTransport(loop, accept.release_fd(), accept.take_peer()));
+    const net::SocketAddress local_addr = resolve_socket_local_addr(accept.fd());
+    return std::unique_ptr<TcpTransport>(new TcpTransport(loop, accept.release_fd(), accept.take_peer(), local_addr));
 }
 
-TcpTransport::TcpTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr) :
-    stream_(loop, fd, remote_addr) {}
+TcpTransport::TcpTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr,
+                           net::SocketAddress local_addr) : stream_(loop, fd, remote_addr), local_addr_(local_addr) {}
 
 fiber::async::Task<common::IoResult<void>> TcpTransport::shutdown(std::chrono::milliseconds /*timeout*/) {
     co_return common::IoResult<void>{};
@@ -214,6 +226,12 @@ std::string_view TcpTransport::negotiated_alpn() const noexcept { return {}; }
 
 const net::SocketAddress &TcpTransport::remote_addr() const noexcept { return stream_.remote_addr(); }
 
+const net::SocketAddress &TcpTransport::local_addr() const noexcept { return local_addr_; }
+
+bool TcpTransport::is_tls() const noexcept { return false; }
+
+std::optional<tls::TlsInfoView> TcpTransport::tls_info() const noexcept { return std::nullopt; }
+
 event::EventLoop &TcpTransport::loop() const noexcept { return stream_.loop(); }
 
 common::IoResult<std::unique_ptr<TlsTransport>> TlsTransport::create(event::EventLoop &loop, net::AcceptResult &&accept,
@@ -225,12 +243,14 @@ common::IoResult<std::unique_ptr<TlsTransport>> TlsTransport::create(event::Even
     if (option_err != common::IoErr::None) {
         return std::unexpected(option_err);
     }
-    auto transport = std::unique_ptr<TlsTransport>(new TlsTransport(loop, accept.release_fd(), accept.take_peer()));
+    const net::SocketAddress local_addr = resolve_socket_local_addr(accept.fd());
+    auto transport =
+            std::unique_ptr<TlsTransport>(new TlsTransport(loop, accept.release_fd(), accept.take_peer(), local_addr));
     return transport;
 }
 
-TlsTransport::TlsTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr) :
-    stream_(loop, fd, remote_addr) {}
+TlsTransport::TlsTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr,
+                           net::SocketAddress local_addr) : stream_(loop, fd, remote_addr), local_addr_(local_addr) {}
 
 TlsTransport::~TlsTransport() = default;
 
@@ -346,6 +366,12 @@ int TlsTransport::fd() const noexcept { return stream_.fd(); }
 std::string_view TlsTransport::negotiated_alpn() const noexcept { return stream_.selected_alpn(); }
 
 const net::SocketAddress &TlsTransport::remote_addr() const noexcept { return stream_.remote_addr(); }
+
+const net::SocketAddress &TlsTransport::local_addr() const noexcept { return local_addr_; }
+
+bool TlsTransport::is_tls() const noexcept { return true; }
+
+std::optional<tls::TlsInfoView> TlsTransport::tls_info() const noexcept { return stream_.tls_info(); }
 
 event::EventLoop &TlsTransport::loop() const noexcept { return stream_.loop(); }
 

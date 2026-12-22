@@ -20,6 +20,7 @@
 #include "../event/EventLoop.h"
 #include "../net/SocketAddress.h"
 #include "HttpCommon.h"
+#include "HttpConnectionInfo.h"
 #include "HttpExchangeIo.h"
 #include "HttpHeaders.h"
 
@@ -62,6 +63,9 @@ public:
     [[nodiscard]] const HttpUri &uri() const noexcept { return uri_; }
     [[nodiscard]] std::string_view version_view() const noexcept { return version_view_; }
     [[nodiscard]] std::string_view method_view() const noexcept { return method_view_; }
+    // Request :scheme pseudo-header value (HTTP/2 and HTTP/3). HTTP/1.x requests
+    // do not carry a :scheme pseudo-header, so this is empty for HTTP/1.x; use
+    // is_tls() / connection_info() to inspect transport security.
     [[nodiscard]] std::string_view scheme() const noexcept { return scheme_view_; }
     [[nodiscard]] std::string_view protocol() const noexcept { return protocol_view_; }
     [[nodiscard]] std::string_view header(std::string_view name) const noexcept;
@@ -118,7 +122,14 @@ public:
     [[nodiscard]] HttpHeaders &request_headers() noexcept { return request_headers_; }
     [[nodiscard]] RequestHeaderRefs &request_header_refs() noexcept { return request_header_refs_; }
     [[nodiscard]] HttpUri &uri() noexcept { return uri_; }
-    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept { return remote_addr_; }
+    [[nodiscard]] const HttpConnectionInfo &connection_info() const noexcept { return connection_info_; }
+    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept { return connection_info_.local_addr; }
+    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept { return connection_info_.remote_addr; }
+    [[nodiscard]] bool is_tls() const noexcept { return connection_info_.is_tls(); }
+    [[nodiscard]] const HttpTlsInfo *tls_info() const noexcept { return connection_info_.tls_info(); }
+    [[nodiscard]] std::uint64_t connection_id() const noexcept { return connection_info_.connection_id; }
+    [[nodiscard]] std::uint64_t connection_requests() const noexcept { return connection_requests_; }
+    [[nodiscard]] std::uint64_t stream_id() const noexcept { return stream_id_; }
     [[nodiscard]] const HttpResponseStats &response_stats() const noexcept { return response_stats_; }
     // This is response-direction state: request EOF/END_STREAM alone does not
     // close the channel while the peer can still receive a response.
@@ -177,6 +188,8 @@ public:
 
 private:
     void set_io(HttpExchangeIo *io) noexcept;
+    [[nodiscard]] bool init_connection_info(const HttpConnectionInfo &info, std::uint64_t connection_requests,
+                                            std::uint64_t stream_id) noexcept;
     void cache_request_header_field(const HttpHeaders::HeaderField &field) noexcept;
     void record_io_error(common::IoErr error) noexcept;
     void record_response_write_error(common::IoErr error) noexcept;
@@ -203,7 +216,9 @@ private:
     bool request_trailers_complete_ = false;
     RequestHeaderRefs request_header_refs_;
     HttpBodySpec request_body_spec_{HttpBodySpec::None()};
-    net::SocketAddress remote_addr_{};
+    HttpConnectionInfo connection_info_{};
+    std::uint64_t connection_requests_ = 0;
+    std::uint64_t stream_id_ = 0;
     HttpResponseStats response_stats_{};
     common::IoErr response_write_error_ = common::IoErr::None;
     bool response_body_discarded_ = false;

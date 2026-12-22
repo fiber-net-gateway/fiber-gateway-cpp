@@ -51,6 +51,7 @@
 #include <fiber/common/mem/IoBufChain.h>
 
 #include "TlsConnectedState.h"
+#include "TlsInfo.h"
 #include "TlsTypes.h"
 #include "handshake/TlsHandshakeMessage.h"
 #include "record/TlsRecordFramer.h"
@@ -127,6 +128,12 @@ public:
     [[nodiscard]] bool peer_closed() const noexcept; // the peer's close_notify latched
     [[nodiscard]] bool failed() const noexcept; // fatal latched (ours or the peer's)
     [[nodiscard]] std::span<const std::uint8_t> alpn() const noexcept; // the negotiated protocol
+    [[nodiscard]] TlsProtocolVersion version() const noexcept { return version_; }
+    [[nodiscard]] TlsCipherSuiteId cipher() const noexcept { return suite_; }
+    [[nodiscard]] std::string_view sni() const noexcept { return {sni_.data(), sni_len_}; }
+    [[nodiscard]] bool session_resumed() const noexcept { return session_resumed_; }
+    [[nodiscard]] bool early_data_accepted() const noexcept { return early_data_accepted_; }
+    [[nodiscard]] TlsInfoView info() const noexcept;
 
 private:
     // Post-handshake handshake-message dispatch (1.3 NST/KeyUpdate; 1.2 all
@@ -190,10 +197,14 @@ private:
     TlsSecret own_secret_; // 1.3 write-side rekey base; empty on 1.2
     TlsSecret peer_secret_; // 1.3 read-side rekey base; empty on 1.2
     std::array<std::uint8_t, 256> alpn_{};
+    std::array<char, kTlsMaxSniLen> sni_{};
     TlsProtocolVersion version_;
     TlsCipherSuiteId suite_;
     std::uint16_t alpn_len_ = 0;
+    std::uint16_t sni_len_ = 0;
     std::uint8_t warning_alerts_ = 0; // consecutive dropped warnings (see on_alert_bytes)
+    bool session_resumed_ = false;
+    bool early_data_accepted_ = false;
     bool rekey_pending_ = false; // peer's KeyUpdate(update_requested): owe a response before the next write
     bool peer_closed_ = false; // the peer's close_notify latched
     bool close_sent_ = false; // our close_notify encoded

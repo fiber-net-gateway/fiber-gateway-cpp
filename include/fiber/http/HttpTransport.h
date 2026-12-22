@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "../async/Task.h"
@@ -17,6 +18,7 @@
 #include "../net/TcpStream.h"
 #include "../net/TlsParams.h"
 #include "../net/TlsTcpStream.h"
+#include "../tls/TlsInfo.h"
 
 namespace fiber::http {
 
@@ -90,6 +92,13 @@ public:
     // Borrowed view into the transport. Invalidated by close() or destruction.
     [[nodiscard]] virtual std::string_view negotiated_alpn() const noexcept = 0;
     [[nodiscard]] virtual const net::SocketAddress &remote_addr() const noexcept = 0;
+    [[nodiscard]] virtual const net::SocketAddress &local_addr() const noexcept {
+        static const net::SocketAddress kEmpty{};
+        return kEmpty;
+    }
+    [[nodiscard]] virtual bool is_tls() const noexcept { return false; }
+    // Borrowed view into the active TLS connection. Invalidated by close() or destruction.
+    [[nodiscard]] virtual std::optional<tls::TlsInfoView> tls_info() const noexcept { return std::nullopt; }
     [[nodiscard]] virtual event::EventLoop &loop() const noexcept = 0;
 };
 
@@ -124,12 +133,16 @@ public:
     [[nodiscard]] int fd() const noexcept override;
     [[nodiscard]] std::string_view negotiated_alpn() const noexcept override;
     [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept override;
+    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept override;
+    [[nodiscard]] bool is_tls() const noexcept override;
+    [[nodiscard]] std::optional<tls::TlsInfoView> tls_info() const noexcept override;
     [[nodiscard]] event::EventLoop &loop() const noexcept override;
 
 private:
-    TcpTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr);
+    TcpTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr, net::SocketAddress local_addr);
 
     net::TcpStream stream_;
+    net::SocketAddress local_addr_{};
 };
 
 class TlsTransport final : public HttpTransport {
@@ -170,13 +183,17 @@ public:
     [[nodiscard]] int fd() const noexcept override;
     [[nodiscard]] std::string_view negotiated_alpn() const noexcept override;
     [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept override;
+    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept override;
+    [[nodiscard]] bool is_tls() const noexcept override;
+    [[nodiscard]] std::optional<tls::TlsInfoView> tls_info() const noexcept override;
     [[nodiscard]] event::EventLoop &loop() const noexcept override;
 
 private:
-    TlsTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr);
+    TlsTransport(event::EventLoop &loop, int fd, net::SocketAddress remote_addr, net::SocketAddress local_addr);
     [[nodiscard]] bool handshake_done() const noexcept;
 
     net::TlsTcpStream stream_;
+    net::SocketAddress local_addr_{};
 };
 
 } // namespace fiber::http

@@ -1,5 +1,6 @@
 #include "Tls13ClientHandshake.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -711,10 +712,16 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
     }
 
     // ---- Done ----
+    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
     if (cfg_.quic != nullptr) {
         // QUIC tail delivery (10 §8): the single handoff — no record
         // ciphers, no ConnectedState.
+        quic_result_.suite = suite_;
         quic_result_.resumption_master = std::move(resumption_master_);
+        if (sni_len > 0) {
+            std::memcpy(quic_result_.sni.data(), cfg_.sni_host.data(), sni_len);
+        }
+        quic_result_.sni_len = static_cast<std::uint16_t>(sni_len);
         quic_result_.session_resumed = psk_accepted_;
         quic_result_.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
         quic_result_.peer_chain = std::move(peer_chain_);
@@ -726,6 +733,10 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         state_.client_app_secret = std::move(client_app0_);
         state_.server_app_secret = std::move(server_app0_);
         state_.resumption_master = std::move(resumption_master_);
+        if (sni_len > 0) {
+            std::memcpy(state_.sni.data(), cfg_.sni_host.data(), sni_len);
+        }
+        state_.sni_len = static_cast<std::uint16_t>(sni_len);
         state_.session_resumed = psk_accepted_;
         state_.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
         state_.peer_chain = std::move(peer_chain_);

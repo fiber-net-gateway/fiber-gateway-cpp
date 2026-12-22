@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace fiber::tls {
 
@@ -18,6 +19,23 @@ enum class TlsProtocolVersion : std::uint16_t {
 
 inline constexpr std::uint16_t kTlsVersionTls12 = 0x0303;
 inline constexpr std::uint16_t kTlsVersionTls13 = 0x0304;
+
+// OpenSSL / Nginx ($ssl_protocol) protocol name.
+[[nodiscard]] constexpr std::string_view tls_protocol_version_name(TlsProtocolVersion version) noexcept {
+    switch (version) {
+        case TlsProtocolVersion::Ssl30:
+            return "SSLv3";
+        case TlsProtocolVersion::Tls10:
+            return "TLSv1";
+        case TlsProtocolVersion::Tls11:
+            return "TLSv1.1";
+        case TlsProtocolVersion::Tls12:
+            return "TLSv1.2";
+        case TlsProtocolVersion::Tls13:
+            return "TLSv1.3";
+    }
+    return {};
+}
 
 [[nodiscard]] inline bool tls_is_known_version(std::uint16_t version) noexcept {
     switch (static_cast<TlsProtocolVersion>(version)) {

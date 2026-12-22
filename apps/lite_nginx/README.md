@@ -429,8 +429,7 @@ access_log lite_nginx.access "request_id=${$access.request_id} remote_addr=${$co
 The category is resolved through the normal hierarchical logging configuration. The template is
 compiled while the runtime configuration is built and must be synchronous; use of an async
 function such as `req.readJson()` rejects the configuration. It can use the regular dynamic
-constants plus the fixed exchange constants `$req.*`, `$conn.remote_addr`, `$conn.remote_port`,
-`$conn.http_version`, `$conn.scheme`, and `$conn.tls`; access-only fields are
+constants plus the fixed exchange constants `$req.*`, `$conn.*`, and `$tls.*`; access-only fields are
 `$access.request_id`, `$access.server`, `$access.location`,
 `$access.status`, `$access.body_bytes_sent`, `$access.request_time_us`, and `$access.outcome`.
 Upstream fields are `$upstream.host`, `$upstream.port`, `$upstream.status`, `$upstream.time_us`,
@@ -473,10 +472,15 @@ the current request without package slots:
   error). `query` is the raw query string (empty when absent). `host` is the normalized request
   `Host` header (ASCII-lowercased, without `:port` or a single trailing `.`, preserving IPv6
   brackets `[...]`, and `""` when absent or invalid).
-- `$conn.<field>` - one of `remote_addr` / `remote_port` / `http_version` / `scheme` / `tls`.
+- `$conn.<field>` - one of `remote_addr` / `remote_port` / `local_addr` / `local_port` / `id` /
+  `requests` / `stream_id` / `transport` (`tcp` / `tls` / `quic`) / `http_version` / `scheme` / `tls`.
   These values describe the accepted downstream connection and are also available to access-log
-  templates. Exchange-owned strings are borrowed without copying; `remote_addr` is formatted and
-  cached in the request pool on first use.
+  templates. Exchange-owned strings are borrowed without copying; `remote_addr` and `local_addr` are
+  formatted and cached in the request pool on first use.
+- `$tls.<field>` - one of `version` / `cipher` / `sni` / `alpn` / `session_resumed` / `early_data`.
+  Resolves to `null` on non-TLS connections (and `sni` / `alpn` resolve to `null` when absent).
+  `version` and `cipher` use OpenSSL / Nginx names (e.g. `TLSv1.3`, `TLS_AES_128_GCM_SHA256`,
+  `ECDHE-RSA-AES128-GCM-SHA256`).
 
 Absent `$query`/`$header`/`$cookie` values resolve to `null` (not an error). `$path.<name>`
 is always present for a matched route (the pattern captured it).

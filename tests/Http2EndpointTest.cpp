@@ -1270,4 +1270,149 @@ TEST(Http2EndpointTest, ServesResumableTicketsAcrossServerRestart) {
     group.join();
 }
 
+TEST(Http2EndpointTest, ExposesConnectionAndTlsInfoForHttp1AndHttp2AndSessionResumption) {
+    StashedSessionsGuard stash_guard;
+    fiber::event::EventLoopGroup group(1);
+    fiber::event::EventLoopGroup client_group(1);
+    group.start();
+    client_group.start();
+
+    auto credential = make_credential();
+    ASSERT_TRUE(credential);
+
+    struct Observed {
+        fiber::net::SocketAddress local_addr{};
+        fiber::net::SocketAddress remote_addr{};
+        std::uint64_t connection_id = 0;
+        std::uint64_t connection_requests = 0;
+        std::uint64_t stream_id = 0;
+        fiber::http::HttpTransportKind transport = fiber::http::HttpTransportKind::Unknown;
+        bool is_tls = false;
+        std::string version_name;
+        std::string cipher_name;
+        std::string sni;
+        std::string alpn;
+        bool session_resumed = false;
+        bool early_data = false;
+        std::string scheme;
+    };
+
+    std::mutex mutex;
+    std::vector<Observed> observed;
+    auto tls_with_tickets = tls_options(*credential);
+    tls_with_tickets.ticket_keys = {ticket_key(9)};
+
+    auto running = start_server(
+            group, Http2Endpoint::Options{
+                           .tls = tls_with_tickets,
+                           .allow_http1 = true,
+                           .handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                               Observed item{};
+                               item.local_addr = exchange.local_addr();
+                               item.remote_addr = exchange.remote_addr();
+                               item.connection_id = exchange.connection_id();
+                               item.connection_requests = exchange.connection_requests();
+                               item.stream_id = exchange.stream_id();
+                               item.transport = exchange.connection_info().transport;
+                               item.is_tls = exchange.is_tls();
+                               item.scheme = std::string(exchange.scheme());
+                               if (const auto *tls = exchange.tls_info(); tls != nullptr) {
+                                   item.version_name = std::string(tls->version_name());
+                                   item.cipher_name = std::string(tls->cipher_name());
+                                   item.sni = std::string(tls->sni);
+                                   item.alpn = std::string(tls->alpn);
+                                   item.session_resumed = tls->session_resumed;
+                                   item.early_data = tls->early_data_accepted;
+                               }
+                               co_await write_text(exchange, 200, "ok");
+                               // Metadata must remain valid on HttpExchange even after response completion.
+                               if (const auto *tls = exchange.tls_info(); tls != nullptr) {
+                                   EXPECT_EQ(tls->sni, item.sni);
+                                   EXPECT_EQ(tls->alpn, item.alpn);
+                               }
+                               {
+                                   std::lock_guard<std::mutex> lock(mutex);
+                                   observed.push_back(std::move(item));
+                               }
+                               co_return;
+                           },
+                   });
+    ASSERT_NE(running.server, nullptr);
+
+    // 1) HTTP/2 over TLS (ALPN "h2", SNI "localhost").
+    ClientResult h2_result = http2_round_trip(client_group, running.port);
+    EXPECT_EQ(h2_result.err, fiber::common::IoErr::None);
+    EXPECT_EQ(h2_result.status_code, 200);
+
+    // 2) HTTP/1.1 over TLS full handshake (ALPN "http/1.1", SNI "h1.example.test").
+    std::unique_ptr<RawTlsHttpClient> full_client;
+    ASSERT_TRUE(RawTlsHttpClient::make(true, full_client));
+    ASSERT_EQ(1, SSL_set_tlsext_host_name(full_client->ssl, "h1.example.test"));
+    ASSERT_TRUE(full_client->connect(running.port));
+    EXPECT_FALSE(full_client->reused());
+    EXPECT_TRUE(full_client->get_and_expect_ok());
+    ASSERT_FALSE(stashed_sessions().empty());
+    SSL_SESSION *banked = stashed_sessions().back();
+    full_client.reset();
+
+    // 3) HTTP/1.1 over TLS resumed handshake.
+    std::unique_ptr<RawTlsHttpClient> resumed_client;
+    ASSERT_TRUE(RawTlsHttpClient::make(false, resumed_client));
+    ASSERT_EQ(1, SSL_set_tlsext_host_name(resumed_client->ssl, "h1.example.test"));
+    resumed_client->resume_from(banked);
+    ASSERT_TRUE(resumed_client->connect(running.port));
+    EXPECT_TRUE(resumed_client->reused());
+    EXPECT_TRUE(resumed_client->get_and_expect_ok());
+    resumed_client.reset();
+
+    running.stop_and_join();
+    group.stop();
+    group.join();
+    client_group.stop();
+    client_group.join();
+
+    ASSERT_EQ(observed.size(), 3U);
+
+    // HTTP/2 request
+    EXPECT_EQ(observed[0].local_addr.ip(), fiber::net::IpAddress::loopback_v4());
+    EXPECT_EQ(observed[0].local_addr.port(), running.port);
+    EXPECT_GT(observed[0].connection_id, 0U);
+    EXPECT_EQ(observed[0].connection_requests, 1U);
+    EXPECT_EQ(observed[0].stream_id, 1U);
+    EXPECT_EQ(observed[0].transport, fiber::http::HttpTransportKind::Tls);
+    EXPECT_TRUE(observed[0].is_tls);
+    EXPECT_EQ(observed[0].version_name, "TLSv1.3");
+    EXPECT_FALSE(observed[0].cipher_name.empty());
+    EXPECT_EQ(observed[0].sni, "localhost");
+    EXPECT_EQ(observed[0].alpn, "h2");
+    EXPECT_FALSE(observed[0].session_resumed);
+    EXPECT_EQ(observed[0].scheme, "https");
+
+    // HTTP/1.1 full TLS handshake
+    EXPECT_EQ(observed[1].local_addr.port(), running.port);
+    EXPECT_NE(observed[1].connection_id, observed[0].connection_id);
+    EXPECT_EQ(observed[1].connection_requests, 1U);
+    EXPECT_EQ(observed[1].stream_id, 0U);
+    EXPECT_EQ(observed[1].transport, fiber::http::HttpTransportKind::Tls);
+    EXPECT_TRUE(observed[1].is_tls);
+    EXPECT_EQ(observed[1].version_name, "TLSv1.3");
+    EXPECT_FALSE(observed[1].cipher_name.empty());
+    EXPECT_EQ(observed[1].sni, "h1.example.test");
+    EXPECT_EQ(observed[1].alpn, "http/1.1");
+    EXPECT_FALSE(observed[1].session_resumed);
+    EXPECT_TRUE(observed[1].scheme.empty());
+
+    // HTTP/1.1 resumed TLS handshake
+    EXPECT_NE(observed[2].connection_id, observed[1].connection_id);
+    EXPECT_EQ(observed[2].connection_requests, 1U);
+    EXPECT_EQ(observed[2].stream_id, 0U);
+    EXPECT_EQ(observed[2].transport, fiber::http::HttpTransportKind::Tls);
+    EXPECT_TRUE(observed[2].is_tls);
+    EXPECT_EQ(observed[2].version_name, "TLSv1.3");
+    EXPECT_EQ(observed[2].sni, "h1.example.test");
+    EXPECT_EQ(observed[2].alpn, "http/1.1");
+    EXPECT_TRUE(observed[2].session_resumed);
+    EXPECT_TRUE(observed[2].scheme.empty());
+}
+
 } // namespace

@@ -437,6 +437,13 @@ const tls::TlsServerConfig *QuicTlsSession::select_server_config(const tls::TlsC
     std::size_t credential_count = 0;
     net::TlsServerHandshakeConfig config(server_cfg_, credential_count, credential_owner_);
     const tls::TlsClientHelloView view = client_hello.view();
+    if (!view.server_name.empty()) {
+        const std::size_t copy_len = std::min(view.server_name.size(), sni_.size());
+        std::memcpy(sni_.data(), view.server_name.data(), copy_len);
+        sni_len_ = static_cast<std::uint16_t>(copy_len);
+    } else {
+        sni_len_ = 0;
+    }
     common::IoErr error = server_param_->configure_callback(server_param_->configure_ctx, config, view);
     if (error == common::IoErr::None && credential_count == 0) {
         error = common::IoErr::Invalid;
@@ -536,6 +543,7 @@ bool QuicTlsSession::on_quic_set_secret(tls::TlsQuicLevel level, bool write_secr
         return false;
     }
     negotiated_suite_ = suite; // the hs/app exports carry the negotiated suite
+    suite_negotiated_ = true;
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
     auto installed = quic_set_encryption_secret(connection_.crypto(), quic_level, write_secret, *quic_suite,
                                                 secret.data(), secret.size(), connection_.version_spec());
@@ -741,9 +749,13 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
     // the caller marks the connection Established.
     result_taken_ = true;
     tls::TlsQuicHandshakeResult result = is_client() ? client().take_quic_result() : server().take_quic_result();
+    negotiated_suite_ = result.suite;
+    suite_negotiated_ = true;
     resumption_master_ = std::move(result.resumption_master);
     alpn_ = result.alpn;
     alpn_len_ = result.alpn_len;
+    sni_ = result.sni;
+    sni_len_ = result.sni_len;
     session_resumed_ = result.session_resumed;
     early_data_accepted_ = result.early_data_accepted;
     auto leftover = take_engine_leftover();
@@ -1024,6 +1036,22 @@ bool QuicTlsSession::session_reused() const noexcept { return result_taken_ && s
 
 std::string_view QuicTlsSession::selected_alpn() const noexcept {
     return {reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+}
+
+std::string_view QuicTlsSession::server_name() const noexcept { return {sni_.data(), sni_len_}; }
+
+std::optional<tls::TlsInfoView> QuicTlsSession::tls_info() const noexcept {
+    if (!result_taken_ && !suite_negotiated_) {
+        return std::nullopt;
+    }
+    return tls::TlsInfoView{
+            .version = tls::TlsProtocolVersion::Tls13,
+            .cipher = negotiated_suite_,
+            .sni = server_name(),
+            .alpn = selected_alpn(),
+            .session_resumed = result_taken_ ? session_resumed_ : connection_.early_data_accepted(),
+            .early_data_accepted = result_taken_ ? early_data_accepted_ : connection_.early_data_accepted(),
+    };
 }
 
 long QuicTlsSession::peer_verify_result() const noexcept {

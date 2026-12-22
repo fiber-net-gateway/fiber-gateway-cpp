@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace fiber::tls {
 
@@ -125,6 +126,31 @@ inline constexpr std::array<TlsSuiteInfo, 9> kTlsSuiteRegistry{
         }
     }
     return nullptr;
+}
+
+// OpenSSL / Nginx ($ssl_cipher) cipher suite name.
+[[nodiscard]] constexpr std::string_view tls_cipher_suite_name(TlsCipherSuiteId suite) noexcept {
+    switch (suite) {
+        case TlsCipherSuiteId::TlsAes128GcmSha256:
+            return "TLS_AES_128_GCM_SHA256";
+        case TlsCipherSuiteId::TlsAes256GcmSha384:
+            return "TLS_AES_256_GCM_SHA384";
+        case TlsCipherSuiteId::TlsChacha20Poly1305Sha256:
+            return "TLS_CHACHA20_POLY1305_SHA256";
+        case TlsCipherSuiteId::EcdheEcdsaAes128GcmSha256:
+            return "ECDHE-ECDSA-AES128-GCM-SHA256";
+        case TlsCipherSuiteId::EcdheEcdsaAes256GcmSha384:
+            return "ECDHE-ECDSA-AES256-GCM-SHA384";
+        case TlsCipherSuiteId::EcdheRsaAes128GcmSha256:
+            return "ECDHE-RSA-AES128-GCM-SHA256";
+        case TlsCipherSuiteId::EcdheRsaAes256GcmSha384:
+            return "ECDHE-RSA-AES256-GCM-SHA384";
+        case TlsCipherSuiteId::EcdheEcdsaChacha20Poly1305:
+            return "ECDHE-ECDSA-CHACHA20-POLY1305";
+        case TlsCipherSuiteId::EcdheRsaChacha20Poly1305:
+            return "ECDHE-RSA-CHACHA20-POLY1305";
+    }
+    return {};
 }
 
 } // namespace fiber::tls

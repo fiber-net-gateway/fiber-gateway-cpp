@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "TlsInfo.h"
 #include "TlsVersion.h"
 #include "crypto/TlsCertificate.h"
 #include "crypto/TlsSecret.h"
@@ -34,6 +35,8 @@ struct TlsConnectedState {
     TlsSecret tls12_master{}; // 1.2 session cache / verify source (08); empty on 1.3
     std::array<std::uint8_t, 256> alpn{}; // selected protocol bytes; empty table when alpn_len == 0
     std::uint16_t alpn_len = 0;
+    std::array<char, kTlsMaxSniLen> sni{}; // SNI host_name; empty when sni_len == 0
+    std::uint16_t sni_len = 0;
     TlsCertificateChain peer_chain; // empty when the session resumed via PSK (moved in, owns its DER)
     bool session_resumed = false;
     bool early_data_accepted = false;
@@ -47,9 +50,12 @@ struct TlsConnectedState {
 // here because QUIC tickets are consumed by the QUIC layer's session cache
 // (the engine hands it over and keeps nothing).
 struct TlsQuicHandshakeResult {
+    TlsCipherSuiteId suite = TlsCipherSuiteId::TlsAes128GcmSha256;
     TlsSecret resumption_master{}; // NST→PSK derivation base (08 schedule); wiped empty after take
     std::array<std::uint8_t, 256> alpn{}; // selected protocol bytes; empty table when alpn_len == 0
     std::uint16_t alpn_len = 0;
+    std::array<char, kTlsMaxSniLen> sni{}; // SNI host_name; empty when sni_len == 0
+    std::uint16_t sni_len = 0;
     TlsCertificateChain peer_chain; // client side; empty when resumed via PSK
     bool session_resumed = false;
     bool early_data_accepted = false;

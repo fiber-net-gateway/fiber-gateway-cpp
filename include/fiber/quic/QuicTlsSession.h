@@ -17,6 +17,7 @@
 #include "../net/TlsCredential.h"
 #include "../net/TlsParams.h"
 #include "../tls/TlsConfig.h"
+#include "../tls/TlsInfo.h"
 #include "../tls/TlsTypes.h"
 #include "../tls/crypto/TlsSecret.h"
 
@@ -74,6 +75,8 @@ public:
     [[nodiscard]] bool handshake_done() const noexcept;
     [[nodiscard]] bool session_reused() const noexcept;
     [[nodiscard]] std::string_view selected_alpn() const noexcept;
+    [[nodiscard]] std::string_view server_name() const noexcept;
+    [[nodiscard]] std::optional<tls::TlsInfoView> tls_info() const noexcept;
     [[nodiscard]] long peer_verify_result() const noexcept;
     [[nodiscard]] std::optional<std::uint8_t> last_alert() const noexcept { return last_alert_; }
     // Capture a fatal alert reported by the engine's send_alert callback
@@ -151,7 +154,10 @@ private:
     tls::TlsSecret resumption_master_{}; // NST→PSK base for the receipt path
     std::array<std::uint8_t, 256> alpn_{};
     std::uint16_t alpn_len_ = 0;
+    std::array<char, tls::kTlsMaxSniLen> sni_{};
+    std::uint16_t sni_len_ = 0;
     tls::TlsCipherSuiteId negotiated_suite_ = tls::TlsCipherSuiteId::TlsAes128GcmSha256;
+    bool suite_negotiated_ = false;
     bool session_resumed_ = false;
     bool early_data_accepted_ = false;
     bool result_taken_ = false; // the done-transition ran

@@ -21,6 +21,8 @@ public:
                                          const Ops & /*ops*/) noexcept;
     quic::QuicConnection &quic() noexcept { return quic_; }
     const Http3Settings &local_settings() const noexcept { return control_.local_settings(); }
+    [[nodiscard]] std::uint64_t connection_id() const noexcept { return connection_id_; }
+    [[nodiscard]] std::uint64_t next_request_number() noexcept { return ++request_count_; }
     Http3ConnectionState state() const noexcept { return state_; }
     Http3ErrorCode close_error() const noexcept { return close_error_; }
     std::size_t active_server_request_count() const noexcept { return live_server_requests_; }
@@ -71,6 +73,8 @@ private:
     async::LocalWaitGroup drain_tasks_{};
     async::LocalWaitGroup server_request_group_{};
     std::size_t live_server_requests_ = 0;
+    std::uint64_t connection_id_ = next_http_connection_id();
+    std::uint64_t request_count_ = 0;
     std::uint64_t next_rejected_request_id_ = 0;
     event::EventLoop::TimerEntry idle_timer_{};
     common::IntrusiveListHook worker_hook_{};

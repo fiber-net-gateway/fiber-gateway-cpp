@@ -123,9 +123,27 @@ ServerHttp2Request::ServerHttp2Request(std::uint32_t stream_id, Http2Connection 
                                        std::shared_ptr<const HttpHandler> handler_owner) noexcept :
     conn_(&conn), handler_(&handler), handler_owner_(std::move(handler_owner)), stream_(this, stream_ops()),
     exchange_(conn.transport().remote_addr()), request_body_recv_() {
-    (void) stream_id;
     FIBER_ASSERT(handler_ != nullptr);
     exchange_.request_body_spec_ = HttpBodySpec::Stream();
+
+    const HttpTransport &transport = conn.transport();
+    HttpConnectionInfo conn_info{};
+    conn_info.local_addr = transport.local_addr();
+    conn_info.remote_addr = transport.remote_addr();
+    conn_info.connection_id = conn.connection_id();
+    conn_info.transport = transport.is_tls() ? HttpTransportKind::Tls : HttpTransportKind::Tcp;
+    if (auto tls = transport.tls_info(); tls.has_value()) {
+        conn_info.has_tls = true;
+        conn_info.tls = HttpTlsInfo{
+                .version = tls->version,
+                .cipher = tls->cipher,
+                .sni = tls->sni,
+                .alpn = tls->alpn,
+                .session_resumed = tls->session_resumed,
+                .early_data_accepted = tls->early_data_accepted,
+        };
+    }
+    (void) exchange_.init_connection_info(conn_info, conn.next_peer_request_number(), stream_id);
 }
 
 Http2Stream::Lease ServerHttp2Request::create(std::uint32_t stream_id, Http2Connection &conn,

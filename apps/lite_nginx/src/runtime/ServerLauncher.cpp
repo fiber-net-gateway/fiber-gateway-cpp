@@ -391,9 +391,16 @@ private:
         }
 
         const ListenerRuntime &listener = runtime_->listeners[listener_index];
+        const bool is_tls = exchange.connection_info().transport != fiber::http::HttpTransportKind::Unknown
+                                    ? exchange.is_tls()
+                                    : listener.tls;
+        std::string_view scheme = exchange.scheme();
+        if (scheme.empty()) {
+            scheme = is_tls ? std::string_view("https") : std::string_view("http");
+        }
         log_context.connection = {
-                .scheme = listener.tls ? std::string_view("https") : std::string_view("http"),
-                .tls = listener.tls,
+                .scheme = scheme,
+                .tls = is_tls,
         };
         std::string_view host_name;
         if (const auto *host = exchange.host_header(); host != nullptr) {

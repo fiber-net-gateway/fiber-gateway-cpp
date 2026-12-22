@@ -216,6 +216,13 @@ std::string_view TlsStreamFd::selected_alpn() const noexcept {
     return {reinterpret_cast<const char *>(proto.data()), proto.size()};
 }
 
+std::optional<tls::TlsInfoView> TlsStreamFd::tls_info() const noexcept {
+    if (!conn_) {
+        return std::nullopt;
+    }
+    return conn_->info();
+}
+
 bool TlsStreamFd::handshake_done() const noexcept { return handshake_done_; }
 
 bool TlsStreamFd::has_pending_read() const noexcept {

@@ -17,6 +17,8 @@ const SocketAddress &TlsTcpStream::remote_addr() const noexcept { return remote_
 
 std::string_view TlsTcpStream::selected_alpn() const noexcept { return stream_.selected_alpn(); }
 
+std::optional<tls::TlsInfoView> TlsTcpStream::tls_info() const noexcept { return stream_.tls_info(); }
+
 bool TlsTcpStream::handshake_done() const noexcept { return stream_.handshake_done(); }
 
 bool TlsTcpStream::terminal() const noexcept { return stream_.terminal(); }

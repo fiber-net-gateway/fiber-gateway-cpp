@@ -182,6 +182,7 @@ private:
     fiber::script::JsValue build_cookies() noexcept;
     fiber::script::AbiResult host_constant() noexcept;
     fiber::script::AbiResult remote_address_constant() noexcept;
+    fiber::script::AbiResult local_address_constant() noexcept;
 
     [[nodiscard]] const ConstantEntry *cache_find(std::uint64_t hash, ConstType type,
                                                   std::string_view name) const noexcept;
@@ -222,6 +223,7 @@ private:
     // Undefined until first use. A successful conversion is a native string backed by
     // exchange.pool(); conversion failure is cached as Null, while OOM remains retryable.
     fiber::script::JsValue remote_addr_constant_{};
+    fiber::script::JsValue local_addr_constant_{};
 
     std::span<const std::pair<std::string_view, std::string_view>> path_vars_{};
     ConstantEntry *constant_cache_ = nullptr; // exchange pool; null until first insert
