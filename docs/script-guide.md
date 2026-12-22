@@ -1066,9 +1066,24 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;            // monotonic connection id (0 when unassigned)
+    requests: number;      // 1-based request sequence on this connection (0 when unassigned)
+    stream_id: number;     // HTTP/2 or HTTP/3 stream id (0 for HTTP/1.x)
+    transport: "tcp" | "tls" | "quic" | null;
     http_version: "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/3";
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;          // OpenSSL / Nginx name, e.g. "TLSv1.3", "TLSv1.2"
+    cipher: string | null;           // OpenSSL / Nginx name, e.g. "TLS_AES_128_GCM_SHA256", "ECDHE-RSA-AES128-GCM-SHA256"
+    sni: string | null;              // client SNI host name, or null when absent / non-TLS
+    alpn: string | null;             // negotiated ALPN protocol (e.g. "h2", "h3", "http/1.1"), or null
+    session_resumed: boolean | null; // null on non-TLS connections
+    early_data: boolean | null;      // 0-RTT accepted; null on non-TLS connections
 };
 ```
 
@@ -1082,18 +1097,21 @@ resp.sendJson(200, {
     session: $cookie.session,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version,
+    tlsCipher: $tls.cipher
 });
 ```
 
 Resolution rules:
 
-- `$path.<name>` must exactly match a route variable supplied to `RouteScriptExtension::CompileScope`, or compilation fails. The other four dynamic namespaces accept any valid identifier key. `$req`/`$conn` accept only the fixed fields above; unknown fields also fail compilation.
+- `$path.<name>` must exactly match a route variable supplied to `RouteScriptExtension::CompileScope`, or compilation fails. The other four dynamic namespaces accept any valid identifier key. `$req`/`$conn`/`$tls` accept only the fixed fields above; unknown fields also fail compilation.
 - Package names in `$path`, `$query`, `$header`, `$cookie`, and `$context` are ASCII-lowercased and convert `-` to `_` before matching/deduplication. Thus `$header.x_forwarded_for` matches `X-Forwarded-For`, and `$query.foo_bar` can match query key `Foo-Bar`. Names with the same normalized form share a slot.
 - The key after `.` must be a script identifier; `$query["a.b"]` is not supported. Use `req.getQuery("...")`, `req.getHeader("...")`, or `req.getCookie("...")` when exact case, punctuation, or `-` versus `_` matters.
 - Dynamic slots start as `null`: a missing path/query/header/cookie/context value returns `null`. Repeated query values keep the last match; repeated headers/cookies keep the first match. The host binds path/context values.
-- `$req.uri` matches `req.getUri()`, and `$req.query` excludes `?`. `$req.host` normalizes the `Host` header (strips `:port`, ASCII-lowercases, strips a single trailing `.`, preserves IPv6 brackets `[...]`, and returns `""` when absent or invalid; unlike `$header.host`, which exposes the raw header value). `$conn.remote_addr` is `null` if address conversion fails. Other `$req`/`$conn` fields read directly from the exchange and do not enter the `ConstPackage`.
-- Reads have no script side effects or catchable exceptions. Missing `prepare_constants()`, package identity mismatch, or missing context causes `InvalidState`; memory failure while preparing dynamic values is reported by the host initialization path, while request-pool failure during first normalization of `$req.host` or first formatting of `$conn.remote_addr` aborts with `OutOfMemory`.
+- `$req.uri` matches `req.getUri()`, and `$req.query` excludes `?`. `$req.host` normalizes the `Host` header (strips `:port`, ASCII-lowercases, strips a single trailing `.`, preserves IPv6 brackets `[...]`, and returns `""` when absent or invalid; unlike `$header.host`, which exposes the raw header value). `$conn.remote_addr` and `$conn.local_addr` are `null` if address conversion fails; `$conn.transport` is `null` when unknown. All `$tls.*` fields resolve to `null` on non-TLS connections, and `$tls.sni`/`$tls.alpn` also resolve to `null` when empty. Other `$req`/`$conn`/`$tls` fields read directly from the exchange and do not enter the `ConstPackage`.
+- Reads have no script side effects or catchable exceptions. Missing `prepare_constants()`, package identity mismatch, or missing context causes `InvalidState`; memory failure while preparing dynamic values is reported by the host initialization path, while request-pool failure during first normalization of `$req.host` or first formatting of `$conn.remote_addr`/`$conn.local_addr` aborts with `OutOfMemory`.
 
 `ConstPackage::Builder` deduplicates dynamic names and assigns compact indexes. At request time, prepare slots from the final immutable package before binding route/context values; see section 8.2.
 
@@ -1621,11 +1639,11 @@ Lifetime requirements:
 - `ConstPackage::Builder` is mutable only during compilation; no constants can be added after `build()`.
 - `ConstPackage` owns userdata referenced by dynamic-constant callables. Store it with the scripts compiled against it and keep it alive at least as long.
 - `build()` creates compact entry/bucket arrays partitioned by type, with quadratic-probing hash partitions at at most 50% load. Compile-time deduplication maps, order lists, and temporary callables are not retained; stable references and normalized names are.
-- Fixed `ExchangeConstExtension` userdata has static storage. `$req`/`$conn` constructs native values directly and does not depend on package identity.
+- Fixed `ExchangeConstExtension` userdata has static storage. `$req`/`$conn`/`$tls` constructs native values directly and does not depend on package identity.
 - `StdLibrary` participates only in compilation, but scripts containing HTTP directives still require the directive definitions owned by `RouteScriptExtension` to outlive the script because compiled upstream-call userdata points to them.
 - `CompileScope` mutates temporary extension compilation state, so compilation through a shared extension must be serialized. Execution does not read that mutable state.
 - When compiling synchronous templates, disable HTTP directives and reject `contains_async()` afterward.
-- Text borrowed into runtime slots, exchange text borrowed by `$req`, and `ScriptConnectionInfo::scheme` must last until execution completes. `prepare_constants()` copies decoded query values into the request pool; first access to `$conn.remote_addr` formats and caches it there.
+- Text borrowed into runtime slots, exchange text borrowed by `$req`/`$tls`, and `ScriptConnectionInfo::scheme` must last until execution completes. `prepare_constants()` copies decoded query values into the request pool; first access to `$conn.remote_addr` or `$conn.local_addr` formats and caches it there.
 
 ### 8.2 Per-request execution
 
@@ -1728,7 +1746,7 @@ if (index != fiber::http_script::kInvalidConstIndex) {
 }
 ```
 
-A group of `IndexedConstValue` entries can instead be supplied to `prepare_constants()` or `bind_constants()`. Unset dynamic slots remain `null`. A dynamic-constant callable checks only package identity/index and returns the slot; it does not rescan request data by name. `$req`/`$conn` read directly through `ExchangeConstExtension` and consume no dynamic slot.
+A group of `IndexedConstValue` entries can instead be supplied to `prepare_constants()` or `bind_constants()`. Unset dynamic slots remain `null`. A dynamic-constant callable checks only package identity/index and returns the slot; it does not rescan request data by name. `$req`/`$conn`/`$tls` read directly through `ExchangeConstExtension` and consume no dynamic slot.
 
 ### 8.3 Providing upstream connection services
 

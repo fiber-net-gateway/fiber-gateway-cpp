@@ -1054,9 +1054,24 @@ declare const $req: {
 declare const $conn: {
     remote_addr: string | null;
     remote_port: number;
+    local_addr: string | null;
+    local_port: number;
+    id: number;            // 单调递增连接编号（未分配时为 0）
+    requests: number;      // 当前连接上的第 N 个请求（从 1 开始，未分配时为 0）
+    stream_id: number;     // HTTP/2 或 HTTP/3 流 ID（HTTP/1.x 为 0）
+    transport: "tcp" | "tls" | "quic" | null;
     http_version: "HTTP/0.9" | "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/3";
     scheme: string;
     tls: boolean;
+};
+
+declare const $tls: {
+    version: string | null;          // OpenSSL / Nginx 风格协议名，如 "TLSv1.3"、"TLSv1.2"
+    cipher: string | null;           // OpenSSL / Nginx 风格套件名，如 "TLS_AES_128_GCM_SHA256"、"ECDHE-RSA-AES128-GCM-SHA256"
+    sni: string | null;              // 客户端 SNI 主机名；缺失或非 TLS 连接为 null
+    alpn: string | null;             // 协商的 ALPN 协议（如 "h2"、"h3"、"http/1.1"）；缺失或非 TLS 为 null
+    session_resumed: boolean | null; // 是否会话复用；非 TLS 连接为 null
+    early_data: boolean | null;      // 是否接受 0-RTT early data；非 TLS 连接为 null
 };
 ```
 
@@ -1070,18 +1085,21 @@ resp.sendJson(200, {
     session: $cookie.session,
     method: $req.method,
     remoteAddress: $conn.remote_addr,
-    tls: $conn.tls
+    localAddress: $conn.local_addr,
+    tls: $conn.tls,
+    tlsVersion: $tls.version,
+    tlsCipher: $tls.cipher
 });
 ```
 
 解析规则：
 
-- `$path.<name>` 必须与宿主创建 `RouteScriptExtension::CompileScope` 时声明的路径变量名完全一致，否则编译失败。其余四个动态 namespace 接受任意合法标识符 key；`$req`/`$conn` 只接受类型声明中列出的固定字段，未知字段也是编译错误。
+- `$path.<name>` 必须与宿主创建 `RouteScriptExtension::CompileScope` 时声明的路径变量名完全一致，否则编译失败。其余四个动态 namespace 接受任意合法标识符 key；`$req`/`$conn`/`$tls` 只接受类型声明中列出的固定字段，未知字段也是编译错误。
 - `$path`、`$query`、`$header`、`$cookie` 和 `$context` 的 package 名都会转成 ASCII 小写并把 `-` 转成 `_`，再进行匹配和去重。例如 `$header.x_forwarded_for` 匹配 `X-Forwarded-For`，`$query.foo_bar` 也可匹配 query key `Foo-Bar`。两个归一化后相同的名称共享一个槽。
 - 点号后的 key 必须是脚本标识符，不能写 `$query["a.b"]`。需要精确区分大小写、连字符/下划线，或包含其他特殊字符时，应使用 `req.getQuery("...")`、`req.getHeader("...")` 或 `req.getCookie("...")`。
 - 动态槽初始为 `null`：缺失的 path/query/header/cookie/context 都返回 `null`。重复 query 取最后一个匹配值；重复 header 和 cookie 取第一个匹配值；path/context 由宿主绑定。
-- `$req.uri` 与 `req.getUri()` 相同；`$req.query` 不含 `?`；`$req.host` 对请求 `Host` 头做规范化（去掉 `:port`、ASCII 转小写、去掉单个末尾 `.`、保留 IPv6 方括号 `[...]`，缺失或非法时返回 `""`，区别于返回原始头值的 `$header.host`）。`$conn.remote_addr` 在地址转换失败时为 `null`，其他 `$req`/`$conn` 值直接来自当前 exchange，不进入 `ConstPackage`。
-- 这些读取没有脚本副作用，也没有可捕获异常。宿主未调用 `prepare_constants()`、使用了不匹配的 package，或未传 context 时会产生 `InvalidState` abort；准备动态值时内存不足由宿主初始化流程报告，首次规范化 `$req.host` 或格式化 `$conn.remote_addr` 的请求池分配失败则产生 `OutOfMemory` abort。
+- `$req.uri` 与 `req.getUri()` 相同；`$req.query` 不含 `?`；`$req.host` 对请求 `Host` 头做规范化（去掉 `:port`、ASCII 转小写、去掉单个末尾 `.`、保留 IPv6 方括号 `[...]`，缺失或非法时返回 `""`，区别于返回原始头值的 `$header.host`）。`$conn.remote_addr` 与 `$conn.local_addr` 在地址转换失败时为 `null`；`$conn.transport` 在未知时为 `null`。非 TLS 连接上所有 `$tls.*` 字段均为 `null`，`$tls.sni` 与 `$tls.alpn` 为空时也为 `null`。其他 `$req`/`$conn`/`$tls` 值直接来自当前 exchange，不进入 `ConstPackage`。
+- 这些读取没有脚本副作用，也没有可捕获异常。宿主未调用 `prepare_constants()`、使用了不匹配的 package，或未传 context 时会产生 `InvalidState` abort；准备动态值时内存不足由宿主初始化流程报告，首次规范化 `$req.host` 或格式化 `$conn.remote_addr`/`$conn.local_addr` 的请求池分配失败则产生 `OutOfMemory` abort。
 
 编译单元中的动态名称由 `ConstPackage::Builder` 去重并分配连续 index。运行期必须先用最终的不可变 `ConstPackage` 准备请求槽位，再绑定路由和 context 值；完整 C++ 顺序见 8.2。
 
@@ -1591,11 +1609,11 @@ compile_route_script(ScriptRuntime &runtime,
 - `ConstPackage::Builder` 只在编译期可变；`build()` 后不可再添加常量。
 - `ConstPackage` 拥有动态常量 HostCallable 的 userdata，必须与使用它编译出的脚本一起存入快照并至少同寿命。
 - `build()` 生成按 type 分区的紧凑 Entry/桶数组；每个分区使用不超过 50% 装载率的二次探测哈希。编译期的去重表、顺序表和 `HostCallable` 不进入不可变 package，package 只保留脚本 userdata 所需的稳定引用与归一化名称。
-- `ExchangeConstExtension` 的固定 userdata 使用静态存储；`$req`/`$conn` 执行时直接构造 native value，不依赖 package identity。
+- `ExchangeConstExtension` 的固定 userdata 使用静态存储；`$req`/`$conn`/`$tls` 执行时直接构造 native value，不依赖 package identity。
 - `StdLibrary` 只参与编译；含 HTTP directive 的脚本仍要求 `RouteScriptExtension` 持有的 directive 定义比脚本活得更久，因为编译结果中的上游函数 userdata 指向这些定义。
 - `CompileScope` 修改扩展的临时编译上下文，因此共享扩展时必须串行编译；脚本执行不读取这份可变状态。
 - 只编译同步模板时应把 HTTP directives 关闭，并在编译后拒绝 `contains_async()`。
-- 运行期绑定进常量槽的借用文本，以及 `$req` 借用的 exchange 文本和 `ScriptConnectionInfo::scheme`，都必须持续到该次脚本执行结束；query 解码结果由 `prepare_constants()` 自动复制进请求池，`$conn.remote_addr` 首次访问时格式化并缓存在请求池。
+- 运行期绑定进常量槽的借用文本，以及 `$req`/`$tls` 借用的 exchange 文本和 `ScriptConnectionInfo::scheme`，都必须持续到该次脚本执行结束；query 解码结果由 `prepare_constants()` 自动复制进请求池，`$conn.remote_addr` 和 `$conn.local_addr` 首次访问时格式化并缓存在请求池。
 
 ### 8.2 每请求执行
 
@@ -1688,7 +1706,7 @@ if (index != fiber::http_script::kInvalidConstIndex) {
 }
 ```
 
-也可以把一组 `IndexedConstValue` 传给 `prepare_constants()` 或 `bind_constants()`。未设置的动态槽保持 `null`；动态常量 HostCallable 只校验 package identity 和 index，然后直接返回槽值，不再按名称扫描请求数据。`$req`/`$conn` 由 `ExchangeConstExtension` 直接读取，不占用这些槽。
+也可以把一组 `IndexedConstValue` 传给 `prepare_constants()` 或 `bind_constants()`。未设置的动态槽保持 `null`；动态常量 HostCallable 只校验 package identity 和 index，然后直接返回槽值，不再按名称扫描请求数据。`$req`/`$conn`/`$tls` 由 `ExchangeConstExtension` 直接读取，不占用这些槽。
 
 ### 8.3 提供上游连接服务
 
