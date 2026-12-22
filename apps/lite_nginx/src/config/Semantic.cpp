@@ -71,6 +71,14 @@ struct GzipSettingsBuilder {
     std::optional<int> compression_level;
 };
 
+struct StaticSettingsBuilder {
+    std::optional<std::string> default_type;
+    std::vector<MimeTypeMapping> mime_types;
+    std::optional<std::string> cache_control;
+    std::optional<std::chrono::milliseconds> send_timeout;
+    std::optional<std::size_t> read_chunk_size;
+};
+
 ConfigError make_error(const DirectiveNode &directive, std::string message) {
     return ConfigError{
             .message = std::move(message),
@@ -387,6 +395,162 @@ GzipSettings resolve_gzip_settings(const GzipSettingsBuilder &settings, const Gz
     }
     if (settings.compression_level.has_value()) {
         result.compression_level = *settings.compression_level;
+    }
+    return result;
+}
+
+void upsert_mime_type(std::vector<MimeTypeMapping> &mappings, std::string extension, std::string mime_type) {
+    for (auto &entry: mappings) {
+        if (entry.extension == extension) {
+            entry.mime_type = std::move(mime_type);
+            return;
+        }
+    }
+    mappings.push_back(MimeTypeMapping{
+            .extension = std::move(extension),
+            .mime_type = std::move(mime_type),
+    });
+}
+
+bool valid_mime_extension(std::string_view ext) noexcept {
+    if (ext.empty() || ext.size() > kMaxMimeExtensionLength) {
+        return false;
+    }
+    for (char ch: ext) {
+        const bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        const bool digit = ch >= '0' && ch <= '9';
+        if (!alpha && !digit && ch != '_' && ch != '-' && ch != '+') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::expected<bool, ConfigError> apply_static_directive(StaticSettingsBuilder &settings,
+                                                        const DirectiveNode &directive) {
+    if (directive.name == "default_type") {
+        if (directive.has_block || directive.args.size() != 1) {
+            return std::unexpected(make_error(directive, "default_type expects exactly one MIME type argument"));
+        }
+        if (settings.default_type.has_value()) {
+            return std::unexpected(make_error(directive, "default_type must not be repeated in the same scope"));
+        }
+        if (contains_variable(directive.args[0]) || !valid_mime_type(directive.args[0])) {
+            return std::unexpected(make_error(directive, "default_type contains an invalid MIME type"));
+        }
+        settings.default_type = to_lowercase(directive.args[0]);
+        return true;
+    }
+    if (directive.name == "types") {
+        if (!directive.has_block || !directive.args.empty()) {
+            return std::unexpected(make_error(directive, "types expects a block without inline arguments"));
+        }
+        for (const auto &child: directive.children) {
+            if (child.has_block || child.args.empty()) {
+                return std::unexpected(make_error(child, "types entry expects '<mime-type> <ext> [ext ...];'"));
+            }
+            if (contains_variable(child.name) || !valid_mime_type(child.name)) {
+                return std::unexpected(make_error(child, "types entry has an invalid MIME type: " + child.name));
+            }
+            std::string mime = to_lowercase(child.name);
+            for (const auto &raw_ext: child.args) {
+                std::string_view ext = raw_ext;
+                if (!ext.empty() && ext.front() == '.') {
+                    ext.remove_prefix(1);
+                }
+                if (contains_variable(raw_ext) || !valid_mime_extension(ext)) {
+                    return std::unexpected(make_error(child, "types entry has an invalid file extension: " + raw_ext));
+                }
+                upsert_mime_type(settings.mime_types, to_lowercase(ext), mime);
+            }
+        }
+        return true;
+    }
+    if (directive.name == "static_cache_control") {
+        if (directive.has_block || directive.args.size() != 1) {
+            return std::unexpected(make_error(directive, "static_cache_control expects a single value or 'off'"));
+        }
+        if (settings.cache_control.has_value()) {
+            return std::unexpected(
+                    make_error(directive, "static_cache_control must not be repeated in the same scope"));
+        }
+        if (contains_variable(directive.args[0])) {
+            return std::unexpected(make_error(directive, "static_cache_control does not support variables"));
+        }
+        if (directive.args[0] == "off") {
+            settings.cache_control = std::string{};
+        } else {
+            if (directive.args[0].empty()) {
+                return std::unexpected(make_error(directive, "static_cache_control must not be empty"));
+            }
+            if (directive.args[0].find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+                return std::unexpected(
+                        make_error(directive, "static_cache_control must not contain CR, LF, or NUL bytes"));
+            }
+            settings.cache_control = directive.args[0];
+        }
+        return true;
+    }
+    if (directive.name == "static_send_timeout") {
+        if (directive.has_block || directive.args.size() != 1) {
+            return std::unexpected(make_error(directive, "static_send_timeout expects exactly one duration argument"));
+        }
+        if (settings.send_timeout.has_value()) {
+            return std::unexpected(make_error(directive, "static_send_timeout must not be repeated in the same scope"));
+        }
+        if (contains_variable(directive.args[0])) {
+            return std::unexpected(make_error(directive, "static_send_timeout does not support variables"));
+        }
+        auto duration = parse_duration(directive, directive.args[0], "static_send_timeout");
+        if (!duration) {
+            return std::unexpected(duration.error());
+        }
+        if (duration->count() <= 0) {
+            return std::unexpected(make_error(directive, "static_send_timeout must be greater than zero"));
+        }
+        settings.send_timeout = *duration;
+        return true;
+    }
+    if (directive.name == "static_read_chunk_size") {
+        if (directive.has_block || directive.args.size() != 1) {
+            return std::unexpected(make_error(directive, "static_read_chunk_size expects exactly one size argument"));
+        }
+        if (settings.read_chunk_size.has_value()) {
+            return std::unexpected(
+                    make_error(directive, "static_read_chunk_size must not be repeated in the same scope"));
+        }
+        if (contains_variable(directive.args[0])) {
+            return std::unexpected(make_error(directive, "static_read_chunk_size does not support variables"));
+        }
+        auto size = parse_size(directive, directive.args[0], "static_read_chunk_size");
+        if (!size) {
+            return std::unexpected(size.error());
+        }
+        if (*size < kMinStaticReadChunkSize || *size > kMaxStaticReadChunkSize) {
+            return std::unexpected(make_error(directive, "static_read_chunk_size must be between 4k and 4m"));
+        }
+        settings.read_chunk_size = *size;
+        return true;
+    }
+    return false;
+}
+
+StaticSettings resolve_static_settings(const StaticSettingsBuilder &settings, const StaticSettings &inherited) {
+    StaticSettings result = inherited;
+    if (settings.default_type.has_value()) {
+        result.default_type = *settings.default_type;
+    }
+    for (const auto &entry: settings.mime_types) {
+        upsert_mime_type(result.mime_types, entry.extension, entry.mime_type);
+    }
+    if (settings.cache_control.has_value()) {
+        result.cache_control = *settings.cache_control;
+    }
+    if (settings.send_timeout.has_value()) {
+        result.send_timeout = *settings.send_timeout;
+    }
+    if (settings.read_chunk_size.has_value()) {
+        result.read_chunk_size = *settings.read_chunk_size;
     }
     return result;
 }
@@ -1243,11 +1407,10 @@ std::expected<LoggingConfig, ConfigError> parse_logging(const DirectiveNode &dir
     return logging;
 }
 
-std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &directive,
-                                                          const ProxySettingsBuilder &server_proxy_defaults,
-                                                          std::size_t inherited_client_max_body_size,
-                                                          std::size_t inherited_script_max_heap_size,
-                                                          const GzipSettings &inherited_gzip) {
+std::expected<LocationConfig, ConfigError>
+parse_location(const DirectiveNode &directive, const ProxySettingsBuilder &server_proxy_defaults,
+               std::size_t inherited_client_max_body_size, std::size_t inherited_script_max_heap_size,
+               const GzipSettings &inherited_gzip, const StaticSettings &inherited_static) {
     if (!directive.has_block) {
         return std::unexpected(make_error(directive, "location must be a block"));
     }
@@ -1264,8 +1427,10 @@ std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &d
 
     ProxySettingsBuilder location_proxy_defaults;
     GzipSettingsBuilder gzip_settings;
+    StaticSettingsBuilder static_settings;
     bool has_proxy_pass = false;
     bool has_script_file = false;
+    bool has_static_file = false;
     bool seen_access_log = false;
     bool seen_rewrite_path = false;
     bool seen_reuse_connection = false;
@@ -1273,6 +1438,13 @@ std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &d
     bool seen_script_max_heap_size = false;
 
     for (const auto &child: directive.children) {
+        if (child.name == "types") {
+            auto static_result = apply_static_directive(static_settings, child);
+            if (!static_result) {
+                return std::unexpected(static_result.error());
+            }
+            continue;
+        }
         if (child.has_block) {
             return std::unexpected(make_error(child, "nested blocks are not allowed inside location"));
         }
@@ -1293,12 +1465,41 @@ std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &d
             if (child.args.size() != 1) {
                 return std::unexpected(make_error(child, "script_file expects exactly one argument"));
             }
+            if (has_script_file) {
+                return std::unexpected(make_error(child, "script_file must not be repeated in location"));
+            }
             location.kind = LocationKind::Script;
             // Resolve against the file that contains this directive (absolute paths pass
             // through); the stored path is absolute/canonical so RuntimeBuilder opens it
             // regardless of the process working directory.
             location.script_file = resolve_config_path(child.location.source_name, child.args[0]);
             has_script_file = true;
+            continue;
+        }
+        if (child.name == "static_file") {
+            if (child.args.size() < 2) {
+                return std::unexpected(
+                        make_error(child, "static_file expects '<root_dir> <file_path> [fallback_path ...]'"));
+            }
+            if (has_static_file) {
+                return std::unexpected(make_error(child, "static_file must not be repeated in location"));
+            }
+            if (child.args[0].empty() || contains_variable(child.args[0])) {
+                return std::unexpected(make_error(child, "static_file root directory must be a non-empty static path"));
+            }
+            location.kind = LocationKind::StaticFile;
+            location.static_file.location = child.location;
+            location.static_file.root_dir = resolve_config_path(child.location.source_name, child.args[0]);
+            location.static_file.candidates.clear();
+            location.static_file.candidates.reserve(child.args.size() - 1);
+            for (std::size_t i = 1; i < child.args.size(); ++i) {
+                const std::string &candidate = child.args[i];
+                location.static_file.candidates.push_back(StaticFileCandidateConfig{
+                        .source = candidate,
+                        .is_template = candidate.find("${") != std::string::npos,
+                });
+            }
+            has_static_file = true;
             continue;
         }
         if (child.name == "rewrite_path") {
@@ -1411,23 +1612,35 @@ std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &d
             continue;
         }
 
+        auto static_result = apply_static_directive(static_settings, child);
+        if (!static_result) {
+            return std::unexpected(static_result.error());
+        }
+        if (*static_result) {
+            continue;
+        }
+
         return std::unexpected(make_error(child, "unsupported directive in location block: " + child.name));
     }
 
-    if (has_proxy_pass && has_script_file) {
-        return std::unexpected(make_error(directive, "location must define only one of proxy_pass or script_file"));
+    const int handler_count =
+            static_cast<int>(has_proxy_pass) + static_cast<int>(has_script_file) + static_cast<int>(has_static_file);
+    if (handler_count > 1) {
+        return std::unexpected(
+                make_error(directive, "location must define only one of proxy_pass, script_file, or static_file"));
     }
-    if (!has_proxy_pass && !has_script_file) {
-        return std::unexpected(make_error(directive, "location must define proxy_pass or script_file"));
+    if (handler_count == 0) {
+        return std::unexpected(make_error(directive, "location must define proxy_pass, script_file, or static_file"));
     }
-    if (has_script_file && seen_rewrite_path) {
+    if (!has_proxy_pass && seen_rewrite_path) {
         return std::unexpected(make_error(directive, "rewrite_path requires proxy_pass"));
     }
-    if (has_script_file && seen_reuse_connection) {
+    if (!has_proxy_pass && seen_reuse_connection) {
         return std::unexpected(make_error(directive, "reuse_connection requires proxy_pass"));
     }
     location.proxy = merge_proxy_settings(server_proxy_defaults, location_proxy_defaults);
     location.gzip = resolve_gzip_settings(gzip_settings, inherited_gzip);
+    location.static_settings = resolve_static_settings(static_settings, inherited_static);
     if (!seen_client_max_body_size) {
         location.client_max_body_size = inherited_client_max_body_size;
     }
@@ -1440,7 +1653,8 @@ std::expected<LocationConfig, ConfigError> parse_location(const DirectiveNode &d
 std::expected<ServerConfig, ConfigError> parse_server(const DirectiveNode &directive,
                                                       std::size_t inherited_client_max_body_size,
                                                       std::size_t inherited_script_max_heap_size,
-                                                      const GzipSettings &inherited_gzip) {
+                                                      const GzipSettings &inherited_gzip,
+                                                      const StaticSettings &inherited_static) {
     if (!directive.has_block) {
         return std::unexpected(make_error(directive, "server must be a block"));
     }
@@ -1452,6 +1666,7 @@ std::expected<ServerConfig, ConfigError> parse_server(const DirectiveNode &direc
     server.location = directive.location;
     ProxySettingsBuilder proxy_defaults;
     GzipSettingsBuilder gzip_settings;
+    StaticSettingsBuilder static_settings;
     std::vector<const DirectiveNode *> location_directives;
     bool seen_certificate = false;
     bool seen_certificate_key = false;
@@ -1594,6 +1809,14 @@ std::expected<ServerConfig, ConfigError> parse_server(const DirectiveNode &direc
             continue;
         }
 
+        auto static_result = apply_static_directive(static_settings, child);
+        if (!static_result) {
+            return std::unexpected(static_result.error());
+        }
+        if (*static_result) {
+            continue;
+        }
+
         return std::unexpected(make_error(child, "unsupported directive in server block: " + child.name));
     }
 
@@ -1604,10 +1827,11 @@ std::expected<ServerConfig, ConfigError> parse_server(const DirectiveNode &direc
         server.script_max_heap_size = inherited_script_max_heap_size;
     }
     server.gzip = resolve_gzip_settings(gzip_settings, inherited_gzip);
+    server.static_settings = resolve_static_settings(static_settings, inherited_static);
 
     for (const DirectiveNode *location_directive: location_directives) {
         auto location = parse_location(*location_directive, proxy_defaults, server.client_max_body_size,
-                                       server.script_max_heap_size, server.gzip);
+                                       server.script_max_heap_size, server.gzip, server.static_settings);
         if (!location) {
             return std::unexpected(location.error());
         }
@@ -1734,7 +1958,9 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
     bool seen_script_max_heap_size = false;
     bool seen_quic_qlog_dir = false;
     bool seen_quic_qlog_sample_rate = false;
+    bool seen_file_io_threads = false;
     GzipSettingsBuilder gzip_settings;
+    StaticSettingsBuilder static_settings;
 
     for (const auto &child: directive.children) {
         if (child.name == "listen") {
@@ -1837,6 +2063,24 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
             seen_quic_qlog_sample_rate = true;
             continue;
         }
+        if (child.name == "file_io_threads") {
+            if (seen_file_io_threads) {
+                return std::unexpected(make_error(child, "file_io_threads must not be repeated in http"));
+            }
+            if (child.has_block || child.args.size() != 1) {
+                return std::unexpected(make_error(child, "file_io_threads expects exactly one integer argument"));
+            }
+            if (contains_variable(child.args[0])) {
+                return std::unexpected(make_error(child, "file_io_threads does not support variables"));
+            }
+            auto threads = parse_positive_size(child, child.args[0], "file_io_threads");
+            if (!threads) {
+                return std::unexpected(threads.error());
+            }
+            http.file_io_threads = *threads;
+            seen_file_io_threads = true;
+            continue;
+        }
         if (child.name == "server") {
             server_directives.push_back(&child);
             continue;
@@ -1846,6 +2090,13 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
             return std::unexpected(gzip_result.error());
         }
         if (*gzip_result) {
+            continue;
+        }
+        auto static_result = apply_static_directive(static_settings, child);
+        if (!static_result) {
+            return std::unexpected(static_result.error());
+        }
+        if (*static_result) {
             continue;
         }
         return std::unexpected(make_error(child, "unsupported directive in http block: " + child.name));
@@ -1859,8 +2110,10 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
     }
 
     http.gzip = resolve_gzip_settings(gzip_settings, GzipSettings{});
+    http.static_settings = resolve_static_settings(static_settings, StaticSettings{});
     for (const DirectiveNode *server_directive: server_directives) {
-        auto server = parse_server(*server_directive, http.client_max_body_size, http.script_max_heap_size, http.gzip);
+        auto server = parse_server(*server_directive, http.client_max_body_size, http.script_max_heap_size, http.gzip,
+                                   http.static_settings);
         if (!server) {
             return std::unexpected(server.error());
         }
@@ -1881,8 +2134,8 @@ std::expected<HttpConfig, ConfigError> parse_http(const DirectiveNode &directive
             });
         }
         for (const auto &location: server.locations) {
-            if (location.kind == LocationKind::Script) {
-                continue; // script locations do not proxy and have no upstream reference
+            if (location.kind != LocationKind::Proxy) {
+                continue; // script and static_file locations do not proxy and have no upstream reference
             }
             if (location.proxy_pass.kind == ProxyPassKind::NamedUpstream &&
                 !upstream_names.contains(location.proxy_pass.upstream_name)) {
