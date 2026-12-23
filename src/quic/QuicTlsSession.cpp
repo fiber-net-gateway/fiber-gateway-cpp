@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <new>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include <fiber/common/Assert.h>
+#include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
 #include <fiber/net/TrustStore.h>
 #include <fiber/net/detail/TlsClientStaging.h>
@@ -18,6 +21,7 @@
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicFrame.h>
 #include <fiber/quic/QuicQlog.h>
+#include <fiber/tls/TlsConfig.h>
 #include <fiber/tls/TlsTicketService.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>
 #include "quic/QuicCrypto.h"
@@ -285,13 +289,67 @@ const tls::TlsTicketService *default_ticket_service() noexcept {
 
 } // namespace
 
+struct QuicTlsSession::HandshakeBase : common::NonCopyable, common::NonMovable {
+    tls::TlsQuicCallbacks quic_cb{};
+    std::array<std::uint8_t, 512> local_transport_params{}; // 0x39 we send
+    std::size_t local_transport_params_len = 0;
+    std::array<std::uint8_t, 1024> peer_transport_params{}; // 0x39 we received
+    std::size_t peer_transport_params_len = 0;
+    bool peer_transport_params_overflow = false;
+    // Highest level CRYPTO data was fed to the engine at; the engine never
+    // goes back a level (RFC 9001 §4.1.3), so provide_crypto_data gates on it.
+    tls::TlsQuicLevel provided_level = tls::TlsQuicLevel::Initial;
+};
+
+struct QuicTlsSession::ClientHandshake final : HandshakeBase {
+    tls::TlsClientConfig cfg{};
+    std::array<std::uint8_t, 16> ip_bytes{}; // client verify_ip backing
+    std::vector<std::uint8_t> resumption_identity{}; // offer.identity owning backing
+    tls::TlsSecret resumption_psk{}; // offer.psk owning backing
+    tls::TlsSessionOffer offer{}; // staged resumption offer (spans borrow members)
+    // Declared last so the engine is destroyed before the staged config/offer
+    // spans it borrows.
+    std::optional<tls::TlsClientHandshakeEngine> engine_storage;
+
+    ~ClientHandshake() {
+        engine_storage.reset();
+        resumption_psk.wipe();
+    }
+
+    [[nodiscard]] tls::TlsClientHandshakeEngine &engine() noexcept {
+        FIBER_ASSERT(engine_storage.has_value());
+        return *engine_storage;
+    }
+};
+
+struct QuicTlsSession::ServerHandshake final : HandshakeBase {
+    tls::TlsServerConfig cfg{};
+    tls::TlsServerConfigSource selector{};
+    tls::TlsTicketMinter minter{};
+    tls::TlsResumptionLookup lookup{};
+    const net::TlsServerParam *server_param = nullptr; // selector re-stage source
+    // A credential the configure callback handed over through add_credential:
+    // held until the done-transition or terminal failure releases this state.
+    net::TlsCredential credential_owner;
+    common::IoErr callback_error = common::IoErr::None;
+    // Declared last so the engine is destroyed before cfg / credential_owner.
+    std::optional<tls::TlsServerHandshakeEngine> engine_storage;
+
+    [[nodiscard]] tls::TlsServerHandshakeEngine &engine() noexcept {
+        FIBER_ASSERT(engine_storage.has_value());
+        return *engine_storage;
+    }
+};
+
 QuicTlsSession::QuicTlsSession(QuicConnection &connection) noexcept : connection_(connection) {}
 
 QuicTlsSession::~QuicTlsSession() {
     // The engines' chains resolve the current loop's node pool — this runs on
     // the connection's loop, where the connection (and its session member)
-    // die. Release the engine before its borrowed configs and credentials.
+    // die. Release the handshake state (engine before its borrowed staging and
+    // credentials), then wipe the post-handshake resumption secret.
     engine_.emplace<std::monostate>();
+    resumption_master_.wipe();
 }
 
 // =====================================================================
@@ -321,35 +379,36 @@ void QuicTlsSession::quic_send_alert_thunk(void *ctx, tls::TlsAlertDesc alert) n
 // =====================================================================
 
 // (Re)build the server's transport-parameter staging: the wire bytes in
-// local_transport_params_ plus the config's borrowed spans — the 0-RTT
+// hs.local_transport_params plus the config's borrowed spans — the 0-RTT
 // consistency context is a prefix view of the same stable buffer (10 §6.1).
-common::IoResult<void> QuicTlsSession::restage_server_transport_params() noexcept {
-    auto transport_params_wire =
-            create_server_transport_params(connection_, local_transport_params_.data(), local_transport_params_.size());
+common::IoResult<void> QuicTlsSession::restage_server_transport_params(ServerHandshake &hs) noexcept {
+    auto transport_params_wire = create_server_transport_params(connection_, hs.local_transport_params.data(),
+                                                                hs.local_transport_params.size());
     if (!transport_params_wire) {
         return std::unexpected(transport_params_wire.error());
     }
-    local_transport_params_len_ = transport_params_wire->len;
-    server_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
-    server_cfg_.quic_early_data_context = {local_transport_params_.data(), transport_params_wire->zero_rtt_len};
+    hs.local_transport_params_len = transport_params_wire->len;
+    hs.cfg.quic_transport_params = {hs.local_transport_params.data(), hs.local_transport_params_len};
+    hs.cfg.quic_early_data_context = {hs.local_transport_params.data(), transport_params_wire->zero_rtt_len};
     return {};
 }
 
 void QuicTlsSession::on_version_transition() noexcept {
     // Server role only; the client's parameters left with its first flight.
-    if (is_client()) {
+    ServerHandshake *hs = server_handshake();
+    if (hs == nullptr) {
         return;
     }
     // C3 (feature/quic_v2.md §11.1): a switched connection rejects 0-RTT —
     // the client's early flight is original-version-labeled and cannot be
     // read under the negotiated version's keys; refusing early data makes
     // the client retransmit it at 1-RTT (RFC 9368 §2.2 sanctions the loss).
-    server_cfg_.enable_early_data = false;
-    auto restaged = restage_server_transport_params();
+    hs->cfg.enable_early_data = false;
+    auto restaged = restage_server_transport_params(*hs);
     FIBER_ASSERT(restaged.has_value());
     // The engine holds its own config copy (the mounted sub-flow references
     // it) — rebind the staged spans and the early-data verdict there too.
-    server().on_quic_version_transition(server_cfg_.quic_transport_params, server_cfg_.quic_early_data_context);
+    hs->engine().on_quic_version_transition(hs->cfg.quic_transport_params, hs->cfg.quic_early_data_context);
 }
 
 common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &options) noexcept {
@@ -368,37 +427,42 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    server_cfg_ = tls::TlsServerConfig{};
-    if (options.trust_store != nullptr) {
-        server_cfg_.client_trust = &options.trust_store->tls_store();
+    auto hs = std::unique_ptr<ServerHandshake>(new (std::nothrow) ServerHandshake());
+    if (!hs) {
+        return std::unexpected(common::IoErr::NoMem);
     }
-    server_cfg_.require_client_cert = options.client_certificate_mode == net::TlsClientCertificateMode::Required;
-    server_cfg_.alpn = options.alpn;
-    server_cfg_.min_version = tls::kTlsVersionTls13; // QUIC is TLS 1.3 only (10 §3.4)
-    server_cfg_.max_version = tls::kTlsVersionTls13;
-    server_cfg_.enable_early_data = options.enable_early_data;
-    server_cfg_.keylog = options.keylog;
-    server_cfg_.keylog_ctx = options.keylog_ctx;
-    server_cfg_.now_unix_ms = system_now_unix_ms();
-    server_cfg_.quic = &quic_cb_;
+
+    hs->quic_cb = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
+                                        .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
+                                        .on_peer_transport_params = &QuicTlsSession::quic_peer_params_thunk,
+                                        .send_alert = &QuicTlsSession::quic_send_alert_thunk,
+                                        .ctx = this};
+
+    if (options.trust_store != nullptr) {
+        hs->cfg.client_trust = &options.trust_store->tls_store();
+    }
+    hs->cfg.require_client_cert = options.client_certificate_mode == net::TlsClientCertificateMode::Required;
+    hs->cfg.alpn = options.alpn;
+    hs->cfg.min_version = tls::kTlsVersionTls13; // QUIC is TLS 1.3 only (10 §3.4)
+    hs->cfg.max_version = tls::kTlsVersionTls13;
+    hs->cfg.enable_early_data = options.enable_early_data;
+    hs->cfg.keylog = options.keylog;
+    hs->cfg.keylog_ctx = options.keylog_ctx;
+    hs->cfg.now_unix_ms = system_now_unix_ms();
+    hs->cfg.quic = &hs->quic_cb;
     // The staging spans (transport params + 0-RTT context) are set last:
     // restage writes into the built config.
-    auto restaged = restage_server_transport_params();
+    auto restaged = restage_server_transport_params(*hs);
     if (!restaged) {
         return std::unexpected(restaged.error());
     }
 
-    quic_cb_ = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
-                                     .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
-                                     .on_peer_transport_params = &QuicTlsSession::quic_peer_params_thunk,
-                                     .send_alert = &QuicTlsSession::quic_send_alert_thunk,
-                                     .ctx = this};
-
-    server_param_ = &options;
-    selector_.select = [](void *ctx, const tls::TlsClientHello &client_hello) noexcept -> const tls::TlsServerConfig * {
+    hs->server_param = &options;
+    hs->selector.select = [](void *ctx,
+                             const tls::TlsClientHello &client_hello) noexcept -> const tls::TlsServerConfig * {
         return static_cast<QuicTlsSession *>(ctx)->select_server_config(client_hello);
     };
-    selector_.ctx = this;
+    hs->selector.ctx = this;
     // Session tickets (09 §6 / 10 §8): the service's adapters are staged here
     // so the engine borrows them for the handshake. Unconfigured falls back to
     // the process-wide default service (pre-10 parity); only an entropy
@@ -407,21 +471,18 @@ common::IoResult<void> QuicTlsSession::init_server(const net::TlsServerParam &op
     const tls::TlsTicketService *tickets =
             options.ticket_service != nullptr ? options.ticket_service : default_ticket_service();
     if (tickets != nullptr) {
-        minter_ = tickets->minter();
-        lookup_ = tickets->lookup();
+        hs->minter = tickets->minter();
+        hs->lookup = tickets->lookup();
     }
     // Credentials arrive per ClientHello through the selector, so the
     // template config passes only the selector-mode invariant checks.
-    auto engine = std::unique_ptr<tls::TlsServerHandshakeEngine>(new (std::nothrow) tls::TlsServerHandshakeEngine(
-            server_cfg_, tickets != nullptr ? &lookup_ : nullptr, tickets != nullptr ? &minter_ : nullptr, &selector_));
-    if (!engine) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    if (engine->failed()) { // construction-terminal (config invariant)
-        record_alert(static_cast<std::uint8_t>(engine->failure_alert()));
+    auto &engine = hs->engine_storage.emplace(hs->cfg, tickets != nullptr ? &hs->lookup : nullptr,
+                                              tickets != nullptr ? &hs->minter : nullptr, &hs->selector);
+    if (engine.failed()) { // construction-terminal (config invariant)
+        record_alert(static_cast<std::uint8_t>(engine.failure_alert()));
         return std::unexpected(common::IoErr::Invalid);
     }
-    engine_.emplace<std::unique_ptr<tls::TlsServerHandshakeEngine>>(std::move(engine));
+    engine_.emplace<std::unique_ptr<ServerHandshake>>(std::move(hs));
     return {};
 }
 
@@ -430,12 +491,14 @@ const tls::TlsServerConfig *QuicTlsSession::select_server_config(const tls::TlsC
     // net configure callback stages credentials into the template config
     // under the documented param borrow; its error latches for
     // drive_handshake to report after the engine's handshake_failure.
-    callback_error_ = common::IoErr::None;
-    server_cfg_.chain = nullptr;
-    server_cfg_.key = nullptr;
-    credential_owner_.reset();
+    ServerHandshake *hs = server_handshake();
+    FIBER_ASSERT(hs != nullptr);
+    hs->callback_error = common::IoErr::None;
+    hs->cfg.chain = nullptr;
+    hs->cfg.key = nullptr;
+    hs->credential_owner.reset();
     std::size_t credential_count = 0;
-    net::TlsServerHandshakeConfig config(server_cfg_, credential_count, credential_owner_);
+    net::TlsServerHandshakeConfig config(hs->cfg, credential_count, hs->credential_owner);
     const tls::TlsClientHelloView view = client_hello.view();
     if (!view.server_name.empty()) {
         const std::size_t copy_len = std::min(view.server_name.size(), sni_.size());
@@ -444,16 +507,16 @@ const tls::TlsServerConfig *QuicTlsSession::select_server_config(const tls::TlsC
     } else {
         sni_len_ = 0;
     }
-    common::IoErr error = server_param_->configure_callback(server_param_->configure_ctx, config, view);
+    common::IoErr error = hs->server_param->configure_callback(hs->server_param->configure_ctx, config, view);
     if (error == common::IoErr::None && credential_count == 0) {
         error = common::IoErr::Invalid;
     }
     if (error != common::IoErr::None) {
-        credential_owner_.reset(); // nothing will read it: release now
-        callback_error_ = error;
+        hs->credential_owner.reset(); // nothing will read it: release now
+        hs->callback_error = error;
         return nullptr; // the engine answers handshake_failure
     }
-    return &server_cfg_;
+    return &hs->cfg;
 }
 
 common::IoResult<void> QuicTlsSession::init_client(const net::TlsClientParam &param, bool allow_insecure,
@@ -469,63 +532,56 @@ common::IoResult<void> QuicTlsSession::init_client(const net::TlsClientParam &pa
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto transport_params_len =
-            create_client_transport_params(connection_, local_transport_params_.data(), local_transport_params_.size());
+    auto hs = std::unique_ptr<ClientHandshake>(new (std::nothrow) ClientHandshake());
+    if (!hs) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+
+    auto transport_params_len = create_client_transport_params(connection_, hs->local_transport_params.data(),
+                                                               hs->local_transport_params.size());
     if (!transport_params_len) {
         return std::unexpected(transport_params_len.error());
     }
-    local_transport_params_len_ = *transport_params_len;
+    hs->local_transport_params_len = *transport_params_len;
 
-    client_cfg_ = tls::TlsClientConfig{};
-    if (auto staged = net::detail::TlsClientStager::stage(param, client_cfg_, ip_bytes_); !staged) {
+    hs->quic_cb = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
+                                        .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
+                                        .on_peer_transport_params = &QuicTlsSession::quic_peer_params_thunk,
+                                        .send_alert = &QuicTlsSession::quic_send_alert_thunk,
+                                        .ctx = this};
+
+    if (auto staged = net::detail::TlsClientStager::stage(param, hs->cfg, hs->ip_bytes); !staged) {
         return std::unexpected(staged.error());
     }
-    client_cfg_.min_version = tls::kTlsVersionTls13; // QUIC is TLS 1.3 only (10 §3.4)
-    client_cfg_.max_version = tls::kTlsVersionTls13;
-    client_cfg_.quic = &quic_cb_;
-    client_cfg_.quic_transport_params = {local_transport_params_.data(), local_transport_params_len_};
+    hs->cfg.min_version = tls::kTlsVersionTls13; // QUIC is TLS 1.3 only (10 §3.4)
+    hs->cfg.max_version = tls::kTlsVersionTls13;
+    hs->cfg.quic = &hs->quic_cb;
+    hs->cfg.quic_transport_params = {hs->local_transport_params.data(), hs->local_transport_params_len};
 
-    quic_cb_ = tls::TlsQuicCallbacks{.set_secret = &QuicTlsSession::quic_set_secret_thunk,
-                                     .add_handshake_data = &QuicTlsSession::quic_add_data_thunk,
-                                     .on_peer_transport_params = &QuicTlsSession::quic_peer_params_thunk,
-                                     .send_alert = &QuicTlsSession::quic_send_alert_thunk,
-                                     .ctx = this};
-
-    // Resumption staging (10 §6.2): the borrowed receipt is copied into the
-    // session (identity vector + TlsSecret are owning), and the offer spans
-    // point at that copy — the param's session only lives until connect()
-    // returns, the handshake continues long after.
-    if (session != nullptr && !session->empty()) {
-        session_state_.identity = session->identity;
-        session_state_.psk = tls::TlsSecret::from_bytes(session->psk.bytes());
-        session_state_.suite = session->suite;
-        session_state_.ticket_age_add = session->ticket_age_add;
-        session_state_.ticket_lifetime_s = session->ticket_lifetime_s;
-        session_state_.max_early_data = session->max_early_data;
-        session_state_.alpn = session->alpn;
-        session_state_.alpn_len = session->alpn_len;
-        session_state_.issued_ms = session->issued_ms;
-        offer_.identity = session_state_.identity;
-        offer_.obfuscated_ticket_age = session_state_.obfuscated_ticket_age(client_cfg_.now_unix_ms);
-        offer_.suite = session_state_.suite;
-        offer_.psk = session_state_.psk.bytes();
-        offer_.max_early_data = session_state_.max_early_data;
+    // Resumption staging (10 §6.2): the borrowed receipt's identity and PSK
+    // are copied into the handshake state, and the offer spans point at that
+    // copy — the param's session only lives until connect() returns, the
+    // handshake continues long after.
+    const bool has_offer = session != nullptr && !session->empty();
+    if (has_offer) {
+        hs->resumption_identity = session->identity;
+        hs->resumption_psk = tls::TlsSecret::from_bytes(session->psk.bytes());
+        hs->offer.identity = hs->resumption_identity;
+        hs->offer.obfuscated_ticket_age = session->obfuscated_ticket_age(hs->cfg.now_unix_ms);
+        hs->offer.suite = session->suite;
+        hs->offer.psk = hs->resumption_psk.bytes();
+        hs->offer.max_early_data = session->max_early_data;
     }
 
-    verify_peer_ = verify_peer;
     // Construction emits the ClientHello through the callbacks (and, with an
     // offer, exports the early write secret for 0-RTT packets) — the Initial
     // keys and packet spaces must already exist, which connect() guarantees.
-    auto engine = std::unique_ptr<tls::TlsClientHandshakeEngine>(
-            new (std::nothrow) tls::TlsClientHandshakeEngine(client_cfg_, session_state_.empty() ? nullptr : &offer_));
-    if (!engine) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    if (engine->failed()) { // construction-terminal (entropy / allocation)
-        record_alert(static_cast<std::uint8_t>(engine->failure_alert()));
+    auto &engine = hs->engine_storage.emplace(hs->cfg, has_offer ? &hs->offer : nullptr);
+    if (engine.failed()) { // construction-terminal (entropy / allocation)
+        record_alert(static_cast<std::uint8_t>(engine.failure_alert()));
         return std::unexpected(common::IoErr::Invalid);
     }
-    engine_.emplace<std::unique_ptr<tls::TlsClientHandshakeEngine>>(std::move(engine));
+    engine_.emplace<std::unique_ptr<ClientHandshake>>(std::move(hs));
     return {};
 }
 
@@ -617,7 +673,7 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
 // verdict). Selection: the first endpoint-supported version the client's
 // Available Versions lists that differs from the original.
 void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept {
-    if (is_client() || params.empty() || connection_.version_transitioned() ||
+    if (server_handshake() == nullptr || params.empty() || connection_.version_transitioned() ||
         !connection_.endpoint().compatible_version_negotiation()) {
         return;
     }
@@ -647,16 +703,18 @@ void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::ui
 }
 
 void QuicTlsSession::on_quic_peer_params(std::span<const std::uint8_t> params) noexcept {
+    HandshakeBase *hs = handshake_base();
+    FIBER_ASSERT(hs != nullptr);
     maybe_compatible_version_transition(params);
-    if (params.size() > peer_transport_params_.size()) {
+    if (params.size() > hs->peer_transport_params.size()) {
         // Oversized (or absent-but-hostile) parameters fail the handshake's
         // completeness check as TransportParameterError rather than here —
         // this callback cannot close the connection re-entrantly.
-        peer_transport_params_overflow_ = true;
+        hs->peer_transport_params_overflow = true;
         return;
     }
-    std::memcpy(peer_transport_params_.data(), params.data(), params.size());
-    peer_transport_params_len_ = params.size();
+    std::memcpy(hs->peer_transport_params.data(), params.data(), params.size());
+    hs->peer_transport_params_len = params.size();
 }
 
 void QuicTlsSession::on_quic_alert(tls::TlsAlertDesc alert) noexcept { record_alert(static_cast<std::uint8_t>(alert)); }
@@ -670,46 +728,58 @@ common::IoResult<void> QuicTlsSession::provide_crypto_data(QuicEncryptionLevel l
     if (!initialized()) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    if (result_taken_) {
+        return append_post_handshake(data);
+    }
+    if (handshake_failed_) {
+        return std::unexpected(terminal_error_);
+    }
     const tls::TlsQuicLevel tls_level = tls_level_from_encryption(level);
-    // The done-transition releases the engine, so result_taken_ answers first.
-    const bool done = result_taken_ || (is_client() ? client().done() : server().done());
+    ClientHandshake *client_hs = client_handshake();
+    ServerHandshake *server_hs = server_handshake();
+    FIBER_ASSERT(client_hs != nullptr || server_hs != nullptr);
+    const bool done = client_hs != nullptr ? client_hs->engine().done() : server_hs->engine().done();
     if (done) {
         // Transfer the engine tail before accepting later CRYPTO bytes, including
         // callers that provide again before drive_handshake performs the handoff.
-        if (!result_taken_) {
-            if (is_client() ? client().failed() : server().failed()) {
-                return fail_terminal();
-            }
-            auto finished = finish_handshake();
-            if (!finished) {
-                return finished;
-            }
+        const bool failed = client_hs != nullptr ? client_hs->engine().failed() : server_hs->engine().failed();
+        if (failed) {
+            return fail_terminal();
+        }
+        auto finished = finish_handshake();
+        if (!finished) {
+            return finished;
         }
         return append_post_handshake(data);
     }
+    HandshakeBase *hs =
+            client_hs != nullptr ? static_cast<HandshakeBase *>(client_hs) : static_cast<HandshakeBase *>(server_hs);
     // RFC 9001 §4.1.3: the engine consumes CRYPTO data level by level and
     // never returns to a lower one. A conforming peer cannot produce new
     // bytes below the highest level already fed -- each level's keys follow
     // from the data before it -- so they come from a misbehaving peer (e.g.
     // a 1-RTT CRYPTO frame ahead of the client Finished): unexpected_message.
-    if (static_cast<std::uint8_t>(tls_level) < static_cast<std::uint8_t>(provided_level_)) {
+    if (static_cast<std::uint8_t>(tls_level) < static_cast<std::uint8_t>(hs->provided_level)) {
         if (data.readable_bytes() == 0) {
             return {};
         }
+        engine_.emplace<std::monostate>();
+        handshake_failed_ = true;
+        terminal_error_ = common::IoErr::Invalid;
         record_alert(static_cast<std::uint8_t>(tls::TlsAlertDesc::UnexpectedMessage));
         if (auto alert = take_pending_alert(); alert.has_value()) {
             connection_.close_crypto_error(*alert);
         }
         return std::unexpected(common::IoErr::Invalid);
     }
-    provided_level_ = tls_level;
-    if (is_client()) {
-        auto fed = client().feed_quic(tls_level, data);
+    hs->provided_level = tls_level;
+    if (client_hs != nullptr) {
+        auto fed = client_hs->engine().feed_quic(tls_level, data);
         if (!fed) {
             return std::unexpected(fed.error());
         }
     } else {
-        auto fed = server().feed_quic(tls_level, data);
+        auto fed = server_hs->engine().feed_quic(tls_level, data);
         if (!fed) {
             return std::unexpected(fed.error());
         }
@@ -724,11 +794,17 @@ common::IoResult<void> QuicTlsSession::drive_handshake() noexcept {
     if (result_taken_) {
         return process_post_handshake(); // the engine is released past the done-transition
     }
-    const bool failed = is_client() ? client().failed() : server().failed();
+    if (handshake_failed_) {
+        return std::unexpected(terminal_error_);
+    }
+    ClientHandshake *client_hs = client_handshake();
+    ServerHandshake *server_hs = server_handshake();
+    FIBER_ASSERT(client_hs != nullptr || server_hs != nullptr);
+    const bool failed = client_hs != nullptr ? client_hs->engine().failed() : server_hs->engine().failed();
     if (failed) {
         return fail_terminal();
     }
-    const bool done = is_client() ? client().done() : server().done();
+    const bool done = client_hs != nullptr ? client_hs->engine().done() : server_hs->engine().done();
     if (done) {
         auto finished = finish_handshake();
         if (!finished) {
@@ -748,7 +824,12 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
     // transport parameters, then the client's early-data verdict — all before
     // the caller marks the connection Established.
     result_taken_ = true;
-    tls::TlsQuicHandshakeResult result = is_client() ? client().take_quic_result() : server().take_quic_result();
+    ClientHandshake *client_hs = client_handshake();
+    ServerHandshake *server_hs = server_handshake();
+    FIBER_ASSERT(client_hs != nullptr || server_hs != nullptr);
+    const bool client_role = client_hs != nullptr;
+    tls::TlsQuicHandshakeResult result =
+            client_role ? client_hs->engine().take_quic_result() : server_hs->engine().take_quic_result();
     negotiated_suite_ = result.suite;
     suite_negotiated_ = true;
     resumption_master_ = std::move(result.resumption_master);
@@ -759,18 +840,17 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
     session_resumed_ = result.session_resumed;
     early_data_accepted_ = result.early_data_accepted;
     auto leftover = take_engine_leftover();
-    // The engine is spent: the server's NST went out with the final flight
-    // and post-handshake CRYPTO belongs to the consumer. Release it — and a
-    // credential retained for it — rather than pinning ~64-72 KiB for the
-    // connection's lifetime. This runs on the connection's loop, as the
-    // engine's node-pool affinity requires.
+    auto applied = leftover ? apply_peer_transport_params() : common::IoResult<void>{};
+    // The engine and handshake staging are spent: the server's NST went out
+    // with the final flight and post-handshake CRYPTO belongs to the consumer.
+    // Release the handshake state — engine, transport-parameter staging,
+    // resumption offer, and any retained credential — rather than pinning
+    // ~64-72 KiB for the connection's lifetime. This runs on the connection's
+    // loop, as the engine's node-pool affinity requires.
     engine_.emplace<std::monostate>();
-    credential_owner_.reset();
     if (!leftover) {
         return leftover;
     }
-
-    auto applied = apply_peer_transport_params();
     if (!applied && applied.error() != common::IoErr::WouldBlock) {
         return std::unexpected(applied.error());
     }
@@ -780,7 +860,7 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
         connection_.close(QuicErrorCode::TransportParameterError);
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (is_client() && connection_.early_data_attempted()) {
+    if (client_role && connection_.early_data_attempted()) {
         if (early_data_accepted_) {
             auto accepted = connection_.on_early_data_accepted();
             if (!accepted) {
@@ -799,8 +879,21 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
 }
 
 common::IoResult<void> QuicTlsSession::fail_terminal() noexcept {
-    credential_owner_.reset(); // a failed engine reads no more material
-    const tls::TlsAlertDesc alert = is_client() ? client().failure_alert() : server().failure_alert();
+    tls::TlsAlertDesc alert = tls::TlsAlertDesc::InternalError;
+    common::IoErr callback_error = common::IoErr::None;
+    if (ClientHandshake *client_hs = client_handshake()) {
+        alert = client_hs->engine().failure_alert();
+    } else if (ServerHandshake *server_hs = server_handshake()) {
+        alert = server_hs->engine().failure_alert();
+        callback_error = server_hs->callback_error;
+    } else {
+        FIBER_ASSERT(false);
+    }
+    // Release the handshake engine, staged buffers, and any retained credential
+    // immediately instead of holding ~64-72 KiB through Closing/Draining.
+    engine_.emplace<std::monostate>();
+    handshake_failed_ = true;
+
     record_alert(static_cast<std::uint8_t>(alert));
     common::IoErr error = common::IoErr::Invalid;
     switch (alert) { // certificate family = verification failure (10 §8: no X509 long codes)
@@ -820,8 +913,9 @@ common::IoResult<void> QuicTlsSession::fail_terminal() noexcept {
     // The server's configure callback latches its own error — report that in
     // place of the generic failure, without a crypto close (the callback
     // already decided how the connection dies).
-    if (!is_client() && callback_error_ != common::IoErr::None) {
-        return std::unexpected(callback_error_);
+    if (callback_error != common::IoErr::None) {
+        terminal_error_ = callback_error;
+        return std::unexpected(callback_error);
     }
     // RFC 9000 §20.1: communicate the alert as a CONNECTION_CLOSE carrying
     // CRYPTO_ERROR = 0x0100 | alert (the mapping already specializes
@@ -829,6 +923,7 @@ common::IoResult<void> QuicTlsSession::fail_terminal() noexcept {
     if (auto pending = take_pending_alert(); pending.has_value()) {
         connection_.close_crypto_error(*pending);
     }
+    terminal_error_ = error;
     return std::unexpected(error);
 }
 
@@ -836,18 +931,20 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
     if (connection_.peer_transport_params_received()) {
         return {};
     }
-    if (peer_transport_params_overflow_ || peer_transport_params_len_ == 0) {
-        if (peer_transport_params_overflow_) {
+    const HandshakeBase *hs = handshake_base();
+    FIBER_ASSERT(hs != nullptr);
+    if (hs->peer_transport_params_overflow || hs->peer_transport_params_len == 0) {
+        if (hs->peer_transport_params_overflow) {
             connection_.close(QuicErrorCode::TransportParameterError);
             return std::unexpected(common::IoErr::Invalid);
         }
         return std::unexpected(common::IoErr::WouldBlock);
     }
-    const QuicTransportParamOwner owner = connection_.role() == QuicConnectionRole::Client
-                                                  ? QuicTransportParamOwner::Server
-                                                  : QuicTransportParamOwner::Client;
+    const bool client_role = client_handshake() != nullptr;
+    const QuicTransportParamOwner owner =
+            client_role ? QuicTransportParamOwner::Server : QuicTransportParamOwner::Client;
     QuicTransportParams params{};
-    QuicReadCursor reader(peer_transport_params_.data(), peer_transport_params_len_);
+    QuicReadCursor reader(hs->peer_transport_params.data(), hs->peer_transport_params_len);
     auto parsed = quic_parse_transport_params(owner, reader, params);
     if (!parsed) {
         connection_.close(QuicErrorCode::TransportParameterError);
@@ -860,13 +957,13 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
     // validates the server's Chosen Version against the NEGOTIATED version
     // (RFC 9369 §4.1).
     if (params.version_information.present) {
-        const std::uint32_t expected_chosen = is_client() ? connection_.version() : connection_.original_version();
+        const std::uint32_t expected_chosen = client_role ? connection_.version() : connection_.original_version();
         if (params.version_information.chosen != expected_chosen) {
             connection_.close(QuicErrorCode::VersionNegotiationError);
             return std::unexpected(common::IoErr::Invalid);
         }
     }
-    if (is_client()) {
+    if (client_role) {
         // Downgrade prevention (RFC 9368 §4): a client that acted on a
         // Version Negotiation packet re-derives its choice from the server's
         // authenticated Version Information — a mismatch means the VN packet
@@ -903,7 +1000,14 @@ common::IoResult<void> QuicTlsSession::append_post_handshake(mem::IoBufChain &da
 }
 
 common::IoResult<void> QuicTlsSession::take_engine_leftover() noexcept {
-    mem::IoBufChain leftover = is_client() ? client().take_inbound_leftover() : server().take_inbound_leftover();
+    mem::IoBufChain leftover;
+    if (ClientHandshake *client_hs = client_handshake()) {
+        leftover = client_hs->engine().take_inbound_leftover();
+    } else if (ServerHandshake *server_hs = server_handshake()) {
+        leftover = server_hs->engine().take_inbound_leftover();
+    } else {
+        FIBER_ASSERT(false);
+    }
     return append_post_handshake(leftover);
 }
 
@@ -1025,9 +1129,10 @@ void QuicTlsSession::handle_new_session_ticket(std::span<const std::uint8_t> bod
 // accessors
 // =====================================================================
 
-// An engine is live until the done-transition releases it.
+// Handshake state is live until the done-transition or terminal failure
+// releases it.
 bool QuicTlsSession::initialized() const noexcept {
-    return !std::holds_alternative<std::monostate>(engine_) || result_taken_;
+    return !std::holds_alternative<std::monostate>(engine_) || result_taken_ || handshake_failed_;
 }
 
 bool QuicTlsSession::handshake_done() const noexcept { return result_taken_; }
@@ -1071,28 +1176,24 @@ std::optional<std::uint8_t> QuicTlsSession::take_pending_alert() noexcept {
     return alert;
 }
 
-tls::TlsClientHandshakeEngine &QuicTlsSession::client() noexcept {
-    auto *engine = std::get_if<std::unique_ptr<tls::TlsClientHandshakeEngine>>(&engine_);
-    FIBER_ASSERT(engine != nullptr && *engine);
-    return **engine;
+QuicTlsSession::HandshakeBase *QuicTlsSession::handshake_base() noexcept {
+    if (auto *client = std::get_if<std::unique_ptr<ClientHandshake>>(&engine_)) {
+        return client->get();
+    }
+    if (auto *server = std::get_if<std::unique_ptr<ServerHandshake>>(&engine_)) {
+        return server->get();
+    }
+    return nullptr;
 }
 
-tls::TlsServerHandshakeEngine &QuicTlsSession::server() noexcept {
-    auto *engine = std::get_if<std::unique_ptr<tls::TlsServerHandshakeEngine>>(&engine_);
-    FIBER_ASSERT(engine != nullptr && *engine);
-    return **engine;
+QuicTlsSession::ClientHandshake *QuicTlsSession::client_handshake() noexcept {
+    auto *client = std::get_if<std::unique_ptr<ClientHandshake>>(&engine_);
+    return client != nullptr ? client->get() : nullptr;
 }
 
-const tls::TlsClientHandshakeEngine &QuicTlsSession::client() const noexcept {
-    const auto *engine = std::get_if<std::unique_ptr<tls::TlsClientHandshakeEngine>>(&engine_);
-    FIBER_ASSERT(engine != nullptr && *engine);
-    return **engine;
-}
-
-const tls::TlsServerHandshakeEngine &QuicTlsSession::server() const noexcept {
-    const auto *engine = std::get_if<std::unique_ptr<tls::TlsServerHandshakeEngine>>(&engine_);
-    FIBER_ASSERT(engine != nullptr && *engine);
-    return **engine;
+QuicTlsSession::ServerHandshake *QuicTlsSession::server_handshake() noexcept {
+    auto *server = std::get_if<std::unique_ptr<ServerHandshake>>(&engine_);
+    return server != nullptr ? server->get() : nullptr;
 }
 
 bool QuicTlsSession::is_client() const noexcept { return connection_.role() == QuicConnectionRole::Client; }

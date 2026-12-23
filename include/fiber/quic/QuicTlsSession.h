@@ -14,17 +14,16 @@
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
-#include "../net/TlsCredential.h"
 #include "../net/TlsParams.h"
-#include "../tls/TlsConfig.h"
 #include "../tls/TlsInfo.h"
 #include "../tls/TlsTypes.h"
 #include "../tls/crypto/TlsSecret.h"
 
 namespace fiber::tls {
-// src-side engines (src/tls/handshake): the session holds them by pointer.
-class TlsClientHandshakeEngine;
-class TlsServerHandshakeEngine;
+enum class TlsQuicLevel : std::uint8_t;
+struct TlsClientHello;
+struct TlsServerConfig;
+struct TlsSessionState;
 } // namespace fiber::tls
 
 namespace fiber::quic {
@@ -59,7 +58,11 @@ public:
     void on_version_transition() noexcept;
 
 private:
-    [[nodiscard]] common::IoResult<void> restage_server_transport_params() noexcept;
+    struct HandshakeBase;
+    struct ClientHandshake;
+    struct ServerHandshake;
+
+    [[nodiscard]] common::IoResult<void> restage_server_transport_params(ServerHandshake &hs) noexcept;
     void maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept;
 
 public:
@@ -112,43 +115,19 @@ private:
     [[nodiscard]] common::IoResult<void> pump_post_handshake() noexcept;
     void handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept;
 
-    [[nodiscard]] tls::TlsClientHandshakeEngine &client() noexcept;
-    [[nodiscard]] tls::TlsServerHandshakeEngine &server() noexcept;
-    [[nodiscard]] const tls::TlsClientHandshakeEngine &client() const noexcept;
-    [[nodiscard]] const tls::TlsServerHandshakeEngine &server() const noexcept;
+    [[nodiscard]] HandshakeBase *handshake_base() noexcept;
+    [[nodiscard]] ClientHandshake *client_handshake() noexcept;
+    [[nodiscard]] ServerHandshake *server_handshake() noexcept;
 
     [[nodiscard]] bool is_client() const noexcept;
 
     QuicConnection &connection_; // borrowed; the session is a member
-    // A live alternative always owns a non-null engine. monostate means no
-    // engine: before init or after the done-transition releases it.
-    using Engine = std::variant<std::monostate, std::unique_ptr<tls::TlsClientHandshakeEngine>,
-                                std::unique_ptr<tls::TlsServerHandshakeEngine>>;
+    // A live alternative always owns a non-null role-specific handshake state
+    // (staging + engine). monostate means no active handshake: before init,
+    // after the done-transition releases it, or after terminal failure
+    // releases it.
+    using Engine = std::variant<std::monostate, std::unique_ptr<ClientHandshake>, std::unique_ptr<ServerHandshake>>;
     Engine engine_;
-
-    // The callbacks and configs borrow these members, so both must stay
-    // address-stable for the engine's lifetime (built in init_*, never moved).
-    tls::TlsQuicCallbacks quic_cb_{};
-    tls::TlsClientConfig client_cfg_{};
-    tls::TlsServerConfig server_cfg_{};
-    tls::TlsServerConfigSource selector_{};
-    tls::TlsTicketMinter minter_{};
-    tls::TlsResumptionLookup lookup_{};
-    const net::TlsServerParam *server_param_ = nullptr; // selector re-stage source
-    // A credential the configure callback handed over through add_credential:
-    // held until the done-transition (released after the engine) or a
-    // terminal failure (the engine stops reading chain/key there), else
-    // released after the engine in the dtor.
-    net::TlsCredential credential_owner_;
-    common::IoErr callback_error_ = common::IoErr::None;
-    std::array<std::uint8_t, 16> ip_bytes_{}; // client verify_ip backing
-    tls::TlsSessionOffer offer_{}; // staged resumption offer (spans borrow members)
-    tls::TlsSessionState session_state_{}; // the offer's owning backing (identity + psk)
-    std::array<std::uint8_t, 512> local_transport_params_{}; // 0x39 we send
-    std::size_t local_transport_params_len_ = 0;
-    std::array<std::uint8_t, 1024> peer_transport_params_{}; // 0x39 we received
-    std::size_t peer_transport_params_len_ = 0;
-    bool peer_transport_params_overflow_ = false;
 
     // Handshake tail (take_quic_result), latched once at the done-transition.
     tls::TlsSecret resumption_master_{}; // NST→PSK base for the receipt path
@@ -157,13 +136,12 @@ private:
     std::array<char, tls::kTlsMaxSniLen> sni_{};
     std::uint16_t sni_len_ = 0;
     tls::TlsCipherSuiteId negotiated_suite_ = tls::TlsCipherSuiteId::TlsAes128GcmSha256;
+    common::IoErr terminal_error_ = common::IoErr::None;
     bool suite_negotiated_ = false;
     bool session_resumed_ = false;
     bool early_data_accepted_ = false;
     bool result_taken_ = false; // the done-transition ran
-    // Highest level CRYPTO data was fed to the engine at; the engine never
-    // goes back a level (RFC 9001 §4.1.3), so provide_crypto_data gates on it.
-    tls::TlsQuicLevel provided_level_ = tls::TlsQuicLevel::Initial;
+    bool handshake_failed_ = false; // terminal failure released the handshake state
     bool verify_failed_ = false; // a certificate alert ended the handshake
 
     // Post-handshake consumer (10 §7): app-level CRYPTO bytes after the
@@ -175,7 +153,6 @@ private:
     // connection close state is never mutated re-entrantly.
     std::optional<std::uint8_t> pending_alert_;
     std::optional<std::uint8_t> last_alert_;
-    bool verify_peer_ = false;
 };
 
 } // namespace fiber::quic
