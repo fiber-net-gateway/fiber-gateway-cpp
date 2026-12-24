@@ -461,8 +461,8 @@ TEST(TlsAudit23Fsm, Tls12ServerRenegotiationInfoEchoRules) {
             EXPECT_EQ(TlsAlertDesc::HandshakeFailure, server.failure_alert());
         }
 
-        auto decode_first_sh = [](fiber::mem::IoBufChain out) {
-            std::vector<std::uint8_t> wire;
+        auto decode_first_sh = [](fiber::mem::IoBufChain out, std::vector<std::uint8_t> &wire) {
+            wire.clear();
             while (auto *front = out.first_readable()) {
                 wire.insert(wire.end(), front->readable_data(), front->readable_data() + front->readable());
                 out.consume_and_compact(front->readable());
@@ -488,7 +488,8 @@ TEST(TlsAudit23Fsm, Tls12ServerRenegotiationInfoEchoRules) {
             auto ev = run_ch(suites, base_exts, server);
             ASSERT_TRUE(ev.has_value());
             EXPECT_EQ(TlsServerHandshakeEngine::Event::None, *ev);
-            const TlsServerHello sh = decode_first_sh(server.take_output());
+            std::vector<std::uint8_t> wire;
+            const TlsServerHello sh = decode_first_sh(server.take_output(), wire);
             EXPECT_FALSE(sh.has_renegotiation_info);
         }
 
@@ -499,7 +500,8 @@ TEST(TlsAudit23Fsm, Tls12ServerRenegotiationInfoEchoRules) {
             auto ev = run_ch(suites_with_scsv, base_exts, server);
             ASSERT_TRUE(ev.has_value());
             EXPECT_EQ(TlsServerHandshakeEngine::Event::None, *ev);
-            const TlsServerHello sh = decode_first_sh(server.take_output());
+            std::vector<std::uint8_t> wire;
+            const TlsServerHello sh = decode_first_sh(server.take_output(), wire);
             EXPECT_TRUE(sh.has_renegotiation_info);
             ASSERT_EQ(1U, sh.renegotiation_info.size());
             EXPECT_EQ(0x00U, sh.renegotiation_info[0]);
