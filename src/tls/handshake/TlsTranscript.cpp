@@ -29,7 +29,17 @@ bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept {
 }
 
 bool TlsTranscript13::update(std::span<const std::uint8_t> message) noexcept {
-    return inited_ && hash_.update(message);
+    if (!inited_) {
+        return false;
+    }
+    if (message.empty()) {
+        return true;
+    }
+    if (!hash_.update(message)) {
+        inited_ = false; // poison: see TlsTranscript12::update
+        return false;
+    }
+    return true;
 }
 
 bool TlsTranscript13::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
@@ -165,10 +175,18 @@ bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
     if (message.empty()) {
         return true;
     }
+    // Size and grow the raw buffer BEFORE touching the hash so a rejected or
+    // failed append leaves hash and buffer in step. buf_len_ <= kMaxBuffer is
+    // an invariant, so the subtraction cannot wrap and the sum cannot
+    // overflow.
     if (keep_buffer_ && (message.size() > kMaxBuffer - buf_len_ || !reserve(buf_len_ + message.size()))) {
         return false;
     }
     if (!hash_.update(message)) {
+        // The running hash state is no longer trustworthy: poison the
+        // transcript so every later update/snapshot fails instead of
+        // producing a digest over a silently truncated transcript.
+        inited_ = false;
         return false;
     }
     if (keep_buffer_) {

@@ -79,18 +79,20 @@ inline constexpr std::chrono::milliseconds kDefaultTlsHandshakeTimeout{10000};
 // set once and reused per connection) and hand out a borrowed span for
 // TlsClientParam::alpn/TlsServerParam::alpn. assign() copies the protocol
 // characters; views returned by view() stay valid until the next mutation.
-// Copy and move rebind the internal views to the new storage.
+// Copy rebinds the internal views to the new storage; move transfers both
+// vectors (views stay valid, no allocation).
 class TlsAlpnList {
 public:
     TlsAlpnList() = default;
     TlsAlpnList(std::initializer_list<std::string_view> protocols) { assign(protocols); }
     TlsAlpnList(std::span<const std::string_view> protocols) { assign(protocols); }
     TlsAlpnList(const TlsAlpnList &other) { assign(other.view()); }
-    // rebind_views() allocates; allocation failure is fatal by house policy (no-exceptions).
-    // NOLINTNEXTLINE(bugprone-exception-escape)
-    TlsAlpnList(TlsAlpnList &&other) noexcept : owned_(std::move(other.owned_)) {
-        other.owned_.clear();
-        rebind_views();
+    // Moving the vectors transfers their heap blocks: the std::string
+    // elements (including any SSO characters) stay at the same addresses, so
+    // the moved views remain valid — genuinely O(1), allocation-free and
+    // noexcept.
+    TlsAlpnList(TlsAlpnList &&other) noexcept : owned_(std::move(other.owned_)), views_(std::move(other.views_)) {
+        other.clear();
     }
     TlsAlpnList &operator=(const TlsAlpnList &other) {
         if (this != &other) {
@@ -98,13 +100,11 @@ public:
         }
         return *this;
     }
-    // Same rebind_views() allocation under noexcept as the move constructor.
-    // NOLINTNEXTLINE(bugprone-exception-escape)
     TlsAlpnList &operator=(TlsAlpnList &&other) noexcept {
         if (this != &other) {
             owned_ = std::move(other.owned_);
-            other.owned_.clear();
-            rebind_views();
+            views_ = std::move(other.views_);
+            other.clear();
         }
         return *this;
     }

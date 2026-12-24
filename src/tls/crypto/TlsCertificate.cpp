@@ -18,14 +18,14 @@
 #include <cstring>
 #include <memory>
 #include <new>
-#include <string>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 #include <unistd.h>
 
 #include <fiber/common/Assert.h>
-#include <fiber/common/util/Base64.h>
+
+#include "TlsPem.h"
 
 namespace fiber::tls {
 namespace {
@@ -90,54 +90,42 @@ TlsAlertDesc alert_from_verify_error(int err) noexcept {
     }
 }
 
-// Extracts every "-----BEGIN CERTIFICATE-----" block's DER from a PEM bundle.
-// max_blocks is the caller's ceiling: leaf chains cap at kMaxCerts; trust
-// stores take system root bundles (hundreds). Configuration-path code; the
-// std::string scratch runs once per load.
-common::IoResult<std::vector<std::string>> decode_pem_certificates(std::span<const char> pem, std::size_t max_blocks) {
+// Streams every "-----BEGIN CERTIFICATE-----" block of a PEM bundle: each
+// body decodes into one reused nothrow scratch (TlsPemScratch) and is handed
+// to |sink| as DER before the next block is touched, so even a system root
+// bundle (hundreds of certificates) costs a single few-KiB buffer and never
+// reaches a throwing allocator (audit #21). max_blocks is the caller's
+// ceiling: leaf chains cap at kMaxCerts; trust stores take system bundles.
+// An empty bundle is Invalid; exceeding max_blocks is MessageTooLarge.
+template<typename Sink>
+common::IoErr for_each_pem_certificate(std::span<const char> pem, std::size_t max_blocks, Sink &&sink) noexcept {
     const std::string_view text(pem.data(), pem.size());
-    constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
-    constexpr std::string_view kEnd = "-----END CERTIFICATE-----";
-    std::vector<std::string> ders;
+    TlsPemScratch scratch;
+    std::size_t count = 0;
     std::size_t pos = 0;
     while (true) {
-        const std::size_t begin = text.find(kBegin, pos);
-        if (begin == std::string_view::npos) {
+        TlsPemBlock block;
+        const TlsPemFind found = tls_pem_find(text, pos, "CERTIFICATE", block);
+        if (found == TlsPemFind::NotFound) {
             break;
         }
-        const std::size_t body = begin + kBegin.size();
-        const std::size_t end = text.find(kEnd, body);
-        if (end == std::string_view::npos) {
-            return std::unexpected(common::IoErr::Invalid);
+        if (found == TlsPemFind::Malformed) {
+            return common::IoErr::Invalid;
         }
-        std::string b64;
-        b64.reserve(end - body);
-        for (std::size_t i = body; i < end; ++i) {
-            const char c = text[i];
-            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
-                continue;
-            }
-            b64.push_back(c);
+        auto der = tls_pem_decode(block.body, scratch);
+        if (!der.has_value()) {
+            return der.error();
         }
-        bool b64_ok = false;
-        const std::size_t der_len = util::base64_decoded_size(b64, b64_ok);
-        if (!b64_ok) {
-            return std::unexpected(common::IoErr::Invalid);
+        if (count >= max_blocks) {
+            return common::IoErr::MessageTooLarge;
         }
-        std::string der(der_len, '\0');
-        if (der_len > 0 && !util::base64_decode_into(b64, reinterpret_cast<std::uint8_t *>(der.data()))) {
-            return std::unexpected(common::IoErr::Invalid);
+        if (const common::IoErr err = sink(*der); err != common::IoErr::None) {
+            return err;
         }
-        if (ders.size() >= max_blocks) {
-            return std::unexpected(common::IoErr::MessageTooLarge);
-        }
-        ders.push_back(std::move(der));
-        pos = end + kEnd.size();
+        ++count;
+        pos = block.next;
     }
-    if (ders.empty()) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    return ders;
+    return count == 0 ? common::IoErr::Invalid : common::IoErr::None;
 }
 
 // One-line X509_NAME rendering (X509_NAME_oneline needs no BIO). A buffer
@@ -325,17 +313,18 @@ common::IoResult<std::size_t> TlsCertificate::issuer_line(std::span<char> out) c
 // ---- TlsCertificateChain ----
 
 common::IoResult<TlsCertificateChain> TlsCertificateChain::parse_pem_bundle(std::span<const char> pem) noexcept {
-    auto ders = decode_pem_certificates(pem, kMaxCerts);
-    if (!ders.has_value()) {
-        return std::unexpected(ders.error());
-    }
     TlsCertificateChain chain;
-    for (const std::string &der: *ders) {
-        auto cert = TlsCertificate::parse_der({reinterpret_cast<const std::uint8_t *>(der.data()), der.size()});
-        if (!cert.has_value()) {
-            return std::unexpected(cert.error());
-        }
-        chain.certs_[chain.count_++] = std::move(*cert);
+    const common::IoErr err =
+            for_each_pem_certificate(pem, kMaxCerts, [&chain](std::span<const std::uint8_t> der) noexcept {
+                auto cert = TlsCertificate::parse_der(der);
+                if (!cert.has_value()) {
+                    return cert.error();
+                }
+                chain.certs_[chain.count_++] = std::move(*cert);
+                return common::IoErr::None;
+            });
+    if (err != common::IoErr::None) {
+        return std::unexpected(err);
     }
     return chain;
 }
@@ -429,22 +418,16 @@ common::IoResult<TlsTrustStore> TlsTrustStore::from_pem_bundle(std::span<const c
     // System root bundles run to hundreds of certificates — no kMaxCerts
     // ceiling here, just a generous sanity bound.
     constexpr std::size_t kMaxRoots = 512;
-    auto ders = decode_pem_certificates(pem, kMaxRoots);
-    if (!ders.has_value()) {
-        return std::unexpected(ders.error());
-    }
     X509_STORE *store = X509_STORE_new();
     if (store == nullptr) {
         ERR_clear_error();
         return std::unexpected(common::IoErr::NoMem);
     }
-    for (const std::string &der: *ders) {
-        if (const common::IoErr err =
-                    add_roots(store, {reinterpret_cast<const std::uint8_t *>(der.data()), der.size()});
-            err != common::IoErr::None) {
-            X509_STORE_free(store);
-            return std::unexpected(err);
-        }
+    const common::IoErr err = for_each_pem_certificate(
+            pem, kMaxRoots, [store](std::span<const std::uint8_t> der) noexcept { return add_roots(store, der); });
+    if (err != common::IoErr::None) {
+        X509_STORE_free(store);
+        return std::unexpected(err);
     }
     TlsTrustStore anchors;
     anchors.store_ = store;
@@ -569,14 +552,24 @@ common::IoResult<TlsCertVerification> tls_verify_chain(const TlsCertificateChain
     }
 
     // Untrusted intermediates: borrowed X509 pointers into the chain; the
-    // stack is ours, the certificates are not.
-    STACK_OF(X509) *untrusted = sk_X509_new_null();
-    if (untrusted == nullptr) {
-        ERR_clear_error();
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    for (const TlsCertificate &cert: chain.intermediates()) {
-        sk_X509_push(untrusted, static_cast<X509 *>(cert.x509_));
+    // stack is ours, the certificates are not. A leaf-only chain passes a
+    // null stack (X509_STORE_CTX_init accepts it) and allocates nothing. A
+    // failed push is an allocation failure, never a silently shortened chain
+    // that would later surface as UnknownCa.
+    STACK_OF(X509) *untrusted = nullptr;
+    if (const std::span<const TlsCertificate> intermediates = chain.intermediates(); !intermediates.empty()) {
+        untrusted = sk_X509_new_null();
+        if (untrusted == nullptr) {
+            ERR_clear_error();
+            return std::unexpected(common::IoErr::NoMem);
+        }
+        for (const TlsCertificate &cert: intermediates) {
+            if (sk_X509_push(untrusted, static_cast<X509 *>(cert.x509_)) == 0) {
+                ERR_clear_error();
+                sk_X509_free(untrusted);
+                return std::unexpected(common::IoErr::NoMem);
+            }
+        }
     }
 
     TlsCertVerification result;
@@ -619,7 +612,7 @@ common::IoResult<TlsCertVerification> tls_verify_chain(const TlsCertificateChain
     }
     ERR_clear_error();
     X509_STORE_CTX_free(ctx); // does not free the borrowed untrusted stack
-    sk_X509_free(untrusted);
+    sk_X509_free(untrusted); // null-safe
     if (!inited) {
         return std::unexpected(common::IoErr::Unknown);
     }

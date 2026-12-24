@@ -40,7 +40,7 @@
 | #18 | 🟠 MEDIUM | 加密 CPU | `Tls12KeySchedule::prf()` 每轮重建/销毁 704 B `HMAC_CTX` 并 3 次拷贝 seed | ⬜ 待修复 |
 | #19 | 🟠 MEDIUM | 加密 CPU/布局 | `TlsKeySchedule13` 三阶段密钥并存（156 B -> 58 B）、运行时重复算 `Hash("")` 与 `HKDF-Extract(0,0)`；服务端 PSK 多算 3 次 Extract 与无条件派生 early secret | ⬜ 待修复 |
 | #20 | 🟠 MEDIUM | 握手发包/QUIC | 握手 flight 未合帧（明文 2 次 alloc/msg，1.3 加密 4~5 次 seal）；`QuicTlsSession::on_quic_add_data` 每消息独立分配；服务端 transport params 二次解析 | ⬜ 待修复 |
-| #21 | 🟠 MEDIUM | 异常安全/UB | `noexcept` PEM 解析内调用可抛异常 `std::string`/`std::vector`；`sk_X509_push` 未检 OOM；`TlsTranscript12` 整数溢出/空 `memcpy` UB；`TlsAlpnList` 伪 `noexcept` move | ⬜ 待修复 |
+| #21 | 🟠 MEDIUM | 异常安全/UB | `noexcept` PEM 解析内调用可抛异常 `std::string`/`std::vector`；`sk_X509_push` 未检 OOM；`TlsTranscript12` 整数溢出/空 `memcpy` UB；`TlsAlpnList` 伪 `noexcept` move | ✅ 已修复 |
 | #22 | 🟠 MEDIUM | 密钥卫生 | 多处私钥/共享密钥/主密钥/traffic keys 释放前或错误路径未擦除（`TlsKxShared`/`TlsTrafficKeys`/`TlsConnectedState`/PEM 解码/1.2 回退） | ⬜ 待修复 |
 | #23 | 🟡 LOW | 协议边界 | 若干 RFC 解码与状态机边界（ALPN 0 长度 + `memcmp` UB、SNI/PSK/KeyShare/RI 校验、fork 前 CCS、QUIC 回调次序、1.3 密钥边界尾随字节、票据回退契约不一致） | ⬜ 待修复 |
 | #24 | 🟡 LOW | 布局/微优化/清理 | 删除死文件 `TlsSessionOps.h`；压缩 `TlsClientHello`/`TlsCertificate`/`TlsReadCursor` 填充与冗余字段；修复 `this->~T()` 移动赋值 UB；清理重复代码与微开销 | ⬜ 待修复 |
@@ -411,6 +411,8 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 3. **`TlsTranscript12` 多处边界缺陷**：`buf_len_ + message.size()` 先加后检整数溢出；空 span `{nullptr, 0}` 触发 `memcpy(nullptr, nullptr, 0)` UB；`reserve()` 失败时 `hash_` 已推进失步；`realloc` 迁移旧内存前未擦除；移动源未清除 `inited_`；重调 `init()` 未清零 `buf_len_`；
 4. **`TlsSecret::from_bytes` 空 span UB**（`TlsSecret.cpp:35`）：未判 `!src.empty()` 直接 `memcpy(..., src.data(), 0)`；
 5. **`TlsAlpnList` 伪 `noexcept` 移动**（`TlsParams.h:91-110`）：移动构造/赋值标 `noexcept` 并 `NOLINT` 抑制告警，却调用会分配内存的 `rebind_views()`；直接 `std::move(other.views_)` 即可真正 O(1) 零分配。
+
+> ✅ **已修复 2026-12-24**：新增内部 `src/tls/crypto/TlsPem.{h,cpp}`（`tls_pem_find` 以 `string_view` 原位匹配 BEGIN/END 标记、`tls_pem_decode` 解码进 nothrow `malloc` 的可复用 `TlsPemScratch`，增长/释放前 `tls_secure_wipe`），`TlsPrivateKey::parse_pem`、`TlsCertificateChain::parse_pem_bundle`、`TlsTrustStore::from_pem_bundle` 全部改为流式逐块解析，不再触达可抛异常的 `std::string`/`std::vector`（系统 CA bundle 由 ~300 个堆字符串降为单块数 KiB 缓冲；私钥解码明文随 scratch 擦除）；`tls_verify_chain` 仅在存在中间证书时分配 `STACK_OF(X509)`，`sk_X509_push` 失败返回 `NoMem`；`TlsTranscript12` 的溢出/空 span/`reserve` 先于 hash 推进等问题经核对已由 e0f92e74/caec0c41 修复，本次补充 hash 更新失败即毒化（`inited_ = false`），`TlsTranscript13::update` 同步跳过空 span 并毒化；`TlsSecret::from_bytes` 空 span 跳过 `memcpy`；`TlsAlpnList` 移动改为直接转移 `owned_`/`views_`，真正 O(1) 零分配并移除 `NOLINT`。新增 `tests/TlsAudit21Test.cpp`（`TlsPem.*`、`TlsVerifyChainLeafOnly.*`、`TlsSecretEdges.*`、`TlsTranscriptEdges.*`、`TlsAlpnListMove.*`）。
 
 ---
 

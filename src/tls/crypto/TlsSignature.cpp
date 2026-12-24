@@ -17,12 +17,13 @@
 #include <openssl/sha.h>
 
 #include <array>
-#include <iterator>
 #include <limits>
-#include <string>
+#include <string_view>
+#include <utility>
 
 #include <fiber/common/Assert.h>
-#include <fiber/common/util/Base64.h>
+
+#include "TlsPem.h"
 
 namespace fiber::tls {
 namespace {
@@ -210,7 +211,7 @@ bool pkey_supports(const void *impl, const SchemeInfo *info, TlsProtocolVersion 
     // RSASSA-PSS needs emLen >= hLen + sLen + 2; both are the hash size in
     // TLS, so 1024-bit RSA is too small for SHA-512 (the reason this check
     // exists at all — test credentials).
-    if (info->is_rsa_pss && static_cast<std::size_t>(EVP_PKEY_size(pkey)) < (2U * info->digest_len) + 2U) {
+    if (info->is_rsa_pss && std::cmp_less(EVP_PKEY_size(pkey), (2U * info->digest_len) + 2U)) {
         return false;
     }
     if (version >= TlsProtocolVersion::Tls13) {
@@ -259,51 +260,30 @@ TlsKeyKind pkey_kind(const void *impl) noexcept {
     }
 }
 
-// PEM block extraction without BIO: finds the first "-----BEGIN <LABEL>-----"
-// ... "-----END <LABEL>-----" run among |labels|, gathering the base64 body
-// (whitespace skipped) and decoding it. Configuration-path code — the
-// std::string scratch is fine here (once per credential, not per handshake).
-common::IoResult<std::string> extract_pem_block(std::span<const char> pem, const char *const *labels,
-                                                std::size_t num_labels) {
+// PEM private key block lookup without BIO: the first label in |labels| with
+// a "-----BEGIN <LABEL>-----" ... "-----END <LABEL>-----" run wins. The body
+// decodes into |scratch| (nothrow, wiped on release — audit #21), so the
+// noexcept parse_pem never reaches a throwing allocator and the decoded key
+// never sits in an unwiped std::string.
+common::IoResult<std::span<const std::uint8_t>>
+extract_pem_key(std::span<const char> pem, std::span<const std::string_view> labels, TlsPemScratch &scratch) noexcept {
     const std::string_view text(pem.data(), pem.size());
-    for (std::size_t i = 0; i < num_labels; ++i) {
-        const std::string begin = std::string("-----BEGIN ") + labels[i] + "-----";
-        const std::string end = std::string("-----END ") + labels[i] + "-----";
-        const std::size_t begin_pos = text.find(begin);
-        if (begin_pos == std::string_view::npos) {
+    for (const std::string_view label: labels) {
+        TlsPemBlock block;
+        const TlsPemFind found = tls_pem_find(text, 0, label, block);
+        if (found == TlsPemFind::NotFound) {
             continue;
         }
-        const std::size_t body_start = begin_pos + begin.size();
-        const std::size_t end_pos = text.find(end, body_start);
-        if (end_pos == std::string_view::npos) {
+        if (found == TlsPemFind::Malformed) {
             return std::unexpected(common::IoErr::Invalid);
         }
         // Reject encrypted PEM ("Proc-Type: 4,ENCRYPTED" header lines) before
-        // squashing whitespace: an encrypted body would otherwise surface as
-        // an opaque DER failure.
-        std::string header(text.substr(body_start, std::min<std::size_t>(64, end_pos - body_start)));
-        if (header.find("Proc-Type") != std::string::npos) {
+        // decoding: an encrypted body would otherwise surface as an opaque
+        // DER failure.
+        if (block.body.substr(0, 64).find("Proc-Type") != std::string_view::npos) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        std::string b64;
-        b64.reserve(end_pos - body_start);
-        for (std::size_t j = body_start; j < end_pos; ++j) {
-            const char c = text[j];
-            if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
-                continue;
-            }
-            b64.push_back(c);
-        }
-        bool b64_ok = false;
-        const std::size_t der_len = util::base64_decoded_size(b64, b64_ok);
-        if (!b64_ok) {
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        std::string der(der_len, '\0');
-        if (der_len > 0 && !util::base64_decode_into(b64, reinterpret_cast<std::uint8_t *>(der.data()))) {
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        return der;
+        return tls_pem_decode(block.body, scratch);
     }
     return std::unexpected(common::IoErr::Invalid);
 }
@@ -355,12 +335,13 @@ common::IoResult<TlsPrivateKey> TlsPrivateKey::parse_der(std::span<const std::ui
 }
 
 common::IoResult<TlsPrivateKey> TlsPrivateKey::parse_pem(std::span<const char> pem) noexcept {
-    static const char *const kLabels[] = {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"};
-    auto der = extract_pem_block(pem, kLabels, std::size(kLabels));
+    static constexpr std::string_view kLabels[] = {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"};
+    TlsPemScratch scratch;
+    auto der = extract_pem_key(pem, kLabels, scratch);
     if (!der.has_value()) {
-        return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(der.error() == common::IoErr::NoMem ? common::IoErr::NoMem : common::IoErr::Invalid);
     }
-    return parse_der({reinterpret_cast<const std::uint8_t *>(der->data()), der->size()});
+    return parse_der(*der);
 }
 
 TlsKeyKind TlsPrivateKey::key_kind() const noexcept {

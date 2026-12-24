@@ -32,7 +32,9 @@ void TlsSecret::wipe() noexcept {
 TlsSecret TlsSecret::from_bytes(std::span<const std::uint8_t> src) noexcept {
     FIBER_ASSERT(src.size() <= kMaxLen);
     TlsSecret out;
-    std::memcpy(out.buf_.data(), src.data(), src.size());
+    if (!src.empty()) { // an empty span may carry a null data() — memcpy(dst, nullptr, 0) is UB
+        std::memcpy(out.buf_.data(), src.data(), src.size());
+    }
     out.len_ = static_cast<std::uint8_t>(src.size());
     return out;
 }
