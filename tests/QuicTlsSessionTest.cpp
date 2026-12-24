@@ -460,3 +460,73 @@ TEST(QuicTlsSessionTest, TerminalFailureReleasesHandshakeStateAndLatchesError) {
         EXPECT_EQ(reprovide.error(), fiber::common::IoErr::Invalid);
     });
 }
+
+TEST(QuicTlsSessionTest, ServerHandshakeFlightCoalescesIntoSingleCryptoFrame) {
+    ::fiber::test::run_in_quic_loop([](::fiber::mem::IoBufNodePool &) {
+        fiber::net::TlsCredentialOptions credential_options{};
+        credential_options.certificate_chain =
+                fiber::net::TlsPemSource::from_content(fiber::test::kQuicTestCertificatePem);
+        credential_options.private_key = fiber::net::TlsPemSource::from_content(fiber::test::kQuicTestPrivateKeyPem);
+        auto credential = fiber::net::TlsCredential::create(credential_options);
+        ASSERT_TRUE(credential.has_value());
+
+        fiber::net::TlsServerParam server_tls{};
+        server_tls.configure_callback = &fiber::net::configure_tls_with_credential;
+        server_tls.configure_ctx = &*credential;
+        server_tls.min_version = 0x0304;
+        server_tls.max_version = 0x0304;
+        server_tls.alpn = kAlpn;
+
+        const auto client_cid = cid(0x30);
+        const auto server_cid = cid(0x60);
+
+        fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
+        client_options.role = fiber::quic::QuicConnectionRole::Client;
+        client_options.local_connection_id = client_cid;
+        client_options.remote_connection_id = server_cid;
+        client_options.original_destination_connection_id = server_cid;
+        fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
+        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
+                                                          server_cid, fiber::quic::kQuicV1Spec));
+        fiber::net::TlsClientParam client_tls{};
+        client_tls.min_version = 0x0304;
+        client_tls.max_version = 0x0304;
+        client_tls.alpn = kAlpn;
+        client_tls.server_name = "localhost";
+        ASSERT_TRUE(client.tls().init_client(client_tls, /*allow_insecure=*/true));
+        auto client_driven = client.tls().drive_handshake();
+        ASSERT_TRUE(client_driven || client_driven.error() == fiber::common::IoErr::WouldBlock);
+        const auto hello = queued_crypto(client, fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_FALSE(hello.empty());
+
+        fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
+        server_options.role = fiber::quic::QuicConnectionRole::Server;
+        server_options.local_connection_id = server_cid;
+        server_options.remote_connection_id = client_cid;
+        server_options.original_destination_connection_id = client_cid;
+        fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
+        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
+                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.tls().init_server(server_tls));
+
+        auto hello_chain = crypto_chain(hello);
+        ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
+        auto server_driven = server.tls().drive_handshake();
+        ASSERT_FALSE(server_driven);
+        EXPECT_EQ(server_driven.error(), fiber::common::IoErr::WouldBlock);
+
+        // EE + Cert + CV + Fin at Handshake level coalesce into a single CRYPTO frame.
+        auto &hs_space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        std::size_t crypto_frames = 0;
+        std::size_t total_bytes = 0;
+        for (const fiber::quic::QuicOutputFrame *f = hs_space.pending_frames.front(); f != nullptr;
+             f = hs_space.pending_frames.next_of(*f)) {
+            if (f->type == fiber::quic::QuicFrameType::Crypto) {
+                ++crypto_frames;
+                total_bytes += f->data.readable();
+            }
+        }
+        EXPECT_EQ(1U, crypto_frames);
+        EXPECT_GT(total_bytes, 100U);
+    });
+}

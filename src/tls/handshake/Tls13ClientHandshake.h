@@ -203,7 +203,7 @@ private:
     void handle_certificate_13(std::span<const std::uint8_t> body) noexcept;
     void handle_certificate_verify_13(std::span<const std::uint8_t> body) noexcept;
     void handle_finished_13(std::span<const std::uint8_t> body) noexcept;
-    [[nodiscard]] bool send_client_certificate_13() noexcept; // Cert + CV when credential present
+    [[nodiscard]] bool send_client_certificate_13(TlsHandshakeFlightBuffer &flight) noexcept; // Cert + CV
     void finish_1_3() noexcept; // remaining client flight + Done
 };
 

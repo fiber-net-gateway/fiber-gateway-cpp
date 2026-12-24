@@ -290,12 +290,16 @@ const tls::TlsTicketService *default_ticket_service() noexcept {
 } // namespace
 
 struct QuicTlsSession::HandshakeBase : common::NonCopyable, common::NonMovable {
+    enum class PeerParamsState : std::uint8_t { Empty, Parsed, Invalid };
+
     tls::TlsQuicCallbacks quic_cb{};
     std::array<std::uint8_t, 512> local_transport_params{}; // 0x39 we send
     std::size_t local_transport_params_len = 0;
-    std::array<std::uint8_t, 1024> peer_transport_params{}; // 0x39 we received
-    std::size_t peer_transport_params_len = 0;
-    bool peer_transport_params_overflow = false;
+    // Parsed once on arrival (used by compatible version negotiation and
+    // apply_peer_transport_params without a raw staging copy or double parse).
+    QuicTransportParams peer_transport_params{};
+    common::IoErr peer_transport_params_error = common::IoErr::None;
+    PeerParamsState peer_transport_params_state = PeerParamsState::Empty;
     // Highest level CRYPTO data was fed to the engine at; the engine never
     // goes back a level (RFC 9001 §4.1.3), so provide_crypto_data gates on it.
     tls::TlsQuicLevel provided_level = tls::TlsQuicLevel::Initial;
@@ -642,6 +646,37 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
     }
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
     QuicPacketNumberSpace &space = connection_.packet_number_space(quic_level);
+    // Coalesce consecutive unsent CRYPTO chunks at the tail of this level's
+    // pending queue so multi-emit flights/NSTs share one QuicOutputFrame and
+    // wire CRYPTO frame header (oversized frames are split transparently at
+    // packetization time).
+    constexpr std::size_t kMaxCoalescedCryptoFrameBytes = 16384;
+    if (QuicOutputFrame *tail = space.pending_frames.back();
+        tail != nullptr && tail->type == QuicFrameType::Crypto && !tail->pto_probe && tail->data &&
+        tail->u.crypto.offset + tail->data.readable() == space.crypto_sent) {
+        const std::size_t existing = tail->data.readable();
+        if (tail->data.unique() && tail->data.writable() >= data.size()) {
+            std::memcpy(tail->data.writable_data(), data.data(), data.size());
+            tail->data.commit(data.size());
+            tail->encoded_len = 0;
+            space.crypto_sent += data.size();
+            return true;
+        }
+        if (existing <= kMaxCoalescedCryptoFrameBytes && data.size() <= kMaxCoalescedCryptoFrameBytes - existing) {
+            mem::IoBuf merged = mem::IoBuf::allocate(existing + data.size());
+            if (!merged) {
+                connection_.close(QuicErrorCode::InternalError);
+                return false;
+            }
+            std::memcpy(merged.writable_data(), tail->data.readable_data(), existing);
+            std::memcpy(merged.writable_data() + existing, data.data(), data.size());
+            merged.commit(existing + data.size());
+            tail->data = std::move(merged);
+            tail->encoded_len = 0;
+            space.crypto_sent += data.size();
+            return true;
+        }
+    }
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         connection_.close(QuicErrorCode::InternalError);
@@ -666,15 +701,10 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
 // secret, so the transition precedes every key export (and the early-data
 // verdict). Selection: the first endpoint-supported version the client's
 // Available Versions lists that differs from the original.
-void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept {
-    if (server_handshake() == nullptr || params.empty() || connection_.version_transitioned() ||
+void QuicTlsSession::maybe_compatible_version_transition(const QuicTransportParams &parsed) noexcept {
+    if (server_handshake() == nullptr || connection_.version_transitioned() ||
         !connection_.endpoint().compatible_version_negotiation()) {
         return;
-    }
-    QuicTransportParams parsed{};
-    QuicReadCursor reader(params.data(), params.size());
-    if (!quic_parse_transport_params(QuicTransportParamOwner::Server, reader, parsed)) {
-        return; // the apply path fails the handshake properly
     }
     const QuicVersionInfo &vi = parsed.version_information;
     if (!vi.present) {
@@ -699,16 +729,25 @@ void QuicTlsSession::maybe_compatible_version_transition(std::span<const std::ui
 void QuicTlsSession::on_quic_peer_params(std::span<const std::uint8_t> params) noexcept {
     HandshakeBase *hs = handshake_base();
     FIBER_ASSERT(hs != nullptr);
-    maybe_compatible_version_transition(params);
-    if (params.size() > hs->peer_transport_params.size()) {
-        // Oversized (or absent-but-hostile) parameters fail the handshake's
-        // completeness check as TransportParameterError rather than here —
-        // this callback cannot close the connection re-entrantly.
-        hs->peer_transport_params_overflow = true;
+    if (params.empty()) {
+        hs->peer_transport_params_state = HandshakeBase::PeerParamsState::Empty;
+        hs->peer_transport_params_error = common::IoErr::None;
         return;
     }
-    std::memcpy(hs->peer_transport_params.data(), params.data(), params.size());
-    hs->peer_transport_params_len = params.size();
+    const QuicTransportParamOwner owner =
+            client_handshake() != nullptr ? QuicTransportParamOwner::Server : QuicTransportParamOwner::Client;
+    QuicReadCursor reader(params.data(), params.size());
+    auto parsed = quic_parse_transport_params(owner, reader, hs->peer_transport_params);
+    if (!parsed) {
+        // Defer the connection close to apply_peer_transport_params() — this
+        // callback cannot close the connection re-entrantly inside the engine.
+        hs->peer_transport_params_state = HandshakeBase::PeerParamsState::Invalid;
+        hs->peer_transport_params_error = parsed.error();
+        return;
+    }
+    hs->peer_transport_params_state = HandshakeBase::PeerParamsState::Parsed;
+    hs->peer_transport_params_error = common::IoErr::None;
+    maybe_compatible_version_transition(hs->peer_transport_params);
 }
 
 void QuicTlsSession::on_quic_alert(tls::TlsAlertDesc alert) noexcept { record_alert(static_cast<std::uint8_t>(alert)); }
@@ -931,23 +970,15 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
     }
     const HandshakeBase *hs = handshake_base();
     FIBER_ASSERT(hs != nullptr);
-    if (hs->peer_transport_params_overflow || hs->peer_transport_params_len == 0) {
-        if (hs->peer_transport_params_overflow) {
-            connection_.close(QuicErrorCode::TransportParameterError);
-            return std::unexpected(common::IoErr::Invalid);
-        }
+    if (hs->peer_transport_params_state == HandshakeBase::PeerParamsState::Empty) {
         return std::unexpected(common::IoErr::WouldBlock);
     }
-    const bool client_role = client_handshake() != nullptr;
-    const QuicTransportParamOwner owner =
-            client_role ? QuicTransportParamOwner::Server : QuicTransportParamOwner::Client;
-    QuicTransportParams params{};
-    QuicReadCursor reader(hs->peer_transport_params.data(), hs->peer_transport_params_len);
-    auto parsed = quic_parse_transport_params(owner, reader, params);
-    if (!parsed) {
+    if (hs->peer_transport_params_state == HandshakeBase::PeerParamsState::Invalid) {
         connection_.close(QuicErrorCode::TransportParameterError);
-        return std::unexpected(parsed.error());
+        return std::unexpected(hs->peer_transport_params_error);
     }
+    const bool client_role = client_handshake() != nullptr;
+    const QuicTransportParams &params = hs->peer_transport_params;
     // RFC 9368 §4, role-split under compatible version negotiation
     // (feature/quic_v2.md §11.2): the server validates the client's Chosen
     // Version against the version the client actually used (the ORIGINAL —

@@ -369,23 +369,36 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &tls_record) noexcept
     if (result.open.inner_type == TlsContentType::ApplicationData && rec.early_sink_armed) {
         // Accepted-0-RTT window: the content bytes (the inner type byte and
         // padding are already stripped) are 0-RTT application data — budget,
-        // copy into the sink, and keep pumping records.
+        // deliver into the sink, and keep pumping records.
         rec.early_used += rec.plain_len;
         if (rec.early_used > rec.early_budget) {
             return step_fatal(TlsAlertDesc::UnexpectedMessage);
         }
         if (rec.plain_len > 0) {
-            mem::IoBuf fragment = mem::IoBuf::allocate(rec.plain_len);
-            if (!fragment.valid()) {
-                return step_fatal(TlsAlertDesc::InternalError);
-            }
-            std::memcpy(fragment.writable_data(), opened_plain, rec.plain_len);
-            fragment.commit(rec.plain_len);
-            if (!rec.early_sink->append(std::move(fragment))) {
-                return step_fatal(TlsAlertDesc::InternalError);
+            if (result.in_chain) {
+                // Already decrypted in place and trimmed to plain_len:
+                // zero-copy splice directly into early_sink_.
+                FIBER_ASSERT(rec.current.payload.readable_bytes() == rec.plain_len);
+                if (!rec.early_sink->append_chain(std::move(rec.current.payload))) {
+                    return step_fatal(TlsAlertDesc::InternalError);
+                }
+            } else {
+                mem::IoBuf fragment = mem::IoBuf::allocate(rec.plain_len);
+                if (!fragment.valid()) {
+                    return step_fatal(TlsAlertDesc::InternalError);
+                }
+                std::memcpy(fragment.writable_data(), opened_plain, rec.plain_len);
+                fragment.commit(rec.plain_len);
+                if (!rec.early_sink->append(std::move(fragment))) {
+                    return step_fatal(TlsAlertDesc::InternalError);
+                }
             }
         }
-        rec.current_off = rec.plain_len; // consumed as early data
+        rec.current = TlsRecord{};
+        rec.has_current = false;
+        rec.plain = nullptr;
+        rec.plain_len = 0;
+        rec.current_off = 0;
         return step_need_more();
     }
     if (result.open.inner_type != TlsContentType::Handshake) {
@@ -618,15 +631,27 @@ common::IoResult<void> TlsHandshakeContext::emit(TlsContentType type, std::span<
     }
 
     if (seal_with == nullptr) {
-        // Plaintext: stage the exact payload once; the Writer splices it with
-        // zero framing copies (one header IoBuf per record).
-        mem::IoBuf staged = mem::IoBuf::allocate(payload.size());
-        if (!staged.valid()) {
-            return std::unexpected(common::IoErr::NoMem);
-        }
-        std::memcpy(staged.writable_data(), payload.data(), payload.size());
-        staged.commit(payload.size());
-        return rec.writer.write(type, std::move(staged), rec.out);
+        // Plaintext: allocate one contiguous IoBuf per record (header + chunk)
+        // directly, avoiding the 2-allocation / 2-node header-plus-body split.
+        std::size_t off = 0;
+        do {
+            const std::size_t chunk = std::min(payload.size() - off, kTlsMaxPlaintextSize);
+            mem::IoBuf record_buf = mem::IoBuf::allocate(kTlsRecordHeaderSize + chunk);
+            if (!record_buf.valid()) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            tls_encode_record_header(record_buf.writable_data(), type, rec.legacy_version,
+                                     static_cast<std::uint16_t>(chunk));
+            if (chunk > 0) {
+                std::memcpy(record_buf.writable_data() + kTlsRecordHeaderSize, payload.data() + off, chunk);
+            }
+            record_buf.commit(kTlsRecordHeaderSize + chunk);
+            if (!rec.out.append(std::move(record_buf))) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            off += chunk;
+        } while (off < payload.size());
+        return {};
     }
 
     // Sealed: one record per <=14KiB chunk. 1.3 rewrites the outer type to
@@ -666,14 +691,18 @@ common::IoResult<void> TlsHandshakeContext::send_ccs() noexcept {
     }
     RecordState &rec = record();
     // Always plaintext, independent of the write-cipher state (a CCS by
-    // definition precedes the cipher it announces).
-    mem::IoBuf staged = mem::IoBuf::allocate(1);
-    if (!staged.valid()) {
+    // definition precedes the cipher it announces). Single 6-byte record alloc.
+    mem::IoBuf record_buf = mem::IoBuf::allocate(kTlsRecordHeaderSize + 1);
+    if (!record_buf.valid()) {
         return std::unexpected(common::IoErr::NoMem);
     }
-    staged.writable_data()[0] = 0x01;
-    staged.commit(1);
-    return rec.writer.write(TlsContentType::ChangeCipherSpec, std::move(staged), rec.out);
+    tls_encode_record_header(record_buf.writable_data(), TlsContentType::ChangeCipherSpec, rec.legacy_version, 1);
+    record_buf.writable_data()[kTlsRecordHeaderSize] = 0x01;
+    record_buf.commit(kTlsRecordHeaderSize + 1);
+    if (!rec.out.append(std::move(record_buf))) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    return {};
 }
 
 void TlsHandshakeContext::fail(TlsAlertDesc desc) noexcept {

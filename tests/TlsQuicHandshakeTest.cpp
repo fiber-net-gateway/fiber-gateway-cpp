@@ -2192,3 +2192,103 @@ TEST(TlsHandshakeContextRecordMode, InterleavedStraddlingSealedRecordsRemainIsol
         EXPECT_EQ(b2.body[1], 0xB4);
     });
 }
+
+TEST(TlsHandshakeContextRecordMode, PlaintextEmitAndCcsUseSingleNodeAndZeroCopyEarlySink) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        // 1. Plaintext emit + CCS each produce a single contiguous IoBuf node.
+        fiber::tls::TlsHandshakeContext ctx;
+        ctx.set_legacy_version(fiber::tls::kTlsRecordVersionTls10);
+        const std::array<std::uint8_t, 8> payload{1, 2, 3, 4, 5, 6, 7, 8};
+        ASSERT_TRUE(ctx.emit(fiber::tls::TlsContentType::Handshake, payload).has_value());
+        fiber::mem::IoBufChain out1 = ctx.take_output();
+        ASSERT_NE(nullptr, out1.front_node());
+        EXPECT_EQ(nullptr, out1.front_node()->next);
+        EXPECT_EQ(fiber::tls::kTlsRecordHeaderSize + payload.size(), out1.readable_bytes());
+        EXPECT_EQ(0x03U, out1.front_node()->buf.readable_data()[1]);
+        EXPECT_EQ(0x01U, out1.front_node()->buf.readable_data()[2]);
+
+        ctx.set_legacy_version(fiber::tls::kTlsRecordVersionTls12);
+        ASSERT_TRUE(ctx.send_ccs().has_value());
+        fiber::mem::IoBufChain ccs_out = ctx.take_output();
+        ASSERT_NE(nullptr, ccs_out.front_node());
+        EXPECT_EQ(nullptr, ccs_out.front_node()->next);
+        EXPECT_EQ(6U, ccs_out.readable_bytes());
+        EXPECT_EQ(0x01U, ccs_out.front_node()->buf.readable_data()[5]);
+
+        // 2. TlsHandshakeFlightBuffer coalesces messages and auto-flushes on capacity.
+        std::array<std::uint8_t, 12> small_scratch{};
+        fiber::tls::TlsHandshakeFlightBuffer flight(ctx, small_scratch);
+        auto m1 = flight.append([](std::span<std::uint8_t> dst) noexcept -> fiber::common::IoResult<std::size_t> {
+            if (dst.size() < 5) {
+                return std::unexpected(fiber::common::IoErr::Invalid);
+            }
+            std::memset(dst.data(), 0x11, 5);
+            return 5U;
+        });
+        ASSERT_TRUE(m1.has_value());
+        auto m2 = flight.append([](std::span<std::uint8_t> dst) noexcept -> fiber::common::IoResult<std::size_t> {
+            if (dst.size() < 5) {
+                return std::unexpected(fiber::common::IoErr::Invalid);
+            }
+            std::memset(dst.data(), 0x22, 5);
+            return 5U;
+        });
+        ASSERT_TRUE(m2.has_value());
+        // Third append (5 B) does not fit remaining 2 B -> flushes first 10 B as one record.
+        auto m3 = flight.append([](std::span<std::uint8_t> dst) noexcept -> fiber::common::IoResult<std::size_t> {
+            if (dst.size() < 5) {
+                return std::unexpected(fiber::common::IoErr::Invalid);
+            }
+            std::memset(dst.data(), 0x33, 5);
+            return 5U;
+        });
+        ASSERT_TRUE(m3.has_value());
+        ASSERT_TRUE(flight.flush().has_value());
+        fiber::mem::IoBufChain flight_out = ctx.take_output();
+        ASSERT_NE(nullptr, flight_out.front_node());
+        ASSERT_NE(nullptr, flight_out.front_node()->next);
+        EXPECT_EQ(nullptr, flight_out.front_node()->next->next);
+        EXPECT_EQ(fiber::tls::kTlsRecordHeaderSize + 10U, flight_out.front_node()->buf.readable());
+        EXPECT_EQ(fiber::tls::kTlsRecordHeaderSize + 5U, flight_out.front_node()->next->buf.readable());
+
+        // 3. Accepted 0-RTT record decrypted in place splices zero-copy into early_sink.
+        const std::array<std::uint8_t, 16> key{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const std::array<std::uint8_t, 12> iv{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b};
+        fiber::tls::TlsRecordCipher reader_cipher;
+        fiber::tls::TlsRecordCipher writer_cipher;
+        ASSERT_TRUE(reader_cipher
+                            .init(fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+                                  fiber::tls::TlsRecordProtectionKind::Tls13, key, iv)
+                            .has_value());
+        ASSERT_TRUE(writer_cipher
+                            .init(fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+                                  fiber::tls::TlsRecordProtectionKind::Tls13, key, iv)
+                            .has_value());
+        fiber::tls::TlsHandshakeContext early_ctx;
+        early_ctx.read_cipher() = std::move(reader_cipher);
+        early_ctx.set_inbound_mode(fiber::tls::TlsInboundMode::Sealed13);
+        fiber::mem::IoBufChain early_sink;
+        early_ctx.arm_early_data_sink(early_sink, 4096);
+
+        const std::string_view early_text = "zero-copy-early-data-payload";
+        const std::size_t ct_len = writer_cipher.seal_output_size(early_text.size());
+        fiber::mem::IoBuf wire = fiber::mem::IoBuf::allocate(fiber::tls::kTlsRecordHeaderSize + ct_len);
+        ASSERT_TRUE(wire);
+        fiber::tls::tls_encode_record_header(wire.writable_data(), fiber::tls::TlsContentType::ApplicationData,
+                                             fiber::tls::kTlsRecordVersionTls12, static_cast<std::uint16_t>(ct_len));
+        const auto sealed =
+                writer_cipher.seal(fiber::tls::TlsContentType::ApplicationData,
+                                   {reinterpret_cast<const std::uint8_t *>(early_text.data()), early_text.size()},
+                                   {wire.writable_data() + fiber::tls::kTlsRecordHeaderSize, ct_len});
+        ASSERT_EQ(sealed.status, fiber::tls::TlsRecordCipher::Status::Ok);
+        wire.commit(fiber::tls::kTlsRecordHeaderSize + ct_len);
+        fiber::mem::IoBuf storage_probe = wire.retain_slice(0, 1);
+
+        ASSERT_TRUE(early_ctx.feed(std::move(wire)));
+        EXPECT_EQ(early_ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+        ASSERT_EQ(early_sink.readable_bytes(), early_text.size());
+        ASSERT_NE(nullptr, early_sink.first_readable());
+        EXPECT_TRUE(early_sink.first_readable()->same_storage(storage_probe));
+        EXPECT_EQ(0, std::memcmp(early_sink.first_readable()->readable_data(), early_text.data(), early_text.size()));
+    });
+}

@@ -202,7 +202,9 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
         return;
     }
 
-    // ---- ServerHello: the sid echo IS the resumption signal ----
+    // ---- ServerHello + [NewSessionTicket] coalesced before CCS ----
+    // Use the front half of the scratch for the plaintext flight so the back
+    // half stays disjoint for the ticket minter buffer.
     TlsServerHelloInput sh{};
     sh.random = hello_.server_random;
     sh.session_id = ch.session_id;
@@ -214,10 +216,12 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
         sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
     const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+    const std::size_t cap = scratch.size() / 2;
+    TlsHandshakeFlightBuffer flight(ctx_, scratch.first(cap));
     sh.session_ticket = ticket_wanted_; // empty-payload echo; the NST follows
-    const auto sh_len = tls_encode_server_hello(sh, scratch);
-    if (!sh_len.has_value() || !t12_.update({scratch.data(), sh_len.value()}) ||
-        !emit_message({scratch.data(), sh_len.value()})) {
+    const auto sh_msg =
+            flight.append([&](std::span<std::uint8_t> dst) noexcept { return tls_encode_server_hello(sh, dst); });
+    if (!sh_msg.has_value() || !t12_.update(*sh_msg)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -226,7 +230,6 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
     // The re-sealed master rides a fresh nonce; the server Fin MACs it in.
     if (ticket_wanted_) {
         constexpr std::size_t kMaxTicketLen = 1024;
-        const std::size_t cap = scratch.size() / 2;
         const std::span<std::uint8_t> ticket_buf{scratch.data() + cap, kMaxTicketLen};
         TlsTicketRequest req{};
         req.resumption_master = master12_.bytes(); // 1.2's resumption secret IS the master
@@ -241,16 +244,20 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
         req.name = hello_.sni_view();
         const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf);
         if (ticket_len > 0 && ticket_len <= ticket_buf.size()) {
-            const auto nst_len = tls_encode_new_session_ticket_12(
-                    cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, {scratch.data(), cap});
-            if (!nst_len.has_value() || !t12_.update({scratch.data(), nst_len.value()}) ||
-                !emit_message({scratch.data(), nst_len.value()})) {
+            const auto nst_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
+                return tls_encode_new_session_ticket_12(cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, dst);
+            });
+            if (!nst_msg.has_value() || !t12_.update(*nst_msg)) {
                 fail(TlsAlertDesc::InternalError);
                 return;
             }
         }
         // mint 0 = no rotation this connection; the SH echo already promised
         // nothing the client cannot survive (it keeps the old ticket).
+    }
+    if (!flight.flush().has_value()) {
+        fail(TlsAlertDesc::InternalError);
+        return;
     }
 
     // ---- CCS + write-cipher swap ----
@@ -282,6 +289,10 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
 // =====================================================================
 
 void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexcept {
+    // Coalesce SH + Cert + SKE + [CR] + SHD into a single plaintext Handshake
+    // record (1 allocation instead of 8-10).
+    TlsHandshakeFlightBuffer flight(ctx_);
+
     // ---- ServerHello ----
     TlsServerHelloInput sh{};
     sh.random = hello_.server_random;
@@ -298,11 +309,10 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     if (alpn_len_ > 0) {
         sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
-    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     sh.session_ticket = ticket_wanted_; // empty-payload echo; the NST follows the client Fin
-    const auto sh_len = tls_encode_server_hello(sh, scratch);
-    if (!sh_len.has_value() || !t12_.update({scratch.data(), sh_len.value()}) ||
-        !emit_message({scratch.data(), sh_len.value()})) {
+    const auto sh_msg =
+            flight.append([&](std::span<std::uint8_t> dst) noexcept { return tls_encode_server_hello(sh, dst); });
+    if (!sh_msg.has_value() || !t12_.update(*sh_msg)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -314,9 +324,10 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     for (std::size_t i = 0; i < chain.intermediates().size(); ++i) {
         ders[i + 1] = chain.intermediates()[i].der();
     }
-    const auto cert_len = tls_encode_certificate_12({ders.data(), chain.size()}, scratch);
-    if (!cert_len.has_value() || !t12_.update({scratch.data(), cert_len.value()}) ||
-        !emit_message({scratch.data(), cert_len.value()})) {
+    const auto cert_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
+        return tls_encode_certificate_12({ders.data(), chain.size()}, dst);
+    });
+    if (!cert_msg.has_value() || !t12_.update(*cert_msg)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -359,27 +370,29 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     ske.public_key = point.bytes();
     ske.scheme = static_cast<std::uint16_t>(scheme);
     ske.signature = {sig.data(), sig_len.value()};
-    const auto ske_len = tls_encode_server_key_exchange(ske, scratch);
-    if (!ske_len.has_value() || !t12_.update({scratch.data(), ske_len.value()}) ||
-        !emit_message({scratch.data(), ske_len.value()})) {
+    const auto ske_msg = flight.append(
+            [&](std::span<std::uint8_t> dst) noexcept { return tls_encode_server_key_exchange(ske, dst); });
+    if (!ske_msg.has_value() || !t12_.update(*ske_msg)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
 
     // ---- CertificateRequest (mTLS) ----
     if (cfg_.client_trust != nullptr) {
-        const auto cr_len = tls_encode_certificate_request_12(kServerCr12Sigalgs, scratch);
-        if (!cr_len.has_value() || !t12_.update({scratch.data(), cr_len.value()}) ||
-            !emit_message({scratch.data(), cr_len.value()})) {
+        const auto cr_msg = flight.append([](std::span<std::uint8_t> dst) noexcept {
+            return tls_encode_certificate_request_12(kServerCr12Sigalgs, dst);
+        });
+        if (!cr_msg.has_value() || !t12_.update(*cr_msg)) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
     }
 
     // ---- ServerHelloDone (empty) ----
-    const auto shd_len = tls_encode_handshake_message(TlsHandshakeType::ServerHelloDone, {}, scratch);
-    if (!shd_len.has_value() || !t12_.update({scratch.data(), shd_len.value()}) ||
-        !emit_message({scratch.data(), shd_len.value()})) {
+    const auto shd_msg = flight.append([](std::span<std::uint8_t> dst) noexcept {
+        return tls_encode_handshake_message(TlsHandshakeType::ServerHelloDone, {}, dst);
+    });
+    if (!shd_msg.has_value() || !t12_.update(*shd_msg) || !flight.flush().has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }

@@ -389,6 +389,14 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 4. **QUIC 出站 CRYPTO 未合并**：`QuicTlsSession::on_quic_add_data` 对每条握手消息单独申请 `QuicOutputFrame` + `IoBuf::allocate` + `memcpy`（服务端单次 flight 6 次分配拷贝），同加密级别连续消息可合并追加；
 5. **QUIC 服务端 transport params 双次解析**：开启兼容版本协商时，`maybe_compatible_version_transition`（`:682`）和 `apply_peer_transport_params`（`:947`）对同一份参数解析了两遍。
 
+> ✅ **已修复 2026-12-24**：
+> - `TlsHandshakeContext::emit()` 明文路径与 `send_ccs()` 改为单次分配 `kTlsRecordHeaderSize + chunk` 连续 `IoBuf` 直接写入记录头与负载（去除 2 次分配 / 2 节点拆分及 `RecordState::writer` 成员）；
+> - 新增 `TlsHandshakeFlightBuffer` 合帧缓冲，将 `Tls13ServerHandshake`（`EE+[CR]+Cert+CV+Fin`）、`Tls13ClientHandshake`（`[Cert+[CV]]+Fin`）、`Tls12ServerHandshake`（`SH+Cert+SKE+[CR]+SHD` 及 `SH+[NST]`）、`Tls12ClientHandshake`（`[Cert]+CKE+[CV]`）同级别连续握手消息合为单条记录（单次 AEAD seal / 单次分配 / 单次 QUIC `add_handshake_data`）；
+> - `TlsHandshakeContext::open_current()` 在 0-RTT 接受且 `result.in_chain == true` 时改为零拷贝 `early_sink->append_chain(std::move(rec.current.payload))` 直接拼接已就地解密裁切好的链；
+> - `QuicTlsSession::on_quic_add_data()` 在同加密级别尾帧为连续未发送 `CRYPTO` 帧时自动合并追加（避免额外 `QuicOutputFrame` 与 CRYPTO 帧头开销）；
+> - `QuicTlsSession::HandshakeBase` 移除 1024 B 原始 `peer_transport_params` 拷贝缓冲，改为在 `on_quic_peer_params()` 按正确对端角色单次解析为 `QuicTransportParams`（顺带修复 `maybe_compatible_version_transition` 误传 `QuicTransportParamOwner::Server` 的缺陷），供兼容版本协商与 `apply_peer_transport_params()` 复用；
+> - 新增回归单测：`TlsHandshakeContextRecordMode.PlaintextEmitAndCcsUseSingleNodeAndZeroCopyEarlySink`、`TlsServerHandshakeBounds.ServerFlightsCoalesceIntoMinimalRecords`、`QuicTlsSessionTest.ServerHandshakeFlightCoalescesIntoSingleCryptoFrame`（连同 `QuicClientTest` 版本协商等全量回归验证通过）。
+
 ---
 
 ### #21. `noexcept` 异常逃逸、未检查 OOM 与多处 UB

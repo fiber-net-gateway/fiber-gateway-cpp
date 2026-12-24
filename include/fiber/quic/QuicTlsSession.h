@@ -30,6 +30,7 @@ namespace fiber::quic {
 
 enum class QuicEncryptionLevel : std::uint8_t;
 class QuicConnection;
+struct QuicTransportParams;
 
 // The QUIC-side TLS driver (10 §8): one in-tree handshake engine per role,
 // run in its QUIC mode (TlsQuicCallbacks on the config). Records stay
@@ -63,7 +64,7 @@ private:
     struct ServerHandshake;
 
     [[nodiscard]] common::IoResult<void> restage_server_transport_params(ServerHandshake &hs) noexcept;
-    void maybe_compatible_version_transition(std::span<const std::uint8_t> params) noexcept;
+    void maybe_compatible_version_transition(const QuicTransportParams &parsed) noexcept;
 
 public:
     [[nodiscard]] common::IoResult<void> init_client(const net::TlsClientParam &param, bool allow_insecure,

@@ -2864,3 +2864,48 @@ TEST(TlsServerHandshakeBounds, Tls12ClientBelowFloorRefused) {
         EXPECT_EQ(TlsAlertDesc::ProtocolVersion, engine.failure_alert());
     });
 }
+
+// #20 flight coalescing: TLS 1.3 packs EE+Cert+CV+Fin into a single sealed
+// Handshake record (3 records total: SH + CCS + 1 sealed record), and TLS 1.2
+// packs SH+Cert+SKE+SHD into a single plaintext Handshake record (1 node).
+TEST(TlsServerHandshakeBounds, ServerFlightsCoalesceIntoMinimalRecords) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        DualMaterial material;
+
+        // TLS 1.3: CH -> SH (1) + CCS (1) + coalesced EE+Cert+CV+Fin (1) = 3 nodes/records.
+        {
+            TlsServerHandshakeEngine server(material.server_material.config(), nullptr, nullptr);
+            TlsClientHandshakeEngine client(material.client_cfg, nullptr);
+            ASSERT_TRUE(feed_server(server, chain_bytes(client.take_output())));
+            fiber::mem::IoBufChain flight = server.take_output();
+            std::size_t node_count = 0;
+            std::vector<std::uint8_t> record_types;
+            for (const fiber::mem::IoBufNode *n = flight.front_node(); n != nullptr; n = n->next) {
+                ++node_count;
+                ASSERT_GE(n->buf.readable(), fiber::tls::kTlsRecordHeaderSize);
+                record_types.push_back(n->buf.readable_data()[0]);
+            }
+            ASSERT_EQ(3U, node_count);
+            EXPECT_EQ(static_cast<std::uint8_t>(fiber::tls::TlsContentType::Handshake), record_types[0]);
+            EXPECT_EQ(static_cast<std::uint8_t>(fiber::tls::TlsContentType::ChangeCipherSpec), record_types[1]);
+            EXPECT_EQ(static_cast<std::uint8_t>(fiber::tls::TlsContentType::ApplicationData), record_types[2]);
+        }
+
+        // TLS 1.2: CH -> coalesced SH+Cert+SKE+SHD = 1 node / 1 record.
+        {
+            TlsServerConfig scfg = material.server_material.config();
+            scfg.max_version = fiber::tls::kTlsVersionTls12;
+            TlsClientConfig ccfg = material.client_cfg;
+            ccfg.max_version = fiber::tls::kTlsVersionTls12;
+
+            TlsServerHandshakeEngine server(scfg, nullptr, nullptr);
+            TlsClientHandshakeEngine client(ccfg, nullptr);
+            ASSERT_TRUE(feed_server(server, chain_bytes(client.take_output())));
+            fiber::mem::IoBufChain flight = server.take_output();
+            ASSERT_NE(nullptr, flight.front_node());
+            EXPECT_EQ(nullptr, flight.front_node()->next);
+            EXPECT_EQ(static_cast<std::uint8_t>(fiber::tls::TlsContentType::Handshake),
+                      flight.front_node()->buf.readable_data()[0]);
+        }
+    });
+}

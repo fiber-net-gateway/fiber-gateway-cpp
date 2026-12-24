@@ -351,12 +351,13 @@ void Tls12ClientHandshake::handle_server_hello_done_12(std::span<const std::uint
 // client Cert/CKE/CV fly plaintext; the CCS swaps the write cipher, so the
 // client Fin is the first sealed record.
 bool Tls12ClientHandshake::send_client_flight_12() noexcept {
-    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+    // Coalesce plaintext [Cert] + CKE + [CV] into one record before CCS.
+    TlsHandshakeFlightBuffer flight(ctx_);
     // ---- client Certificate (only under a CertificateRequest) ----
     if (cr12_received_) {
         const bool have_credential =
                 cfg_.client_chain != nullptr && cfg_.client_key != nullptr && !cfg_.client_chain->empty();
-        std::size_t cert_len = 0;
+        common::IoResult<std::span<const std::uint8_t>> cert_msg = std::unexpected(common::IoErr::Invalid);
         if (have_credential) {
             // 1.2 chain form: leaf + intermediates, no request context.
             const TlsCertificateChain &chain = *cfg_.client_chain;
@@ -365,24 +366,19 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             for (std::size_t i = 0; i < chain.intermediates().size(); ++i) {
                 ders[i + 1] = chain.intermediates()[i].der();
             }
-            const auto encoded = tls_encode_certificate_12({ders.data(), chain.size()}, scratch);
-            if (!encoded.has_value()) {
-                fail(TlsAlertDesc::InternalError);
-                return false;
+            cert_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
+                return tls_encode_certificate_12({ders.data(), chain.size()}, dst);
+            });
+            if (cert_msg.has_value()) {
+                sent_cert12_ = true;
             }
-            cert_len = encoded.value();
-            sent_cert12_ = true;
         } else {
             // No credential: an empty chain — structurally valid; the server
             // that asked decides whether that ends the handshake.
-            const auto encoded = tls_encode_certificate_12({}, scratch);
-            if (!encoded.has_value()) {
-                fail(TlsAlertDesc::InternalError);
-                return false;
-            }
-            cert_len = encoded.value();
+            cert_msg = flight.append(
+                    [](std::span<std::uint8_t> dst) noexcept { return tls_encode_certificate_12({}, dst); });
         }
-        if (!t12_.update({scratch.data(), cert_len}) || !emit_message({scratch.data(), cert_len})) {
+        if (!cert_msg.has_value() || !t12_.update(*cert_msg)) {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
@@ -393,10 +389,11 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
     }
 
     // ---- ClientKeyExchange (plaintext): u8(point_len) || point ----
-    const auto cke_len = tls_encode_client_key_exchange(hello_.kx.public_value().bytes(), scratch);
+    const auto cke_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
+        return tls_encode_client_key_exchange(hello_.kx.public_value().bytes(), dst);
+    });
     hello_.kx.reset(); // ephemeral keypair is no longer needed
-    if (!cke_len.has_value() || !t12_.update({scratch.data(), cke_len.value()}) ||
-        !emit_message({scratch.data(), cke_len.value()})) {
+    if (!cke_msg.has_value() || !t12_.update(*cke_msg)) {
         fail(TlsAlertDesc::InternalError);
         return false;
     }
@@ -461,22 +458,25 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
-        const auto cv_len = tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen),
-                                                          {sig.data(), sig_len.value()}, scratch);
-        if (!cv_len.has_value() || !t12_.update({scratch.data(), cv_len.value()}) ||
-            !emit_message({scratch.data(), cv_len.value()})) {
+        const auto cv_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
+            return tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()},
+                                                 dst);
+        });
+        if (!cv_msg.has_value() || !t12_.update(*cv_msg)) {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
     }
 
-    // ---- CCS + write-cipher swap: everything after this is sealed ----
-    if (!ctx_.send_ccs().has_value() || !swap_cipher_12(ctx_.write_cipher(), kb12_.client)) {
+    // ---- flush plaintext flight, then CCS + write-cipher swap ----
+    if (!flight.flush().has_value() || !ctx_.send_ccs().has_value() ||
+        !swap_cipher_12(ctx_.write_cipher(), kb12_.client)) {
         fail(TlsAlertDesc::InternalError);
         return false;
     }
 
     // ---- client Finished (sealed; MAC over the pre-Fin transcript) ----
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     snapshot12();
     auto verify = tls12_verify_data(suite_, master12_, true, {hash_buf_.data(), hash_len()});
     if (!verify.has_value()) {

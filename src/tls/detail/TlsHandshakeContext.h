@@ -40,7 +40,6 @@
 #include <fiber/tls/record/TlsRecord.h>
 #include <fiber/tls/record/TlsRecordCipher.h>
 #include <fiber/tls/record/TlsRecordReader.h>
-#include <fiber/tls/record/TlsRecordWriter.h>
 
 namespace fiber::tls {
 
@@ -165,7 +164,7 @@ public:
     // first flight and 0x0303 after the ServerHello (06 §2.3).
     void set_legacy_version(std::uint16_t version) noexcept {
         if (auto *rec = record_if()) {
-            rec->writer.set_legacy_version(version);
+            rec->legacy_version = version;
         }
     }
 
@@ -277,7 +276,6 @@ private:
         mem::IoBufChain out{};
         TlsRecord current{}; // record whose plaintext bytes are being consumed
         TlsRecordReader reader{};
-        TlsRecordWriter writer{};
         TlsRecordCipher read_cipher{};
         TlsRecordCipher write_cipher{};
         // Lazy owned storage for the rare straddling-record fallback (zero bytes
@@ -292,6 +290,7 @@ private:
         mem::IoBufChain *early_sink = nullptr; // sink target while armed
         std::size_t early_budget = 0; // content (sink) / ciphertext (skip) ceiling
         std::size_t early_used = 0;
+        std::uint16_t legacy_version = kTlsRecordVersionTls12;
         TlsInboundMode mode = TlsInboundMode::Plaintext13;
         std::uint8_t warning_alerts = 0; // consecutive dropped warnings (see alert_step)
         bool tls13_settled = false;
@@ -330,6 +329,53 @@ private:
     TlsAlertDesc failure_alert_ = TlsAlertDesc::InternalError;
     bool failed_ = false;
     std::variant<RecordState, QuicState> transport_;
+};
+
+// Coalesces consecutive same-level handshake messages into the thread-local
+// flight scratch buffer (or a caller-bounded subspan) before emitting them as
+// a single Handshake payload. On TCP this collapses multi-message flights
+// (e.g. TLS 1.3 EE+[CR]+Cert+CV+Fin, TLS 1.2 SH+Cert+SKE+[CR]+SHD) into one
+// record / AEAD seal; on QUIC it collapses them into one add_handshake_data()
+// call. Must flush before any key or encryption-level transition.
+class TlsHandshakeFlightBuffer : public common::NonCopyable, public common::NonMovable {
+public:
+    explicit TlsHandshakeFlightBuffer(TlsHandshakeContext &ctx) noexcept :
+        ctx_(ctx), buf_(tls_handshake_flight_scratch()) {}
+
+    TlsHandshakeFlightBuffer(TlsHandshakeContext &ctx, std::span<std::uint8_t> buf) noexcept : ctx_(ctx), buf_(buf) {}
+
+    template<typename EncodeFn>
+    [[nodiscard]] common::IoResult<std::span<const std::uint8_t>> append(EncodeFn &&encode_fn) noexcept {
+        auto encoded = encode_fn(buf_.subspan(len_));
+        if (!encoded.has_value() && len_ > 0) {
+            if (auto flushed = flush(); !flushed.has_value()) {
+                return std::unexpected(flushed.error());
+            }
+            encoded = encode_fn(buf_);
+        }
+        if (!encoded.has_value()) {
+            return std::unexpected(encoded.error());
+        }
+        const std::size_t msg_len = encoded.value();
+        FIBER_ASSERT(len_ + msg_len <= buf_.size());
+        const std::span<const std::uint8_t> slice{buf_.data() + len_, msg_len};
+        len_ += msg_len;
+        return slice;
+    }
+
+    [[nodiscard]] common::IoResult<void> flush() noexcept {
+        if (len_ == 0) {
+            return {};
+        }
+        const std::size_t n = len_;
+        len_ = 0;
+        return ctx_.emit(TlsContentType::Handshake, {buf_.data(), n});
+    }
+
+private:
+    TlsHandshakeContext &ctx_;
+    std::span<std::uint8_t> buf_;
+    std::size_t len_ = 0;
 };
 
 } // namespace fiber::tls
