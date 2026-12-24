@@ -338,6 +338,11 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 
 **优化方向**：在栈上用已有 `TlsHash` 预哈希 `content`，然后直接调用 BoringSSL 底层 `RSA_sign_pss_mgf1`/`RSA_verify_pss_mgf1`/`RSA_sign`/`RSA_verify`/`ECDSA_sign`/`ECDSA_verify`/`ED25519_sign`/`ED25519_verify`，彻底消除 4 次堆分配与 232 B 上下文拷贝；同时顺带消除 `scheme_info()` 二次线性查找。
 
+> ✅ **已修复 2026-12-24**：
+> - 在 `src/tls/crypto/TlsSignature.cpp` 移除 `EVP_DigestSignInit`/`EVP_DigestVerifyInit` 与 `EVP_DigestSign`/`EVP_DigestVerify` 路径，改为栈上单次 `SHA256`/`SHA384`/`SHA512` 预哈希 + 直接调用 `RSA_sign_pss_mgf1`/`RSA_verify_pss_mgf1`/`RSA_sign`/`RSA_verify`/`ECDSA_sign`/`ECDSA_verify`/`ED25519_sign`/`ED25519_verify`，彻底消除每次签名/验签的 4 次 `EVP_PKEY_CTX` 堆分配及上下文克隆，并在 Ed25519 签名后立即擦除栈上私钥副本；
+> - `scheme_info()` 改为 `switch` 直接分派并由 `sign()`/`tls_verify()` 单次查找后透传至 `pkey_supports()`，消除重复线性扫描；
+> - 新增回归单测：`TlsSignatureRoundtrip.DirectPrimitivesHandleEmptyInputsAndUndersizedBuffers`（连同全量 KAT 向量与握手互操作验证通过）。
+
 ---
 
 ### #18. `Tls12KeySchedule::prf()` 每轮重建 704 B `HMAC_CTX` 且 3 次拷贝 Seed

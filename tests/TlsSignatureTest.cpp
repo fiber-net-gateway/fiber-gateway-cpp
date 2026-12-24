@@ -419,3 +419,57 @@ TEST(TlsSignatureParse, RejectsUnsupportedKeyTypesAndTrailingDerBytes) {
     ASSERT_FALSE(parsed_trailing.has_value());
     EXPECT_EQ(fiber::common::IoErr::Invalid, parsed_trailing.error());
 }
+
+// Regression test for #17: direct RSA/ECDSA/Ed25519 sign/verify must handle
+// empty content/signature safely and reject undersized output buffers cleanly.
+TEST(TlsSignatureRoundtrip, DirectPrimitivesHandleEmptyInputsAndUndersizedBuffers) {
+    struct Case {
+        const char *key_pem;
+        const char *cert_pem;
+        TlsSignatureScheme scheme;
+        TlsProtocolVersion version;
+    };
+    const Case cases[] = {
+            {.key_pem = certfix::kRsa2048KeyPem,
+             .cert_pem = certfix::kLeafRsaPem,
+             .scheme = TlsSignatureScheme::RsaPssRsaeSha256,
+             .version = TlsProtocolVersion::Tls13},
+            {.key_pem = certfix::kRsa2048KeyPem,
+             .cert_pem = certfix::kLeafRsaPem,
+             .scheme = TlsSignatureScheme::RsaPkcs1Sha384,
+             .version = TlsProtocolVersion::Tls12},
+            {.key_pem = certfix::kP256KeyPem,
+             .cert_pem = certfix::kLeafEcP256Pem,
+             .scheme = TlsSignatureScheme::EcdsaSecp256r1Sha256,
+             .version = TlsProtocolVersion::Tls13},
+            {.key_pem = certfix::kEd25519KeyPem,
+             .cert_pem = certfix::kLeafEd25519Pem,
+             .scheme = TlsSignatureScheme::Ed25519,
+             .version = TlsProtocolVersion::Tls13},
+    };
+    for (const Case &c: cases) {
+        auto key = TlsPrivateKey::parse_pem(pem_span(c.key_pem));
+        ASSERT_TRUE(key.has_value());
+        TlsCertificateChain holder;
+        const TlsPublicKeyView view = cert_public_key(c.cert_pem, holder);
+        ASSERT_FALSE(view.empty());
+
+        // Undersized output buffer fails cleanly without writing out of bounds.
+        std::array<std::uint8_t, 8> tiny{};
+        auto too_small = key->sign(c.scheme, c.version, as_span(sigvec::kContentA), tiny);
+        EXPECT_FALSE(too_small.has_value()) << scheme_name(c.scheme);
+
+        // Empty content ({nullptr, 0}) signs and verifies cleanly.
+        std::array<std::uint8_t, 512> sig{};
+        auto len = key->sign(c.scheme, c.version, {}, sig);
+        ASSERT_TRUE(len.has_value()) << scheme_name(c.scheme);
+        auto ok = tls_verify(c.scheme, c.version, view, {}, {sig.data(), *len});
+        ASSERT_TRUE(ok.has_value()) << scheme_name(c.scheme);
+        EXPECT_TRUE(*ok) << scheme_name(c.scheme);
+
+        // Empty signature fails verification as false (not an error).
+        auto empty_sig = tls_verify(c.scheme, c.version, view, as_span(sigvec::kContentA), {});
+        ASSERT_TRUE(empty_sig.has_value()) << scheme_name(c.scheme);
+        EXPECT_FALSE(*empty_sig) << scheme_name(c.scheme);
+    }
+}
