@@ -105,7 +105,9 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
     // The client flight stays plaintext until its CCS.
     ctx_.set_inbound_mode(TlsInboundMode::Plaintext12);
 
-    if (!t12_.init(suite_info()->hash)) {
+    // Only keep raw transcript bytes on mTLS handshakes (needed solely to
+    // verify the client's TLS 1.2 CertificateVerify).
+    if (!t12_.init(suite_info()->hash, cfg_.client_trust != nullptr)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -191,7 +193,8 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
                                                       std::span<const std::uint8_t> body) noexcept {
     // The client's CCS + Finished arrive after our flight.
     ctx_.set_inbound_mode(TlsInboundMode::Plaintext12);
-    if (!t12_.init(suite_info()->hash)) {
+    // Abbreviated TLS 1.2 resumption never carries client auth or CV.
+    if (!t12_.init(suite_info()->hash, false)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -471,6 +474,7 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
             fail(TlsAlertDesc::CertificateRequired);
             return;
         }
+        t12_.release_buffer(); // empty client cert -> no CertificateVerify will arrive
         if (!feed12(TlsHandshakeType::Certificate, body)) {
             return;
         }
@@ -584,6 +588,7 @@ void Tls12ServerHandshake::handle_client_certificate_verify_12(std::span<const s
     }
     const auto valid = tls_verify(static_cast<TlsSignatureScheme>(cv.algorithm), TlsProtocolVersion::Tls12, *public_key,
                                   t12_.buffer(), cv.signature);
+    t12_.release_buffer(); // raw transcript is never read past CertificateVerify
     if (!valid.has_value()) {
         fail(TlsAlertDesc::IllegalParameter); // scheme does not match the peer's key
         return;

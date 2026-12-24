@@ -69,10 +69,12 @@ bool TlsTranscript13::restart_message_hash() noexcept {
 
 TlsTranscript12::TlsTranscript12(TlsTranscript12 &&other) noexcept :
     hash_(other.hash_), algo_(other.algo_), buf_(other.buf_), buf_cap_(other.buf_cap_), buf_len_(other.buf_len_),
-    inited_(other.inited_) {
+    inited_(other.inited_), keep_buffer_(other.keep_buffer_) {
     other.buf_ = nullptr;
     other.buf_cap_ = 0;
     other.buf_len_ = 0;
+    other.inited_ = false;
+    other.keep_buffer_ = false;
 }
 
 TlsTranscript12 &TlsTranscript12::operator=(TlsTranscript12 &&other) noexcept {
@@ -84,9 +86,12 @@ TlsTranscript12 &TlsTranscript12::operator=(TlsTranscript12 &&other) noexcept {
         buf_cap_ = other.buf_cap_;
         buf_len_ = other.buf_len_;
         inited_ = other.inited_;
+        keep_buffer_ = other.keep_buffer_;
         other.buf_ = nullptr;
         other.buf_cap_ = 0;
         other.buf_len_ = 0;
+        other.inited_ = false;
+        other.keep_buffer_ = false;
     }
     return *this;
 }
@@ -101,6 +106,11 @@ void TlsTranscript12::release() noexcept {
         buf_cap_ = 0;
         buf_len_ = 0;
     }
+}
+
+void TlsTranscript12::release_buffer() noexcept {
+    release();
+    keep_buffer_ = false;
 }
 
 bool TlsTranscript12::reserve(std::size_t needed) noexcept {
@@ -119,21 +129,32 @@ bool TlsTranscript12::reserve(std::size_t needed) noexcept {
         }
         cap = doubled;
     }
-    void *grown = std::realloc(buf_, cap); // realloc(nullptr, n) == malloc(n)
+    auto *grown = static_cast<std::uint8_t *>(std::malloc(cap));
     if (grown == nullptr) {
         return false;
     }
-    buf_ = static_cast<std::uint8_t *>(grown);
+    if (buf_ != nullptr) {
+        if (buf_len_ > 0) {
+            std::memcpy(grown, buf_, buf_len_);
+            tls_secure_wipe(buf_, buf_len_);
+        }
+        std::free(buf_);
+    }
+    buf_ = grown;
     buf_cap_ = cap;
     return true;
 }
 
-bool TlsTranscript12::init(TlsHashAlgorithm hash) noexcept {
+bool TlsTranscript12::init(TlsHashAlgorithm hash, bool keep_buffer) noexcept {
+    release();
     if (!hash_.init(hash)) {
+        inited_ = false;
+        keep_buffer_ = false;
         return false;
     }
     algo_ = hash;
     inited_ = true;
+    keep_buffer_ = keep_buffer;
     return true;
 }
 
@@ -144,14 +165,16 @@ bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
     if (message.empty()) {
         return true;
     }
-    if (message.size() > kMaxBuffer - buf_len_ || !reserve(buf_len_ + message.size())) {
+    if (keep_buffer_ && (message.size() > kMaxBuffer - buf_len_ || !reserve(buf_len_ + message.size()))) {
         return false;
     }
     if (!hash_.update(message)) {
         return false;
     }
-    std::memcpy(buf_ + buf_len_, message.data(), message.size());
-    buf_len_ += message.size();
+    if (keep_buffer_) {
+        std::memcpy(buf_ + buf_len_, message.data(), message.size());
+        buf_len_ += message.size();
+    }
     return true;
 }
 

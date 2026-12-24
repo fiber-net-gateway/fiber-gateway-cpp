@@ -260,4 +260,61 @@ TEST(TlsTranscriptMessage, RejectsBodyExceeding24BitLimit) {
     EXPECT_FALSE(t12.update_message(TlsHandshakeType::Certificate, {&dummy, 0x1000000U}));
 }
 
+// Regression tests for #15: non-mTLS TLS 1.2 handshakes disable raw transcript
+// buffering (0 heap allocation), and mTLS handshakes release the buffer right
+// after CertificateVerify while continuing the running hash cleanly.
+TEST(TlsTranscript12, HashOnlyModeAllocatesNoRawBufferAndMatchesDigest) {
+    for (const TlsHashAlgorithm hash: kAlgos) {
+        const auto ch = message(1, 128, 0x10);
+        const auto sh = message(2, 64, 0x20);
+        const auto cert = message(11, 20000, 0x30);
+
+        TlsTranscript12 transcript;
+        ASSERT_TRUE(transcript.init(hash, /*keep_buffer=*/false));
+        EXPECT_FALSE(transcript.keeping_buffer());
+        ASSERT_TRUE(transcript.update(ch));
+        ASSERT_TRUE(transcript.update(sh));
+        ASSERT_TRUE(transcript.update(cert));
+
+        EXPECT_EQ(transcript.buffer_capacity(), 0U);
+        EXPECT_TRUE(transcript.buffer().empty());
+
+        std::array<std::uint8_t, 64> digest{};
+        const std::size_t hlen = tls_hash_len(hash);
+        ASSERT_TRUE(transcript.snapshot_digest({digest.data(), hlen}));
+        expect_digest({digest.data(), hlen}, ref_digest(hash, {ch, sh, cert}));
+    }
+}
+
+TEST(TlsTranscript12, ReleaseBufferDropsHeapStorageWhileContinuingHash) {
+    const auto ch = message(1, 128, 0x01);
+    const auto cert = message(11, 4096, 0x02);
+    const auto cv = message(15, 256, 0x03);
+    const auto fin = message(20, 12, 0x04);
+
+    TlsTranscript12 transcript;
+    ASSERT_TRUE(transcript.init(TlsHashAlgorithm::Sha256, /*keep_buffer=*/true));
+    ASSERT_TRUE(transcript.update(ch));
+    ASSERT_TRUE(transcript.update(cert));
+    EXPECT_TRUE(transcript.keeping_buffer());
+    EXPECT_GE(transcript.buffer_capacity(), TlsTranscript12::kInitialBuffer);
+    EXPECT_EQ(transcript.buffer().size(), ch.size() + cert.size());
+
+    // After CertificateVerify signs/verifies buffer(), release_buffer() frees
+    // the heap allocation and subsequent Finished updates only feed the hash.
+    transcript.release_buffer();
+    EXPECT_FALSE(transcript.keeping_buffer());
+    EXPECT_EQ(transcript.buffer_capacity(), 0U);
+    EXPECT_TRUE(transcript.buffer().empty());
+
+    ASSERT_TRUE(transcript.update(cv));
+    ASSERT_TRUE(transcript.update(fin));
+    EXPECT_EQ(transcript.buffer_capacity(), 0U);
+    EXPECT_TRUE(transcript.buffer().empty());
+
+    std::array<std::uint8_t, 32> digest{};
+    ASSERT_TRUE(transcript.snapshot_digest(digest));
+    expect_digest(digest, ref_digest(TlsHashAlgorithm::Sha256, {ch, cert, cv, fin}));
+}
+
 } // namespace

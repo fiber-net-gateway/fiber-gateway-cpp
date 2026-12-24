@@ -49,16 +49,15 @@ private:
     bool inited_ = false;
 };
 
-// TLS 1.2 handshake transcript: running hash PLUS the raw message bytes.
-// The byte buffer is not optional — a TLS 1.2 client CertificateVerify signs
-// the concatenated handshake_messages themselves (BoringSSL signs
+// TLS 1.2 handshake transcript: running hash plus an OPTIONAL raw message
+// byte buffer. Only TLS 1.2 mTLS CertificateVerify signs/verifies the
+// concatenated handshake_messages themselves (BoringSSL signs
 // hs->transcript.buffer(); EVP applies the scheme digest internally, so no
-// pre-digested form exists). Every snapshot point is post-ServerHello, so the
-// suite hash is known before the first update. The buffer grows on demand
-// (malloc/realloc; failure returns false) up to a 9 MiB cap — the 06 §2.6
-// inbound bound is 4 MiB per reassembled message, so the cap covers a maximal
-// two-sided flight plus the retained CH. Move-only: the engine holds it by
-// value and never copies it.
+// pre-digested form exists). Non-mTLS and resumed TLS 1.2 handshakes pass
+// keep_buffer=false and never allocate the buffer; mTLS callers invoke
+// release_buffer() as soon as CertificateVerify is done. When enabled, the
+// buffer grows on demand up to kMaxBuffer (9 MiB). Move-only: the engine
+// holds it by value and never copies it.
 class TlsTranscript12 {
 public:
     static constexpr std::size_t kInitialBuffer = static_cast<const std::size_t>(16 * 1024);
@@ -71,14 +70,20 @@ public:
     TlsTranscript12 &operator=(TlsTranscript12 &&other) noexcept;
     ~TlsTranscript12() noexcept;
 
-    [[nodiscard]] bool init(TlsHashAlgorithm hash) noexcept;
-    // Feeds the hash and appends to the byte buffer (the 1.2 CV signs it).
+    [[nodiscard]] bool init(TlsHashAlgorithm hash, bool keep_buffer = true) noexcept;
+    // Feeds the hash and, while keeping the raw buffer, appends the bytes.
     [[nodiscard]] bool update(std::span<const std::uint8_t> message) noexcept;
     [[nodiscard]] bool update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept;
     // out.size() must equal tls_hash_len(hash); writes the running digest.
     [[nodiscard]] bool snapshot_digest(std::span<std::uint8_t> out) const noexcept;
-    // The raw concatenated handshake messages so far (CV signature content).
+    // The raw concatenated handshake messages so far (CV signature content;
+    // empty when keep_buffer was false or after release_buffer()).
     [[nodiscard]] std::span<const std::uint8_t> buffer() const noexcept { return {buf_, buf_len_}; }
+    // Wipes and frees the raw message buffer and stops recording future
+    // updates while keeping the running hash active.
+    void release_buffer() noexcept;
+    [[nodiscard]] bool keeping_buffer() const noexcept { return keep_buffer_; }
+    [[nodiscard]] std::size_t buffer_capacity() const noexcept { return buf_cap_; }
 
 private:
     void release() noexcept;
@@ -86,10 +91,11 @@ private:
 
     TlsHash hash_;
     TlsHashAlgorithm algo_ = TlsHashAlgorithm::Sha256;
-    std::uint8_t *buf_ = nullptr; // malloc'd; wiped then freed in the destructor
+    std::uint8_t *buf_ = nullptr; // malloc'd; wiped then freed on release
     std::size_t buf_cap_ = 0;
     std::size_t buf_len_ = 0;
     bool inited_ = false;
+    bool keep_buffer_ = false;
 };
 
 } // namespace fiber::tls

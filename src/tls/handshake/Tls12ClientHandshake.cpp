@@ -104,7 +104,11 @@ void Tls12ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
     // server's own choice in 1.2 (it names ITS session, not ours).
     ctx_.set_inbound_mode(TlsInboundMode::Plaintext12);
 
-    if (!t12_.init(info->hash) || !t12_.update(hello_.bytes())) {
+    // Only keep raw transcript bytes when a client credential is configured
+    // (needed solely for signing a TLS 1.2 mTLS CertificateVerify).
+    const bool keep_transcript =
+            cfg_.client_chain != nullptr && cfg_.client_key != nullptr && !cfg_.client_chain->empty();
+    if (!t12_.init(info->hash, keep_transcript) || !t12_.update(hello_.bytes())) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -383,6 +387,10 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             return false;
         }
     }
+    if (!sent_cert12_) {
+        // No CertificateVerify will be signed: drop any raw transcript buffer now.
+        t12_.release_buffer();
+    }
 
     // ---- ClientKeyExchange (plaintext): u8(point_len) || point ----
     const auto cke_len = tls_encode_client_key_exchange(hello_.kx->public_value().bytes(), scratch);
@@ -448,6 +456,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
         std::array<std::uint8_t, kClientMaxSigLen> sig{};
         FIBER_ASSERT(cfg_.client_key->max_signature_len() <= sig.size());
         const auto sig_len = cfg_.client_key->sign(*chosen, TlsProtocolVersion::Tls12, t12_.buffer(), sig);
+        t12_.release_buffer(); // raw transcript is never read past CertificateVerify
         if (!sig_len.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return false;

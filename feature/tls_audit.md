@@ -305,6 +305,12 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 
 **优化方向**：将 `TlsTranscript12::init(hash, bool keep_buffer)` 改为按需开启原始缓冲（客户端仅当配置了 `client_key`、服务端仅当 `client_trust != nullptr` 且非复用），并新增 `release_buffer()` 在 `CertificateVerify` 完成后立即释放。
 
+> ✅ **已修复 2026-12-24**：
+> - 在 `TlsTranscript12` 新增 `init(hash, bool keep_buffer = true)` 与 `release_buffer()`（顺带修复扩容时先擦除旧缓冲及移动源 `inited_`/`keep_buffer_` 清理）；
+> - `Tls12ClientHandshake` 仅在配置客户端凭据（`client_chain` + `client_key` 非空）时开启原始缓冲，并在未发送客户端证书或 `CertificateVerify` 签名完成后立即 `release_buffer()`；
+> - `Tls12ServerHandshake` 在会话复用（abbreviated）及非 mTLS 完整握手下传 `keep_buffer=false`（全程 0 堆分配），mTLS 场景在空客户端证书或 `CertificateVerify` 验签完成后立即 `release_buffer()`；
+> - 新增回归单测：`TlsTranscript12.HashOnlyModeAllocatesNoRawBufferAndMatchesDigest` 与 `TlsTranscript12.ReleaseBufferDropsHeapStorageWhileContinuingHash`。
+
 ---
 
 ### #16. NIST ECDH 每次握手 6 次多余堆分配 & `TlsKeyExchange` 堆分配/虚调用
