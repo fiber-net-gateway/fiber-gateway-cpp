@@ -1,54 +1,38 @@
 #include <fiber/net/TlsCredential.h>
 
-#include <cstdio>
 #include <new>
-#include <string>
+#include <span>
 #include <utility>
+
+#include "tls/crypto/TlsPem.h"
 
 namespace fiber::net {
 
 namespace {
 
-// PEM material for one source as contiguous text. Content sources copy the
-// string; File sources read the whole file (bounded sanity check included).
-// std::string growth may throw bad_alloc; fatal by house policy (no-exceptions).
-// NOLINTNEXTLINE(bugprone-exception-escape)
-common::IoErr read_pem_text(const TlsPemSource &source, std::string &out) noexcept {
+// Resolves a PEM source as a borrowed span: Content sources borrow the caller's
+// string directly (zero copy, no unwiped plaintext key clone), while File
+// sources read into |storage| (nothrow, wiped on scope exit).
+common::IoResult<std::span<const char>> resolve_pem_source(const TlsPemSource &source,
+                                                           tls::TlsPemScratch &storage) noexcept {
     switch (source.kind) {
         case TlsPemSourceKind::Content:
-            if (source.value.empty() || source.value.size() > (1U << 22)) {
-                return common::IoErr::Invalid;
+            if (source.value.empty() || source.value.size() > tls::kTlsMaxPemFileBytes) {
+                return std::unexpected(common::IoErr::Invalid);
             }
-            out.assign(source.value);
-            return common::IoErr::None;
+            return std::span<const char>{source.value.data(), source.value.size()};
         case TlsPemSourceKind::File: {
-            if (source.value.empty()) {
-                return common::IoErr::Invalid;
+            auto pem = tls::tls_pem_read_file(source.value.c_str(), storage);
+            if (!pem.has_value()) {
+                return std::unexpected(pem.error() == common::IoErr::NoMem ? common::IoErr::NoMem
+                                                                           : common::IoErr::Invalid);
             }
-            std::FILE *file = std::fopen(source.value.c_str(), "rb");
-            if (file == nullptr) {
-                return common::IoErr::NotFound;
-            }
-            char chunk[4096];
-            std::size_t got = 0;
-            // Read-all loop; the checker's loop-state modeling imagines a re-entry
-            // after EOF that the loop condition prevents.
-            // NOLINTBEGIN(clang-analyzer-unix.Stream)
-            while ((got = std::fread(chunk, 1, sizeof chunk, file)) > 0) {
-                out.append(chunk, got);
-                if (out.size() > (1U << 22)) {
-                    break;
-                }
-            }
-            const bool ok = std::ferror(file) == 0 && !out.empty() && out.size() <= (1U << 22);
-            // NOLINTEND(clang-analyzer-unix.Stream)
-            std::fclose(file);
-            return ok ? common::IoErr::None : common::IoErr::Invalid;
+            return *pem;
         }
         case TlsPemSourceKind::None:
-            return common::IoErr::Invalid;
+            return std::unexpected(common::IoErr::Invalid);
     }
-    return common::IoErr::Invalid;
+    return std::unexpected(common::IoErr::Invalid);
 }
 
 } // namespace
@@ -103,17 +87,20 @@ common::IoResult<TlsCredential> TlsCredential::create(const TlsCredentialOptions
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    std::string chain_pem;
-    std::string key_pem;
-    if (read_pem_text(options.certificate_chain, chain_pem) != common::IoErr::None ||
-        read_pem_text(options.private_key, key_pem) != common::IoErr::None) {
-        return std::unexpected(common::IoErr::Invalid);
+    tls::TlsPemScratch pem_storage;
+    auto chain_pem = resolve_pem_source(options.certificate_chain, pem_storage);
+    if (!chain_pem.has_value()) {
+        return std::unexpected(chain_pem.error());
     }
-    auto chain = tls::TlsCertificateChain::parse_pem_bundle({chain_pem.data(), chain_pem.size()});
+    auto chain = tls::TlsCertificateChain::parse_pem_bundle(*chain_pem);
     if (!chain) {
         return std::unexpected(chain.error());
     }
-    auto key = tls::TlsPrivateKey::parse_pem({key_pem.data(), key_pem.size()});
+    auto key_pem = resolve_pem_source(options.private_key, pem_storage);
+    if (!key_pem.has_value()) {
+        return std::unexpected(key_pem.error());
+    }
+    auto key = tls::TlsPrivateKey::parse_pem(*key_pem);
     if (!key) {
         return std::unexpected(key.error());
     }

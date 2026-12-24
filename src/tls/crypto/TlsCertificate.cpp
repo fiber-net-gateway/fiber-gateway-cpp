@@ -13,10 +13,8 @@
 #include <openssl/x509.h>
 
 #include <climits>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <new>
 #include <string_view>
 #include <utility>
@@ -112,12 +110,12 @@ common::IoErr for_each_pem_certificate(std::span<const char> pem, std::size_t ma
         if (found == TlsPemFind::Malformed) {
             return common::IoErr::Invalid;
         }
-        auto der = tls_pem_decode(block.body, scratch);
-        if (!der.has_value()) {
-            return der.error();
-        }
         if (count >= max_blocks) {
             return common::IoErr::MessageTooLarge;
+        }
+        auto der = tls_pem_decode(block.body, scratch, TlsCertificate::kMaxDerLen);
+        if (!der.has_value()) {
+            return der.error();
         }
         if (const common::IoErr err = sink(*der); err != common::IoErr::None) {
             return err;
@@ -458,33 +456,6 @@ const char *system_ca_bundle_candidate() noexcept {
     return nullptr;
 }
 
-// One-shot configuration-file read (system bundles run ~200 KiB) into a
-// nothrow allocation; the 4 MiB bound is a sanity ceiling, not policy.
-std::unique_ptr<char[]> read_system_bundle(const char *path, std::size_t &out_len) noexcept {
-    std::FILE *file = std::fopen(path, "rb");
-    if (file == nullptr) {
-        return nullptr;
-    }
-    if (std::fseek(file, 0, SEEK_END) != 0) {
-        std::fclose(file);
-        return nullptr;
-    }
-    const long size = std::ftell(file);
-    if (size <= 0 || std::cmp_greater(size, (1U << 22)) || std::fseek(file, 0, SEEK_SET) != 0) {
-        std::fclose(file);
-        return nullptr;
-    }
-    std::unique_ptr<char[]> pem(new (std::nothrow) char[static_cast<std::size_t>(size)]);
-    if (pem == nullptr ||
-        std::fread(pem.get(), 1, static_cast<std::size_t>(size), file) != static_cast<std::size_t>(size)) {
-        std::fclose(file);
-        return nullptr;
-    }
-    std::fclose(file);
-    out_len = static_cast<std::size_t>(size);
-    return pem;
-}
-
 } // namespace
 
 TlsTrustStore *TlsTrustStore::system_default() noexcept {
@@ -494,9 +465,9 @@ TlsTrustStore *TlsTrustStore::system_default() noexcept {
 
         SystemCache() noexcept {
             if (const char *path = system_ca_bundle_candidate()) {
-                std::size_t len = 0;
-                if (std::unique_ptr<char[]> pem = read_system_bundle(path, len)) {
-                    auto loaded = TlsTrustStore::from_pem_bundle({pem.get(), len});
+                TlsPemScratch pem_buf;
+                if (auto pem = tls_pem_read_file(path, pem_buf); pem.has_value()) {
+                    auto loaded = TlsTrustStore::from_pem_bundle(*pem);
                     if (loaded.has_value()) {
                         store = std::move(*loaded);
                         ok = true;

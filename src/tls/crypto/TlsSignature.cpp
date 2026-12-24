@@ -283,7 +283,8 @@ extract_pem_key(std::span<const char> pem, std::span<const std::string_view> lab
         if (block.body.substr(0, 64).find("Proc-Type") != std::string_view::npos) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        return tls_pem_decode(block.body, scratch);
+        constexpr std::size_t kMaxPrivateKeyDerLen = 1U << 20; // 1 MiB sanity bound
+        return tls_pem_decode(block.body, scratch, kMaxPrivateKeyDerLen);
     }
     return std::unexpected(common::IoErr::Invalid);
 }
@@ -339,7 +340,7 @@ common::IoResult<TlsPrivateKey> TlsPrivateKey::parse_pem(std::span<const char> p
     TlsPemScratch scratch;
     auto der = extract_pem_key(pem, kLabels, scratch);
     if (!der.has_value()) {
-        return std::unexpected(der.error() == common::IoErr::NoMem ? common::IoErr::NoMem : common::IoErr::Invalid);
+        return std::unexpected(der.error());
     }
     return parse_der(*der);
 }

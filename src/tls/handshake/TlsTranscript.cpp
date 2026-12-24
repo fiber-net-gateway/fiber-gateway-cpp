@@ -20,6 +20,7 @@ constexpr std::size_t kMaxHandshakeBodyLen = 0xFFFFFFU;
 } // namespace
 
 bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept {
+    inited_ = false;
     if (!hash_.init(hash)) {
         return false;
     }
@@ -64,6 +65,7 @@ bool TlsTranscript13::restart_message_hash() noexcept {
     if (!inited_) {
         return false;
     }
+    inited_ = false;
     std::array<std::uint8_t, 64> digest{}; // EVP_MAX_MD_SIZE
     if (!hash_.final(digest)) {
         return false;
@@ -74,7 +76,11 @@ bool TlsTranscript13::restart_message_hash() noexcept {
     }
     const std::uint8_t header[kTlsHandshakeHeaderSize] = {static_cast<std::uint8_t>(TlsHandshakeType::MessageHash),
                                                           0x00, 0x00, static_cast<std::uint8_t>(len)};
-    return hash_.update(header) && hash_.update({digest.data(), len});
+    if (!hash_.update(header) || !hash_.update({digest.data(), len})) {
+        return false;
+    }
+    inited_ = true;
+    return true;
 }
 
 TlsTranscript12::TlsTranscript12(TlsTranscript12 &&other) noexcept :
@@ -197,11 +203,27 @@ bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
 }
 
 bool TlsTranscript12::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
-    if (body.size() > kMaxHandshakeBodyLen) {
+    if (!inited_ || body.size() > kMaxHandshakeBodyLen) {
+        return false;
+    }
+    const std::size_t total = kTlsHandshakeHeaderSize + body.size();
+    if (keep_buffer_ && (total > kMaxBuffer - buf_len_ || !reserve(buf_len_ + total))) {
         return false;
     }
     const auto header = encode_handshake_header(type, body.size());
-    return update(header) && (body.empty() || update(body));
+    if (!hash_.update(header) || (!body.empty() && !hash_.update(body))) {
+        inited_ = false;
+        return false;
+    }
+    if (keep_buffer_) {
+        std::memcpy(buf_ + buf_len_, header.data(), header.size());
+        buf_len_ += header.size();
+        if (!body.empty()) {
+            std::memcpy(buf_ + buf_len_, body.data(), body.size());
+            buf_len_ += body.size();
+        }
+    }
+    return true;
 }
 
 bool TlsTranscript12::snapshot_digest(std::span<std::uint8_t> out) const noexcept {

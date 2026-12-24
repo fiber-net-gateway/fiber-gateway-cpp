@@ -1,46 +1,13 @@
 #include <fiber/net/TrustStore.h>
 
-#include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <string>
 #include <unistd.h>
 
+#include "tls/crypto/TlsPem.h"
+
 namespace fiber::net {
-
-namespace {
-
-// Reads a File-kind PEM bundle (bounded sanity check; at least one readable
-// byte required — the tls parser then demands at least one CERTIFICATE
-// block, matching the old loader's loaded_any rule).
-// std::string growth may throw bad_alloc; fatal by house policy (no-exceptions).
-// NOLINTNEXTLINE(bugprone-exception-escape)
-common::IoErr read_file_bundle(const std::string &path, std::string &out) noexcept {
-    if (path.empty()) {
-        return common::IoErr::Invalid;
-    }
-    std::FILE *file = std::fopen(path.c_str(), "rb");
-    if (file == nullptr) {
-        return common::IoErr::NotFound;
-    }
-    char chunk[4096];
-    std::size_t got = 0;
-    // Read-all loop; the checker's loop-state modeling imagines a re-entry
-    // after EOF that the loop condition prevents.
-    // NOLINTBEGIN(clang-analyzer-unix.Stream)
-    while ((got = std::fread(chunk, 1, sizeof chunk, file)) > 0) {
-        out.append(chunk, got);
-        if (out.size() > (1U << 22)) {
-            break;
-        }
-    }
-    const bool ok = std::ferror(file) == 0 && !out.empty() && out.size() <= (1U << 22);
-    // NOLINTEND(clang-analyzer-unix.Stream)
-    std::fclose(file);
-    return ok ? common::IoErr::None : common::IoErr::Invalid;
-}
-
-} // namespace
 
 TrustStore::~TrustStore() = default;
 
@@ -67,11 +34,13 @@ common::IoResult<std::unique_ptr<TrustStore>> TrustStore::create(const TrustStor
             }
             return result;
         case TrustStoreSourceKind::File: {
-            std::string pem;
-            if (read_file_bundle(options.value, pem) != common::IoErr::None) {
-                return std::unexpected(common::IoErr::Invalid);
+            tls::TlsPemScratch pem_storage;
+            auto pem = tls::tls_pem_read_file(options.value.c_str(), pem_storage);
+            if (!pem.has_value()) {
+                return std::unexpected(pem.error() == common::IoErr::NoMem ? common::IoErr::NoMem
+                                                                           : common::IoErr::Invalid);
             }
-            auto store = tls::TlsTrustStore::from_pem_bundle({pem.data(), pem.size()});
+            auto store = tls::TlsTrustStore::from_pem_bundle(*pem);
             if (!store) {
                 return std::unexpected(store.error());
             }
@@ -79,7 +48,7 @@ common::IoResult<std::unique_ptr<TrustStore>> TrustStore::create(const TrustStor
             return result;
         }
         case TrustStoreSourceKind::Content: {
-            if (options.value.empty() || options.value.size() > (1U << 22)) {
+            if (options.value.empty() || options.value.size() > tls::kTlsMaxPemFileBytes) {
                 return std::unexpected(common::IoErr::Invalid);
             }
             auto store = tls::TlsTrustStore::from_pem_bundle({options.value.data(), options.value.size()});
