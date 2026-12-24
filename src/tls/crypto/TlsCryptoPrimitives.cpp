@@ -4,6 +4,7 @@
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
@@ -188,7 +189,7 @@ namespace {
 
 void tls_ec_free(TlsEcKey &key) noexcept {
     if (key.impl != nullptr) {
-        EVP_PKEY_free(static_cast<EVP_PKEY *>(key.impl));
+        EC_KEY_free(static_cast<EC_KEY *>(key.impl));
         key.impl = nullptr;
     }
 }
@@ -201,29 +202,16 @@ bool tls_ec_generate(TlsEcKey &key, TlsEcCurve curve) noexcept {
         drain_errors();
         return false;
     }
-    EVP_PKEY *pkey = EVP_PKEY_new();
-    if (pkey == nullptr || EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
-        EC_KEY_free(ec);
-        EVP_PKEY_free(pkey);
-        drain_errors();
-        return false;
-    }
-    key.impl = pkey;
+    key.impl = ec;
     return true;
 }
 
 bool tls_ec_public(const TlsEcKey &key, TlsEcCurve curve, std::uint8_t *out_uncompressed) noexcept {
     FIBER_ASSERT(key.impl != nullptr);
+    const auto *ec = static_cast<const EC_KEY *>(key.impl);
     const std::size_t point_len = tls_ec_point_len(curve);
-    // get1 semantics: returns an up-referenced copy we must free.
-    EC_KEY *ec = EVP_PKEY_get1_EC_KEY(static_cast<const EVP_PKEY *>(key.impl));
-    if (ec == nullptr) {
-        drain_errors();
-        return false;
-    }
     const size_t len = EC_POINT_point2oct(EC_KEY_get0_group(ec), EC_KEY_get0_public_key(ec),
                                           POINT_CONVERSION_UNCOMPRESSED, out_uncompressed, point_len, nullptr);
-    EC_KEY_free(ec);
     if (len != point_len) {
         drain_errors();
         return false;
@@ -231,51 +219,91 @@ bool tls_ec_public(const TlsEcKey &key, TlsEcCurve curve, std::uint8_t *out_unco
     return true;
 }
 
-bool tls_ec_shared(const TlsEcKey &key, TlsEcCurve curve, std::span<const std::uint8_t> peer_uncompressed,
-                   std::uint8_t *out_shared) noexcept {
+TlsEcSharedStatus tls_ec_encap(TlsEcKey &key, TlsEcCurve curve, std::span<const std::uint8_t> peer_uncompressed,
+                               std::uint8_t *out_public, std::uint8_t *out_shared) noexcept {
+    tls_ec_free(key);
+    const std::size_t point_len = tls_ec_point_len(curve);
+    const std::size_t field_len = tls_ec_field_len(curve);
+    if (peer_uncompressed.size() != point_len || peer_uncompressed[0] != 0x04) {
+        return TlsEcSharedStatus::BadPeerData;
+    }
+    // BoringSSL's EC_GROUP_new_by_curve_name returns a static built-in group
+    // (zero allocation). Validate the peer point on-curve BEFORE generating our
+    // own ephemeral keypair so malformed shares never burn EC scalar mult.
+    EC_GROUP *group = EC_GROUP_new_by_curve_name(ec_nid(curve));
+    if (group == nullptr) {
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
+    }
+    EC_POINT *peer_point = EC_POINT_new(group);
+    if (peer_point == nullptr) {
+        EC_GROUP_free(group);
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
+    }
+    if (EC_POINT_oct2point(group, peer_point, peer_uncompressed.data(), point_len, nullptr) != 1) {
+        EC_POINT_free(peer_point);
+        EC_GROUP_free(group);
+        drain_errors();
+        return TlsEcSharedStatus::BadPeerData;
+    }
+
+    EC_KEY *ec = EC_KEY_new_by_curve_name(ec_nid(curve));
+    if (ec == nullptr || EC_KEY_generate_key(ec) != 1) {
+        EC_KEY_free(ec);
+        EC_POINT_free(peer_point);
+        EC_GROUP_free(group);
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
+    }
+    const int n = ECDH_compute_key(out_shared, field_len, peer_point, ec, nullptr);
+    EC_POINT_free(peer_point);
+    if (n != static_cast<int>(field_len)) {
+        EC_KEY_free(ec);
+        EC_GROUP_free(group);
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
+    }
+    const size_t pub_len = EC_POINT_point2oct(group, EC_KEY_get0_public_key(ec), POINT_CONVERSION_UNCOMPRESSED,
+                                              out_public, point_len, nullptr);
+    EC_GROUP_free(group);
+    if (pub_len != point_len) {
+        EC_KEY_free(ec);
+        tls_secure_wipe(out_shared, field_len);
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
+    }
+    key.impl = ec;
+    return TlsEcSharedStatus::Ok;
+}
+
+TlsEcSharedStatus tls_ec_shared(const TlsEcKey &key, TlsEcCurve curve, std::span<const std::uint8_t> peer_uncompressed,
+                                std::uint8_t *out_shared) noexcept {
     FIBER_ASSERT(key.impl != nullptr);
     const std::size_t point_len = tls_ec_point_len(curve);
     const std::size_t field_len = tls_ec_field_len(curve);
-    if (peer_uncompressed.size() != point_len) {
-        return false;
+    if (peer_uncompressed.size() != point_len || peer_uncompressed[0] != 0x04) {
+        return TlsEcSharedStatus::BadPeerData;
     }
-
-    // Parse the peer point first: oct2point rejects encodings that are not a
-    // point on the curve, so a malformed peer never reaches the derive.
-    EVP_PKEY *peer_pkey = nullptr;
-    EC_KEY *peer_ec = EC_KEY_new_by_curve_name(ec_nid(curve));
-    EC_POINT *point = nullptr;
-    bool ok = peer_ec != nullptr;
-    if (ok) {
-        const EC_GROUP *group = EC_KEY_get0_group(peer_ec);
-        point = EC_POINT_new(group);
-        ok = point != nullptr && EC_POINT_oct2point(group, point, peer_uncompressed.data(), point_len, nullptr) == 1 &&
-             EC_KEY_set_public_key(peer_ec, point) == 1;
+    const auto *ec = static_cast<const EC_KEY *>(key.impl);
+    const EC_GROUP *group = EC_KEY_get0_group(ec);
+    EC_POINT *point = EC_POINT_new(group);
+    if (point == nullptr) {
+        drain_errors();
+        return TlsEcSharedStatus::PrimitiveFail;
     }
+    if (EC_POINT_oct2point(group, point, peer_uncompressed.data(), point_len, nullptr) != 1) {
+        EC_POINT_free(point);
+        drain_errors();
+        return TlsEcSharedStatus::BadPeerData;
+    }
+    const int n = ECDH_compute_key(out_shared, field_len, point, ec, nullptr);
     EC_POINT_free(point);
-    if (ok) {
-        peer_pkey = EVP_PKEY_new();
-        ok = peer_pkey != nullptr && EVP_PKEY_assign_EC_KEY(peer_pkey, peer_ec) == 1;
-    }
-    if (!ok) {
-        EC_KEY_free(peer_ec);
-        EVP_PKEY_free(peer_pkey);
+    if (n != static_cast<int>(field_len)) {
         drain_errors();
-        return false;
+        return TlsEcSharedStatus::PrimitiveFail;
     }
-
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(static_cast<EVP_PKEY *>(key.impl), nullptr);
-    ok = ctx != nullptr && EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, peer_pkey) == 1;
-    if (ok) {
-        size_t out_len = field_len;
-        ok = EVP_PKEY_derive(ctx, out_shared, &out_len) == 1 && out_len == field_len;
-    }
-    EVP_PKEY_CTX_free(ctx);
-    EVP_PKEY_free(peer_pkey);
-    if (!ok) {
-        drain_errors();
-    }
-    return ok;
+    return TlsEcSharedStatus::Ok;
 }
 
 } // namespace fiber::tls

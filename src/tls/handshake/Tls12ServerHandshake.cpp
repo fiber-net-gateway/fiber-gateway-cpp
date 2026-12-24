@@ -73,12 +73,12 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         fail(TlsAlertDesc::HandshakeFailure);
         return;
     }
-    auto kx = TlsKeyExchange::create(kx_group_);
-    if (!kx.has_value() || !(*kx)->generate().has_value()) {
+    kx_ = TlsKeyExchange::create(kx_group_);
+    if (!kx_.generate().has_value()) {
+        kx_.reset();
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    kx_ = std::move(*kx);
 
     ems_negotiated_ = ch.has_extended_master_secret;
     // EMS rides the gate (08): tickets only ever mint for EMS sessions, so a
@@ -339,7 +339,7 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     std::memcpy(content.data() + 32, hello_.server_random.data(), 32);
     std::size_t off = 64;
     const std::uint16_t group_raw = static_cast<std::uint16_t>(kx_group_);
-    const TlsKeySharePub &point = kx_->public_value();
+    const TlsKeySharePub &point = kx_.public_value();
     content[off++] = 0x03; // curve_type named_curve
     content[off++] = static_cast<std::uint8_t>(group_raw >> 8);
     content[off++] = static_cast<std::uint8_t>(group_raw);
@@ -513,7 +513,7 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    const TlsKxShared z = kx_->decap(cke.public_key);
+    const TlsKxShared z = kx_.decap(cke.public_key);
     kx_.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter); // length/point violations

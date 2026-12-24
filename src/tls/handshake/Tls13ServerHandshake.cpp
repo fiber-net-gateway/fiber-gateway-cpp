@@ -120,13 +120,9 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         return;
     }
 
-    // ---- key exchange: local to start(); destroyed right after SH encode ----
-    auto kx = TlsKeyExchange::create(group);
-    if (!kx.has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
-    const TlsKxShared z = kx.value()->encap(share.key_exchange);
+    // ---- key exchange: stack local; destroyed right after SH encode ----
+    TlsKeyExchange kx = TlsKeyExchange::create(group);
+    const TlsKxShared z = kx.encap(share.key_exchange);
     switch (z.status) {
         case TlsKxStatus::Ok:
             break;
@@ -166,7 +162,7 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         // the log row.
         keylog_secret(kTlsKeylogLabelClientEarlyTraffic, client_early_);
     }
-    send_server_flight(ch, group, kx.value()->public_value().bytes(), z.bytes(), false);
+    send_server_flight(ch, group, kx.public_value().bytes(), z.bytes(), false);
 }
 
 // =====================================================================
@@ -525,12 +521,8 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
 
     feed13(TlsHandshakeType::ClientHello, body);
 
-    auto kx = TlsKeyExchange::create(hrr_group_);
-    if (!kx.has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
-    const TlsKxShared z = kx.value()->encap(share.key_exchange);
+    TlsKeyExchange kx = TlsKeyExchange::create(hrr_group_);
+    const TlsKxShared z = kx.encap(share.key_exchange);
     switch (z.status) {
         case TlsKxStatus::Ok:
             break;
@@ -552,7 +544,7 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    send_server_flight(ch2, hrr_group_, kx.value()->public_value().bytes(), z.bytes(), true);
+    send_server_flight(ch2, hrr_group_, kx.public_value().bytes(), z.bytes(), true);
 }
 
 // SH + compat CCS + EE + [Cert/CV] + Fin — everything up to (and including)

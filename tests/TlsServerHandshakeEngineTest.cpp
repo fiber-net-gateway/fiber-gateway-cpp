@@ -687,15 +687,14 @@ TEST(TlsServerHandshake13Hrr, SecondShareMissAborts) {
         // A real P-256 point from our own KX (encap requires a valid one later;
         // here only the share's PRESENCE matters).
         auto kx = fiber::tls::TlsKeyExchange::create(fiber::tls::TlsNamedGroup::Secp256r1);
-        ASSERT_TRUE(kx.has_value());
-        ASSERT_TRUE(kx.value()->generate().has_value());
+        ASSERT_TRUE(kx.generate().has_value());
 
         ServerMaterial material;
         TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
 
         const std::array<std::uint8_t, 32> kRandom = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
                                                       17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
-        const std::span<const std::uint8_t> point = kx.value()->public_value().bytes();
+        const std::span<const std::uint8_t> point = kx.public_value().bytes();
 
         Event event = Event::None;
         ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, point), event));
@@ -715,15 +714,14 @@ TEST(TlsServerHandshake13Hrr, SecondShareMissAborts) {
 TEST(TlsServerHandshake13Hrr, EchoMismatchAborts) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         auto kx = fiber::tls::TlsKeyExchange::create(fiber::tls::TlsNamedGroup::Secp256r1);
-        ASSERT_TRUE(kx.has_value());
-        ASSERT_TRUE(kx.value()->generate().has_value());
+        ASSERT_TRUE(kx.generate().has_value());
 
         ServerMaterial material;
         TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
 
         const std::array<std::uint8_t, 32> kRandom = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
                                                       17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
-        const std::span<const std::uint8_t> point = kx.value()->public_value().bytes();
+        const std::span<const std::uint8_t> point = kx.public_value().bytes();
 
         Event event = Event::None;
         ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, point), event));
@@ -822,13 +820,13 @@ TEST(TlsServerHandshakeWarningAlert, DroppedBeforeClientHello) {
 TEST(TlsServerHandshakeWarningAlert, TerminalAfterHelloRetryRequest) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         auto kx = fiber::tls::TlsKeyExchange::create(fiber::tls::TlsNamedGroup::Secp256r1);
-        ASSERT_TRUE(kx.has_value());
-        ASSERT_TRUE(kx.value()->generate().has_value());
+        ASSERT_TRUE(kx.generate().has_value());
+
         ServerMaterial material;
         TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
         const std::array<std::uint8_t, 32> kRandom{};
         Event event = Event::None;
-        ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, kx.value()->public_value().bytes()), event));
+        ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, kx.public_value().bytes()), event));
         ASSERT_FALSE(engine.done()); // HRR sent, awaiting CH2 — 1.3 is settled
 
         const std::vector<std::uint8_t> warning{21, 0x03, 0x03, 0, 2, 1, 112}; // warning, unrecognized_name
@@ -843,13 +841,13 @@ TEST(TlsServerHandshakeWarningAlert, TerminalAfterHelloRetryRequest) {
 TEST(TlsServerHandshakeWarningAlert, UserCanceledDroppedAfterHelloRetryRequest) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         auto kx = fiber::tls::TlsKeyExchange::create(fiber::tls::TlsNamedGroup::Secp256r1);
-        ASSERT_TRUE(kx.has_value());
-        ASSERT_TRUE(kx.value()->generate().has_value());
+        ASSERT_TRUE(kx.generate().has_value());
+
         ServerMaterial material;
         TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
         const std::array<std::uint8_t, 32> kRandom{};
         Event event = Event::None;
-        ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, kx.value()->public_value().bytes()), event));
+        ASSERT_TRUE(feed_raw(engine, build_client_hello(kRandom, 0, kx.public_value().bytes()), event));
         ASSERT_FALSE(engine.done()); // HRR sent, awaiting CH2 — 1.3 is settled
 
         const std::vector<std::uint8_t> user_canceled{21, 0x03, 0x03, 0, 2, 1, 90};
@@ -2230,10 +2228,10 @@ TEST(TlsServerHandshake13Psk, ResumedAlpnSurvivesLookupStagingOverwrite) {
         TlsServerHandshakeEngine server(cfg, &lookup, &minter);
         TlsClientHandshakeEngine our_client(material.client_cfg, &offer);
         const std::string_view early_msg = "early-after-copy";
-        ASSERT_TRUE(our_client
-                            .write_early_data(
-                                    {reinterpret_cast<const std::uint8_t *>(early_msg.data()), early_msg.size()})
-                            .has_value());
+        ASSERT_TRUE(
+                our_client
+                        .write_early_data({reinterpret_cast<const std::uint8_t *>(early_msg.data()), early_msg.size()})
+                        .has_value());
 
         // Overwrite staged_alpn immediately after feeding CH1; early_accepted_
         // was already decided from the copied resumed_alpn_ and remains sound.

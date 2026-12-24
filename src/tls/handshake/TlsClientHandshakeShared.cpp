@@ -10,12 +10,9 @@
 
 namespace fiber::tls {
 
-common::IoResult<std::unique_ptr<TlsKeyExchange>> tls_client_kx_offer(TlsNamedGroup group) noexcept {
-    auto kx = TlsKeyExchange::create(group);
-    if (!kx.has_value()) {
-        return kx;
-    }
-    auto generated = (*kx)->generate();
+common::IoResult<TlsKeyExchange> tls_client_kx_offer(TlsNamedGroup group) noexcept {
+    TlsKeyExchange kx = TlsKeyExchange::create(group);
+    auto generated = kx.generate();
     if (!generated.has_value()) {
         return std::unexpected(generated.error());
     }
@@ -81,7 +78,7 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
     }
     in.offered_versions = {versions.data(), version_count};
     in.key_share_group = share_group;
-    in.key_share = hello.kx->public_value().bytes();
+    in.key_share = hello.kx.public_value().bytes();
     in.cookie = cookie;
     if (cfg.verify_ip.empty()) {
         in.sni_host = cfg.sni_host;

@@ -106,12 +106,14 @@ void tls_x25519_keypair(std::uint8_t out_public[32], std::uint8_t out_private[32
 [[nodiscard]] bool tls_x25519_shared(std::uint8_t out_shared[32], const std::uint8_t private_key[32],
                                      const std::uint8_t peer_public[32]) noexcept;
 
-// ---- NIST ECDH (P-256, P-384): EVP_PKEY is opaque in the public headers,
+// ---- NIST ECDH (P-256, P-384): EC_KEY is opaque in the public headers,
 // so the key lives on the heap behind a void* handle. Public values are
 // uncompressed points (0x04 || X || Y: 65 / 97 bytes); the shared secret is
 // the fixed-length x-coordinate (32 / 48 bytes, leading zeros kept). ----
 
 enum class TlsEcCurve : std::uint8_t { P256, P384 };
+
+enum class TlsEcSharedStatus : std::uint8_t { Ok, BadPeerData, PrimitiveFail };
 
 [[nodiscard]] constexpr std::size_t tls_ec_field_len(TlsEcCurve curve) noexcept {
     return curve == TlsEcCurve::P256 ? 32 : 48;
@@ -121,18 +123,26 @@ enum class TlsEcCurve : std::uint8_t { P256, P384 };
 }
 
 struct TlsEcKey {
-    void *impl = nullptr; // EVP_PKEY*, owned by whoever holds this handle
+    void *impl = nullptr; // EC_KEY*, owned by whoever holds this handle
 };
 
 void tls_ec_free(TlsEcKey &key) noexcept;
 [[nodiscard]] bool tls_ec_generate(TlsEcKey &key, TlsEcCurve curve) noexcept;
 // out receives tls_ec_point_len(curve) bytes.
 [[nodiscard]] bool tls_ec_public(const TlsEcKey &key, TlsEcCurve curve, std::uint8_t *out_uncompressed) noexcept;
+// Validates peer_uncompressed on the curve FIRST, then generates our ephemeral
+// keypair, derives out_shared (tls_ec_field_len bytes), and serializes our
+// public point into out_public (tls_ec_point_len bytes). On failure `key` is
+// left empty; BadPeerData and local PrimitiveFail (OOM) are distinguished.
+[[nodiscard]] TlsEcSharedStatus tls_ec_encap(TlsEcKey &key, TlsEcCurve curve,
+                                             std::span<const std::uint8_t> peer_uncompressed, std::uint8_t *out_public,
+                                             std::uint8_t *out_shared) noexcept;
 // peer must be exactly tls_ec_point_len(curve) bytes; out receives
-// tls_ec_field_len(curve) bytes. False = invalid point (not on the curve) or
-// derive failure; invalid encodings are the caller's protocol error to raise.
-[[nodiscard]] bool tls_ec_shared(const TlsEcKey &key, TlsEcCurve curve, std::span<const std::uint8_t> peer_uncompressed,
-                                 std::uint8_t *out_shared) noexcept;
+// tls_ec_field_len(curve) bytes. Distinguishes invalid/off-curve peer points
+// (BadPeerData) from local OOM / primitive failure (PrimitiveFail).
+[[nodiscard]] TlsEcSharedStatus tls_ec_shared(const TlsEcKey &key, TlsEcCurve curve,
+                                              std::span<const std::uint8_t> peer_uncompressed,
+                                              std::uint8_t *out_shared) noexcept;
 
 } // namespace fiber::tls
 

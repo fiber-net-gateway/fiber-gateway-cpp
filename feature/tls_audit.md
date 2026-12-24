@@ -321,6 +321,12 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 3. **`EcdhKeyExchange::encap()` 顺序浪费 CPU**（`TlsKeyExchange.cpp:114-129`）：先生成本端 EC 密钥对，后验证对端点是否在曲线上，面对恶意无效点白做一次 EC 标量乘；
 4. **`EcdhKeyExchange::generate()` 部分失败泄漏**（`:96-107`）：`tls_ec_public` 失败未调 `tls_ec_free(key_)`；`tls_ec_shared` 返回单 `bool` 混同了 OOM 与恶意对端点（把本地 OOM 错报为 `BadPeerData`/`illegal_parameter`）。
 
+> ✅ **已修复 2026-12-24**：
+> - `TlsEcKey` 直接持有 `EC_KEY*`（不再包装 `EVP_PKEY*`），`tls_ec_public` 直接读取 `EC_KEY`，`tls_ec_shared`/`tls_ec_encap` 直接走 `EC_POINT_oct2point` + `ECDH_compute_key`，省去全部 6 次多余 `EVP_PKEY`/`peer_ec`/`EC_POINT` 克隆/`EVP_PKEY_CTX` 堆分配；
+> - `tls_ec_encap` 改为先校验对端点在曲线上再生成本端 `EC_KEY` 密钥对（避免恶意无效点浪费一次 EC 标量乘）；新增 `TlsEcSharedStatus` 明确区分 `BadPeerData` 与本地 OOM `PrimitiveFail`，并修复 `generate()` 在 `tls_ec_public` 失败时的句柄泄漏；
+> - `TlsKeyExchange` 改为 136 B 内联可移动值类型（`final`，无虚表/虚调用，`create(group)` 零堆分配返回值），客户端/服务端握手引擎与子状态机全部改为按值持有（X25519 密钥交换全程 0 堆分配）；
+> - 更新并新增回归单测：`TlsKeyExchange.InlineValueTypeNoVirtualDispatchAndMoveLifecycle` 及 `TlsKeyExchange.EncapRejectsBadPeerData` 后续复测。
+
 ---
 
 ### #17. `TlsSignature` 每次 RSA/ECDSA 签名与验签触发 4 次堆分配

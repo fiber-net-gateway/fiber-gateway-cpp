@@ -125,7 +125,7 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         early_.write.reset();
     }
 
-    const TlsKxShared z = hello_.kx->decap(sh.key_share);
+    const TlsKxShared z = hello_.kx.decap(sh.key_share);
     hello_.kx.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter);

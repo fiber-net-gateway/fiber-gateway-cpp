@@ -293,7 +293,7 @@ void Tls12ClientHandshake::handle_server_key_exchange_12(std::span<const std::ui
         hello_.kx = std::move(*kx);
         hello_.kx_group = group;
     }
-    const TlsKxShared z = hello_.kx->decap(ske.public_key);
+    const TlsKxShared z = hello_.kx.decap(ske.public_key);
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
@@ -393,7 +393,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
     }
 
     // ---- ClientKeyExchange (plaintext): u8(point_len) || point ----
-    const auto cke_len = tls_encode_client_key_exchange(hello_.kx->public_value().bytes(), scratch);
+    const auto cke_len = tls_encode_client_key_exchange(hello_.kx.public_value().bytes(), scratch);
     hello_.kx.reset(); // ephemeral keypair is no longer needed
     if (!cke_len.has_value() || !t12_.update({scratch.data(), cke_len.value()}) ||
         !emit_message({scratch.data(), cke_len.value()})) {

@@ -89,7 +89,7 @@ private:
     TlsTranscript12 t12_;
     std::array<std::uint8_t, 64> hash_buf_{};
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
-    std::unique_ptr<TlsKeyExchange> kx_; // SKE ephemeral pair; released right after CKE decap
+    TlsKeyExchange kx_{}; // inline SKE ephemeral pair; released right after CKE decap
     TlsNamedGroup kx_group_ = TlsNamedGroup::X25519;
     TlsKxShared z12_{};
     TlsSecret master12_{};

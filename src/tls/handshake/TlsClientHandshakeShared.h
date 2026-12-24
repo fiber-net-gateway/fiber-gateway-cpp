@@ -130,7 +130,7 @@ struct TlsClientHelloState {
     mem::IoBuf heap_ch{}; // fallback when CH1 exceeds kInlineCap
     std::size_t inline_len = 0;
     std::size_t binder_off = 0; // message-relative binder-block offset (0 = no PSK)
-    std::unique_ptr<TlsKeyExchange> kx; // the share in `ch` (rebuilt at HRR / 1.2 SKE)
+    TlsKeyExchange kx{}; // inline share in `ch` (rebuilt at HRR / 1.2 SKE; 0 alloc for X25519)
     TlsNamedGroup kx_group = TlsNamedGroup::X25519; // group of the share in `ch`
     std::array<std::uint8_t, 32> client_random{};
     std::array<std::uint8_t, 32> session_id{};
@@ -200,7 +200,7 @@ struct TlsClientHandshakeOutcome {
 // create + generate composed: the CH1 first flight, the HRR rebuild, and the
 // 1.2 SKE group switch all arrive here. Failure is an internal error
 // (allocation) — the engine maps it to internal_error.
-[[nodiscard]] common::IoResult<std::unique_ptr<TlsKeyExchange>> tls_client_kx_offer(TlsNamedGroup group) noexcept;
+[[nodiscard]] common::IoResult<TlsKeyExchange> tls_client_kx_offer(TlsNamedGroup group) noexcept;
 
 // Rebuilds `hello.kx` for `share_group` (fresh keypair every call — the CH1
 // generator and the HRR rebuild both arrive here), encodes the hello into

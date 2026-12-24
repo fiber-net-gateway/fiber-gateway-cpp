@@ -1972,7 +1972,7 @@ TEST(TlsHandshakeContextRecordMode, Sealed12EmptyHandshakeFragmentIsIgnored) {
 // concurrent handshake engine.
 TEST(TlsHandshakeContextRecordMode, EngineFootprintsExcludeTransientScratchBuffers) {
     EXPECT_LE(sizeof(fiber::tls::TlsHandshakeContext), 2048U);
-    EXPECT_LE(sizeof(fiber::tls::TlsClientHelloState), 768U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientHelloState), 896U);
     EXPECT_LE(sizeof(fiber::tls::TlsServerHelloState), 512U);
     EXPECT_LE(sizeof(fiber::tls::TlsClientEarlyWindow), 64U);
     EXPECT_LE(sizeof(fiber::tls::Tls13ClientHandshake), 2560U);
