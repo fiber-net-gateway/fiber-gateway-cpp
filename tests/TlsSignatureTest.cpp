@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <openssl/bytestring.h>
+#include <openssl/evp.h>
+#include <openssl/mem.h>
+
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -370,4 +374,48 @@ TEST(TlsSignatureDeath, ContractViolations) {
     EXPECT_DEATH((void) empty_key.sign(TlsSignatureScheme::RsaPssRsaeSha256, TlsProtocolVersion::Tls12,
                                        as_span(sigvec::kContentA), out),
                  "FIBER_ASSERT failed");
+}
+
+TEST(TlsSignatureParse, RejectsUnsupportedKeyTypesAndTrailingDerBytes) {
+    // X25519 private key is accepted by BoringSSL's d2i_AutoPrivateKey, but
+    // TLS signatures only support RSA / EC / Ed25519; parse_der must reject it
+    // instead of letting key_kind() panic later.
+    const std::array<std::uint8_t, 32> raw_seed{1, 2, 3, 4, 5, 6, 7, 8};
+    EVP_PKEY *x25519 = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, raw_seed.data(), raw_seed.size());
+    ASSERT_NE(nullptr, x25519);
+
+    bssl::ScopedCBB cbb;
+    ASSERT_EQ(1, CBB_init(cbb.get(), 64));
+    ASSERT_EQ(1, EVP_marshal_private_key(cbb.get(), x25519));
+    std::uint8_t *x25519_der = nullptr;
+    std::size_t x25519_der_len = 0;
+    ASSERT_EQ(1, CBB_finish(cbb.get(), &x25519_der, &x25519_der_len));
+    EVP_PKEY_free(x25519);
+
+    auto parsed_x25519 = TlsPrivateKey::parse_der({x25519_der, x25519_der_len});
+    OPENSSL_free(x25519_der);
+    ASSERT_FALSE(parsed_x25519.has_value());
+    EXPECT_EQ(fiber::common::IoErr::Invalid, parsed_x25519.error());
+
+    // Valid Ed25519 key DER succeeds, while appending trailing garbage fails.
+    EVP_PKEY *ed25519 = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, raw_seed.data(), raw_seed.size());
+    ASSERT_NE(nullptr, ed25519);
+    bssl::ScopedCBB ed_cbb;
+    ASSERT_EQ(1, CBB_init(ed_cbb.get(), 64));
+    ASSERT_EQ(1, EVP_marshal_private_key(ed_cbb.get(), ed25519));
+    std::uint8_t *ed_der = nullptr;
+    std::size_t ed_der_len = 0;
+    ASSERT_EQ(1, CBB_finish(ed_cbb.get(), &ed_der, &ed_der_len));
+    EVP_PKEY_free(ed25519);
+
+    std::vector<std::uint8_t> with_trailing(ed_der, ed_der + ed_der_len);
+    auto parsed_ed = TlsPrivateKey::parse_der(with_trailing);
+    ASSERT_TRUE(parsed_ed.has_value());
+    EXPECT_EQ(TlsKeyKind::Ed25519, parsed_ed->key_kind());
+
+    with_trailing.push_back(0x00);
+    auto parsed_trailing = TlsPrivateKey::parse_der(with_trailing);
+    OPENSSL_free(ed_der);
+    ASSERT_FALSE(parsed_trailing.has_value());
+    EXPECT_EQ(fiber::common::IoErr::Invalid, parsed_trailing.error());
 }

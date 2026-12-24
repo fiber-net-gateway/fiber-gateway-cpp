@@ -23,7 +23,7 @@
 | #1 | 🔴 HIGH | 崩溃/DoS | `Tls13KeySchedule::expand_label` `info[255]` 导致合法 236~255 B `ticket_nonce` 触发 `FIBER_ASSERT` 崩溃 | ✅ 已修复 |
 | #2 | 🔴 HIGH | 死锁 | `TlsHandshakeContext::step()` 在跨记录消息重组后未继续消费 `reassembly_` 剩余消息，导致握手死锁 | ✅ 已修复 |
 | #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ✅ 已修复 |
-| #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ⬜ 待修复 |
+| #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ✅ 已修复 |
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ⬜ 待修复 |
 | #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ⬜ 待修复 |
 | #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ⬜ 待修复 |
@@ -114,6 +114,8 @@ BoringSSL 的 `d2i_AutoPrivateKey` 与 `X509_parse_from_buffer` 均会解析 `EV
 - 此外 `TlsPrivateKey::parse_der`（`:253-254`）未检查 `cursor == der.data() + der.size()`，会静默接受尾部垃圾字节。
 
 **修复方向**：在 `TlsPrivateKey::parse_der` 和 `TlsCertificate::parse_raw` 解析成功后立即校验密钥类型（仅放行 RSA、EC P-256/P-384、Ed25519）并检查 DER 无尾随字节，非法时返回 `IoErr::Invalid`。
+
+> ✅ **已修复 2026-12-24**：在 `TlsPrivateKey::parse_der` 中校验密钥类型为 RSA/EC/Ed25519、校验长度不超 `LONG_MAX` 且 DER 无尾随字节；在 `TlsCertificate::parse_der` 与 `TlsCertificate::public_key()` 中拒绝不支持的公钥类型（保留对 EC 含 P-521 证书的解析兼容）；新增 `TlsSignatureParse.RejectsUnsupportedKeyTypesAndTrailingDerBytes` 与 `TlsCertificateParse.RejectsCertificateWithUnsupportedSubjectKeyType` 回归测试。
 
 ---
 

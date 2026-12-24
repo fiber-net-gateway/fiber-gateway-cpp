@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <openssl/evp.h>
+#include <openssl/mem.h>
 #include <openssl/x509.h>
 
 #include <array>
@@ -442,6 +444,42 @@ TEST(TlsVerifyChain, InvalidArguments) {
     const TlsTrustStore empty_store;
     EXPECT_EQ(common::IoErr::Invalid,
               tls_verify_chain(*chain, empty_store, TlsCertPurpose::SslServer, "", {}, certfix::kRefNowMs).error());
+}
+
+TEST(TlsCertificateParse, RejectsCertificateWithUnsupportedSubjectKeyType) {
+    // Construct a syntactically valid X.509 certificate whose subject public
+    // key is X25519 (signed by an Ed25519 key): BoringSSL parses it, but
+    // TlsCertificate::parse_der must reject unsupported key types up front.
+    const std::array<std::uint8_t, 32> subj_seed{0x11, 0x22, 0x33, 0x44};
+    const std::array<std::uint8_t, 32> issuer_seed{0x55, 0x66, 0x77, 0x88};
+    EVP_PKEY *subj_key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, subj_seed.data(), subj_seed.size());
+    EVP_PKEY *issuer_key =
+            EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, issuer_seed.data(), issuer_seed.size());
+    ASSERT_NE(nullptr, subj_key);
+    ASSERT_NE(nullptr, issuer_key);
+
+    X509 *x509 = X509_new();
+    ASSERT_NE(nullptr, x509);
+    ASSERT_EQ(1, X509_set_version(x509, 2));
+    ASSERT_EQ(1, ASN1_INTEGER_set(X509_get_serialNumber(x509), 1));
+    ASSERT_NE(nullptr, X509_gmtime_adj(X509_getm_notBefore(x509), -60));
+    ASSERT_NE(nullptr, X509_gmtime_adj(X509_getm_notAfter(x509), 3600));
+    ASSERT_EQ(1, X509_set_pubkey(x509, subj_key));
+    ASSERT_GT(X509_sign(x509, issuer_key, nullptr), 0);
+
+    std::uint8_t *der = nullptr;
+    const int der_len = i2d_X509(x509, &der);
+    ASSERT_GT(der_len, 0);
+    ASSERT_NE(nullptr, der);
+
+    auto parsed = TlsCertificate::parse_der({der, static_cast<std::size_t>(der_len)});
+    OPENSSL_free(der);
+    X509_free(x509);
+    EVP_PKEY_free(subj_key);
+    EVP_PKEY_free(issuer_key);
+
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_EQ(common::IoErr::Invalid, parsed.error());
 }
 
 TEST(TlsVerifyChain, SharedStoreAcrossThreads) {

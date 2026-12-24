@@ -13,6 +13,7 @@
 #include <openssl/rsa.h>
 
 #include <iterator>
+#include <limits>
 #include <string>
 
 #include <fiber/common/Assert.h>
@@ -150,6 +151,20 @@ bool pkey_supports(const void *impl, TlsSignatureScheme scheme, TlsProtocolVersi
     return true;
 }
 
+[[nodiscard]] bool is_supported_pkey(const EVP_PKEY *pkey) noexcept {
+    if (pkey == nullptr) {
+        return false;
+    }
+    switch (EVP_PKEY_id(pkey)) {
+        case EVP_PKEY_RSA:
+        case EVP_PKEY_EC:
+        case EVP_PKEY_ED25519:
+            return true;
+        default:
+            return false;
+    }
+}
+
 TlsKeyKind pkey_kind(const void *impl) noexcept {
     const auto *pkey = static_cast<const EVP_PKEY *>(impl);
     switch (EVP_PKEY_id(pkey)) {
@@ -244,12 +259,13 @@ TlsPrivateKey::~TlsPrivateKey() {
 }
 
 common::IoResult<TlsPrivateKey> TlsPrivateKey::parse_der(std::span<const std::uint8_t> der) noexcept {
-    if (der.empty()) {
+    if (der.empty() || der.size() > static_cast<std::size_t>(std::numeric_limits<long>::max())) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const std::uint8_t *cursor = der.data();
     EVP_PKEY *pkey = d2i_AutoPrivateKey(nullptr, &cursor, static_cast<long>(der.size()));
-    if (pkey == nullptr) {
+    if (pkey == nullptr || cursor != der.data() + der.size() || !is_supported_pkey(pkey)) {
+        EVP_PKEY_free(pkey);
         ERR_clear_error();
         return std::unexpected(common::IoErr::Invalid);
     }

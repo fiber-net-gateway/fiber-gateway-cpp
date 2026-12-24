@@ -181,6 +181,20 @@ common::IoResult<RawCert> parse_raw(std::span<const std::uint8_t> der) noexcept 
     return RawCert{.x509 = x509, .buf = buf};
 }
 
+[[nodiscard]] bool is_supported_cert_pkey(const EVP_PKEY *pkey) noexcept {
+    if (pkey == nullptr) {
+        return false;
+    }
+    switch (EVP_PKEY_id(pkey)) {
+        case EVP_PKEY_RSA:
+        case EVP_PKEY_EC:
+        case EVP_PKEY_ED25519:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void raw_cert_free(RawCert &raw) noexcept {
     X509_free(raw.x509);
     CRYPTO_BUFFER_free(raw.buf);
@@ -226,6 +240,12 @@ common::IoResult<TlsCertificate> TlsCertificate::parse_der(std::span<const std::
     if (!raw.has_value()) {
         return std::unexpected(raw.error());
     }
+    EVP_PKEY *pkey = X509_get0_pubkey(raw->x509);
+    if (!is_supported_cert_pkey(pkey)) {
+        raw_cert_free(*raw);
+        ERR_clear_error();
+        return std::unexpected(common::IoErr::Invalid);
+    }
     TlsCertificate cert;
     cert.x509_ = raw->x509;
     cert.der_buf_ = raw->buf;
@@ -241,7 +261,7 @@ std::span<const std::uint8_t> TlsCertificate::der() const noexcept {
 common::IoResult<TlsPublicKeyView> TlsCertificate::public_key() const noexcept {
     FIBER_ASSERT(x509_ != nullptr);
     EVP_PKEY *pkey = X509_get0_pubkey(static_cast<X509 *>(x509_));
-    if (pkey == nullptr) {
+    if (!is_supported_cert_pkey(pkey)) {
         ERR_clear_error();
         return std::unexpected(common::IoErr::Invalid);
     }
