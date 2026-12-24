@@ -25,24 +25,51 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
                             std::size_t &out_len) noexcept {
     if (!second) {
         // CH1 draws fresh entropy; CH2 keeps CH1's random and session_id
-        // (RFC 8446 §4.1.4 — only key_share/cookie change).
-        if (!tls_random_bytes(hello.client_random) || !tls_random_bytes(hello.session_id)) {
+        // (RFC 8446 §4.1.4 — only key_share/cookie change). QUIC sends an
+        // empty legacy_session_id (RFC 9001 §8.4), so skip drawing unused
+        // entropy for it.
+        if (!tls_random_bytes(hello.client_random) || (cfg.quic == nullptr && !tls_random_bytes(hello.session_id))) {
             return false;
         }
     }
 
-    auto kx = tls_client_kx_offer(static_cast<TlsNamedGroup>(share_group));
-    if (!kx.has_value()) {
-        return false;
+    // supported_versions narrows to the config bounds (09 §4.2); the domain
+    // is {1.2, 1.3} with 1.3 the ceiling, so the list is 0-2 entries,
+    // descending. An empty window (min > max) fails the encode below.
+    std::array<std::uint16_t, 2> versions{};
+    std::size_t version_count = 0;
+    const bool offers_tls13 = cfg.max_version >= kTlsVersionTls13 && cfg.min_version <= kTlsVersionTls13;
+    if (offers_tls13) {
+        versions[version_count++] = kTlsVersionTls13;
     }
-    hello.kx = std::move(*kx);
-    hello.kx_group = static_cast<TlsNamedGroup>(share_group);
+    if (cfg.max_version >= kTlsVersionTls12 && cfg.min_version <= kTlsVersionTls12) {
+        versions[version_count++] = kTlsVersionTls12;
+    }
+    if (version_count == 0) {
+        return false; // empty window (min > max): no offer to send
+    }
 
     TlsClientHelloInput in{};
+    // Only generate an upfront key_share pair when TLS 1.3 is offered; a
+    // TLS 1.2-only client generates its ephemeral keypair on the server's SKE
+    // curve and omits the 1.3-only key_share extension.
+    if (offers_tls13) {
+        auto kx = tls_client_kx_offer(static_cast<TlsNamedGroup>(share_group));
+        if (!kx.has_value()) {
+            return false;
+        }
+        hello.kx = std::move(*kx);
+        hello.kx_group = static_cast<TlsNamedGroup>(share_group);
+        in.key_share_group = share_group;
+        in.key_share = hello.kx.public_value().bytes();
+    } else {
+        hello.kx.reset();
+    }
+
     in.random = hello.client_random;
     // Middlebox compat mode is TLS-over-TCP only — QUIC clients send an
     // EMPTY legacy_session_id (RFC 9001 §8.4; BoringSSL servers reject a
-    // non-empty one with illegal_parameter). The drawn bytes stay unused.
+    // non-empty one with illegal_parameter).
     in.session_id =
             cfg.quic != nullptr ? std::span<const std::uint8_t>{} : std::span<const std::uint8_t>{hello.session_id};
     // Suite offer: the config override wins when set. Every entry must be a
@@ -62,23 +89,7 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
     in.cipher_suites = hello.offered_suites;
     in.supported_groups = kOfferedGroups;
     in.signature_algorithms = kOfferedSigalgs;
-    // supported_versions narrows to the config bounds (09 §4.2); the domain
-    // is {1.2, 1.3} with 1.3 the ceiling, so the list is 0-2 entries,
-    // descending. An empty window (min > max) fails the encode below.
-    std::array<std::uint16_t, 2> versions{};
-    std::size_t version_count = 0;
-    if (cfg.max_version >= kTlsVersionTls13 && cfg.min_version <= kTlsVersionTls13) {
-        versions[version_count++] = kTlsVersionTls13;
-    }
-    if (cfg.max_version >= kTlsVersionTls12 && cfg.min_version <= kTlsVersionTls12) {
-        versions[version_count++] = kTlsVersionTls12;
-    }
-    if (version_count == 0) {
-        return false; // empty window (min > max): no offer to send
-    }
     in.offered_versions = {versions.data(), version_count};
-    in.key_share_group = share_group;
-    in.key_share = hello.kx.public_value().bytes();
     in.cookie = cookie;
     if (cfg.verify_ip.empty()) {
         in.sni_host = cfg.sni_host;
@@ -111,7 +122,7 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
 }
 
 bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint8_t> ch_bytes, std::size_t binder_off,
-                                    const TlsTranscript13 *base) noexcept {
+                                    const TlsTranscript13 *base, std::span<std::uint8_t> out_ch_hash) noexcept {
     if (binder_off == 0) {
         return true;
     }
@@ -121,35 +132,42 @@ bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint
     }
     const std::size_t mac_len = binder_key->len();
     std::array<std::uint8_t, 64> digest{};
+    TlsHash ch1_prefix;
     if (base != nullptr) {
+        FIBER_ASSERT(out_ch_hash.empty());
         TlsTranscript13 truncated = base->fork();
         if (!truncated.update({ch_bytes.data(), binder_off}) || !truncated.snapshot_digest({digest.data(), mac_len})) {
             return false;
         }
     } else {
-        TlsHash truncated;
-        if (!truncated.init(sched.hash()) || !truncated.update({ch_bytes.data(), binder_off}) ||
-            !truncated.final(digest)) {
+        if (!ch1_prefix.init(sched.hash()) || !ch1_prefix.update({ch_bytes.data(), binder_off})) {
+            return false;
+        }
+        if (!out_ch_hash.empty()) {
+            // Fork the running SHA state so Hash(CH1) can continue over only
+            // the backfilled binder tail instead of hashing CH1 a second time.
+            TlsHash truncated = ch1_prefix;
+            if (!truncated.final(digest)) {
+                return false;
+            }
+        } else if (!ch1_prefix.final(digest)) {
             return false;
         }
     }
     // Binder bytes start 3 past the binders-length prefix: be16(1+len),
     // u8(len), then the MAC.
-    return tls13_psk_binder_mac(*binder_key, {digest.data(), mac_len}, {ch_bytes.data() + binder_off + 3, mac_len})
-            .has_value();
-}
-
-common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
-                                                    std::span<const std::uint8_t> ch_bytes) noexcept {
-    TlsHash one_shot;
-    if (!one_shot.init(sched.hash()) || !one_shot.update(ch_bytes)) {
-        return std::unexpected(common::IoErr::Invalid);
+    if (!tls13_psk_binder_mac(*binder_key, {digest.data(), mac_len}, {ch_bytes.data() + binder_off + 3, mac_len})
+                 .has_value()) {
+        return false;
     }
-    std::array<std::uint8_t, 64> digest{};
-    if (!one_shot.final(digest)) {
-        return std::unexpected(common::IoErr::Invalid);
+    if (!out_ch_hash.empty()) {
+        FIBER_ASSERT(base == nullptr && out_ch_hash.size() == mac_len);
+        if (!ch1_prefix.update({ch_bytes.data() + binder_off, ch_bytes.size() - binder_off}) ||
+            !ch1_prefix.final(out_ch_hash)) {
+            return false;
+        }
     }
-    return sched.client_early_traffic_secret({digest.data(), tls_hash_len(sched.hash())});
+    return true;
 }
 
 bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret &early_secret,

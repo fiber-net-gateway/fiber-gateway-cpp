@@ -101,7 +101,7 @@ private:
     TlsSecret server_app0_{};
     TlsSecret resumption_master_{};
     TlsSecret client_early_{}; // 0-RTT read keys' secret (derived Early-stage in start)
-    TlsSecret resumed_psk_{}; // the accepted ticket's PSK (copied; CH2 binder re-verify)
+    TlsSecret resumed_binder_key_{}; // CH1 binder key retained across HRR for CH2 re-verify
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
     TlsNamedGroup hrr_group_ = TlsNamedGroup::X25519; // the group the HRR requested
     // ---- HRR echo check (allocated only when an HRR is sent, freed at CH2) ----
@@ -217,14 +217,14 @@ private:
     PskOutcome try_accept_psk(const TlsClientHello &ch, std::span<const std::uint8_t> body, const TlsTranscript13 *base,
                               TlsAlertDesc &alert) noexcept;
 
-    // Binder[0] verification over the truncated ClientHello: local schedule
-    // (binder_key is once-per-instance) over `suite_` with `psk` — the only
-    // PSK re-check a CH2 owes (RFC 8446 §4.1.4: the binder covers
-    // message_hash‖HRR‖Truncate(CH2)). `base` is the pre-CH transcript (null
-    // = CH1's empty prefix). Fatal alert out on structure/MAC mismatch.
-    [[nodiscard]] bool verify_psk_binder(TlsCipherSuiteId suite, std::span<const std::uint8_t> psk,
-                                         const TlsClientHello &ch, std::span<const std::uint8_t> body,
-                                         const TlsTranscript13 *base, TlsAlertDesc &alert) noexcept;
+    // Binder[0] verification over the truncated ClientHello using a
+    // pre-derived `binder_key` — shared by CH1 (inside try_accept_psk) and
+    // CH2 (RFC 8446 §4.1.4: binder covers message_hash‖HRR‖Truncate(CH2))
+    // without rebuilding the key schedule. `base` is the pre-CH transcript
+    // (null = CH1's empty prefix). Fatal alert out on structure/MAC mismatch.
+    [[nodiscard]] bool verify_psk_binder(TlsCipherSuiteId suite, const TlsSecret &binder_key, const TlsClientHello &ch,
+                                         std::span<const std::uint8_t> body, const TlsTranscript13 *base,
+                                         TlsAlertDesc &alert) noexcept;
 
     void send_hello_retry(const TlsClientHello &ch) noexcept; // HRR shell + compat CCS → WaitClientHello2
     void handle_client_hello2(std::span<const std::uint8_t> body) noexcept;

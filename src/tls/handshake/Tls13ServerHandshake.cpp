@@ -52,7 +52,7 @@ Tls13ServerHandshake::~Tls13ServerHandshake() {
     server_app0_.wipe();
     resumption_master_.wipe();
     client_early_.wipe();
-    resumed_psk_.wipe();
+    resumed_binder_key_.wipe();
 }
 
 // =====================================================================
@@ -139,28 +139,28 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    sched_.emplace(suite_);
+    // No HRR on this path: the saved binder key is no longer needed.
+    resumed_binder_key_.wipe();
+    if (!sched_.has_value()) {
+        sched_.emplace(suite_);
+    }
     if (psk_accepted_) {
-        if (!sched_->set_psk(resumed_psk_.bytes()).has_value()) {
-            fail(TlsAlertDesc::InternalError);
-            return;
-        }
         // The early read secret must leave the schedule while it is still in
         // its Early stage — send_server_flight's handshake_secrets() advances
-        // past it long before the 0-RTT read swap runs. t13_ holds only CH1
-        // here, so snapshot13() yields Hash(ClientHello) directly.
-        snapshot13();
-        auto early = sched_->client_early_traffic_secret({hash_buf_.data(), hash_len()});
-        if (!early.has_value()) {
-            fail(TlsAlertDesc::InternalError);
-            return;
+        // past it long before the 0-RTT read swap runs. Only derive it when
+        // 0-RTT could be accepted or a keylog callback wants the secret.
+        const bool need_early_secret =
+                (cfg_.enable_early_data && ch.has_early_data && resumed_max_early_ > 0) || cfg_.keylog != nullptr;
+        if (need_early_secret) {
+            snapshot13();
+            auto early = sched_->client_early_traffic_secret({hash_buf_.data(), hash_len()});
+            if (!early.has_value()) {
+                fail(TlsAlertDesc::InternalError);
+                return;
+            }
+            client_early_ = std::move(early).value();
+            keylog_secret(kTlsKeylogLabelClientEarlyTraffic, client_early_);
         }
-        client_early_ = std::move(early).value();
-        // Keylog at derivation (BoringSSL logs CLIENT_EARLY_TRAFFIC_SECRET the
-        // moment the schedule produces it): the fire is unconditional — the
-        // early-accept decision gates USAGE (and the QUIC read export), not
-        // the log row.
-        keylog_secret(kTlsKeylogLabelClientEarlyTraffic, client_early_);
     }
     send_server_flight(ch, group, kx.public_value().bytes(), z.bytes(), false);
 }
@@ -258,22 +258,55 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
         return PskOutcome::Reject;
     }
 
-    // ---- binder[0]: any mismatch is fatal decrypt_error ----
-    if (!verify_psk_binder(resumed.suite, resumed.psk, ch, body, base, alert)) {
-        return PskOutcome::Fatal;
-    }
-
-    // Accept: copy the borrowed material immediately — the lookup's staging
-    // cell may be overwritten by another connection on the same thread before
-    // CH2 arrives after an HRR.
+    // Validate ALPN/PSK bounds and binder framing before running HKDF-Extract.
     if (resumed.alpn.size() > resumed_alpn_.size()) {
         return PskOutcome::Reject;
     }
-    resumed_psk_ = TlsSecret::from_bytes(resumed.psk);
-    if (resumed_psk_.empty()) {
+    if (resumed.psk.empty() || resumed.psk.size() > TlsSecret::kMaxLen) {
         alert = TlsAlertDesc::InternalError;
         return PskOutcome::Fatal;
     }
+    std::span<const std::uint8_t> binder{};
+    const auto has_binder = tls_psk_binder_at(ch.psk_binders, 0, binder);
+    if (!has_binder.has_value()) {
+        alert = TlsAlertDesc::DecodeError;
+        return PskOutcome::Fatal;
+    }
+    if (!has_binder.value()) {
+        alert = TlsAlertDesc::IllegalParameter;
+        return PskOutcome::Fatal;
+    }
+    if (binder.size() != tls_hash_len(info->hash)) {
+        alert = TlsAlertDesc::DecryptError;
+        return PskOutcome::Fatal;
+    }
+
+    // Seed the connection schedule once (reused for CH1/HRR/SH — single
+    // HKDF-Extract) and derive the resumption binder key from it.
+    sched_.emplace(resumed.suite);
+    if (!sched_->set_psk(resumed.psk).has_value()) {
+        sched_.reset();
+        alert = TlsAlertDesc::InternalError;
+        return PskOutcome::Fatal;
+    }
+    auto binder_key = sched_->binder_key(TlsPskBinderKind::Resumption);
+    if (!binder_key.has_value()) {
+        sched_.reset();
+        alert = TlsAlertDesc::InternalError;
+        return PskOutcome::Fatal;
+    }
+
+    // ---- binder[0]: any mismatch is fatal decrypt_error ----
+    if (!verify_psk_binder(resumed.suite, *binder_key, ch, body, base, alert)) {
+        binder_key->wipe();
+        sched_.reset();
+        return PskOutcome::Fatal;
+    }
+
+    // Accept: retain only the binder key (for CH2 re-verify if HRR occurs) and
+    // copy the borrowed ALPN immediately — the lookup's staging cell may be
+    // overwritten by another connection on the same thread before CH2 arrives.
+    resumed_binder_key_ = std::move(*binder_key);
     if (!resumed.alpn.empty()) {
         std::memcpy(resumed_alpn_.data(), resumed.alpn.data(), resumed.alpn.size());
     }
@@ -284,7 +317,7 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
     return PskOutcome::Accept;
 }
 
-bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<const std::uint8_t> psk,
+bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, const TlsSecret &binder_key,
                                              const TlsClientHello &ch, std::span<const std::uint8_t> body,
                                              const TlsTranscript13 *base, TlsAlertDesc &alert) noexcept {
     alert = TlsAlertDesc::InternalError;
@@ -298,19 +331,7 @@ bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<c
         alert = TlsAlertDesc::IllegalParameter;
         return false;
     }
-
-    // Local schedule over the TICKET's suite (at CH1 the negotiated suite is
-    // not chosen yet; the binder binds the ticket suite): binder_key is
-    // once-per-instance, so the connection schedule cannot serve.
-    TlsKeySchedule13 verify(suite);
-    if (!verify.set_psk(psk).has_value()) {
-        return false;
-    }
-    auto binder_key = verify.binder_key(TlsPskBinderKind::Resumption);
-    if (!binder_key.has_value()) {
-        return false;
-    }
-    if (binder.size() != binder_key->len()) {
+    if (binder.size() != binder_key.len()) {
         alert = TlsAlertDesc::DecryptError; // binder not hash-length
         return false;
     }
@@ -338,7 +359,7 @@ bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<c
         return false;
     }
     std::array<std::uint8_t, 48> expected{};
-    if (!tls13_psk_binder_mac(*binder_key, {digest.data(), hlen}, {expected.data(), hlen}).has_value()) {
+    if (!tls13_psk_binder_mac(binder_key, {digest.data(), hlen}, {expected.data(), hlen}).has_value()) {
         return false;
     }
     if (!tls_constant_time_equal({expected.data(), hlen}, binder)) {
@@ -498,10 +519,13 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
     if (psk_accepted_) {
         // The PSK decision from CH1 is immutable; CH2 owes a fresh binder[0]
         // over the restarted transcript (message_hash‖HRR prefix) — forked
-        // off t13_ BEFORE CH2 itself is fed.
+        // off t13_ BEFORE CH2 itself is fed. Reuse the saved binder key and
+        // already-seeded sched_ without a second HKDF-Extract.
         TlsAlertDesc alert = TlsAlertDesc::InternalError;
         const TlsTranscript13 base = t13_.fork();
-        if (!verify_psk_binder(suite_, resumed_psk_.bytes(), ch2, body, &base, alert)) {
+        const bool binder_ok = verify_psk_binder(suite_, resumed_binder_key_, ch2, body, &base, alert);
+        resumed_binder_key_.wipe();
+        if (!binder_ok) {
             fail(alert);
             return;
         }
@@ -539,10 +563,8 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    sched_.emplace(suite_);
-    if (psk_accepted_ && !sched_->set_psk(resumed_psk_.bytes()).has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
+    if (!sched_.has_value()) {
+        sched_.emplace(suite_);
     }
     send_server_flight(ch2, hrr_group_, kx.public_value().bytes(), z.bytes(), true);
 }

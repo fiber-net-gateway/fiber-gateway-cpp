@@ -60,6 +60,9 @@ TEST(TlsHash, IncrementalEqualsOneShot) {
         ASSERT_TRUE(h.init(hash));
         std::array<std::uint8_t, 64> out{};
         ASSERT_TRUE(h.final(out));
+        const std::span<const std::uint8_t> precomputed = tls_empty_hash(hash);
+        EXPECT_EQ(tls_hash_len(hash), precomputed.size());
+        expect_digest({out.data(), tls_hash_len(hash)}, precomputed);
         std::array<std::uint8_t, 64> empty{};
         ASSERT_TRUE(tls_digest_empty(empty, hash));
         expect_digest({out.data(), tls_hash_len(hash)}, {empty.data(), tls_hash_len(hash)});

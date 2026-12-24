@@ -83,14 +83,19 @@ constexpr std::string_view kLabelIv = "iv";
 [[nodiscard]] common::IoResult<TlsSecret> derive_secret_empty_transcript(const TlsSecret &secret,
                                                                          std::string_view label, TlsHashAlgorithm hash,
                                                                          std::uint8_t hash_len) noexcept {
-    std::array<std::uint8_t, TlsSecret::kMaxLen> ctx{};
-    if (!tls_digest_empty({ctx.data(), hash_len}, hash)) {
-        return std::unexpected(common::IoErr::Unknown);
-    }
-    common::IoResult<TlsSecret> out = derive_secret(secret, label, {ctx.data(), hash_len}, hash, hash_len);
-    tls_secure_wipe(ctx.data(), ctx.size());
-    return out;
+    return derive_secret(secret, label, tls_empty_hash(hash), hash, hash_len);
 }
+
+// Precomputed no-PSK Early Secret = HKDF-Extract(zeros(hash_len), zeros(hash_len))
+// for SHA-256 (RFC 8448 §3) and SHA-384. Avoids a runtime HKDF-Extract on every
+// TlsKeySchedule13 construction (including PSK flows that overwrite it next).
+constexpr std::array<std::uint8_t, 32> kNoPskEarlySecretSha256 = {
+        0x33, 0xAD, 0x0A, 0x1C, 0x60, 0x7E, 0xC0, 0x3B, 0x09, 0xE6, 0xCD, 0x98, 0x93, 0x68, 0x0C, 0xE2,
+        0x10, 0xAD, 0xF3, 0x00, 0xAA, 0x1F, 0x26, 0x60, 0xE1, 0xB2, 0x2E, 0x10, 0xF1, 0x70, 0xF9, 0x2A};
+constexpr std::array<std::uint8_t, 48> kNoPskEarlySecretSha384 = {
+        0x7E, 0xE8, 0x20, 0x6F, 0x55, 0x70, 0x02, 0x3E, 0x6D, 0xC7, 0x51, 0x9E, 0xB1, 0x07, 0x3B, 0xC4,
+        0xE7, 0x91, 0xAD, 0x37, 0xB5, 0xC3, 0x82, 0xAA, 0x10, 0xBA, 0x18, 0xE2, 0x35, 0x7E, 0x71, 0x69,
+        0x71, 0xF9, 0x36, 0x2F, 0x2C, 0x2F, 0xE2, 0xA7, 0x6B, 0xFD, 0x78, 0xDF, 0xEC, 0x4E, 0xA9, 0xB5};
 
 // HKDF-Extract(salt, ikm) into a TlsSecret-sized buffer. The scratch is
 // EVP_MAX_MD_SIZE (64) per the adapter contract, even though only hash_len
@@ -122,42 +127,30 @@ constexpr std::string_view kLabelIv = "iv";
 
 TlsKeySchedule13::TlsKeySchedule13(TlsCipherSuiteId suite) noexcept :
     suite_(suite), hash_(suite_info_or_assert(suite, true).hash),
-    hash_len_(static_cast<std::uint8_t>(tls_hash_len(hash_))) {
-    // Early Secret with no PSK: HKDF-Extract(zeros(hash_len), zeros(hash_len)).
-    // The no-PSK "" in the RFC 8446 diagram means zeros(hash_len) as IKM —
-    // NOT the empty string (pinned by RFC 8448 §3: IKM = 32 zero octets,
-    // secret = 33 ad 0a 1c ...). Zero-length and zeros(hash_len) salt are
-    // equivalent under HMAC; the explicit zeros mirror BoringSSL's
-    // tls13_init_key_schedule. A failed extract here is an unusable crypto
-    // library — unrecoverable.
-    std::array<std::uint8_t, TlsSecret::kMaxLen> zero_salt{};
-    std::array<std::uint8_t, 64> buf{};
-    FIBER_ASSERT(tls_hkdf_extract(buf, hash_, {zero_salt.data(), hash_len_}, {zero_salt.data(), hash_len_}));
-    early_secret_ = TlsSecret::from_bytes({buf.data(), hash_len_});
-    tls_secure_wipe(buf.data(), buf.size());
-}
+    hash_len_(static_cast<std::uint8_t>(tls_hash_len(hash_))),
+    current_secret_(TlsSecret::from_bytes(hash_ == TlsHashAlgorithm::Sha256
+                                                  ? std::span<const std::uint8_t>{kNoPskEarlySecretSha256}
+                                                  : std::span<const std::uint8_t>{kNoPskEarlySecretSha384})) {}
 
-TlsKeySchedule13::~TlsKeySchedule13() {
-    early_secret_.wipe();
-    handshake_secret_.wipe();
-    master_secret_.wipe();
-}
+TlsKeySchedule13::~TlsKeySchedule13() { current_secret_.wipe(); }
 
 common::IoResult<void> TlsKeySchedule13::set_psk(std::span<const std::uint8_t> psk) noexcept {
     FIBER_ASSERT(stage_ == Stage::Early && !binder_done_ && !early_done_ && !psk_set_);
     psk_set_ = true;
 
-    std::array<std::uint8_t, TlsSecret::kMaxLen> zero_salt{};
     // An empty PSK normalizes to zeros(hash_len): same Early Secret as the
     // no-PSK construction, so set_psk({}) == the constructor default.
-    const std::span<const std::uint8_t> ikm =
-            psk.empty() ? std::span<const std::uint8_t>{zero_salt.data(), hash_len_} : psk;
+    if (psk.empty()) {
+        return {};
+    }
+    static constexpr std::array<std::uint8_t, TlsSecret::kMaxLen> kZeroSalt{};
     std::array<std::uint8_t, 64> buf{};
-    if (!tls_hkdf_extract(buf, hash_, ikm, {zero_salt.data(), hash_len_})) {
+    if (!tls_hkdf_extract(buf, hash_, psk, {kZeroSalt.data(), hash_len_})) {
         tls_secure_wipe(buf.data(), buf.size());
         return std::unexpected(common::IoErr::Unknown);
     }
-    early_secret_ = TlsSecret::from_bytes({buf.data(), hash_len_});
+    current_secret_.wipe();
+    current_secret_ = TlsSecret::from_bytes({buf.data(), hash_len_});
     tls_secure_wipe(buf.data(), buf.size());
     return {};
 }
@@ -166,7 +159,7 @@ common::IoResult<TlsSecret> TlsKeySchedule13::binder_key(TlsPskBinderKind kind) 
     FIBER_ASSERT(stage_ == Stage::Early && !binder_done_ && psk_set_);
     binder_done_ = true;
     return derive_secret_empty_transcript(
-            early_secret_, kind == TlsPskBinderKind::External ? kLabelExternalBinder : kLabelResumptionBinder, hash_,
+            current_secret_, kind == TlsPskBinderKind::External ? kLabelExternalBinder : kLabelResumptionBinder, hash_,
             hash_len_);
 }
 
@@ -175,7 +168,7 @@ TlsKeySchedule13::client_early_traffic_secret(std::span<const std::uint8_t> hash
     FIBER_ASSERT(stage_ == Stage::Early && !early_done_);
     FIBER_ASSERT(hash_client_hello.size() == hash_len_);
     early_done_ = true;
-    return derive_secret(early_secret_, kLabelClientEarly, hash_client_hello, hash_, hash_len_);
+    return derive_secret(current_secret_, kLabelClientEarly, hash_client_hello, hash_, hash_len_);
 }
 
 common::IoResult<void> TlsKeySchedule13::handshake_secrets(std::span<const std::uint8_t> z,
@@ -184,7 +177,7 @@ common::IoResult<void> TlsKeySchedule13::handshake_secrets(std::span<const std::
     FIBER_ASSERT(stage_ == Stage::Early && (z.size() == 32 || z.size() == 48) && hash_ch_sh.size() == hash_len_);
 
     common::IoResult<TlsSecret> derived =
-            derive_secret_empty_transcript(early_secret_, kLabelDerived, hash_, hash_len_);
+            derive_secret_empty_transcript(current_secret_, kLabelDerived, hash_, hash_len_);
     if (!derived.has_value()) {
         return std::unexpected(derived.error());
     }
@@ -193,16 +186,20 @@ common::IoResult<void> TlsKeySchedule13::handshake_secrets(std::span<const std::
     if (!handshake.has_value()) {
         return std::unexpected(handshake.error());
     }
-    handshake_secret_ = std::move(*handshake);
 
-    common::IoResult<TlsSecret> client = derive_secret(handshake_secret_, kLabelClientHs, hash_ch_sh, hash_, hash_len_);
+    common::IoResult<TlsSecret> client = derive_secret(*handshake, kLabelClientHs, hash_ch_sh, hash_, hash_len_);
     if (!client.has_value()) {
+        handshake->wipe();
         return std::unexpected(client.error());
     }
-    common::IoResult<TlsSecret> server = derive_secret(handshake_secret_, kLabelServerHs, hash_ch_sh, hash_, hash_len_);
+    common::IoResult<TlsSecret> server = derive_secret(*handshake, kLabelServerHs, hash_ch_sh, hash_, hash_len_);
     if (!server.has_value()) {
+        client->wipe();
+        handshake->wipe();
         return std::unexpected(server.error());
     }
+    current_secret_.wipe();
+    current_secret_ = std::move(*handshake);
     client_hs = std::move(*client);
     server_hs = std::move(*server);
     stage_ = Stage::Handshake;
@@ -214,33 +211,34 @@ common::IoResult<void> TlsKeySchedule13::application_secrets(std::span<const std
     FIBER_ASSERT(stage_ == Stage::Handshake && hash_ch_server_fin.size() == hash_len_);
 
     common::IoResult<TlsSecret> derived =
-            derive_secret_empty_transcript(handshake_secret_, kLabelDerived, hash_, hash_len_);
+            derive_secret_empty_transcript(current_secret_, kLabelDerived, hash_, hash_len_);
     if (!derived.has_value()) {
         return std::unexpected(derived.error());
     }
     // Master Secret: HKDF-Extract(derived, zeros(hash_len)) — like the Early
     // Secret's no-PSK input, the "" IKM is zeros(hash_len), not empty (RFC
     // 8448 §3 line ~327: IKM = 32 zero octets).
-    std::array<std::uint8_t, TlsSecret::kMaxLen> zero_ikm{};
+    static constexpr std::array<std::uint8_t, TlsSecret::kMaxLen> kZeroIkm{};
     common::IoResult<TlsSecret> master =
-            extract_secret(derived->bytes(), {zero_ikm.data(), hash_len_}, hash_, hash_len_);
-    tls_secure_wipe(zero_ikm.data(), zero_ikm.size());
+            extract_secret(derived->bytes(), {kZeroIkm.data(), hash_len_}, hash_, hash_len_);
     derived->wipe();
     if (!master.has_value()) {
         return std::unexpected(master.error());
     }
-    master_secret_ = std::move(*master);
 
-    common::IoResult<TlsSecret> client =
-            derive_secret(master_secret_, kLabelClientApp, hash_ch_server_fin, hash_, hash_len_);
+    common::IoResult<TlsSecret> client = derive_secret(*master, kLabelClientApp, hash_ch_server_fin, hash_, hash_len_);
     if (!client.has_value()) {
+        master->wipe();
         return std::unexpected(client.error());
     }
-    common::IoResult<TlsSecret> server =
-            derive_secret(master_secret_, kLabelServerApp, hash_ch_server_fin, hash_, hash_len_);
+    common::IoResult<TlsSecret> server = derive_secret(*master, kLabelServerApp, hash_ch_server_fin, hash_, hash_len_);
     if (!server.has_value()) {
+        client->wipe();
+        master->wipe();
         return std::unexpected(server.error());
     }
+    current_secret_.wipe();
+    current_secret_ = std::move(*master);
     client_app0 = std::move(*client);
     server_app0 = std::move(*server);
     stage_ = Stage::Application;
@@ -251,7 +249,7 @@ common::IoResult<TlsSecret>
 TlsKeySchedule13::resumption_master_secret(std::span<const std::uint8_t> hash_ch_client_fin) noexcept {
     FIBER_ASSERT(stage_ == Stage::Application && !resumption_done_ && hash_ch_client_fin.size() == hash_len_);
     resumption_done_ = true;
-    return derive_secret(master_secret_, kLabelResumptionMaster, hash_ch_client_fin, hash_, hash_len_);
+    return derive_secret(current_secret_, kLabelResumptionMaster, hash_ch_client_fin, hash_, hash_len_);
 }
 
 // ---------------------------------------------------------------------------

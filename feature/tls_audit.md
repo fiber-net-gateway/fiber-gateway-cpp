@@ -371,6 +371,13 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 3. **服务端 PSK 多余计算**：`verify_psk_binder()` 和 `start()`/`handle_client_hello2()` 各自构造 `TlsKeySchedule13` 并 `set_psk()`，多做 **3 次 `HKDF-Extract`**；且未开启/未请求 0-RTT 且无 keylog 时仍无条件派生 `client_early_traffic_secret`；
 4. **客户端无用开销**：`TlsClientHandshakeShared.cpp:32,39,82` 在 QUIC 模式下仍抽取 32 B 随机 `session_id` 随后丢弃；在 `max_version == 1.2` 时仍无条件生成 X25519 密钥对并发出 `key_share`；0-RTT 时对 `hello.ch` 哈希了两次。
 
+> ✅ **已修复 2026-12-24**：
+> - `TlsKeySchedule13` 将 `early_secret_`/`handshake_secret_`/`master_secret_` 合并为单个 `current_secret_`（对象体积从 156 B 降至 58 B，`static_assert(sizeof <= 64)`），并在阶段推进及失败路径即时擦除旧阶段密钥；
+> - `tls_empty_hash()`/`tls_digest_empty()` 与 `TlsKeySchedule13` 无 PSK 构造改为 SHA-256/SHA-384 编译期 `constexpr` 常量表，彻底消除运行时 `EVP_Digest(nullptr, 0)` 与无 PSK `HKDF-Extract(0, 0)` 计算，`set_psk({})` 变为 0 开销空操作；
+> - `Tls13ServerHandshake` 在 `try_accept_psk()` 中直接初始化并复用连接级 `sched_`（仅做 1 次 `HKDF-Extract`），并将 `resumed_psk_` 替换为仅跨 HRR 保留的 `resumed_binder_key_`（非 HRR 或 CH2 验签后立即擦除）；同时仅在可能接受 0-RTT 或配置 `keylog` 回调时派生 `client_early_traffic_secret`；
+> - 客户端 `tls_client_hello_build()` 在 QUIC 模式下跳过 `session_id` 随机数抽取；在 `max_version == 1.2` 时跳过 X25519 密钥生成与 `key_share` 扩展（`Tls12ClientHandshake` 在 SKE 阶段按 `!hello_.kx.valid()` 懒生成）；`tls_client_backfill_psk_binder()` 通过拷贝 `TlsHash` 状态单遍同时产出截断摘要与完整 `Hash(CH1)`，消除 0-RTT 二次哈希；
+> - 更新并新增回归单测：`TlsHash.ChunkedMatchesOneShotAndReference`、`TlsKeySchedule13.EmptyPskEqualsNoPsk`（含 SHA-384 与 `sizeof <= 64` 校验）、`TlsClientHandshakeBounds.ClientHelloBuildSkipsUnusedWorkAndSinglePassEarlyHash`。
+
 ---
 
 ### #20. 握手 Flight 未合帧 & QUIC 握手分配/双解析

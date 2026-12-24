@@ -40,10 +40,12 @@ namespace fiber::tls {
 // tls_hkdf_expand writes exactly out.size() bytes. prk must be hash_len bytes.
 [[nodiscard]] bool tls_hkdf_expand(std::span<std::uint8_t> out, TlsHashAlgorithm hash,
                                    std::span<const std::uint8_t> prk, std::span<const std::uint8_t> info) noexcept;
-// Digest of the empty input (Hash("")); writes hash_len bytes. This is the
-// TLS 1.3 "empty transcript" context — NOT the same as a zero-length
-// HKDF-Expand-Label context. Mirrors BoringSSL's EVP_Digest(nullptr, 0, ...)
-// at tls13_advance_key_schedule / tls13_psk_binder.
+// Compile-time constant digest of the empty input (Hash("")): 32 B for
+// SHA-256, 48 B for SHA-384. This is the TLS 1.3 "empty transcript" context —
+// NOT the same as a zero-length HKDF-Expand-Label context. Zero crypto work at
+// runtime.
+[[nodiscard]] std::span<const std::uint8_t> tls_empty_hash(TlsHashAlgorithm hash) noexcept;
+// Copies tls_empty_hash(hash) into `out` (out.size() >= hash_len).
 [[nodiscard]] bool tls_digest_empty(std::span<std::uint8_t> out, TlsHashAlgorithm hash) noexcept;
 
 // Incremental HMAC over SHA-256/SHA-384. Copyable state (the schedule never

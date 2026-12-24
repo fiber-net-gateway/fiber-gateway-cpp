@@ -74,6 +74,7 @@ public:
 
     [[nodiscard]] TlsCipherSuiteId suite() const noexcept { return suite_; }
     [[nodiscard]] TlsHashAlgorithm hash() const noexcept { return hash_; }
+    [[nodiscard]] std::uint8_t hash_len() const noexcept { return hash_len_; }
 
 private:
     enum class Stage : std::uint8_t { Early, Handshake, Application };
@@ -86,10 +87,12 @@ private:
     bool binder_done_ = false;
     bool early_done_ = false;
     bool resumption_done_ = false;
-    TlsSecret early_secret_;
-    TlsSecret handshake_secret_;
-    TlsSecret master_secret_;
+    // Holds the active stage's secret (Early -> Handshake -> Master), wiped
+    // and overwritten in place on each stage transition for forward secrecy.
+    TlsSecret current_secret_;
 };
+
+static_assert(sizeof(TlsKeySchedule13) <= 64);
 
 // ---- free functions ----
 

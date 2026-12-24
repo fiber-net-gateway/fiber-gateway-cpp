@@ -145,9 +145,14 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
 
     const std::span<std::uint8_t> ch_scratch = tls_handshake_flight_scratch().first(TlsClientHelloState::kCap);
     std::size_t ch_len = 0;
+    std::array<std::uint8_t, 64> ch1_hash{};
+    const std::span<std::uint8_t> ch1_hash_out = early_.offered_ext
+                                                         ? std::span<std::uint8_t>{ch1_hash.data(), sched_->hash_len()}
+                                                         : std::span<std::uint8_t>{};
     if (!tls_client_hello_build(hello_, cfg_, session, psk_offered_, early_.offered_ext, false,
                                 static_cast<std::uint16_t>(TlsNamedGroup::X25519), {}, ch_scratch, ch_len) ||
-        (psk_offered_ && !tls_client_backfill_psk_binder(*sched_, {ch_scratch.data(), ch_len}, hello_.binder_off))) {
+        (psk_offered_ && !tls_client_backfill_psk_binder(*sched_, {ch_scratch.data(), ch_len}, hello_.binder_off,
+                                                         nullptr, ch1_hash_out))) {
         fail_local(TlsAlertDesc::InternalError);
         return;
     }
@@ -160,9 +165,10 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
         // 0-RTT write side (10 定谳 5): TCP builds the early record cipher;
         // QUIC only exports the secret — early data is STREAM frames there
         // and the QUIC layer seals them itself. The early secret is derived
-        // once: the QUIC export, the TCP cipher init, and the key log all
-        // want the same bytes.
-        auto early_secret = tls_client_early_secret(*sched_, hello_.bytes());
+        // once from the CH1 digest already produced alongside the PSK binder:
+        // the QUIC export, the TCP cipher init, and the key log all want the
+        // same bytes.
+        auto early_secret = sched_->client_early_traffic_secret(ch1_hash_out);
         if (!early_secret.has_value()) {
             fail_local(TlsAlertDesc::InternalError);
             return;

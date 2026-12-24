@@ -280,11 +280,11 @@ void Tls12ClientHandshake::handle_server_key_exchange_12(std::span<const std::ui
         return;
     }
 
-    // The server's curve wins: rebuild the ephemeral pair when it differs
-    // from the group of the CH share (the 1.2 server ignores key_share — the
-    // curve arrives here, in the SKE).
+    // The server's curve wins: generate the ephemeral pair if none was built
+    // for CH1 (max_version == 1.2) or rebuild it when the server picked a
+    // different curve from CH1's share.
     const auto group = static_cast<TlsNamedGroup>(ske.named_group);
-    if (group != hello_.kx_group) {
+    if (!hello_.kx.valid() || group != hello_.kx_group) {
         auto kx = tls_client_kx_offer(group);
         if (!kx.has_value()) {
             fail(TlsAlertDesc::InternalError);

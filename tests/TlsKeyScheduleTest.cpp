@@ -204,20 +204,27 @@ TEST(TlsKeySchedule13, Rfc8448Section5HrrTree) {
 }
 
 TEST(TlsKeySchedule13, EmptyPskEqualsNoPsk) {
-    TlsKeySchedule13 plain(TlsCipherSuiteId::TlsAes128GcmSha256);
-    TlsKeySchedule13 empty_psk(TlsCipherSuiteId::TlsAes128GcmSha256);
-    TlsKeySchedule13 zero_psk(TlsCipherSuiteId::TlsAes128GcmSha256);
-    ASSERT_TRUE(empty_psk.set_psk({}).has_value());
-    ASSERT_TRUE(zero_psk.set_psk(std::vector<std::uint8_t>(32, 0)).has_value());
+    static_assert(sizeof(TlsKeySchedule13) <= 64);
 
-    TlsSecret c1, s1, c2, s2, c3, s3;
-    ASSERT_TRUE(plain.handshake_secrets(as_span(rfc8448::kS3Z), as_span(rfc8448::kS3HashChSh), c1, s1).has_value());
-    ASSERT_TRUE(empty_psk.handshake_secrets(as_span(rfc8448::kS3Z), as_span(rfc8448::kS3HashChSh), c2, s2).has_value());
-    ASSERT_TRUE(zero_psk.handshake_secrets(as_span(rfc8448::kS3Z), as_span(rfc8448::kS3HashChSh), c3, s3).has_value());
-    expect_eq_bytes(c1.bytes(), c2.bytes());
-    expect_eq_bytes(s1.bytes(), s2.bytes());
-    expect_eq_bytes(c1.bytes(), c3.bytes());
-    expect_eq_bytes(s1.bytes(), s3.bytes());
+    for (const auto suite: {TlsCipherSuiteId::TlsAes128GcmSha256, TlsCipherSuiteId::TlsAes256GcmSha384}) {
+        TlsKeySchedule13 plain(suite);
+        TlsKeySchedule13 empty_psk(suite);
+        TlsKeySchedule13 zero_psk(suite);
+        const std::size_t hlen = plain.hash_len();
+        EXPECT_EQ(suite == TlsCipherSuiteId::TlsAes128GcmSha256 ? 32U : 48U, hlen);
+        ASSERT_TRUE(empty_psk.set_psk({}).has_value());
+        ASSERT_TRUE(zero_psk.set_psk(std::vector<std::uint8_t>(hlen, 0)).has_value());
+
+        const std::vector<std::uint8_t> hash_ch_sh = ramp(hlen, 0x20);
+        TlsSecret c1, s1, c2, s2, c3, s3;
+        ASSERT_TRUE(plain.handshake_secrets(as_span(rfc8448::kS3Z), hash_ch_sh, c1, s1).has_value());
+        ASSERT_TRUE(empty_psk.handshake_secrets(as_span(rfc8448::kS3Z), hash_ch_sh, c2, s2).has_value());
+        ASSERT_TRUE(zero_psk.handshake_secrets(as_span(rfc8448::kS3Z), hash_ch_sh, c3, s3).has_value());
+        expect_eq_bytes(c1.bytes(), c2.bytes());
+        expect_eq_bytes(s1.bytes(), s2.bytes());
+        expect_eq_bytes(c1.bytes(), c3.bytes());
+        expect_eq_bytes(s1.bytes(), s3.bytes());
+    }
 }
 
 TEST(TlsKeySchedule13Psk, Rfc8448Section4BinderAndEarlyTraffic) {

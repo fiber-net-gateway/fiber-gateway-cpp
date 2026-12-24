@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "TlsCertFixtures.h"
+#include "tls/crypto/TlsCryptoPrimitives.h"
 #include "tls/handshake/TlsClientHandshakeEngine.h"
 #include "tls/handshake/TlsClientHandshakeShared.h" // src-side header (tests may include it)
 
@@ -38,6 +39,7 @@
 #include <fiber/tls/TlsConnectedState.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>
 #include <fiber/tls/handshake/TlsCipherSuites.h>
+#include <fiber/tls/handshake/TlsHandshakeCodec.h>
 #include <fiber/tls/handshake/TlsHandshakeMessage.h>
 #include <fiber/tls/record/TlsRecord.h>
 #include "LoopTestSupport.h"
@@ -1593,9 +1595,9 @@ TEST(TlsClientHandshake13Psk, HrrDifferentHashDropsPskInCh2) {
         ASSERT_GT(ch1_wire.size(), fiber::tls::kTlsRecordHeaderSize + fiber::tls::kTlsHandshakeHeaderSize);
         fiber::tls::TlsClientHello ch1{};
         const std::size_t ch1_rec_len = (static_cast<std::size_t>(ch1_wire[3]) << 8) | ch1_wire[4];
-        ASSERT_TRUE(fiber::tls::tls_decode_client_hello(
-                            ch1_wire.data() + fiber::tls::kTlsRecordHeaderSize + fiber::tls::kTlsHandshakeHeaderSize,
-                            ch1_rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch1)
+        ASSERT_TRUE(fiber::tls::tls_decode_client_hello(ch1_wire.data() + fiber::tls::kTlsRecordHeaderSize +
+                                                                fiber::tls::kTlsHandshakeHeaderSize,
+                                                        ch1_rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch1)
                             .has_value());
         ASSERT_TRUE(ch1.has_pre_shared_key);
 
@@ -1629,10 +1631,10 @@ TEST(TlsClientHandshake13Psk, HrrDifferentHashDropsPskInCh2) {
             const std::size_t rec_len = (static_cast<std::size_t>(ch2_flight[off + 3]) << 8) | ch2_flight[off + 4];
             if (rec_type == fiber::tls::TlsContentType::Handshake) {
                 fiber::tls::TlsClientHello ch2{};
-                ASSERT_TRUE(fiber::tls::tls_decode_client_hello(
-                                    ch2_flight.data() + off + fiber::tls::kTlsRecordHeaderSize +
-                                            fiber::tls::kTlsHandshakeHeaderSize,
-                                    rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch2)
+                ASSERT_TRUE(fiber::tls::tls_decode_client_hello(ch2_flight.data() + off +
+                                                                        fiber::tls::kTlsRecordHeaderSize +
+                                                                        fiber::tls::kTlsHandshakeHeaderSize,
+                                                                rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch2)
                                     .has_value());
                 EXPECT_FALSE(ch2.has_pre_shared_key);
                 EXPECT_FALSE(ch2.has_early_data);
@@ -1779,6 +1781,86 @@ TEST(TlsClientHandshakeBounds, MaxTls12NegotiatesTls12) {
         TlsConnectedState state = engine.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
     });
+}
+
+// #19 client-side build optimizations:
+// - max_version == 1.2 skips upfront X25519 keygen and omits key_share;
+// - QUIC mode skips drawing an unused 32-byte legacy_session_id;
+// - 0-RTT PSK binder backfill computes Hash(CH1) in a single pass.
+TEST(TlsClientHandshakeBounds, ClientHelloBuildSkipsUnusedWorkAndSinglePassEarlyHash) {
+    ClientMaterial material;
+
+    // 1. max_version == 1.2: no keypair generated, no key_share extension on wire.
+    {
+        TlsClientConfig cfg = material.config("example.com", certfix::kRefNowMs);
+        cfg.max_version = fiber::tls::kTlsVersionTls12;
+        fiber::tls::TlsClientHelloState hello{};
+        std::array<std::uint8_t, 2048> buf{};
+        std::size_t len = 0;
+        ASSERT_TRUE(fiber::tls::tls_client_hello_build(hello, cfg, nullptr, false, false, false,
+                                                       static_cast<std::uint16_t>(fiber::tls::TlsNamedGroup::X25519),
+                                                       {}, buf, len));
+        EXPECT_FALSE(hello.kx.valid());
+        ASSERT_GT(len, 4U);
+        fiber::tls::TlsClientHello decoded{};
+        ASSERT_TRUE(fiber::tls::tls_decode_client_hello(buf.data() + 4, len - 4, decoded).has_value());
+        EXPECT_FALSE(decoded.has_key_share);
+    }
+
+    // 2. QUIC mode: session_id stays untouched (all-zero) and empty on wire.
+    {
+        fiber::tls::TlsQuicCallbacks dummy_quic{};
+        TlsClientConfig cfg = material.config("example.com", certfix::kRefNowMs);
+        cfg.min_version = fiber::tls::kTlsVersionTls13;
+        cfg.max_version = fiber::tls::kTlsVersionTls13;
+        cfg.quic = &dummy_quic;
+        fiber::tls::TlsClientHelloState hello{};
+        std::array<std::uint8_t, 2048> buf{};
+        std::size_t len = 0;
+        ASSERT_TRUE(fiber::tls::tls_client_hello_build(hello, cfg, nullptr, false, false, false,
+                                                       static_cast<std::uint16_t>(fiber::tls::TlsNamedGroup::X25519),
+                                                       {}, buf, len));
+        constexpr std::array<std::uint8_t, 32> kAllZero{};
+        EXPECT_EQ(kAllZero, hello.session_id);
+        fiber::tls::TlsClientHello decoded{};
+        ASSERT_TRUE(fiber::tls::tls_decode_client_hello(buf.data() + 4, len - 4, decoded).has_value());
+        EXPECT_TRUE(decoded.session_id.empty());
+    }
+
+    // 3. 0-RTT single-pass CH1 hash matches independent one-shot hash of final CH1.
+    {
+        TlsClientConfig cfg = material.config("example.com", certfix::kRefNowMs);
+        std::array<std::uint8_t, 16> id{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        std::array<std::uint8_t, 32> psk{};
+        for (std::size_t i = 0; i < psk.size(); ++i) {
+            psk[i] = static_cast<std::uint8_t>(0xA0 + i);
+        }
+        fiber::tls::TlsSessionOffer session{};
+        session.identity = id;
+        session.psk = psk;
+        session.suite = fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256;
+        session.max_early_data = 4096;
+
+        fiber::tls::TlsKeySchedule13 sched(session.suite);
+        ASSERT_TRUE(sched.set_psk(session.psk).has_value());
+
+        fiber::tls::TlsClientHelloState hello{};
+        std::array<std::uint8_t, 2048> buf{};
+        std::size_t len = 0;
+        ASSERT_TRUE(fiber::tls::tls_client_hello_build(hello, cfg, &session, true, true, false,
+                                                       static_cast<std::uint16_t>(fiber::tls::TlsNamedGroup::X25519),
+                                                       {}, buf, len));
+        std::array<std::uint8_t, 32> single_pass_hash{};
+        ASSERT_TRUE(fiber::tls::tls_client_backfill_psk_binder(sched, {buf.data(), len}, hello.binder_off, nullptr,
+                                                               single_pass_hash));
+
+        fiber::tls::TlsHash ref;
+        std::array<std::uint8_t, 32> ref_hash{};
+        ASSERT_TRUE(ref.init(fiber::tls::TlsHashAlgorithm::Sha256));
+        ASSERT_TRUE(ref.update({buf.data(), len}));
+        ASSERT_TRUE(ref.final(ref_hash));
+        EXPECT_EQ(ref_hash, single_pass_hash);
+    }
 }
 
 // check_host splits the certificate check name from the SNI send name

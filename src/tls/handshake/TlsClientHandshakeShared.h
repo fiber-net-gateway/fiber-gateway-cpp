@@ -218,20 +218,17 @@ struct TlsClientHandshakeOutcome {
 // freshly set_psk'd: binder_key is once-per-instance, so HRR rebuilds the
 // schedule before calling this again. When `base` is non-null (CH2 after
 // HRR), the binder hashes `base || Truncate(CH2)` (RFC 8446 §4.2.11.2:
-// MessageHash(Hash(CH1)) || HRR || Truncate(CH2)).
+// MessageHash(Hash(CH1)) || HRR || Truncate(CH2)). When `base` is null and
+// `out_ch_hash` is non-empty (size == hash_len), continues the same TlsHash
+// across the backfilled binder tail to produce Hash(CH1) in one pass (for
+// 0-RTT early traffic secret derivation without hashing CH1 twice).
 [[nodiscard]] bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint8_t> ch_bytes,
-                                                  std::size_t binder_off,
-                                                  const TlsTranscript13 *base = nullptr) noexcept;
+                                                  std::size_t binder_off, const TlsTranscript13 *base = nullptr,
+                                                  std::span<std::uint8_t> out_ch_hash = {}) noexcept;
 
-// Derives client_early_traffic_secret from Hash(CH) — the derivation half
-// of the 0-RTT write path, split for QUIC (10 定谳 5: early data is STREAM
-// frames there, so only the secret is wanted, never a record cipher).
-[[nodiscard]] common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
-                                                                  std::span<const std::uint8_t> ch_bytes) noexcept;
-
-// Builds the early-traffic record cipher from the pre-derived early secret
-// (tls_client_early_secret) — the pre-fork 0-RTT write instance (both
-// CH1-attached early data and the window the fork inherits).
+// Builds the early-traffic record cipher from the pre-derived early secret —
+// the pre-fork 0-RTT write instance (both CH1-attached early data and the
+// window the fork inherits).
 [[nodiscard]] bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret &early_secret,
                                                TlsRecordCipher &write) noexcept;
 

@@ -54,14 +54,22 @@ bool tls_hkdf_expand(std::span<std::uint8_t> out, TlsHashAlgorithm hash, std::sp
     return true;
 }
 
+std::span<const std::uint8_t> tls_empty_hash(TlsHashAlgorithm hash) noexcept {
+    static constexpr std::array<std::uint8_t, 32> kEmptySha256 = {
+            0xE3, 0xB0, 0xC4, 0x42, 0x98, 0xFC, 0x1C, 0x14, 0x9A, 0xFB, 0xF4, 0xC8, 0x99, 0x6F, 0xB9, 0x24,
+            0x27, 0xAE, 0x41, 0xE4, 0x64, 0x9B, 0x93, 0x4C, 0xA4, 0x95, 0x99, 0x1B, 0x78, 0x52, 0xB8, 0x55};
+    static constexpr std::array<std::uint8_t, 48> kEmptySha384 = {
+            0x38, 0xB0, 0x60, 0xA7, 0x51, 0xAC, 0x96, 0x38, 0x4C, 0xD9, 0x32, 0x7E, 0xB1, 0xB1, 0xE3, 0x6A,
+            0x21, 0xFD, 0xB7, 0x11, 0x14, 0xBE, 0x07, 0x43, 0x4C, 0x0C, 0xC7, 0xBF, 0x63, 0xF6, 0xE1, 0xDA,
+            0x27, 0x4E, 0xDE, 0xBF, 0xE7, 0x6F, 0x65, 0xFB, 0xD5, 0x1A, 0xD2, 0xF1, 0x48, 0x98, 0xB9, 0x5B};
+    return hash == TlsHashAlgorithm::Sha256 ? std::span<const std::uint8_t>{kEmptySha256}
+                                            : std::span<const std::uint8_t>{kEmptySha384};
+}
+
 bool tls_digest_empty(std::span<std::uint8_t> out, TlsHashAlgorithm hash) noexcept {
-    FIBER_ASSERT(out.size() >= tls_hash_len(hash));
-    unsigned out_len = 0;
-    if (EVP_Digest(nullptr, 0, out.data(), &out_len, evp_md(hash), nullptr) != 1) {
-        drain_errors();
-        return false;
-    }
-    FIBER_ASSERT(out_len == tls_hash_len(hash));
+    const std::span<const std::uint8_t> digest = tls_empty_hash(hash);
+    FIBER_ASSERT(out.size() >= digest.size());
+    std::memcpy(out.data(), digest.data(), digest.size());
     return true;
 }
 
