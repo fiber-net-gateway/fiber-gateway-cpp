@@ -27,7 +27,7 @@
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ✅ 已修复 |
 | #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ✅ 已修复 |
 | #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ✅ 已修复 |
-| #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ⬜ 待修复 |
+| #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ✅ 已修复 |
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ⬜ 待修复 |
 | #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ⬜ 待修复 |
 | #11 | 🟠 MEDIUM | 热路径写内存 | `TlsConnection::emit_sealed` + `TlsStreamFd::seal_write_batch` 每 record 单独分配且 16,422 B 溢出 16 KiB size class | ⬜ 待修复 |
@@ -167,6 +167,8 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 2. `set_client_certificate_mode(TlsClientCertificateMode::None)`：仅设置 `engine_->require_client_cert = false`，未置空 `engine_->client_trust`。由于服务端引擎以 `client_trust != nullptr` 决定是否下发 `CertificateRequest`，回调无法按 SNI 将全局 mTLS 降级为 `None`。
 
 **修复方向**：先将 `0` 解析为当前 `engine_->min_version` / `engine_->max_version` 再校验 `resolved_min <= resolved_max`；`mode == None` 时同步清空 `engine_->client_trust = nullptr`。
+
+> ✅ **已修复 2026-12-24**：`set_protocol_versions()` 先将 `0` 解析为当前 `min_version`/`max_version` 再校验 `resolved_min <= resolved_max`；`set_client_certificate_mode(None)` 同步置空 `engine_->client_trust` 与 `require_client_cert`；新增 `TlsStreamFdTest.ServerHandshakeConfigPartialProtocolVersionsAndDisableMtls` 回归测试。
 
 ---
 

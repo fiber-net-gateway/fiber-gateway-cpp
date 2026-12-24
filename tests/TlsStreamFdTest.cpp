@@ -36,6 +36,7 @@
 #include <fiber/net/TcpListener.h>
 #include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
+#include <fiber/net/TrustStore.h>
 #include <fiber/net/detail/TlsStreamFd.h>
 #include <fiber/tls/TlsTicketService.h>
 
@@ -3000,6 +3001,119 @@ TEST(TlsStreamFdTest, TlsTransportWritevFillsRecordsAcrossSmallAndLargeNodes) {
         const std::vector<std::size_t> app(sealed.begin() + 1, sealed.end() - 1);
         EXPECT_EQ(app, (std::vector<std::size_t>{16384, 16384, 16384, 16384, 3643 + 9 + 300}));
         EXPECT_EQ(sealed.back(), 2U); // close_notify: level + description
+    });
+}
+
+// Regression test for #8: TlsServerHandshakeConfig::set_protocol_versions must
+// resolve 0 ("leave bound unchanged") before checking min <= max, and
+// set_client_certificate_mode(None) must clear a default trust_store so a
+// per-ClientHello callback can disable mTLS.
+TEST(TlsStreamFdTest, ServerHandshakeConfigPartialProtocolVersionsAndDisableMtls) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        SigpipeGuard sigpipe_guard;
+        TempFile cert("cert_hs_cfg", kSelfSignedCertPem);
+        TempFile key("key_hs_cfg", kSelfSignedKeyPem);
+        ASSERT_TRUE(cert.ok);
+        ASSERT_TRUE(key.ok);
+
+        const fiber::net::TlsCredential cred = make_identity(cert.path, key.path);
+        ASSERT_FALSE(cred.empty());
+        auto trust = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_content(kSelfSignedCertPem));
+        ASSERT_TRUE(trust.has_value());
+
+        struct PolicyCtx {
+            const fiber::net::TlsCredential *cred = nullptr;
+            bool raise_floor_ok = false;
+            bool inverted_rejected = false;
+            bool disable_mtls_ok = false;
+        };
+
+        auto configure = [](void *ctx, fiber::net::TlsServerHandshakeConfig &config,
+                            const fiber::tls::TlsClientHelloView & /*unused*/) noexcept -> fiber::common::IoErr {
+            auto *self = static_cast<PolicyCtx *>(ctx);
+            if (const auto err = config.add_borrowed_credential(*self->cred); err != fiber::common::IoErr::None) {
+                return err;
+            }
+            // Raise floor to TLS 1.3 while leaving max unchanged (0).
+            self->raise_floor_ok = (config.set_protocol_versions(0x0304, 0) == fiber::common::IoErr::None);
+            // Lowering max to TLS 1.2 while floor is now TLS 1.3 must fail without mutating bounds.
+            self->inverted_rejected = (config.set_protocol_versions(0, 0x0303) == fiber::common::IoErr::Invalid);
+            // Disable server-wide Required mTLS for this connection.
+            self->disable_mtls_ok =
+                    (config.set_client_certificate_mode(fiber::net::TlsClientCertificateMode::None) ==
+                     fiber::common::IoErr::None);
+            return (self->raise_floor_ok && self->inverted_rejected && self->disable_mtls_ok)
+                           ? fiber::common::IoErr::None
+                           : fiber::common::IoErr::Invalid;
+        };
+
+        auto run_once = [&](bool tls12_only, PolicyCtx &policy, fiber::common::IoErr &server_err, bool &client_ok) {
+            fiber::net::TlsServerParam param{};
+            param.configure_callback = configure;
+            param.configure_ctx = &policy;
+            param.trust_store = trust->get();
+            param.client_certificate_mode = fiber::net::TlsClientCertificateMode::Required;
+            param.min_version = 0x0303;
+            param.max_version = 0x0304;
+
+            int fds[2] = {-1, -1};
+            ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds), 0);
+            arm_receive_timeout(fds[1]);
+
+            fiber::event::EventLoopGroup group(1);
+            group.start();
+
+            std::unique_ptr<BsslSocketClient> client;
+            ASSERT_TRUE(BsslSocketClient::make(tls12_only, false, client));
+            client->attach_fd(fds[1]);
+
+            auto *server_stream = new fiber::net::detail::TlsStreamFd(group.at(0), fds[0]);
+            std::promise<fiber::common::IoErr> server_promise;
+            auto server_future = server_promise.get_future();
+            fiber::async::spawn(group.at(0),
+                                [&]() { return await_handshake_result(server_stream, param, &server_promise); });
+
+            client_ok = client->handshake();
+            ASSERT_EQ(server_future.wait_for(5s), std::future_status::ready);
+            server_err = server_future.get();
+
+            (void) SSL_shutdown(client->ssl);
+            ::close(fds[1]);
+            std::promise<void> close_done;
+            auto close_future = close_done.get_future();
+            fiber::async::spawn(group.at(0), [&]() { return close_tls_streams(server_stream, nullptr, &close_done); });
+            ASSERT_EQ(close_future.wait_for(2s), std::future_status::ready);
+            group.stop();
+            group.join();
+        };
+
+        // Case 1: TLS 1.3 client without a client certificate succeeds because
+        // set_protocol_versions(0x0304, 0) kept max=1.3 and
+        // set_client_certificate_mode(None) cleared trust_store.
+        {
+            PolicyCtx policy{.cred = &cred};
+            fiber::common::IoErr server_err = fiber::common::IoErr::Unknown;
+            bool client_ok = false;
+            run_once(false, policy, server_err, client_ok);
+            EXPECT_TRUE(policy.raise_floor_ok);
+            EXPECT_TRUE(policy.inverted_rejected);
+            EXPECT_TRUE(policy.disable_mtls_ok);
+            EXPECT_TRUE(client_ok);
+            EXPECT_EQ(server_err, fiber::common::IoErr::None);
+        }
+
+        // Case 2: TLS 1.2-only client is rejected because set_protocol_versions(0x0304, 0)
+        // raised the floor to TLS 1.3.
+        {
+            PolicyCtx policy{.cred = &cred};
+            fiber::common::IoErr server_err = fiber::common::IoErr::None;
+            bool client_ok = true;
+            run_once(true, policy, server_err, client_ok);
+            EXPECT_TRUE(policy.raise_floor_ok);
+            EXPECT_TRUE(policy.inverted_rejected);
+            EXPECT_FALSE(client_ok);
+            EXPECT_NE(server_err, fiber::common::IoErr::None);
+        }
     });
 }
 

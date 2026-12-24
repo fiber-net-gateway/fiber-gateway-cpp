@@ -67,21 +67,30 @@ common::IoErr TlsServerHandshakeConfig::set_session_id_context(std::span<const s
 
 common::IoErr TlsServerHandshakeConfig::set_protocol_versions(int min_version, int max_version) noexcept {
     const auto in_domain = [](int version) noexcept { return version == 0 || version == 0x0303 || version == 0x0304; };
-    if (min_version > max_version || !in_domain(min_version) || !in_domain(max_version)) {
+    if (!in_domain(min_version) || !in_domain(max_version)) {
         return common::IoErr::Invalid;
     }
-    if (min_version > 0) {
-        engine_->min_version = static_cast<std::uint16_t>(min_version);
+    const std::uint16_t resolved_min =
+            min_version > 0 ? static_cast<std::uint16_t>(min_version) : engine_->min_version;
+    const std::uint16_t resolved_max =
+            max_version > 0 ? static_cast<std::uint16_t>(max_version) : engine_->max_version;
+    if (resolved_min > resolved_max) {
+        return common::IoErr::Invalid;
     }
-    if (max_version > 0) {
-        engine_->max_version = static_cast<std::uint16_t>(max_version);
-    }
+    engine_->min_version = resolved_min;
+    engine_->max_version = resolved_max;
     return common::IoErr::None;
 }
 
 common::IoErr TlsServerHandshakeConfig::set_client_certificate_mode(TlsClientCertificateMode mode) noexcept {
-    // The request itself is implied by a non-null client_trust; the mode only
-    // decides whether an empty client chain is fatal.
+    // The request itself is implied by a non-null client_trust; clearing it
+    // for None lets a per-ClientHello callback disable mTLS even when
+    // TlsServerParam installed a default trust_store.
+    if (mode == TlsClientCertificateMode::None) {
+        engine_->client_trust = nullptr;
+        engine_->require_client_cert = false;
+        return common::IoErr::None;
+    }
     engine_->require_client_cert = mode == TlsClientCertificateMode::Required;
     return common::IoErr::None;
 }
