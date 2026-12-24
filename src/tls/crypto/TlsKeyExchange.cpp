@@ -28,6 +28,11 @@ namespace {
 
 } // namespace
 
+void TlsKxShared::wipe() noexcept {
+    tls_secure_wipe(z.data(), z.size());
+    len = 0;
+}
+
 TlsKeyExchange::TlsKeyExchange(TlsNamedGroup group) noexcept : group_(group), has_group_(true) {
     FIBER_ASSERT(group == TlsNamedGroup::X25519 || group == TlsNamedGroup::Secp256r1 ||
                  group == TlsNamedGroup::Secp384r1);

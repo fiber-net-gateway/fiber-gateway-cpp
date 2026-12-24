@@ -60,6 +60,15 @@ TlsConnection::TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) 
     (void) metadata_.set(alpn, sni);
     // Role picks which app secret is ours (write-side rekey base) — the
     // ciphers themselves are already endpoint-oriented by the engines' move.
+    // Wipe the remaining handshake-output secrets that the steady-state
+    // connection never retains.
+    state.resumption_master.wipe();
+    state.tls12_master.wipe();
+}
+
+TlsConnection::~TlsConnection() noexcept {
+    own_secret_.wipe();
+    peer_secret_.wipe();
 }
 
 bool TlsConnection::dispatch_post_handshake(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
@@ -103,13 +112,17 @@ bool TlsConnection::handle_key_update(std::span<const std::uint8_t> body) noexce
     }
     auto keys = tls13_traffic_keys(*next, suite_);
     if (!keys.has_value()) {
+        next->wipe();
         latch_fatal(TlsAlertDesc::InternalError);
         return false;
     }
     TlsRecordCipher fresh;
-    if (!fresh.init(suite_, TlsRecordProtectionKind::Tls13, {keys->key.data(), keys->key_len},
-                    {keys->iv.data(), keys->iv_len})
-                 .has_value()) {
+    const bool ok = fresh.init(suite_, TlsRecordProtectionKind::Tls13, {keys->key.data(), keys->key_len},
+                               {keys->iv.data(), keys->iv_len})
+                            .has_value();
+    keys->wipe();
+    if (!ok) {
+        next->wipe();
         latch_fatal(TlsAlertDesc::InternalError);
         return false;
     }
@@ -134,12 +147,15 @@ common::IoResult<void> TlsConnection::send_pending_rekey() noexcept {
     }
     auto keys = tls13_traffic_keys(*next, suite_);
     if (!keys.has_value()) {
+        next->wipe();
         return std::unexpected(keys.error());
     }
     TlsRecordCipher fresh;
     auto init = fresh.init(suite_, TlsRecordProtectionKind::Tls13, {keys->key.data(), keys->key_len},
                            {keys->iv.data(), keys->iv_len});
+    keys->wipe();
     if (!init.has_value()) {
+        next->wipe();
         return init;
     }
     // The response flies under the CURRENT write keys — the peer rotates on
@@ -147,6 +163,7 @@ common::IoResult<void> TlsConnection::send_pending_rekey() noexcept {
     const std::uint8_t key_update[5] = {static_cast<std::uint8_t>(TlsHandshakeType::KeyUpdate), 0, 0, 1, 0};
     auto emitted = emit_sealed(TlsContentType::Handshake, key_update);
     if (!emitted.has_value()) {
+        next->wipe();
         return emitted;
     }
     own_secret_ = std::move(*next);

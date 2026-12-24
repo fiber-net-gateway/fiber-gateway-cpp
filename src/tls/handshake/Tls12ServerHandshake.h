@@ -91,7 +91,6 @@ private:
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
     TlsKeyExchange kx_{}; // inline SKE ephemeral pair; released right after CKE decap
     TlsNamedGroup kx_group_ = TlsNamedGroup::X25519;
-    TlsKxShared z12_{};
     TlsSecret master12_{};
     Tls12WriteKeys kb12_{}; // key_block; wiped once both ciphers hold the material
     bool ems_negotiated_ = false;
@@ -154,12 +153,7 @@ private:
         return true;
     }
 
-    void wipe_kb12() noexcept {
-        tls_secure_wipe(kb12_.client.key.data(), kb12_.client.key.size());
-        tls_secure_wipe(kb12_.client.iv.data(), kb12_.client.iv.size());
-        tls_secure_wipe(kb12_.server.key.data(), kb12_.server.key.size());
-        tls_secure_wipe(kb12_.server.iv.data(), kb12_.server.iv.size());
-    }
+    void wipe_kb12() noexcept { kb12_.wipe(); }
 
     // ---- flight builders / handlers ----
 

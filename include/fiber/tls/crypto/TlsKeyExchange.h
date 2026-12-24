@@ -45,6 +45,7 @@ struct TlsKxShared {
     std::uint8_t len = 0;
 
     [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept { return {z.data(), len}; }
+    void wipe() noexcept;
 };
 
 class TlsKeyExchange final : public common::NonCopyable {

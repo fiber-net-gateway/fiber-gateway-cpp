@@ -39,4 +39,11 @@ TlsSecret TlsSecret::from_bytes(std::span<const std::uint8_t> src) noexcept {
     return out;
 }
 
+void TlsTrafficKeys::wipe() noexcept {
+    tls_secure_wipe(key.data(), key.size());
+    tls_secure_wipe(iv.data(), iv.size());
+    key_len = 0;
+    iv_len = 0;
+}
+
 } // namespace fiber::tls

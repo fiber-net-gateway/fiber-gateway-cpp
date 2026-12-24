@@ -125,7 +125,11 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         early_.write.reset();
     }
 
-    const TlsKxShared z = hello_.kx.decap(sh.key_share);
+    TlsKxShared z = hello_.kx.decap(sh.key_share);
+    struct KxWipeGuard {
+        TlsKxShared &shared;
+        ~KxWipeGuard() noexcept { shared.wipe(); }
+    } z_guard{z};
     hello_.kx.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter);
@@ -737,6 +741,9 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
     }
 
     // ---- Done ----
+    client_hs_.wipe();
+    server_hs_.wipe();
+    sched_.reset();
     out_.done = true;
     st_ = St::Done;
     // Reader bytes arriving after the server Fin (e.g. an NST in the same

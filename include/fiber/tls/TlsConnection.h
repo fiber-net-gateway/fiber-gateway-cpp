@@ -69,9 +69,11 @@ public:
     enum class ReadStatus : std::uint8_t { Ok, NeedMore, PeerClosed, Fatal, NoMem };
 
     // Moves the ciphers and KeyUpdate secrets out of `state` (which is left
-    // emptied). The version picks the dispatch table; the role picks which
-    // app secret is ours (write-side rekey base) vs the peer's.
+    // emptied, including wiping unused resumption/1.2 master secrets). The
+    // version picks the dispatch table; the role picks which app secret is
+    // ours (write-side rekey base) vs the peer's.
     TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) noexcept;
+    ~TlsConnection() noexcept;
 
     // ---- inbound ----
 

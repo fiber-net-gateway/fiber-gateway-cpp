@@ -10,7 +10,8 @@
 namespace fiber::http {
 
 Http2Endpoint::Http2Endpoint(Options options) noexcept :
-    TcpEndpointBase(options.address, options.listen, options.tcp, options.tls), options_(std::move(options)) {}
+    TcpEndpointBase(options.address, options.listen, options.tcp, std::move(options.tls)),
+    options_(std::move(options)) {}
 
 common::IoResult<void> Http2Endpoint::on_start(Server &server) noexcept {
     if (options_.http2.idle_timeout < std::chrono::milliseconds::zero()) {
@@ -42,7 +43,7 @@ TcpEndpointWorkerBase *Http2Endpoint::make_worker(event::EventLoop &loop, std::s
 
 net::TlsServerParam Http2Endpoint::make_tls_param() const noexcept {
     net::TlsServerParam param =
-            options_.allow_http1 ? make_http_server_tls_param(options_.tls) : make_http2_server_tls_param(options_.tls);
+            options_.allow_http1 ? make_http_server_tls_param(tls()) : make_http2_server_tls_param(tls());
     param.ticket_service = ticket_service();
     return param;
 }

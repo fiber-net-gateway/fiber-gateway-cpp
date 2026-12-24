@@ -46,6 +46,11 @@ tls12_extended_master_secret(TlsCipherSuiteId suite, std::span<const std::uint8_
 struct Tls12WriteKeys {
     TlsTrafficKeys client;
     TlsTrafficKeys server;
+
+    void wipe() noexcept {
+        client.wipe();
+        server.wipe();
+    }
 };
 
 [[nodiscard]] common::IoResult<Tls12WriteKeys> tls12_key_block(TlsCipherSuiteId suite, const TlsSecret &master,

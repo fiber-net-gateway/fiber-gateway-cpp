@@ -108,6 +108,9 @@ private:
     // Validates tls_.ticket_keys (hex width, unique ids, count bound) and
     // builds the shared service. Anything wrong refuses the start.
     [[nodiscard]] common::IoResult<void> build_ticket_service() noexcept;
+    // Securely wipes and discards the plaintext hex ticket keys once the
+    // ticket service has absorbed them (or on endpoint teardown).
+    void wipe_ticket_keys() noexcept;
 
     Server *server_ = nullptr;
     net::SocketAddress address_;

@@ -41,7 +41,7 @@
 | #19 | 🟠 MEDIUM | 加密 CPU/布局 | `TlsKeySchedule13` 三阶段密钥并存（156 B -> 58 B）、运行时重复算 `Hash("")` 与 `HKDF-Extract(0,0)`；服务端 PSK 多算 3 次 Extract 与无条件派生 early secret | ⬜ 待修复 |
 | #20 | 🟠 MEDIUM | 握手发包/QUIC | 握手 flight 未合帧（明文 2 次 alloc/msg，1.3 加密 4~5 次 seal）；`QuicTlsSession::on_quic_add_data` 每消息独立分配；服务端 transport params 二次解析 | ⬜ 待修复 |
 | #21 | 🟠 MEDIUM | 异常安全/UB | `noexcept` PEM 解析内调用可抛异常 `std::string`/`std::vector`；`sk_X509_push` 未检 OOM；`TlsTranscript12` 整数溢出/空 `memcpy` UB；`TlsAlpnList` 伪 `noexcept` move | ✅ 已修复 |
-| #22 | 🟠 MEDIUM | 密钥卫生 | 多处私钥/共享密钥/主密钥/traffic keys 释放前或错误路径未擦除（`TlsKxShared`/`TlsTrafficKeys`/`TlsConnectedState`/PEM 解码/1.2 回退） | ⬜ 待修复 |
+| #22 | 🟠 MEDIUM | 密钥卫生 | 多处私钥/共享密钥/主密钥/traffic keys 释放前或错误路径未擦除（`TlsKxShared`/`TlsTrafficKeys`/`TlsConnectedState`/PEM 解码/1.2 回退） | ✅ 已修复 |
 | #23 | 🟡 LOW | 协议边界 | 若干 RFC 解码与状态机边界（ALPN 0 长度 + `memcmp` UB、SNI/PSK/KeyShare/RI 校验、fork 前 CCS、QUIC 回调次序、1.3 密钥边界尾随字节、票据回退契约不一致） | ⬜ 待修复 |
 | #24 | 🟡 LOW | 布局/微优化/清理 | 删除死文件 `TlsSessionOps.h`；压缩 `TlsClientHello`/`TlsCertificate`/`TlsReadCursor` 填充与冗余字段；修复 `this->~T()` 移动赋值 UB；清理重复代码与微开销 | ⬜ 待修复 |
 
@@ -426,6 +426,16 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 - `src/tls/handshake/TlsClientHandshakeEngine.cpp:345` & `Tls13ClientHandshake.cpp:124,656`（回退 TLS 1.2 / 0-RTT 被拒 / EOED 后未清除 `sched_` 与 `early_.write`）
 - `src/tls/session/TlsTicketService.cpp:452-490`（`open()` 中途解析失败提前 return 未擦除栈上已解密 `plain`/`secret`）
 - `src/http/endpoint/Http1Endpoint.cpp:11` / `Http2Endpoint.cpp:12` / `TcpEndpointBase.cpp:48`（服务端启动后长期保留两份明文 `ticket_keys`）
+
+> ✅ **已修复 2026-12-24**：
+> - PEM 私钥解码明文与文件缓冲已由 `#21` 的 `TlsPemScratch` / `tls_pem_read_file` 统一擦除；
+> - 为 `TlsKxShared`、`TlsTrafficKeys`、`Tls12WriteKeys` 新增 `wipe()` 方法；全部 5 处握手密钥交换调用点（1.3 客户端/服务端含 HRR、1.2 客户端/服务端，并移除 `Tls12ServerHandshake::z12_` 冗余成员）在派生后与所有错误路径立即擦除共享密钥，`Tls12*` 同步在拷贝后立即擦除栈上 `Tls12WriteKeys` 临时副本；
+> - `Tls13KeySchedule` 的 `tls13_traffic_keys` 补充部分派生失败时 `keys.wipe()`；`TlsRecordCipher` 析构与移动源同步 `OPENSSL_cleanse` 清理 `iv_` 与 `aead_ctx_`；
+> - `TlsConnection` 构造时显式擦除移入 `TlsConnectedState` 中未使用的 `resumption_master` 与 `tls12_master`，新增析构函数擦除 `own_secret_`/`peer_secret_`，`handle_key_update()` 与 `send_pending_rekey()` 在所有成功及错误路径擦除 `keys` 与未提交的 `next`；
+> - 握手阶段缩短密钥滞留：`TlsClientHandshakeEngine` 回退 TLS 1.2 时立即 `sched_.reset()` 并擦除构造期 `early_secret`；`tls_client_backfill_psk_binder` 擦除 `binder_key`；`swap_cipher`/`tls_client_init_early_write` 在 `fresh.init` 失败时亦擦除 `keys`；1.3 两端握手完成及 0-RTT 被拒/EOED 后立即擦除 `client_hs_`/`server_hs_`/`client_early_`/`sched_`；
+> - `TlsTicketService::mint_thunk()` 与 `open()` 通过作用域擦除守卫确保所有提前返回、解析失败及过期路径均擦除 `master`/`secret`/`plain`/`payload.buf`，`lookup_thunk()` 未命中时清理 staging 密钥；
+> - `Http1Endpoint`/`Http2Endpoint` 改为将 `options.tls` 移入 `TcpEndpointBase` 并通过 `tls()` 构造参数（消除第二份 `ticket_keys`），`TcpEndpointBase` 在 `build_ticket_service()` 擦除栈上解码后的 16 B 密钥并在服务构建后与析构时擦除并释放 `tls_.ticket_keys`；
+> - 新增回归单测 `tests/TlsAudit22Test.cpp`（`TlsKeyHygiene.*`）。
 
 ---
 

@@ -23,7 +23,7 @@ Tls12ClientHandshake::~Tls12ClientHandshake() {
     // moved-from (pre-wiped).
     master12_.wipe();
     wipe_kb12();
-    tls_secure_wipe(z12_.z.data(), z12_.z.size());
+    z12_.wipe();
 }
 
 // =====================================================================
@@ -293,16 +293,19 @@ void Tls12ClientHandshake::handle_server_key_exchange_12(std::span<const std::ui
         hello_.kx = std::move(*kx);
         hello_.kx_group = group;
     }
-    const TlsKxShared z = hello_.kx.decap(ske.public_key);
+    TlsKxShared z = hello_.kx.decap(ske.public_key);
     if (z.status == TlsKxStatus::BadPeerData) {
+        z.wipe();
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
     if (z.status != TlsKxStatus::Ok) {
+        z.wipe();
         fail(TlsAlertDesc::InternalError);
         return;
     }
     z12_ = z;
+    z.wipe();
 
     if (!feed12(TlsHandshakeType::ServerKeyExchange, body)) {
         return;
@@ -406,6 +409,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
     if (ems_negotiated_) {
         snapshot12();
         auto master = tls12_extended_master_secret(suite_, z12_.bytes(), {hash_buf_.data(), hash_len()});
+        z12_.wipe();
         if (!master.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return false;
@@ -413,6 +417,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
         master12_ = std::move(master).value();
     } else {
         auto master = tls12_master_secret(suite_, z12_.bytes(), hello_.client_random, server_random_);
+        z12_.wipe();
         if (!master.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return false;
@@ -425,6 +430,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
         return false;
     }
     kb12_ = keys.value();
+    keys->wipe();
 
     // ---- CertificateVerify over the RAW transcript bytes ----
     // A 1.2 CV signs the concatenated handshake_messages themselves

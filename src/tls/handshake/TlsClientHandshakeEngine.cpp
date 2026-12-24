@@ -173,6 +173,10 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
             fail_local(TlsAlertDesc::InternalError);
             return;
         }
+        struct SecretWipeGuard {
+            TlsSecret &secret;
+            ~SecretWipeGuard() noexcept { secret.wipe(); }
+        } early_secret_guard{*early_secret};
         if (cfg_.keylog != nullptr) {
             cfg_.keylog(cfg_.keylog_ctx, kTlsKeylogLabelClientEarlyTraffic,
                         {hello_.client_random.data(), hello_.client_random.size()}, early_secret->bytes());
@@ -357,7 +361,9 @@ void TlsClientHandshakeEngine::handle_first_message(TlsHandshakeType type,
         }
         FIBER_ASSERT(cfg_.quic == nullptr); // QUIC pins 1.3 — the gate above fired
         // A 1.2 negotiation kills any PSK/0-RTT offer at the read point;
-        // the 1.2 sub-flow never sees the early window.
+        // wipe the PSK-seeded schedule immediately so early secrets never
+        // linger across the TLS 1.2 handshake.
+        sched_.reset();
         early_.closed = true;
         early_.write.reset();
         Tls12ClientHandshake::Mount mount{.ctx = ctx_, .cfg = cfg_, .hello = hello_, .out = out_};

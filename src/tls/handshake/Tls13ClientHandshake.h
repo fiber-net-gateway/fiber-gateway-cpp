@@ -158,13 +158,13 @@ private:
             return false;
         }
         TlsTrafficKeys &keys = *derived;
-        if (!fresh.init(suite_, TlsRecordProtectionKind::Tls13, {keys.key.data(), keys.key_len},
-                        {keys.iv.data(), keys.iv_len})
-                     .has_value()) {
+        const bool ok = fresh.init(suite_, TlsRecordProtectionKind::Tls13, {keys.key.data(), keys.key_len},
+                                   {keys.iv.data(), keys.iv_len})
+                                .has_value();
+        keys.wipe();
+        if (!ok) {
             return false;
         }
-        tls_secure_wipe(keys.key.data(), keys.key.size());
-        tls_secure_wipe(keys.iv.data(), keys.iv.size());
         slot = std::move(fresh);
         return true;
     }

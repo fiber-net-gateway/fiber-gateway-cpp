@@ -9,7 +9,8 @@
 namespace fiber::http {
 
 Http1Endpoint::Http1Endpoint(Options options) noexcept :
-    TcpEndpointBase(options.address, options.listen, options.tcp, options.tls), options_(std::move(options)) {}
+    TcpEndpointBase(options.address, options.listen, options.tcp, std::move(options.tls)),
+    options_(std::move(options)) {}
 
 common::IoResult<void> Http1Endpoint::on_start(Server &server) noexcept {
     auto started = TcpEndpointBase::on_start(server);
@@ -32,7 +33,7 @@ TcpEndpointWorkerBase *Http1Endpoint::make_worker(event::EventLoop &loop, std::s
 }
 
 net::TlsServerParam Http1Endpoint::make_tls_param() const noexcept {
-    net::TlsServerParam param = make_http1_server_tls_param(options_.tls);
+    net::TlsServerParam param = make_http1_server_tls_param(tls());
     param.ticket_service = ticket_service();
     return param;
 }

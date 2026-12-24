@@ -130,6 +130,10 @@ bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint
     if (!binder_key.has_value()) {
         return false;
     }
+    struct SecretWipeGuard {
+        TlsSecret &secret;
+        ~SecretWipeGuard() noexcept { secret.wipe(); }
+    } binder_key_guard{*binder_key};
     const std::size_t mac_len = binder_key->len();
     std::array<std::uint8_t, 64> digest{};
     TlsHash ch1_prefix;
@@ -178,13 +182,13 @@ bool tls_client_init_early_write(const TlsSessionOffer &session, const TlsSecret
         return false;
     }
     TlsTrafficKeys &keys = *derived;
-    if (!fresh.init(session.suite, TlsRecordProtectionKind::Tls13, {keys.key.data(), keys.key_len},
-                    {keys.iv.data(), keys.iv_len})
-                 .has_value()) {
+    const bool ok = fresh.init(session.suite, TlsRecordProtectionKind::Tls13, {keys.key.data(), keys.key_len},
+                               {keys.iv.data(), keys.iv_len})
+                            .has_value();
+    keys.wipe();
+    if (!ok) {
         return false;
     }
-    tls_secure_wipe(keys.key.data(), keys.key.size());
-    tls_secure_wipe(keys.iv.data(), keys.iv.size());
     write = std::move(fresh);
     return true;
 }

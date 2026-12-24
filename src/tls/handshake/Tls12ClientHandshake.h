@@ -138,12 +138,7 @@ private:
         return true;
     }
 
-    void wipe_kb12() noexcept {
-        tls_secure_wipe(kb12_.client.key.data(), kb12_.client.key.size());
-        tls_secure_wipe(kb12_.client.iv.data(), kb12_.client.iv.size());
-        tls_secure_wipe(kb12_.server.key.data(), kb12_.server.key.size());
-        tls_secure_wipe(kb12_.server.iv.data(), kb12_.server.iv.size());
-    }
+    void wipe_kb12() noexcept { kb12_.wipe(); }
 
     // ---- message handlers ----
 

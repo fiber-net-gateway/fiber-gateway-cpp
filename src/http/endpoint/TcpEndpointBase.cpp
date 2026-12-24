@@ -10,6 +10,8 @@
 #include <fiber/common/Assert.h>
 #include <fiber/tls/TlsTicketService.h>
 
+#include "tls/crypto/TlsCryptoPrimitives.h"
+
 namespace fiber::http {
 
 namespace {
@@ -45,7 +47,7 @@ int hex_digit(char c) noexcept {
 
 TcpEndpointBase::TcpEndpointBase(net::SocketAddress address, net::ListenOptions listen, net::TcpSocketOptions tcp,
                                  HttpServerTlsOptions tls) noexcept :
-    address_(address), listen_(listen), tcp_(tcp), tls_(std::move(std::move(tls))) {}
+    address_(address), listen_(listen), tcp_(tcp), tls_(std::move(tls)) {}
 
 void TcpEndpointWorkerBase::attach(TcpEndpointBase &endpoint, std::size_t index) noexcept {
     endpoint_ = &endpoint;
@@ -60,6 +62,17 @@ TcpEndpointWorkerBase::~TcpEndpointWorkerBase() {
 
 TcpEndpointBase::~TcpEndpointBase() {
     FIBER_ASSERT(std::all_of(workers_.begin(), workers_.end(), [](auto *worker) { return worker == nullptr; }));
+    wipe_ticket_keys();
+}
+
+void TcpEndpointBase::wipe_ticket_keys() noexcept {
+    for (HttpServerTlsTicketKey &key: tls_.ticket_keys) {
+        if (!key.key_hex.empty()) {
+            tls::tls_secure_wipe(key.key_hex.data(), key.key_hex.size());
+        }
+        key.key_hex.clear();
+    }
+    std::vector<HttpServerTlsTicketKey>{}.swap(tls_.ticket_keys);
 }
 
 common::IoResult<void> TcpEndpointBase::build_ticket_service() noexcept {
@@ -70,6 +83,14 @@ common::IoResult<void> TcpEndpointBase::build_ticket_service() noexcept {
         return std::unexpected(common::IoErr::Invalid);
     }
     std::array<tls::TlsTicketKeyMaterial, tls::TlsTicketService::kMaxKeys> material{};
+    struct MaterialWipeGuard {
+        std::array<tls::TlsTicketKeyMaterial, tls::TlsTicketService::kMaxKeys> &keys;
+        ~MaterialWipeGuard() noexcept {
+            for (tls::TlsTicketKeyMaterial &k: keys) {
+                tls::tls_secure_wipe(k.bytes.data(), k.bytes.size());
+            }
+        }
+    } material_guard{material};
     for (std::size_t i = 0; i < tls_.ticket_keys.size(); ++i) {
         const HttpServerTlsTicketKey &configured = tls_.ticket_keys[i];
         const std::string_view hex = configured.key_hex;
@@ -107,6 +128,7 @@ common::IoResult<void> TcpEndpointBase::build_ticket_service() noexcept {
         return std::unexpected(common::IoErr::Invalid);
     }
     ticket_service_ = std::move(service);
+    wipe_ticket_keys();
     return {};
 }
 

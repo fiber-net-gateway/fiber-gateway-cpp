@@ -339,12 +339,18 @@ std::size_t TlsTicketService::mint_thunk(void *ctx, const TlsTicketRequest &req,
     // client performs on the received NST, so both sides arrive at one key
     // with the master never leaving the mint moment.
     TlsSecret secret{};
+    struct SecretWipeGuard {
+        TlsSecret &secret;
+        ~SecretWipeGuard() noexcept { secret.wipe(); }
+    } secret_guard{secret};
     if (req.version == TlsProtocolVersion::Tls13) {
         if (req.resumption_master.size() != 32 && req.resumption_master.size() != 48) {
             return 0; // schedule contract guard (hash-len secrets only)
         }
         const std::array<std::uint8_t, 1> nonce{req.ticket_nonce};
-        auto psk = tls13_resumption_psk(TlsSecret::from_bytes(req.resumption_master), nonce);
+        TlsSecret master = TlsSecret::from_bytes(req.resumption_master);
+        auto psk = tls13_resumption_psk(master, nonce);
+        master.wipe();
         if (!psk.has_value()) {
             return 0;
         }
@@ -359,24 +365,29 @@ std::size_t TlsTicketService::mint_thunk(void *ctx, const TlsTicketRequest &req,
     }
 
     Writer payload;
+    struct PayloadWipeGuard {
+        Writer &payload;
+        ~PayloadWipeGuard() noexcept {
+            if (payload.n > 0) {
+                tls_secure_wipe(payload.buf.data(), payload.n);
+            }
+        }
+    } payload_guard{payload};
     if (!build_payload(payload, req, secret.bytes())) {
         return 0;
     }
     if (out.size() < kContainerHeaderLen + payload.n + kTagLen) {
-        tls_secure_wipe(payload.buf.data(), payload.n);
         return 0;
     }
 
     // Lock-free: the ring never changes after construction.
     const Key *key = self.mint_key(req.now_unix_ms);
     if (key == nullptr) {
-        tls_secure_wipe(payload.buf.data(), payload.n);
         return 0; // no key in its mint window — minting pauses (header note)
     }
 
     std::array<std::uint8_t, kNonceLen> nonce{};
     if (!tls_random_bytes(nonce)) {
-        tls_secure_wipe(payload.buf.data(), payload.n);
         return 0;
     }
     std::array<std::uint8_t, kMaxAadLen> aad{};
@@ -389,7 +400,6 @@ std::size_t TlsTicketService::mint_thunk(void *ctx, const TlsTicketRequest &req,
     const int sealed =
             EVP_AEAD_CTX_seal(&key->aead, out.data() + kContainerHeaderLen, &written, out.size() - kContainerHeaderLen,
                               nonce.data(), kNonceLen, payload.buf.data(), payload.n, aad.data(), aad_len);
-    tls_secure_wipe(payload.buf.data(), payload.n); // held the psk/master
     return sealed == 1 ? kContainerHeaderLen + written : 0;
 }
 
@@ -423,6 +433,15 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
     if (opened != 1) {
         return OpenStatus::Rejected; // tamper, wrong name, wrong key — no distinction
     }
+    struct PlainWipeGuard {
+        std::uint8_t *data;
+        std::size_t len;
+        ~PlainWipeGuard() noexcept {
+            if (len > 0) {
+                tls_secure_wipe(data, len);
+            }
+        }
+    } plain_guard{plain.data(), plain_len};
 
     Reader r{.data = {plain.data(), plain_len}};
     std::uint8_t kind = 0;
@@ -442,6 +461,7 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
         return OpenStatus::Rejected;
     }
     std::array<std::uint8_t, TlsSecret::kMaxLen> secret{};
+    PlainWipeGuard secret_guard{secret.data(), secret.size()};
     std::uint16_t suite = 0;
     std::uint8_t alpn_len = 0;
     std::uint32_t timeout_s = 0;
@@ -472,9 +492,6 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
     if (!r.empty()) {
         return OpenStatus::Rejected; // trailing bytes = not our format
     }
-    contents.secret = TlsSecret::from_bytes({secret.data(), secret_len});
-    tls_secure_wipe(secret.data(), secret_len);
-    tls_secure_wipe(plain.data(), plain_len);
     contents.suite = static_cast<TlsCipherSuiteId>(suite);
     contents.issued_ms = static_cast<std::int64_t>(issued_ms);
     contents.timeout_s = timeout_s;
@@ -486,6 +503,7 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
     if (elapsed_ms > static_cast<std::int64_t>(timeout_s) * 1000) {
         return OpenStatus::Expired;
     }
+    contents.secret = TlsSecret::from_bytes({secret.data(), secret_len});
     out = std::move(contents);
     return OpenStatus::Ok;
 }
@@ -514,6 +532,7 @@ bool TlsTicketService::lookup_thunk(void *ctx, std::span<const std::uint8_t> ide
     auto &self = *static_cast<TlsTicketService *>(ctx);
     TlsTicketContents &contents = t_staged_resumption;
     if (self.open(identity, name, now_unix_ms, contents) != OpenStatus::Ok) {
+        contents.secret.wipe();
         return false;
     }
     out.psk = contents.secret.bytes(); // 1.3: the derived PSK; 1.2: the master

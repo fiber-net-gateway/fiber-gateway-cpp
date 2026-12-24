@@ -1,5 +1,7 @@
 #include <fiber/tls/record/TlsRecordCipher.h>
 
+#include <openssl/mem.h>
+
 #include <cstring>
 #include <utility>
 
@@ -103,6 +105,7 @@ TlsRecordCipher::~TlsRecordCipher() {
     if (initialized_) {
         EVP_AEAD_CTX_cleanup(&aead_ctx_);
     }
+    OPENSSL_cleanse(iv_.data(), iv_.size());
 }
 
 // Move core: steal the raw bytes, then zero the source. A zeroed EVP_AEAD_CTX
@@ -116,7 +119,8 @@ void TlsRecordCipher::move_from(TlsRecordCipher &src) noexcept {
     explicit_nonce_len_ = src.explicit_nonce_len_;
     seq_ = src.seq_;
     initialized_ = src.initialized_;
-    std::memset(static_cast<void *>(&src.aead_ctx_), 0, sizeof src.aead_ctx_);
+    OPENSSL_cleanse(static_cast<void *>(&src.aead_ctx_), sizeof src.aead_ctx_);
+    OPENSSL_cleanse(src.iv_.data(), src.iv_.size());
     src.seq_ = 0;
     src.initialized_ = false;
 }

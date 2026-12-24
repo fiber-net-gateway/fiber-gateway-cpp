@@ -23,7 +23,6 @@ Tls12ServerHandshake::~Tls12ServerHandshake() {
     // moved-from (pre-wiped).
     master12_.wipe();
     wipe_kb12();
-    tls_secure_wipe(z12_.z.data(), z12_.z.size());
 }
 
 // =====================================================================
@@ -174,6 +173,7 @@ bool Tls12ServerHandshake::try_resume_12(const TlsClientHello &ch) noexcept {
     }
     suite_ = resumed.suite;
     kb12_ = keys.value();
+    keys->wipe();
     ems_negotiated_ = true; // the SH echoes what the minted session used
     ticket_wanted_ = minter_ != nullptr && minter_->mint != nullptr; // presenting the ticket IS a 5077 offer
     if (!resumed.alpn.empty()) {
@@ -526,7 +526,11 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    const TlsKxShared z = kx_.decap(cke.public_key);
+    TlsKxShared z = kx_.decap(cke.public_key);
+    struct KxWipeGuard {
+        TlsKxShared &shared;
+        ~KxWipeGuard() noexcept { shared.wipe(); }
+    } z_guard{z};
     kx_.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter); // length/point violations
@@ -536,7 +540,6 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    z12_ = z;
     if (!feed12(TlsHandshakeType::ClientKeyExchange, body)) {
         return;
     }
@@ -549,14 +552,14 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
     // excluded.
     if (ems_negotiated_) {
         snapshot12();
-        auto master = tls12_extended_master_secret(suite_, z12_.bytes(), {hash_buf_.data(), hash_len()});
+        auto master = tls12_extended_master_secret(suite_, z.bytes(), {hash_buf_.data(), hash_len()});
         if (!master.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
         master12_ = std::move(master).value();
     } else {
-        auto master = tls12_master_secret(suite_, z12_.bytes(), hello_.client_random, hello_.server_random);
+        auto master = tls12_master_secret(suite_, z.bytes(), hello_.client_random, hello_.server_random);
         if (!master.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
@@ -569,6 +572,7 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         return;
     }
     kb12_ = keys.value();
+    keys->wipe();
 
     st_ = peer_sent_cert12_ ? St::ExpectClientCv12 : St::ExpectClientCcs12;
 }

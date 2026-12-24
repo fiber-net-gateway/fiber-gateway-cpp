@@ -122,7 +122,11 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
 
     // ---- key exchange: stack local; destroyed right after SH encode ----
     TlsKeyExchange kx = TlsKeyExchange::create(group);
-    const TlsKxShared z = kx.encap(share.key_exchange);
+    TlsKxShared z = kx.encap(share.key_exchange);
+    struct KxWipeGuard {
+        TlsKxShared &shared;
+        ~KxWipeGuard() noexcept { shared.wipe(); }
+    } z_guard{z};
     switch (z.status) {
         case TlsKxStatus::Ok:
             break;
@@ -546,7 +550,11 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
     feed13(TlsHandshakeType::ClientHello, body);
 
     TlsKeyExchange kx = TlsKeyExchange::create(hrr_group_);
-    const TlsKxShared z = kx.encap(share.key_exchange);
+    TlsKxShared z = kx.encap(share.key_exchange);
+    struct KxWipeGuard {
+        TlsKxShared &shared;
+        ~KxWipeGuard() noexcept { shared.wipe(); }
+    } z_guard{z};
     switch (z.status) {
         case TlsKxStatus::Ok:
             break;
@@ -799,6 +807,7 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, TlsNamed
         st_ = St::WaitEndOfEarlyData;
         return;
     }
+    client_early_.wipe();
     if (cfg_.quic == nullptr && !swap_cipher(ctx_.read_cipher(), client_hs_)) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -984,6 +993,7 @@ void Tls13ServerHandshake::handle_end_of_early_data(std::span<const std::uint8_t
     }
     feed13(TlsHandshakeType::EndOfEarlyData, body);
     ctx_.disarm_early_data();
+    client_early_.wipe();
     if (!swap_cipher(ctx_.read_cipher(), client_hs_)) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -1093,6 +1103,10 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
     }
 
     // ---- Done ----
+    client_hs_.wipe();
+    server_hs_.wipe();
+    client_early_.wipe();
+    sched_.reset();
     out_.done = true;
     st_ = St::Done;
     // Reader bytes arriving after the client Fin stay buffered —

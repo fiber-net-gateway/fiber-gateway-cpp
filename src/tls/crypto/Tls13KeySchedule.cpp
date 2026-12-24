@@ -265,6 +265,7 @@ common::IoResult<TlsTrafficKeys> tls13_traffic_keys(const TlsSecret &secret, Tls
     keys.iv_len = 12;
     if (!expand_label({keys.key.data(), info.key_len}, info.hash, secret.bytes(), kLabelKey, {}) ||
         !expand_label(keys.iv, info.hash, secret.bytes(), kLabelIv, {})) {
+        keys.wipe();
         return std::unexpected(common::IoErr::Unknown);
     }
     return keys;
