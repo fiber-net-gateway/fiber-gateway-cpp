@@ -12,11 +12,7 @@
 #include <cstdint>
 #include <span>
 
-#include "../../common/IoError.h"
-
 namespace fiber::tls {
-
-class TlsKeySchedule13; // fills TlsSecret via from_bytes; no other writers
 
 // A keying-material value from the schedule (traffic secrets, master secrets,
 // PSKs). Capacity 48 covers SHA-384, the largest digest in scope. Move-only:
@@ -45,7 +41,6 @@ public:
     [[nodiscard]] static TlsSecret from_bytes(std::span<const std::uint8_t> src) noexcept;
 
 private:
-    friend class TlsKeySchedule13; // fills via from_bytes; no other writers
     std::array<std::uint8_t, kMaxLen> buf_{};
     std::uint8_t len_ = 0;
 };

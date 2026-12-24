@@ -43,7 +43,7 @@
 | #21 | 🟠 MEDIUM | 异常安全/UB | `noexcept` PEM 解析内调用可抛异常 `std::string`/`std::vector`；`sk_X509_push` 未检 OOM；`TlsTranscript12` 整数溢出/空 `memcpy` UB；`TlsAlpnList` 伪 `noexcept` move | ✅ 已修复 |
 | #22 | 🟠 MEDIUM | 密钥卫生 | 多处私钥/共享密钥/主密钥/traffic keys 释放前或错误路径未擦除（`TlsKxShared`/`TlsTrafficKeys`/`TlsConnectedState`/PEM 解码/1.2 回退） | ✅ 已修复 |
 | #23 | 🟡 LOW | 协议边界 | 若干 RFC 解码与状态机边界（ALPN 0 长度 + `memcmp` UB、SNI/PSK/KeyShare/RI 校验、fork 前 CCS、QUIC 回调次序、1.3 密钥边界尾随字节、票据回退契约不一致） | ✅ 已修复（#23.4 票据暂保持不变） |
-| #24 | 🟡 LOW | 布局/微优化/清理 | 删除死文件 `TlsSessionOps.h`；压缩 `TlsClientHello`/`TlsCertificate`/`TlsReadCursor` 填充与冗余字段；修复 `this->~T()` 移动赋值 UB；清理重复代码与微开销 | ⬜ 待修复 |
+| #24 | 🟡 LOW | 布局/微优化/清理 | 删除死文件 `TlsSessionOps.h`；压缩 `TlsClientHello`/`TlsCertificate`/`TlsReadCursor` 填充与冗余字段；修复 `this->~T()` 移动赋值 UB；清理重复代码与微开销 | ✅ 已修复 |
 
 ---
 
@@ -489,3 +489,10 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
    - `TlsSecret.h:14,18,48`：移除无用 `#include IoError.h` 与过时 `friend class TlsKeySchedule13`；
    - `TlsCipherSuites.h:30`：移除或标注未实现的 `TlsNamedGroup::Ffdhe2048`；
    - `TlsCryptoPrimitives.cpp:158-174`：移除 `tls_x25519_shared` 中多余的全零检查（BoringSSL 已内置），并在 `TlsHash::final()` 中清除 `inited_ = false`。
+
+> ✅ **已修复 2026-12-24**：
+> - 删除全仓零引用的死文件 `include/fiber/net/detail/TlsSessionOps.h`；
+> - `TlsRecordCipher`、`TlsCertificate`、`TlsTrustStore` 抽出私有 `cleanup()`，消除移动赋值中的 `this->~T()` UB；
+> - 重排结构体成员并清理冗余字段：`TlsClientHello`（360 B -> 304 B，移除未读的 `signature_algorithms_cert`/`record_size_limit`/`encrypt_then_mac`/`psk_binder_count` 并保留解码语法校验，新增直接提取的 `quic_transport_params`）、`TlsServerHello`（160 B -> 136 B）、`TlsEncryptedExtensions`（重排并直接提取 `quic_transport_params`，56 B）、`TlsCertificateRequest13`（移除恒真 `has_signature_algorithms`，56 B -> 48 B）、`TlsServerKeyExchange`（48 B -> 40 B）、`TlsServerParam`（保持 `int` 公开 ABI，88 B -> 80 B）、`TlsCertificate`（移除 `der_len_` 改用 `CRYPTO_BUFFER_len`，24 B -> 16 B；`TlsCertificateChain` 248 B -> 168 B）、`TlsReadCursor`（移除未用 `begin_` 并补全 `<span>`/移除 `<cstring>`，24 B -> 16 B）、`TlsTranscript13`/`TlsTranscript12` 复用 `TlsHash::algorithm()`/`initialized()`；
+> - 局部微优化与代码卫生：`TlsSuitePreference` 预计算 `inline constexpr kTlsSuitePreferenceChaChaFirst` 并把 `tls_has_aes_hardware()` 收口回 `TlsCryptoPrimitives`（消除 `__cxa_guard` 与 `TlsSuitePreference.cpp` 的 `<openssl/aead.h>` 依赖）；`TlsClientStaging` 复用 `server_ip` 避免重复 `IpAddress::parse`；`TlsCredential` `Content` 零拷贝已在 `#21` 完成（`File` 缺失仍保持单测契约 `IoErr::Invalid`）；`TlsServerHandshakeShared` 套件选择先过滤版本/认证类型再扫客户端列表，并复用 `TlsAlpnProtocolsView::contains`；`TlsHandshakeCodec` 合并 `extension_seen`/`ext_seen`、消除 `in.alpn` 三次遍历并在 CH/EE 解码中直接提取 `quic_transport_params`（调用方不再重扫 `extensions_block`）；`TlsTcpStream` 22 个单行透传方法内联至头文件；`Tls12ServerHandshake` 合并 `send_nst_ccs_finished_12` 消除重复代码；`Tls13ClientHandshake` 提取 `session_id_echo_ok`；补全 `TlsConnection`/`TlsServerHandshakeEngine`/`Tls13ServerHandshake` 的 `public common::NonMovable`；清理 `TlsSecret.h` 冗余 `#include` 与过时 `friend`；标注 `TlsNamedGroup::Ffdhe2048` 为未实现；移除 `tls_x25519_shared` 冗余全零比较并在 `TlsHash::final()`/`update()` 失败时清除 `inited_`；
+> - 新增回归单测 `tests/TlsAudit24Test.cpp`。

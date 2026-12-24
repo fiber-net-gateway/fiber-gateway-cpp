@@ -186,10 +186,10 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
     psk_dhe_ke_offered_ = tls_psk_modes_contains(ch.psk_key_exchange_modes, kTlsPskModePskDheKe);
 
     // pre_shared_key must be the CH's LAST extension and every identity must
-    // carry a binder (RFC 8446 §4.2.11). The decoder walks the extension body
-    // exactly, so "last" reduces to: the binders vector runs to the body end.
-    if (ch.psk_binder_block_offset + 2 + ch.psk_binders.size() != body.size() ||
-        ch.psk_identity_count != ch.psk_binder_count) {
+    // carry a binder (RFC 8446 §4.2.11). The decoder enforces identity_count ==
+    // binder_count and walks the extension body exactly, so "last" reduces to:
+    // the binders vector runs to the body end.
+    if (ch.psk_binder_block_offset + 2 + ch.psk_binders.size() != body.size()) {
         alert = TlsAlertDesc::IllegalParameter;
         return PskOutcome::Fatal;
     }
@@ -458,9 +458,8 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
         // ClientHello, so CH2 re-carries it; the QUIC layer overwrites its
         // CH1 copy (the span borrows the inbound stream — the callback
         // copies).
-        std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ch2.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
-            cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
+        if (ch2.has_quic_transport_params) {
+            cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, ch2.quic_transport_params);
         }
     }
 

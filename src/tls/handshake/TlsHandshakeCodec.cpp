@@ -23,8 +23,9 @@ namespace {
 
 inline constexpr std::size_t kMaxClientHelloExtensions = 64;
 
-[[nodiscard]] bool extension_seen(const std::array<std::uint16_t, kMaxClientHelloExtensions> &seen, std::size_t count,
-                                  std::uint16_t type) noexcept {
+template<std::size_t kCap>
+[[nodiscard]] bool ext_seen(const std::array<std::uint16_t, kCap> &seen, std::size_t count,
+                            std::uint16_t type) noexcept {
     for (std::size_t i = 0; i < count; ++i) {
         if (seen[i] == type) {
             return true;
@@ -94,13 +95,9 @@ parse_key_share_entries(std::span<const std::uint8_t> data) noexcept {
     TlsReadCursor walk(entries.data(), entries.size());
     while (!walk.empty()) {
         const auto group = walk.read_be16();
-        if (!group.has_value() || seen_count == seen_groups.size()) {
+        if (!group.has_value() || ext_seen(seen_groups, seen_count, group.value()) ||
+            seen_count == seen_groups.size()) {
             return std::unexpected(common::IoErr::Invalid);
-        }
-        for (std::size_t i = 0; i < seen_count; ++i) {
-            if (seen_groups[i] == group.value()) {
-                return std::unexpected(common::IoErr::Invalid);
-            }
         }
         seen_groups[seen_count++] = group.value();
         const auto key_len = walk.read_be16();
@@ -188,7 +185,6 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
     hello.psk_identities = identities.value();
     hello.psk_binders = binders.value();
     hello.psk_identity_count = identity_count;
-    hello.psk_binder_count = binder_count;
     return {};
 }
 
@@ -209,7 +205,7 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
         if (!has.value()) {
             break;
         }
-        if (extension_seen(seen, seen_count, view.type) || seen_count == seen.size()) {
+        if (ext_seen(seen, seen_count, view.type) || seen_count == seen.size()) {
             return std::unexpected(common::IoErr::Invalid);
         }
         seen[seen_count++] = view.type;
@@ -252,15 +248,11 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
                 hello.signature_algorithms = schemes.value();
                 break;
             }
-            case TlsExtensionType::SignatureAlgorithmsCert: {
-                const auto schemes = parse_u16_list(view.data);
-                if (!schemes.has_value()) {
+            case TlsExtensionType::SignatureAlgorithmsCert:
+                if (!parse_u16_list(view.data).has_value()) {
                     return std::unexpected(common::IoErr::Invalid);
                 }
-                hello.has_signature_algorithms_cert = true;
-                hello.signature_algorithms_cert = schemes.value();
                 break;
-            }
             case TlsExtensionType::KeyShare: {
                 const auto entries = parse_key_share_entries(view.data);
                 if (!entries.has_value()) {
@@ -302,15 +294,11 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
                 if (view.data.size() != 2) {
                     return std::unexpected(common::IoErr::Invalid);
                 }
-                hello.has_record_size_limit = true;
-                hello.record_size_limit =
-                        static_cast<std::uint16_t>((static_cast<std::uint16_t>(view.data[0]) << 8U) | view.data[1]);
                 break;
             case TlsExtensionType::EncryptThenMac:
                 if (!view.data.empty()) {
                     return std::unexpected(common::IoErr::Invalid);
                 }
-                hello.has_encrypt_then_mac = true;
                 break;
             case TlsExtensionType::ExtendedMasterSecret:
                 if (!view.data.empty()) {
@@ -325,6 +313,10 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
                 }
                 hello.has_renegotiation_info = true;
                 hello.renegotiation_info = view.data;
+                break;
+            case TlsExtensionType::QuicTransportParameters:
+                hello.has_quic_transport_params = true;
+                hello.quic_transport_params = view.data;
                 break;
             case TlsExtensionType::PreSharedKey:
                 if (!parse_pre_shared_key(view.data, body_start, hello).has_value()) {
@@ -501,17 +493,6 @@ private:
     std::uint8_t *pos_ = nullptr;
     std::uint8_t *end_ = nullptr;
 };
-
-template<std::size_t kCap>
-[[nodiscard]] bool ext_seen(const std::array<std::uint16_t, kCap> &seen, std::size_t count,
-                            std::uint16_t type) noexcept {
-    for (std::size_t i = 0; i < count; ++i) {
-        if (seen[i] == type) {
-            return true;
-        }
-    }
-    return false;
-}
 
 // SH/EE ALPN payload: ProtocolNameList with EXACTLY one non-empty name (the
 // server's selection; RFC 7301 §3.1 — servers must not send >1).
@@ -835,6 +816,10 @@ common::IoResult<void> tls_decode_encrypted_extensions(const std::uint8_t *body,
                 }
                 ee.has_early_data = true;
                 break;
+            case TlsExtensionType::QuicTransportParameters:
+                ee.has_quic_transport_params = true;
+                ee.quic_transport_params = view.data;
+                break;
             default:
                 break;
         }
@@ -923,6 +908,7 @@ common::IoResult<void> tls_decode_certificate_request_13(const std::uint8_t *bod
 
     std::array<std::uint16_t, kMaxEncryptedExtensionsEntries> seen{};
     std::size_t seen_count = 0;
+    bool has_signature_algorithms = false;
     TlsExtensionCursor walk(block.value());
     TlsExtensionView view;
     while (true) {
@@ -943,11 +929,11 @@ common::IoResult<void> tls_decode_certificate_request_13(const std::uint8_t *bod
             if (!schemes.has_value()) {
                 return std::unexpected(common::IoErr::Invalid);
             }
-            request.has_signature_algorithms = true;
+            has_signature_algorithms = true;
             request.signature_algorithms = schemes.value();
         }
     }
-    if (!request.has_signature_algorithms) {
+    if (!has_signature_algorithms) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -1090,7 +1076,14 @@ common::IoResult<void> tls_decode_server_key_exchange(const std::uint8_t *body, 
 
 // ---- encode ----
 
-common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &in) noexcept {
+namespace {
+
+struct ClientHelloSizing {
+    std::size_t total_len = 0;
+    std::size_t alpn_list_len = 0;
+};
+
+[[nodiscard]] common::IoResult<ClientHelloSizing> compute_client_hello_size(const TlsClientHelloInput &in) noexcept {
     // Contract checks (mirror the encoder's shape requirements).
     if (in.random.size() != 32 || in.session_id.size() > 32) {
         return std::unexpected(common::IoErr::Invalid);
@@ -1119,6 +1112,7 @@ common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &i
                                    (2 * in.cipher_suites.size()) + 1 + 1 +
                                    2; // header, fixed fields, compression [null], ext-block len
     std::size_t ext_block_len = 0;
+    std::size_t alpn_list_len = 0;
     if (!in.sni_host.empty()) {
         ext_block_len += 4 + 2 + 1 + 2 + in.sni_host.size();
     }
@@ -1132,14 +1126,13 @@ common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &i
         ext_block_len += 4 + in.session_ticket.size();
     }
     if (!in.alpn.empty()) {
-        std::size_t list = 0;
         for (const std::string_view name: in.alpn) {
-            if (name.empty() || name.size() > 0xFFU || 1 + name.size() > 0xFFFFU - 2U - list) {
+            if (name.empty() || name.size() > 0xFFU || 1 + name.size() > 0xFFFFU - 2U - alpn_list_len) {
                 return std::unexpected(common::IoErr::Invalid);
             }
-            list += 1 + name.size();
+            alpn_list_len += 1 + name.size();
         }
-        ext_block_len += 4 + 2 + list;
+        ext_block_len += 4 + 2 + alpn_list_len;
     }
     if (!in.cookie.empty()) {
         ext_block_len += 4 + 2 + in.cookie.size();
@@ -1177,16 +1170,27 @@ common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &i
     if (size - kTlsHandshakeHeaderSize > kTlsMaxHandshakeMessageSize) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    return size;
+    return ClientHelloSizing{.total_len = size, .alpn_list_len = alpn_list_len};
+}
+
+} // namespace
+
+common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &in) noexcept {
+    const auto sizing = compute_client_hello_size(in);
+    if (!sizing.has_value()) {
+        return std::unexpected(sizing.error());
+    }
+    return sizing->total_len;
 }
 
 common::IoResult<TlsClientHelloEncoded> tls_encode_client_hello(const TlsClientHelloInput &in,
                                                                 std::span<std::uint8_t> scratch) noexcept {
-    const auto size = tls_client_hello_size(in);
-    if (!size.has_value()) {
-        return std::unexpected(size.error());
+    const auto sizing = compute_client_hello_size(in);
+    if (!sizing.has_value()) {
+        return std::unexpected(sizing.error());
     }
-    if (scratch.size() < size.value()) {
+    const std::size_t total_len = sizing->total_len;
+    if (scratch.size() < total_len) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -1195,7 +1199,7 @@ common::IoResult<TlsClientHelloEncoded> tls_encode_client_hello(const TlsClientH
 
     // Handshake header + fixed ClientHello fields.
     if (!w.u8(static_cast<std::uint8_t>(TlsHandshakeType::ClientHello)) ||
-        !w.be24(static_cast<std::uint32_t>(size.value() - kTlsHandshakeHeaderSize)) ||
+        !w.be24(static_cast<std::uint32_t>(total_len - kTlsHandshakeHeaderSize)) ||
         !w.be16(static_cast<std::uint16_t>(TlsProtocolVersion::Tls12)) || !w.bytes(in.random) ||
         !w.u8(static_cast<std::uint8_t>(in.session_id.size())) || !w.bytes(in.session_id)) {
         return std::unexpected(common::IoErr::Invalid);
@@ -1214,7 +1218,7 @@ common::IoResult<TlsClientHelloEncoded> tls_encode_client_hello(const TlsClientH
 
     // Extension block: everything after this 2-byte length; the exact-size
     // precheck makes the prefix computable without backpatching.
-    const std::size_t ext_block_len = size.value() - w.offset() - 2;
+    const std::size_t ext_block_len = total_len - w.offset() - 2;
     if (!w.be16(static_cast<std::uint16_t>(ext_block_len))) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -1243,10 +1247,7 @@ common::IoResult<TlsClientHelloEncoded> tls_encode_client_hello(const TlsClientH
         }
     }
     if (!in.alpn.empty()) {
-        std::size_t list_len = 0;
-        for (const std::string_view name: in.alpn) {
-            list_len += 1 + name.size();
-        }
+        const std::size_t list_len = sizing->alpn_list_len;
         if (!w.ext(TlsExtensionType::Alpn, 2 + list_len) || !w.be16(static_cast<std::uint16_t>(list_len))) {
             return std::unexpected(common::IoErr::Invalid);
         }

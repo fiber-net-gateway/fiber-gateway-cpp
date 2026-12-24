@@ -45,8 +45,6 @@ public:
 
 private:
     TlsHash hash_;
-    TlsHashAlgorithm algo_ = TlsHashAlgorithm::Sha256;
-    bool inited_ = false;
 };
 
 // TLS 1.2 handshake transcript: running hash plus an OPTIONAL raw message
@@ -90,11 +88,9 @@ private:
     [[nodiscard]] bool reserve(std::size_t needed) noexcept;
 
     TlsHash hash_;
-    TlsHashAlgorithm algo_ = TlsHashAlgorithm::Sha256;
     std::uint8_t *buf_ = nullptr; // malloc'd; wiped then freed on release
     std::size_t buf_cap_ = 0;
     std::size_t buf_len_ = 0;
-    bool inited_ = false;
     bool keep_buffer_ = false;
 };
 

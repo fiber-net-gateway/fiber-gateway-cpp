@@ -24,16 +24,15 @@ bool tls_server_list_contains(std::span<const std::uint8_t> raw_list, std::uint1
 
 bool tls_server_suite_select(const TlsClientHello &ch, bool tls13, TlsCipherSuiteId &out) noexcept {
     for (const std::uint16_t raw: tls_effective_suite_order()) {
-        if (!tls_server_list_contains(ch.cipher_suites, raw)) {
-            continue;
-        }
         const auto suite = static_cast<TlsCipherSuiteId>(raw);
         const TlsSuiteInfo *info = tls_suite_info(suite);
         if (info == nullptr || info->is_tls13 != tls13) {
             continue;
         }
-        out = suite;
-        return true;
+        if (tls_server_list_contains(ch.cipher_suites, raw)) {
+            out = suite;
+            return true;
+        }
     }
     return false;
 }
@@ -61,16 +60,15 @@ bool tls_server_suite_select_12(const TlsClientHello &ch, const TlsPrivateKey &k
         return false; // no 1.2 registry entry signs with Ed25519
     }
     for (const std::uint16_t raw: tls_effective_suite_order()) {
-        if (!tls_server_list_contains(ch.cipher_suites, raw)) {
-            continue;
-        }
         const auto suite = static_cast<TlsCipherSuiteId>(raw);
         const TlsSuiteInfo *info = tls_suite_info(suite);
         if (info == nullptr || info->is_tls13 || suite_auth(suite) != auth) {
             continue;
         }
-        out = suite;
-        return true;
+        if (tls_server_list_contains(ch.cipher_suites, raw)) {
+            out = suite;
+            return true;
+        }
     }
     return false;
 }
@@ -90,50 +88,21 @@ TlsServerAlpnResult tls_server_alpn_select(const TlsServerConfig &cfg, const Tls
     if (cfg.alpn.empty() || !ch.has_alpn) {
         return TlsServerAlpnResult::None;
     }
+    const TlsAlpnProtocolsView offered(ch.alpn_list);
     // Server preference order (RFC 7301 §3.2: the server picks).
     for (const std::string_view want: cfg.alpn) {
-        if (want.empty()) {
-            continue;
-        }
-        // Walk the client's ProtocolNameList for this protocol.
-        const std::uint8_t *p = ch.alpn_list.data();
-        const std::uint8_t *const end = p + ch.alpn_list.size();
-        while (p < end) {
-            const std::uint16_t name_len = *p++;
-            if (std::cmp_greater(name_len, end - p)) {
-                return TlsServerAlpnResult::None; // malformed list — treat as not offered
-            }
-            if (name_len == want.size() && std::string_view{reinterpret_cast<const char *>(p), name_len} == want) {
-                out = want;
-                return TlsServerAlpnResult::Matched;
-            }
-            p += name_len;
+        if (offered.contains(want)) {
+            out = want;
+            return TlsServerAlpnResult::Matched;
         }
     }
     return TlsServerAlpnResult::Failed;
 }
 
-// Does the CH's ProtocolNameList still offer `proto`? A malformed list
-// counts as not offered (mirrors tls_server_alpn_select's walk). Used by the
-// resumption paths: a ticket's early_alpn binds only while the client keeps
-// offering it.
+// Does the CH's ProtocolNameList still offer `proto`? Used by the resumption
+// paths: a ticket's early_alpn binds only while the client keeps offering it.
 bool tls_ch_offers_alpn(const TlsClientHello &ch, std::string_view proto) noexcept {
-    if (!ch.has_alpn || proto.empty()) {
-        return false;
-    }
-    const std::uint8_t *p = ch.alpn_list.data();
-    const std::uint8_t *const end = p + ch.alpn_list.size();
-    while (p < end) {
-        const std::uint16_t name_len = *p++;
-        if (std::cmp_greater(name_len, end - p)) {
-            return false;
-        }
-        if (name_len == proto.size() && std::string_view{reinterpret_cast<const char *>(p), name_len} == proto) {
-            return true;
-        }
-        p += name_len;
-    }
-    return false;
+    return ch.has_alpn && TlsAlpnProtocolsView(ch.alpn_list).contains(proto);
 }
 
 bool tls_server_cv_scheme_select(const TlsPrivateKey &key, const TlsClientHello &ch, TlsProtocolVersion version,

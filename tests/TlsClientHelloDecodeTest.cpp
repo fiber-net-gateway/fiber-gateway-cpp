@@ -221,23 +221,17 @@ TEST_F(TlsClientHelloDecodeTest, FullParseExtractsEveryField) {
     EXPECT_EQ(hello.supported_groups.size(), 4U);
     EXPECT_TRUE(hello.has_signature_algorithms);
     EXPECT_EQ(hello.signature_algorithms.size(), 6U);
-    EXPECT_TRUE(hello.has_signature_algorithms_cert);
-    EXPECT_EQ(hello.signature_algorithms_cert.size(), 2U);
     EXPECT_TRUE(hello.has_key_share);
     EXPECT_TRUE(hello.has_alpn);
     EXPECT_TRUE(hello.has_psk_key_exchange_modes);
     EXPECT_TRUE(hello.has_early_data);
     EXPECT_TRUE(hello.has_session_ticket);
     EXPECT_EQ(hello.session_ticket.size(), 2U);
-    EXPECT_TRUE(hello.has_record_size_limit);
-    EXPECT_EQ(hello.record_size_limit, 0x4001);
-    EXPECT_TRUE(hello.has_encrypt_then_mac);
     EXPECT_TRUE(hello.has_extended_master_secret);
     EXPECT_TRUE(hello.has_renegotiation_info);
 
     EXPECT_TRUE(hello.has_pre_shared_key);
     EXPECT_EQ(hello.psk_identity_count, 1U);
-    EXPECT_EQ(hello.psk_binder_count, 1U);
     EXPECT_EQ(hello.psk_identities.size(), 10U); // u16 len + 4 identity + u32 age
     EXPECT_EQ(hello.psk_binders.size(), 33U); // u8 len + 32 bytes
 

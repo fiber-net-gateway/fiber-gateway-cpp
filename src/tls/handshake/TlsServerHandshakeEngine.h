@@ -45,7 +45,7 @@
 
 namespace fiber::tls {
 
-class TlsServerHandshakeEngine final : public common::NonCopyable, common::NonMovable {
+class TlsServerHandshakeEngine final : public common::NonCopyable, public common::NonMovable {
 public:
     enum class Event : std::uint8_t { None, HandshakeDone, Failed }; // as in 06
 

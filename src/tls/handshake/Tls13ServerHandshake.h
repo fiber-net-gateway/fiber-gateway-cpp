@@ -35,7 +35,7 @@
 
 namespace fiber::tls {
 
-class Tls13ServerHandshake final : public common::NonCopyable, common::NonMovable {
+class Tls13ServerHandshake final : public common::NonCopyable, public common::NonMovable {
 public:
     // Borrowed from the outer engine — every member outlives the sub.
     struct Mount {

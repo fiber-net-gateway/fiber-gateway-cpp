@@ -19,28 +19,16 @@ constexpr std::size_t kMaxHandshakeBodyLen = 0xFFFFFFU;
 
 } // namespace
 
-bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept {
-    inited_ = false;
-    if (!hash_.init(hash)) {
-        return false;
-    }
-    algo_ = hash;
-    inited_ = true;
-    return true;
-}
+bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept { return hash_.init(hash); }
 
 bool TlsTranscript13::update(std::span<const std::uint8_t> message) noexcept {
-    if (!inited_) {
+    if (!hash_.initialized()) {
         return false;
     }
     if (message.empty()) {
         return true;
     }
-    if (!hash_.update(message)) {
-        inited_ = false; // poison: see TlsTranscript12::update
-        return false;
-    }
-    return true;
+    return hash_.update(message);
 }
 
 bool TlsTranscript13::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
@@ -52,7 +40,7 @@ bool TlsTranscript13::update_message(TlsHandshakeType type, std::span<const std:
 }
 
 bool TlsTranscript13::snapshot_digest(std::span<std::uint8_t> out) const noexcept {
-    if (!inited_ || out.size() != tls_hash_len(algo_)) {
+    if (!hash_.initialized() || out.size() != tls_hash_len(hash_.algorithm())) {
         return false;
     }
     TlsHash snapshot = hash_; // final() is destructive; copy keeps the running state
@@ -62,34 +50,34 @@ bool TlsTranscript13::snapshot_digest(std::span<std::uint8_t> out) const noexcep
 TlsTranscript13 TlsTranscript13::fork() const noexcept { return *this; }
 
 bool TlsTranscript13::restart_message_hash() noexcept {
-    if (!inited_) {
+    if (!hash_.initialized()) {
         return false;
     }
-    inited_ = false;
+    const TlsHashAlgorithm algo = hash_.algorithm();
     std::array<std::uint8_t, 64> digest{}; // EVP_MAX_MD_SIZE
     if (!hash_.final(digest)) {
         return false;
     }
-    const std::size_t len = tls_hash_len(algo_);
-    if (!hash_.init(algo_)) {
+    const std::size_t len = tls_hash_len(algo);
+    if (!hash_.init(algo)) {
         return false;
     }
     const std::uint8_t header[kTlsHandshakeHeaderSize] = {static_cast<std::uint8_t>(TlsHandshakeType::MessageHash),
                                                           0x00, 0x00, static_cast<std::uint8_t>(len)};
     if (!hash_.update(header) || !hash_.update({digest.data(), len})) {
+        hash_.reset();
         return false;
     }
-    inited_ = true;
     return true;
 }
 
 TlsTranscript12::TlsTranscript12(TlsTranscript12 &&other) noexcept :
-    hash_(other.hash_), algo_(other.algo_), buf_(other.buf_), buf_cap_(other.buf_cap_), buf_len_(other.buf_len_),
-    inited_(other.inited_), keep_buffer_(other.keep_buffer_) {
+    hash_(other.hash_), buf_(other.buf_), buf_cap_(other.buf_cap_), buf_len_(other.buf_len_),
+    keep_buffer_(other.keep_buffer_) {
+    other.hash_.reset();
     other.buf_ = nullptr;
     other.buf_cap_ = 0;
     other.buf_len_ = 0;
-    other.inited_ = false;
     other.keep_buffer_ = false;
 }
 
@@ -97,16 +85,14 @@ TlsTranscript12 &TlsTranscript12::operator=(TlsTranscript12 &&other) noexcept {
     if (this != &other) {
         release();
         hash_ = other.hash_;
-        algo_ = other.algo_;
         buf_ = other.buf_;
         buf_cap_ = other.buf_cap_;
         buf_len_ = other.buf_len_;
-        inited_ = other.inited_;
         keep_buffer_ = other.keep_buffer_;
+        other.hash_.reset();
         other.buf_ = nullptr;
         other.buf_cap_ = 0;
         other.buf_len_ = 0;
-        other.inited_ = false;
         other.keep_buffer_ = false;
     }
     return *this;
@@ -164,18 +150,15 @@ bool TlsTranscript12::reserve(std::size_t needed) noexcept {
 bool TlsTranscript12::init(TlsHashAlgorithm hash, bool keep_buffer) noexcept {
     release();
     if (!hash_.init(hash)) {
-        inited_ = false;
         keep_buffer_ = false;
         return false;
     }
-    algo_ = hash;
-    inited_ = true;
     keep_buffer_ = keep_buffer;
     return true;
 }
 
 bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
-    if (!inited_) {
+    if (!hash_.initialized()) {
         return false;
     }
     if (message.empty()) {
@@ -189,10 +172,8 @@ bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
         return false;
     }
     if (!hash_.update(message)) {
-        // The running hash state is no longer trustworthy: poison the
-        // transcript so every later update/snapshot fails instead of
-        // producing a digest over a silently truncated transcript.
-        inited_ = false;
+        // TlsHash::update poisons hash_ on failure so later update/snapshot
+        // calls fail instead of digesting a silently truncated transcript.
         return false;
     }
     if (keep_buffer_) {
@@ -203,7 +184,7 @@ bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
 }
 
 bool TlsTranscript12::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
-    if (!inited_ || body.size() > kMaxHandshakeBodyLen) {
+    if (!hash_.initialized() || body.size() > kMaxHandshakeBodyLen) {
         return false;
     }
     const std::size_t total = kTlsHandshakeHeaderSize + body.size();
@@ -212,7 +193,7 @@ bool TlsTranscript12::update_message(TlsHandshakeType type, std::span<const std:
     }
     const auto header = encode_handshake_header(type, body.size());
     if (!hash_.update(header) || (!body.empty() && !hash_.update(body))) {
-        inited_ = false;
+        hash_.reset();
         return false;
     }
     if (keep_buffer_) {
@@ -227,7 +208,7 @@ bool TlsTranscript12::update_message(TlsHandshakeType type, std::span<const std:
 }
 
 bool TlsTranscript12::snapshot_digest(std::span<std::uint8_t> out) const noexcept {
-    if (!inited_ || out.size() != tls_hash_len(algo_)) {
+    if (!hash_.initialized() || out.size() != tls_hash_len(hash_.algorithm())) {
         return false;
     }
     TlsHash snapshot = hash_;

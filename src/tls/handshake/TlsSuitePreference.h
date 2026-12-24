@@ -49,11 +49,16 @@ tls_suites_chacha_first(std::array<std::uint16_t, 9> order) noexcept {
     return out;
 }
 
+// Precomputed ChaCha-first permutation of kTlsSuitePreference (zero runtime
+// initialization or __cxa_guard overhead).
+inline constexpr std::array<std::uint16_t, 9> kTlsSuitePreferenceChaChaFirst =
+        tls_suites_chacha_first(kTlsSuitePreference);
+
 // The effective order at runtime: kTlsSuitePreference where AES-GCM is
-// hardware-accelerated, its ChaCha-first permutation otherwise. Computed
-// once; both the CH offer and the server preference walk negotiate in this
-// order (mirrors BoringSSL: handshake_client.cc kCiphersNoAESHardware,
-// ssl_cipher.cc's has_aes_hw list ordering).
+// hardware-accelerated, kTlsSuitePreferenceChaChaFirst otherwise. Both the CH
+// offer and the server preference walk negotiate in this order (mirrors
+// BoringSSL: handshake_client.cc kCiphersNoAESHardware, ssl_cipher.cc's
+// has_aes_hw list ordering).
 [[nodiscard]] const std::array<std::uint16_t, 9> &tls_effective_suite_order() noexcept;
 
 } // namespace fiber::tls

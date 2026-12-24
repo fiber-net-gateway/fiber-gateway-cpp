@@ -34,15 +34,19 @@ common::IoResult<void> TlsClientStager::stage(const TlsClientParam &param, tls::
             trust_store = *system_store;
         }
         cfg.trust = &trust_store->tls_store();
-        const std::string_view verify_name = param.verify_name.empty() ? param.server_name : param.verify_name;
-        IpAddress verify_ip{};
-        if (!verify_name.empty() && IpAddress::parse(verify_name, verify_ip)) {
-            std::memcpy(ip_bytes.data(), verify_ip.data(), verify_ip.byte_size());
-            cfg.verify_ip = {ip_bytes.data(), verify_ip.byte_size()};
-        } else if (!verify_name.empty()) {
-            cfg.check_host = verify_name;
-        } else {
+        const bool reuse_server_name = param.verify_name.empty();
+        const std::string_view verify_name = reuse_server_name ? param.server_name : param.verify_name;
+        if (verify_name.empty()) {
             return std::unexpected(common::IoErr::Invalid);
+        }
+        IpAddress verify_ip{};
+        const bool verify_is_ip = reuse_server_name ? server_name_is_ip : IpAddress::parse(verify_name, verify_ip);
+        if (verify_is_ip) {
+            const IpAddress &resolved_ip = reuse_server_name ? server_ip : verify_ip;
+            std::memcpy(ip_bytes.data(), resolved_ip.data(), resolved_ip.byte_size());
+            cfg.verify_ip = {ip_bytes.data(), resolved_ip.byte_size()};
+        } else {
+            cfg.check_host = verify_name;
         }
     } else {
         cfg.verify_peer = false;

@@ -60,7 +60,7 @@ namespace fiber::tls {
 
 enum class TlsConnectionRole : std::uint8_t { Client, Server };
 
-class TlsConnection final : public common::NonCopyable, common::NonMovable {
+class TlsConnection final : public common::NonCopyable, public common::NonMovable {
 public:
     // read()/take() outcome. Ok always delivered > 0 bytes; NeedMore means
     // no complete record yet (feed more); PeerClosed/Fatal are latched

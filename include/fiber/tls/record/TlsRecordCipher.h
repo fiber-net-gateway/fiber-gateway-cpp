@@ -173,6 +173,7 @@ public:
 
 private:
     friend struct TlsRecordCipherTestAccess;
+    void cleanup() noexcept;
     void move_from(TlsRecordCipher &src) noexcept;
 
     EVP_AEAD_CTX aead_ctx_{}; // zeroed == uninitialized; cleanup-safe

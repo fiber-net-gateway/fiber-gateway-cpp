@@ -3,8 +3,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <expected>
+#include <span>
 
 #include "../../common/IoError.h"
 
@@ -15,12 +15,10 @@ namespace fiber::tls {
 // no allocations, no exceptions.
 class TlsReadCursor {
 public:
-    TlsReadCursor(const std::uint8_t *data, std::size_t len) noexcept : begin_(data), pos_(data), end_(data + len) {}
+    TlsReadCursor(const std::uint8_t *data, std::size_t len) noexcept : pos_(data), end_(data + len) {}
 
-    [[nodiscard]] const std::uint8_t *begin() const noexcept { return begin_; }
     [[nodiscard]] const std::uint8_t *pos() const noexcept { return pos_; }
     [[nodiscard]] const std::uint8_t *end() const noexcept { return end_; }
-    [[nodiscard]] std::size_t offset() const noexcept { return static_cast<std::size_t>(pos_ - begin_); }
     [[nodiscard]] std::size_t remaining() const noexcept { return static_cast<std::size_t>(end_ - pos_); }
     [[nodiscard]] bool empty() const noexcept { return pos_ == end_; }
 
@@ -79,7 +77,6 @@ public:
     }
 
 private:
-    const std::uint8_t *begin_ = nullptr;
     const std::uint8_t *pos_ = nullptr;
     const std::uint8_t *end_ = nullptr;
 };

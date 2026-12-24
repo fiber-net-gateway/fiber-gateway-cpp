@@ -169,6 +169,8 @@ private:
     void handle_client_key_exchange_12(std::span<const std::uint8_t> body) noexcept; // z + master + keys
     void handle_client_certificate_verify_12(std::span<const std::uint8_t> body) noexcept; // mTLS
     void handle_client_finished_12(std::span<const std::uint8_t> body) noexcept;
+    [[nodiscard]] bool send_nst_ccs_finished_12(TlsHandshakeFlightBuffer *plaintext_flight,
+                                                std::span<std::uint8_t> scratch) noexcept;
     [[nodiscard]] bool send_final_flight_12() noexcept; // [NST] CCS Fin (raises its own alerts)
     void finish_1_2() noexcept; // Done
 };

@@ -94,9 +94,10 @@ private:
                                                                   std::span<const std::uint8_t> /*ip*/,
                                                                   std::int64_t /*now_unix_ms*/) noexcept;
 
+    void cleanup() noexcept;
+
     void *x509_ = nullptr; // X509*, owning reference
     void *der_buf_ = nullptr; // CRYPTO_BUFFER*, owning reference (x509_ holds another)
-    std::uint32_t der_len_ = 0;
 };
 
 // A leaf-first certificate chain (leaf at [0]). Loading only — no structural
@@ -167,6 +168,8 @@ private:
                                                                   TlsCertPurpose /*purpose*/, std::string_view /*host*/,
                                                                   std::span<const std::uint8_t> /*ip*/,
                                                                   std::int64_t /*now_unix_ms*/) noexcept;
+
+    void cleanup() noexcept;
 
     void *store_ = nullptr; // X509_STORE*
 };

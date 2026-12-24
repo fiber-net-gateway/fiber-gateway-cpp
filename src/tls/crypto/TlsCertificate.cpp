@@ -192,34 +192,34 @@ void raw_cert_free(RawCert &raw) noexcept {
 
 // ---- TlsCertificate ----
 
-TlsCertificate::TlsCertificate(TlsCertificate &&other) noexcept :
-    x509_(other.x509_), der_buf_(other.der_buf_), der_len_(other.der_len_) {
+void TlsCertificate::cleanup() noexcept {
+    if (x509_ != nullptr) {
+        X509_free(static_cast<X509 *>(x509_));
+        x509_ = nullptr;
+    }
+    if (der_buf_ != nullptr) {
+        CRYPTO_BUFFER_free(static_cast<CRYPTO_BUFFER *>(der_buf_));
+        der_buf_ = nullptr;
+    }
+}
+
+TlsCertificate::TlsCertificate(TlsCertificate &&other) noexcept : x509_(other.x509_), der_buf_(other.der_buf_) {
     other.x509_ = nullptr;
     other.der_buf_ = nullptr;
-    other.der_len_ = 0;
 }
 
 TlsCertificate &TlsCertificate::operator=(TlsCertificate &&other) noexcept {
     if (this != &other) {
-        this->~TlsCertificate();
+        cleanup();
         x509_ = other.x509_;
         der_buf_ = other.der_buf_;
-        der_len_ = other.der_len_;
         other.x509_ = nullptr;
         other.der_buf_ = nullptr;
-        other.der_len_ = 0;
     }
     return *this;
 }
 
-TlsCertificate::~TlsCertificate() {
-    if (x509_ != nullptr) {
-        X509_free(static_cast<X509 *>(x509_));
-    }
-    if (der_buf_ != nullptr) {
-        CRYPTO_BUFFER_free(static_cast<CRYPTO_BUFFER *>(der_buf_));
-    }
-}
+TlsCertificate::~TlsCertificate() { cleanup(); }
 
 common::IoResult<TlsCertificate> TlsCertificate::parse_der(std::span<const std::uint8_t> der) noexcept {
     auto raw = parse_raw(der);
@@ -235,13 +235,13 @@ common::IoResult<TlsCertificate> TlsCertificate::parse_der(std::span<const std::
     TlsCertificate cert;
     cert.x509_ = raw->x509;
     cert.der_buf_ = raw->buf;
-    cert.der_len_ = static_cast<std::uint32_t>(der.size());
     return cert;
 }
 
 std::span<const std::uint8_t> TlsCertificate::der() const noexcept {
     FIBER_ASSERT(der_buf_ != nullptr);
-    return {static_cast<const std::uint8_t *>(CRYPTO_BUFFER_data(static_cast<CRYPTO_BUFFER *>(der_buf_))), der_len_};
+    const auto *buf = static_cast<const CRYPTO_BUFFER *>(der_buf_);
+    return {CRYPTO_BUFFER_data(buf), CRYPTO_BUFFER_len(buf)};
 }
 
 common::IoResult<TlsPublicKeyView> TlsCertificate::public_key() const noexcept {
@@ -354,22 +354,25 @@ std::span<const TlsCertificate> TlsCertificateChain::intermediates() const noexc
 
 // ---- TlsTrustStore ----
 
+void TlsTrustStore::cleanup() noexcept {
+    if (store_ != nullptr) {
+        X509_STORE_free(static_cast<X509_STORE *>(store_));
+        store_ = nullptr;
+    }
+}
+
 TlsTrustStore::TlsTrustStore(TlsTrustStore &&other) noexcept : store_(other.store_) { other.store_ = nullptr; }
 
 TlsTrustStore &TlsTrustStore::operator=(TlsTrustStore &&other) noexcept {
     if (this != &other) {
-        this->~TlsTrustStore();
+        cleanup();
         store_ = other.store_;
         other.store_ = nullptr;
     }
     return *this;
 }
 
-TlsTrustStore::~TlsTrustStore() {
-    if (store_ != nullptr) {
-        X509_STORE_free(static_cast<X509_STORE *>(store_));
-    }
-}
+TlsTrustStore::~TlsTrustStore() { cleanup(); }
 
 namespace {
 

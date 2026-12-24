@@ -1,5 +1,6 @@
 #include "TlsCryptoPrimitives.h"
 
+#include <openssl/aead.h>
 #include <openssl/curve25519.h>
 #include <openssl/digest.h>
 #include <openssl/ec.h>
@@ -31,6 +32,8 @@ void drain_errors() noexcept { ERR_clear_error(); }
 } // namespace
 
 std::size_t tls_hash_len(TlsHashAlgorithm hash) noexcept { return hash == TlsHashAlgorithm::Sha256 ? 32 : 48; }
+
+bool tls_has_aes_hardware() noexcept { return EVP_has_aes_hardware() != 0; }
 
 bool tls_hkdf_extract(std::span<std::uint8_t> prk_out, TlsHashAlgorithm hash, std::span<const std::uint8_t> ikm,
                       std::span<const std::uint8_t> salt) noexcept {
@@ -154,6 +157,7 @@ bool TlsHash::update(std::span<const std::uint8_t> data) noexcept {
     const int ok = hash_ == TlsHashAlgorithm::Sha256 ? SHA256_Update(&ctx_.sha256, data.data(), data.size())
                                                      : SHA384_Update(&ctx_.sha384, data.data(), data.size());
     if (ok != 1) {
+        inited_ = false;
         drain_errors();
         return false;
     }
@@ -163,6 +167,7 @@ bool TlsHash::update(std::span<const std::uint8_t> data) noexcept {
 bool TlsHash::final(std::span<std::uint8_t> out) noexcept {
     FIBER_ASSERT(inited_);
     FIBER_ASSERT(out.size() >= tls_hash_len(hash_));
+    inited_ = false;
     const int ok = hash_ == TlsHashAlgorithm::Sha256 ? SHA256_Final(out.data(), &ctx_.sha256)
                                                      : SHA384_Final(out.data(), &ctx_.sha384);
     if (ok != 1) {
@@ -192,15 +197,9 @@ void tls_x25519_keypair(std::uint8_t out_public[32], std::uint8_t out_private[32
 
 bool tls_x25519_shared(std::uint8_t out_shared[32], const std::uint8_t private_key[32],
                        const std::uint8_t peer_public[32]) noexcept {
+    // BoringSSL's X25519 already rejects all-zero outputs (RFC 7748 §6.1
+    // small-order points) in constant time and returns 0.
     if (X25519(out_shared, private_key, peer_public) != 1) {
-        return false;
-    }
-    // RFC 7748 §6.1: an all-zero shared secret means the peer's public key is
-    // a small-order point. BoringSSL's X25519 reports success for those, so
-    // the rejection lives here, in constant time.
-    static const std::uint8_t kZero[32] = {};
-    if (tls_constant_time_equal(std::span<const std::uint8_t>(out_shared, 32),
-                                std::span<const std::uint8_t>(kZero, 32))) {
         tls_secure_wipe(out_shared, 32);
         return false;
     }

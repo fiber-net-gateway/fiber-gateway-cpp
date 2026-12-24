@@ -159,11 +159,6 @@ struct TlsServerParam {
     ConfigureTlsCallback configure_callback = nullptr;
     void *configure_ctx = nullptr;
     const TrustStore *trust_store = nullptr;
-    TlsClientCertificateMode client_certificate_mode = TlsClientCertificateMode::None;
-    std::span<const std::string_view> alpn{};
-    int min_version = 0x0303; // TLS 1.2
-    int max_version = 0x0304; // TLS 1.3
-    bool enable_early_data = false;
     // Stateless session tickets (09 §6): non-null wires the service's minter
     // and lookup into the handshake — the server then sends NewSessionTickets
     // (1.3) / session tickets (1.2) and resumes from presented ones. Null (the
@@ -178,6 +173,11 @@ struct TlsServerParam {
     // co_returns.
     tls::TlsKeylogCallback keylog = nullptr;
     void *keylog_ctx = nullptr;
+    std::span<const std::string_view> alpn{};
+    int min_version = 0x0303; // TLS 1.2
+    int max_version = 0x0304; // TLS 1.3
+    TlsClientCertificateMode client_certificate_mode = TlsClientCertificateMode::None;
+    bool enable_early_data = false;
 
     [[nodiscard]] bool enabled() const noexcept { return configure_callback != nullptr; }
 };

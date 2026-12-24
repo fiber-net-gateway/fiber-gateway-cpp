@@ -292,9 +292,8 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
             }
             // 0x39 extraction (10 §5): deliver transport parameters only after
             // version, compression, and QUIC session-id gates have passed.
-            std::span<const std::uint8_t> params{};
-            if (tls_find_extension_payload(ch.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
-                cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
+            if (ch.has_quic_transport_params) {
+                cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, ch.quic_transport_params);
             }
         }
         auto &sub = flow_.emplace<Tls13ServerHandshake>(Tls13ServerHandshake::Mount{.ctx = ctx_,

@@ -531,7 +531,6 @@ TEST(CertificateRequestDecode, Tls13RequiresSignatureAlgorithms) {
     TlsCertificateRequest13 out;
     ASSERT_TRUE(tls_decode_certificate_request_13(body.data(), body.size(), out).has_value());
     EXPECT_EQ(out.certificate_request_context, "a");
-    EXPECT_TRUE(out.has_signature_algorithms);
     EXPECT_EQ(out.signature_algorithms.size(), 4U); // raw u16 list
     EXPECT_EQ(out.signature_algorithms.data(), body.data() + 2 + 2 + 6); // borrows body
 }
@@ -744,7 +743,6 @@ TEST_F(ClientHelloEncodeTest, RoundTripsThroughTheDecoder) {
     EXPECT_TRUE(hello.has_early_data);
     EXPECT_TRUE(hello.has_pre_shared_key);
     EXPECT_EQ(hello.psk_identity_count, 1U);
-    EXPECT_EQ(hello.psk_binder_count, 1U);
 
     // supported_versions: fixed [0x0304, 0x0303] offer
     EXPECT_TRUE(hello.has_supported_versions);
@@ -1199,7 +1197,6 @@ TEST(ServerFlightEncode, CertificateRequestRoundTrip) {
     TlsCertificateRequest13 req13{};
     ASSERT_TRUE(tls_decode_certificate_request_13(scratch.data() + 4, len13.value() - 4, req13).has_value());
     EXPECT_TRUE(req13.certificate_request_context.empty());
-    EXPECT_TRUE(req13.has_signature_algorithms);
     ASSERT_EQ(req13.signature_algorithms.size(), 6U);
     EXPECT_EQ(req13.signature_algorithms[0], 0x04);
     EXPECT_EQ(req13.signature_algorithms[1], 0x03);

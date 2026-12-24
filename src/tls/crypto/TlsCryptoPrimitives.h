@@ -30,6 +30,9 @@ namespace fiber::tls {
 // Digest size in bytes (32 / 48).
 [[nodiscard]] std::size_t tls_hash_len(TlsHashAlgorithm hash) noexcept;
 
+// True when this CPU accelerates AES-GCM (BoringSSL's library-cached probe).
+[[nodiscard]] bool tls_has_aes_hardware() noexcept;
+
 // HKDF (RFC 5869) over SHA-256/SHA-384.
 //
 // tls_hkdf_extract writes hash_len bytes of PRK to prk_out (capacity
@@ -88,6 +91,10 @@ public:
     [[nodiscard]] bool init(TlsHashAlgorithm hash) noexcept;
     [[nodiscard]] bool update(std::span<const std::uint8_t> data) noexcept;
     [[nodiscard]] bool final(std::span<std::uint8_t> out) noexcept;
+    void reset() noexcept { inited_ = false; }
+
+    [[nodiscard]] TlsHashAlgorithm algorithm() const noexcept { return hash_; }
+    [[nodiscard]] bool initialized() const noexcept { return inited_; }
 
 private:
     TlsHashAlgorithm hash_ = TlsHashAlgorithm::Sha256;

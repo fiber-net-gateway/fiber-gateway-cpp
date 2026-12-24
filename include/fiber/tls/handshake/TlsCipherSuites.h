@@ -27,7 +27,7 @@ enum class TlsNamedGroup : std::uint16_t {
     Secp256r1 = 0x0017,
     Secp384r1 = 0x0018,
     X25519 = 0x001D,
-    Ffdhe2048 = 0x0100,
+    Ffdhe2048 = 0x0100, // wire ID only; FFDHE key exchange is unimplemented / out of scope
 };
 
 // Signature schemes accepted for CertificateVerify (02b §1: the ten

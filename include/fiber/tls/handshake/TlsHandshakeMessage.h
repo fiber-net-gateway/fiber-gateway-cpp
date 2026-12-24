@@ -106,8 +106,9 @@ struct TlsClientHelloView {
 
 // Decoded ClientHello. All spans borrow the message body buffer passed to
 // tls_decode_client_hello; the caller owns that buffer for the struct's life.
+// Members are grouped by alignment (16-byte spans/views -> 8-byte offsets ->
+// 2-byte scalars -> 1-byte presence flags) to minimize struct padding.
 struct TlsClientHello {
-    std::uint16_t legacy_version = 0;
     std::span<const std::uint8_t> random{}; // exactly 32 bytes
     std::span<const std::uint8_t> session_id{}; // 0..32
     std::span<const std::uint8_t> cipher_suites{}; // even count, >= 2 bytes
@@ -115,62 +116,49 @@ struct TlsClientHello {
     // Raw extension block (the extensions vector body, without its 2-byte
     // length) for transcript hashing and rescans.
     std::span<const std::uint8_t> extensions_block{};
-
-    // server_name (RFC 6066): first host_name entry, bytes as sent.
-    bool has_server_name = false;
+    // server_name (RFC 6066): host_name entry, bytes as sent.
     std::string_view server_name{};
-
     // supported_versions: raw u16 list (CH variant, 1-byte list length).
-    bool has_supported_versions = false;
     std::span<const std::uint8_t> supported_versions{};
-
-    // supported_groups / signature_algorithms[_cert]: raw u16 lists.
-    bool has_supported_groups = false;
+    // supported_groups / signature_algorithms: raw u16 lists.
     std::span<const std::uint8_t> supported_groups{};
-    bool has_signature_algorithms = false;
     std::span<const std::uint8_t> signature_algorithms{};
-    bool has_signature_algorithms_cert = false;
-    std::span<const std::uint8_t> signature_algorithms_cert{};
-
     // key_share: client_shares list body (entries: group(2), kx-len(2), kx).
-    bool has_key_share = false;
     std::span<const std::uint8_t> key_share_entries{};
-
     // ALPN: ProtocolNameList body.
-    bool has_alpn = false;
     std::span<const std::uint8_t> alpn_list{};
-
     // psk_key_exchange_modes: mode bytes.
-    bool has_psk_key_exchange_modes = false;
     std::span<const std::uint8_t> psk_key_exchange_modes{};
-
-    bool has_early_data = false;
-
     // session_ticket (RFC 5077, TLS 1.2 resumption): opaque ticket.
-    bool has_session_ticket = false;
     std::span<const std::uint8_t> session_ticket{};
-
-    // record_size_limit (RFC 8449): exactly 2-byte value.
-    bool has_record_size_limit = false;
-    std::uint16_t record_size_limit = 0;
-
-    // Flag-only extensions.
-    bool has_encrypt_then_mac = false;
-    bool has_extended_master_secret = false;
-    bool has_renegotiation_info = false;
     std::span<const std::uint8_t> renegotiation_info{};
-
-    // pre_shared_key (RFC 8446 §4.2.11). Structurally validated; binder
-    // verification is the server FSM's job. psk_binder_block_offset counts
-    // from the message BODY start to the binders vector's 2-byte length
-    // prefix — the transcript truncation point for binder recomputation
-    // (add kTlsHandshakeHeaderSize for the message-relative offset).
-    bool has_pre_shared_key = false;
+    // quic_transport_parameters (RFC 9001 §8.2, 0x39): opaque payload.
+    std::span<const std::uint8_t> quic_transport_params{};
+    // pre_shared_key (RFC 8446 §4.2.11). Structurally validated (identity count
+    // == binder count); binder verification is the server FSM's job.
     std::span<const std::uint8_t> psk_identities{};
     std::span<const std::uint8_t> psk_binders{};
+    // Counts from the message BODY start to the binders vector's 2-byte length
+    // prefix — the transcript truncation point for binder recomputation
+    // (add kTlsHandshakeHeaderSize for the message-relative offset).
     std::size_t psk_binder_block_offset = 0;
+
+    std::uint16_t legacy_version = 0;
     std::uint16_t psk_identity_count = 0;
-    std::uint16_t psk_binder_count = 0;
+
+    bool has_server_name = false;
+    bool has_supported_versions = false;
+    bool has_supported_groups = false;
+    bool has_signature_algorithms = false;
+    bool has_key_share = false;
+    bool has_alpn = false;
+    bool has_psk_key_exchange_modes = false;
+    bool has_early_data = false;
+    bool has_session_ticket = false;
+    bool has_extended_master_secret = false;
+    bool has_renegotiation_info = false;
+    bool has_quic_transport_params = false;
+    bool has_pre_shared_key = false;
 
     // The callback-facing projection (see TlsClientHelloView above): the SNI
     // host name and the offered ALPN list, viewing this struct's spans.
@@ -186,36 +174,32 @@ struct TlsClientHello {
 // shares this wire form; distinguish by the sentinel random below. All spans
 // borrow the message body passed to tls_decode_server_hello. ----
 struct TlsServerHello {
-    std::uint16_t legacy_version = 0;
     std::span<const std::uint8_t> random{}; // exactly 32 bytes
     std::span<const std::uint8_t> session_id{}; // 0..32
-    std::uint16_t cipher_suite = 0; // raw wire value
-    std::uint8_t compression_method = 0;
     std::span<const std::uint8_t> extensions_block{};
-
-    // supported_versions, SH variant: a single 2-byte value (no list wrapper).
-    bool has_supported_version = false;
-    std::uint16_t supported_version = 0;
-
-    // key_share, SH/HRR variant: one entry. In a real SH the key_exchange is
-    // the server's share (non-empty); in an HRR it is the selected_group form
-    // with an EMPTY key_exchange. The engine picks by HRR-vs-SH.
-    bool has_key_share = false;
-    std::uint16_t key_share_group = 0; // raw group value
+    // key_share, SH/HRR variant: in a real SH the key_exchange is the server's
+    // share (non-empty); in an HRR it is the selected_group form with an EMPTY
+    // key_exchange. The engine picks by HRR-vs-SH.
     std::span<const std::uint8_t> key_share{};
+    std::span<const std::uint8_t> cookie{}; // HRR only: opaque payload
+    std::string_view alpn{}; // 1.2 SH-selected protocol (RFC 7301); 1.3 puts ALPN in EE
+    std::span<const std::uint8_t> renegotiation_info{}; // 1.2 echo; content kept for the engine's empty-check
 
-    bool has_cookie = false; // HRR only: opaque payload
-    std::span<const std::uint8_t> cookie{};
+    std::uint16_t legacy_version = 0;
+    std::uint16_t cipher_suite = 0; // raw wire value
+    // supported_versions, SH variant: a single 2-byte value (no list wrapper).
+    std::uint16_t supported_version = 0;
+    std::uint16_t key_share_group = 0; // raw group value
+    std::uint16_t selected_identity = 0; // PSK resumption accepted
 
-    bool has_selected_identity = false; // PSK resumption accepted
-    std::uint16_t selected_identity = 0;
-
-    bool has_alpn = false; // 1.2 SH-selected protocol (RFC 7301); 1.3 puts ALPN in EE
-    std::string_view alpn{};
-
+    std::uint8_t compression_method = 0;
+    bool has_supported_version = false;
+    bool has_key_share = false;
+    bool has_cookie = false;
+    bool has_selected_identity = false;
+    bool has_alpn = false;
     bool has_extended_master_secret = false; // 1.2 echo (empty payload)
-    bool has_renegotiation_info = false; // 1.2 echo; content kept for the engine's empty-check
-    std::span<const std::uint8_t> renegotiation_info{};
+    bool has_renegotiation_info = false;
 };
 
 // HelloRetryRequest sentinel random (RFC 8446 §4.1.3): an SH carrying exactly
@@ -236,13 +220,15 @@ inline constexpr std::array<std::uint8_t, 32> kTlsHelloRetryRandom = {
     return true;
 }
 
-// ---- EncryptedExtensions (RFC 8446 §4.3.1): extension block + the two
-// values the client engine consumes. ----
+// ---- EncryptedExtensions (RFC 8446 §4.3.1): extension block + the values
+// the client engine consumes. ----
 struct TlsEncryptedExtensions {
     std::span<const std::uint8_t> extensions_block{};
-    bool has_alpn = false;
     std::string_view alpn{};
+    std::span<const std::uint8_t> quic_transport_params{};
+    bool has_alpn = false;
     bool has_early_data = false;
+    bool has_quic_transport_params = false;
 };
 
 // ---- Certificate (1.3 form: RFC 8446 §4.4.2; 1.2 form: RFC 5246 §7.4.2).
@@ -268,8 +254,7 @@ struct TlsCertificate12 {
 struct TlsCertificateRequest13 {
     std::string_view certificate_request_context{};
     std::span<const std::uint8_t> extensions_block{};
-    bool has_signature_algorithms = false;
-    std::span<const std::uint8_t> signature_algorithms{}; // raw u16 list
+    std::span<const std::uint8_t> signature_algorithms{}; // raw u16 list (required; guaranteed non-empty on Ok)
 };
 
 struct TlsCertificateRequest12 {
@@ -295,11 +280,11 @@ struct TlsFinished {
 // the only structurally accepted form (others fail decode; the engine maps
 // that to illegal_parameter). ----
 struct TlsServerKeyExchange {
-    std::uint8_t curve_type = 0; // 3 = named_curve
-    std::uint16_t named_group = 0; // raw
     std::span<const std::uint8_t> public_key{}; // the point (1-byte length prefix on the wire)
-    std::uint16_t algorithm = 0; // raw scheme
     std::span<const std::uint8_t> signature{};
+    std::uint16_t named_group = 0; // raw
+    std::uint16_t algorithm = 0; // raw scheme
+    std::uint8_t curve_type = 0; // 3 = named_curve
 };
 
 // ---- 1.2 ECDHE ClientKeyExchange (RFC 4492 §5.7): the client's public point

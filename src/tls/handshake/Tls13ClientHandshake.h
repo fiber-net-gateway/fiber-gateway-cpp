@@ -186,6 +186,17 @@ private:
         }
     }
 
+    // The session-id echo must equal what the CH carried on the wire. QUIC
+    // clients send an EMPTY legacy_session_id (RFC 9001 §8.4) even though the
+    // entropy draw happens anyway (tls_client_hello_build) — compare against
+    // the wire form, not the drawn bytes, or every QUIC echo check fails.
+    [[nodiscard]] bool session_id_echo_ok(const TlsServerHello &sh) const noexcept {
+        return cfg_.quic != nullptr
+                       ? sh.session_id.empty()
+                       : (sh.session_id.size() == hello_.session_id.size() &&
+                          std::memcmp(sh.session_id.data(), hello_.session_id.data(), hello_.session_id.size()) == 0);
+    }
+
     // Negotiated ALPN (filled in EE; copied into the take_* DTO on handoff).
     void record_alpn(std::string_view alpn) noexcept {
         FIBER_ASSERT(alpn.size() <= alpn_.size());

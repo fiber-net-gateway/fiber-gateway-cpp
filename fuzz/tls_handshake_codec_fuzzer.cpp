@@ -45,7 +45,7 @@ void client_hello(const std::uint8_t *data, std::size_t size) {
     touch(ch.supported_versions);
     touch(ch.supported_groups);
     touch(ch.signature_algorithms);
-    touch(ch.signature_algorithms_cert);
+    touch(ch.quic_transport_params);
     touch(ch.key_share_entries);
     touch(ch.alpn_list);
     for (const TlsNamedGroup group: {TlsNamedGroup::X25519, TlsNamedGroup::Secp256r1, TlsNamedGroup::Secp384r1}) {
@@ -96,6 +96,7 @@ void encrypted_extensions(const std::uint8_t *data, std::size_t size) {
     TlsEncryptedExtensions ee;
     if (tls_decode_encrypted_extensions(data, size, ee).has_value()) {
         touch(ee.alpn);
+        touch(ee.quic_transport_params);
         touch(ee.extensions_block);
     }
 }

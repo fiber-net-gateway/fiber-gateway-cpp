@@ -102,12 +102,16 @@ void store_be64(std::uint8_t *dst, std::uint64_t value) noexcept {
 
 } // namespace
 
-TlsRecordCipher::~TlsRecordCipher() {
+void TlsRecordCipher::cleanup() noexcept {
     if (initialized_) {
         EVP_AEAD_CTX_cleanup(&aead_ctx_);
+        initialized_ = false;
     }
     OPENSSL_cleanse(iv_.data(), iv_.size());
+    seq_ = 0;
 }
+
+TlsRecordCipher::~TlsRecordCipher() { cleanup(); }
 
 // Move core: steal the raw bytes, then zero the source. A zeroed EVP_AEAD_CTX
 // is uninitialized (the struct's own invariant), and initialized_ = false
@@ -130,7 +134,7 @@ TlsRecordCipher::TlsRecordCipher(TlsRecordCipher &&other) noexcept { move_from(o
 
 TlsRecordCipher &TlsRecordCipher::operator=(TlsRecordCipher &&other) noexcept {
     if (this != &other) {
-        this->~TlsRecordCipher();
+        cleanup();
         move_from(other);
     }
     return *this;

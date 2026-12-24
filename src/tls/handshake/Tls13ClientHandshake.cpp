@@ -89,16 +89,7 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         fail(TlsAlertDesc::IllegalParameter); // transcript-hash stability (06 §2.1)
         return;
     }
-    // The session-id echo must equal what the CH carried on the wire. QUIC
-    // clients send an EMPTY legacy_session_id (RFC 9001 §8.4) even though the
-    // entropy draw happens anyway (tls_client_hello_build) — compare against
-    // the wire form, not the drawn bytes, or every QUIC echo check fails.
-    const bool session_id_echo_ok =
-            cfg_.quic != nullptr
-                    ? sh.session_id.empty()
-                    : (sh.session_id.size() == hello_.session_id.size() &&
-                       std::memcmp(sh.session_id.data(), hello_.session_id.data(), hello_.session_id.size()) == 0);
-    if (!session_id_echo_ok) {
+    if (!session_id_echo_ok(sh)) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
@@ -206,16 +197,7 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
-    // The session-id echo must equal what the CH carried on the wire. QUIC
-    // clients send an EMPTY legacy_session_id (RFC 9001 §8.4) even though the
-    // entropy draw happens anyway (tls_client_hello_build) — compare against
-    // the wire form, not the drawn bytes, or every QUIC echo check fails.
-    const bool session_id_echo_ok =
-            cfg_.quic != nullptr
-                    ? sh.session_id.empty()
-                    : (sh.session_id.size() == hello_.session_id.size() &&
-                       std::memcmp(sh.session_id.data(), hello_.session_id.data(), hello_.session_id.size()) == 0);
-    if (!session_id_echo_ok) {
+    if (!session_id_echo_ok(sh)) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
@@ -414,9 +396,8 @@ void Tls13ClientHandshake::handle_encrypted_extensions(std::span<const std::uint
         // 0x39 extraction (10 §5): the QUIC server's transport parameters
         // ride the EE; the span borrows the inbound stream (the callback
         // copies). Absence is the QUIC layer's completeness check to raise.
-        std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ee.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
-            cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
+        if (ee.has_quic_transport_params) {
+            cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, ee.quic_transport_params);
         }
     }
     feed13(TlsHandshakeType::EncryptedExtensions, body);

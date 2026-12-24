@@ -237,59 +237,8 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
         return;
     }
 
-    // ---- NewSessionTicket (rotation, plaintext, before the CCS) ----
-    // The re-sealed master rides a fresh nonce; the server Fin MACs it in.
-    if (ticket_wanted_) {
-        constexpr std::size_t kMaxTicketLen = 1024;
-        const std::span<std::uint8_t> ticket_buf{scratch.data() + cap, kMaxTicketLen};
-        TlsTicketRequest req{};
-        req.resumption_master = master12_.bytes(); // 1.2's resumption secret IS the master
-        req.ticket_nonce = 0;
-        req.suite = suite_;
-        req.alpn = alpn_len_ > 0 ? std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_}
-                                 : std::string_view{};
-        req.max_early_data = 0; // 0-RTT is a 1.3-only property
-        req.timeout_s = cfg_.session_timeout_s;
-        req.now_unix_ms = cfg_.now_unix_ms;
-        req.version = TlsProtocolVersion::Tls12;
-        req.name = hello_.sni_view();
-        const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf);
-        if (ticket_len > 0 && ticket_len <= ticket_buf.size()) {
-            const auto nst_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
-                return tls_encode_new_session_ticket_12(cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, dst);
-            });
-            if (!nst_msg.has_value() || !t12_.update(*nst_msg)) {
-                fail(TlsAlertDesc::InternalError);
-                return;
-            }
-        }
-        // mint 0 = no rotation this connection; the SH echo already promised
-        // nothing the client cannot survive (it keeps the old ticket).
-    }
-    if (!flight.flush().has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
-
-    // ---- CCS + write-cipher swap ----
-    if (!ctx_.send_ccs().has_value() || !swap_cipher_12(ctx_.write_cipher(), kb12_.server)) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
-
-    // ---- server Finished (sealed; MAC over CH‖SH‖NST — the client Fin,
-    // still to come, MACs this message in too) ----
-    snapshot12();
-    auto verify = tls12_verify_data(suite_, master12_, false, {hash_buf_.data(), hash_len()});
-    if (!verify.has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
-    const auto fin_len = tls_encode_finished({verify->data(), verify->size()}, scratch);
-    if (!fin_len.has_value() || !t12_.update({scratch.data(), fin_len.value()}) ||
-        !emit_message({scratch.data(), fin_len.value()})) {
-        fail(TlsAlertDesc::InternalError);
-        return;
+    if (!send_nst_ccs_finished_12(&flight, scratch)) {
+        return; // helper raised its own alert
     }
     st_ = St::ExpectClientCcs12;
 }
@@ -664,11 +613,13 @@ void Tls12ServerHandshake::handle_client_finished_12(std::span<const std::uint8_
     finish_1_2();
 }
 
-// [NST] CCS Fin — every failure path raises its own alert. The client flight
-// arrived sealed; the CCS swaps the write side, so the server Fin is the
-// first sealed record outbound.
-bool Tls12ServerHandshake::send_final_flight_12() noexcept {
-    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+// Shared tail of both TLS 1.2 server closing flights (abbreviated and full):
+// [NewSessionTicket] + [flush plaintext flight] + CCS + write-cipher swap +
+// sealed server Finished. Every failure path raises its own alert.
+// When `plaintext_flight` is non-null, it already holds the abbreviated
+// ServerHello in `scratch.first(cap)` so NST coalesces into the same record.
+bool Tls12ServerHandshake::send_nst_ccs_finished_12(TlsHandshakeFlightBuffer *plaintext_flight,
+                                                    std::span<std::uint8_t> scratch) noexcept {
     // ---- NewSessionTicket (plaintext, RFC 5077 §3.3) ----
     // Before the CCS and transcript-hashed, so the server Fin MAC covers it
     // (the 06 client feeds the NST the same way before verifying our Fin).
@@ -689,17 +640,32 @@ bool Tls12ServerHandshake::send_final_flight_12() noexcept {
         req.name = hello_.sni_view();
         const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf);
         if (ticket_len > 0 && ticket_len <= ticket_buf.size()) {
-            const auto nst_len = tls_encode_new_session_ticket_12(
-                    cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, {scratch.data(), cap});
-            if (!nst_len.has_value() || !t12_.update({scratch.data(), nst_len.value()}) ||
-                !emit_message({scratch.data(), nst_len.value()})) {
-                fail(TlsAlertDesc::InternalError);
-                return false;
+            if (plaintext_flight != nullptr) {
+                const auto nst_msg = plaintext_flight->append([&](std::span<std::uint8_t> dst) noexcept {
+                    return tls_encode_new_session_ticket_12(cfg_.session_timeout_s, {ticket_buf.data(), ticket_len},
+                                                            dst);
+                });
+                if (!nst_msg.has_value() || !t12_.update(*nst_msg)) {
+                    fail(TlsAlertDesc::InternalError);
+                    return false;
+                }
+            } else {
+                const auto nst_len = tls_encode_new_session_ticket_12(
+                        cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, {scratch.data(), cap});
+                if (!nst_len.has_value() || !t12_.update({scratch.data(), nst_len.value()}) ||
+                    !emit_message({scratch.data(), nst_len.value()})) {
+                    fail(TlsAlertDesc::InternalError);
+                    return false;
+                }
             }
         }
         // A minter returning 0 (or an out-of-bounds length) simply means no
         // ticket this connection — the SH already echoed the extension, which
         // RFC 5077 permits (the client just never gets an NST).
+    }
+    if (plaintext_flight != nullptr && !plaintext_flight->flush().has_value()) {
+        fail(TlsAlertDesc::InternalError);
+        return false;
     }
 
     // ---- CCS + write-cipher swap ----
@@ -723,6 +689,13 @@ bool Tls12ServerHandshake::send_final_flight_12() noexcept {
         return false;
     }
     return true;
+}
+
+// [NST] CCS Fin — every failure path raises its own alert. The client flight
+// arrived sealed; the CCS swaps the write side, so the server Fin is the
+// first sealed record outbound.
+bool Tls12ServerHandshake::send_final_flight_12() noexcept {
+    return send_nst_ccs_finished_12(nullptr, tls_handshake_flight_scratch());
 }
 
 void Tls12ServerHandshake::finish_1_2() noexcept {
