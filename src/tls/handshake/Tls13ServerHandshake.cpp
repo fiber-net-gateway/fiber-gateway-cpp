@@ -32,6 +32,10 @@ void build_cert_verify_content(std::span<std::uint8_t> out, std::span<const char
     std::memcpy(out.data() + 64 + context.size() + 1, transcript_hash.data(), transcript_hash.size());
 }
 
+[[nodiscard]] bool span_equal(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b) noexcept {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+}
+
 } // namespace
 
 Tls13ServerHandshake::Tls13ServerHandshake(const Mount &mount) noexcept :
@@ -95,18 +99,12 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         return;
     }
 
-    // ---- transcript starts over the retained CH (the suite fixes the hash) ----
+    // ---- transcript starts over the ClientHello (the suite fixes the hash) ----
     if (!t13_.init(suite_info()->hash)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
     feed13(TlsHandshakeType::ClientHello, body);
-    if (psk_accepted_) {
-        // Hash(CH) is the client_early_traffic_secret input — snapshot now:
-        // the HRR restart below would destroy the running state.
-        snapshot13();
-        std::memcpy(ch_hash_.data(), hash_buf_.data(), hash_len());
-    }
 
     TlsKeyShareView share;
     const auto found = tls_find_client_key_share(ch.key_share_entries, group, share);
@@ -118,11 +116,11 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         // The client supports our preferred group but sent no share for it
         // (RFC 8446 §4.2.8): one HelloRetryRequest asking for it.
         hrr_group_ = group;
-        send_hello_retry();
+        send_hello_retry(ch);
         return;
     }
 
-    // ---- key exchange: the 02c encap's first production consumer ----
+    // ---- key exchange: local to start(); destroyed right after SH encode ----
     auto kx = TlsKeyExchange::create(group);
     if (!kx.has_value()) {
         fail(TlsAlertDesc::InternalError);
@@ -140,23 +138,23 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
             fail(TlsAlertDesc::InternalError);
             return;
     }
-    hello_.kx = std::move(kx).value();
-    hello_.kx_group = group;
 
     if (!tls_random_bytes(hello_.server_random)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
     sched_.emplace(suite_);
-    if (psk_accepted_ && !sched_->set_psk(resumed_psk_.bytes()).has_value()) {
-        fail(TlsAlertDesc::InternalError);
-        return;
-    }
     if (psk_accepted_) {
+        if (!sched_->set_psk(resumed_psk_.bytes()).has_value()) {
+            fail(TlsAlertDesc::InternalError);
+            return;
+        }
         // The early read secret must leave the schedule while it is still in
         // its Early stage — send_server_flight's handshake_secrets() advances
-        // past it long before the 0-RTT read swap runs.
-        auto early = sched_->client_early_traffic_secret({ch_hash_.data(), hash_len()});
+        // past it long before the 0-RTT read swap runs. t13_ holds only CH1
+        // here, so snapshot13() yields Hash(ClientHello) directly.
+        snapshot13();
+        auto early = sched_->client_early_traffic_secret({hash_buf_.data(), hash_len()});
         if (!early.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
@@ -168,7 +166,7 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         // the log row.
         keylog_secret(kTlsKeylogLabelClientEarlyTraffic, client_early_);
     }
-    send_server_flight(ch, z.bytes(), false);
+    send_server_flight(ch, group, kx.value()->public_value().bytes(), z.bytes(), false);
 }
 
 // =====================================================================
@@ -225,7 +223,7 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
     // mint-time comparison is the 0-RTT consistency gate (10 §6.1). ----
     TlsResumedSession resumed{};
     if (resumption_ == nullptr || resumption_->lookup == nullptr ||
-        !resumption_->lookup(resumption_->ctx, id.identity, hello_.view.server_name, cfg_.now_unix_ms,
+        !resumption_->lookup(resumption_->ctx, id.identity, ch.server_name, cfg_.now_unix_ms,
                              cfg_.quic_early_data_context, resumed)) {
         return PskOutcome::Reject;
     }
@@ -333,10 +331,9 @@ bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<c
     if (body.size() > 0xFFFFFFU) {
         return false;
     }
-    const std::array<std::uint8_t, 4> header{static_cast<std::uint8_t>(TlsHandshakeType::ClientHello),
-                                             static_cast<std::uint8_t>(body.size() >> 16),
-                                             static_cast<std::uint8_t>(body.size() >> 8),
-                                             static_cast<std::uint8_t>(body.size())};
+    const std::array<std::uint8_t, 4> header{
+            static_cast<std::uint8_t>(TlsHandshakeType::ClientHello), static_cast<std::uint8_t>(body.size() >> 16),
+            static_cast<std::uint8_t>(body.size() >> 8), static_cast<std::uint8_t>(body.size())};
     if (!truncated.update(header) || !truncated.update({body.data(), ch.psk_binder_block_offset})) {
         return false;
     }
@@ -359,14 +356,45 @@ bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<c
 // supported_versions + key_share(selected_group, empty) extensions (no
 // cookie — no state to carry). Transcript restarts over MessageHash(Hash(
 // CH1)) ‖ HRR ‖ CH2 (RFC 8446 §4.1.4/§4.4.1); a compat CCS follows the HRR.
-void Tls13ServerHandshake::send_hello_retry() noexcept {
+void Tls13ServerHandshake::send_hello_retry(const TlsClientHello &ch) noexcept {
     if (!t13_.restart_message_hash()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    // Retain only the CH1 echo-check fields needed by handle_client_hello2()
+    // (freed immediately once CH2 is validated).
+    const std::size_t echo_len = ch.session_id.size() + ch.cipher_suites.size() + ch.compression_methods.size();
+    FIBER_ASSERT(ch.session_id.size() <= 0xFFU && ch.cipher_suites.size() <= 0xFFFFU &&
+                 ch.compression_methods.size() <= 0xFFU);
+    if (echo_len > 0) {
+        hrr_ch1_echo_ = mem::IoBuf::allocate(echo_len);
+        if (!hrr_ch1_echo_.valid()) {
+            fail(TlsAlertDesc::InternalError);
+            return;
+        }
+        std::uint8_t *dst = hrr_ch1_echo_.writable_data();
+        if (!ch.session_id.empty()) {
+            std::memcpy(dst, ch.session_id.data(), ch.session_id.size());
+            dst += ch.session_id.size();
+        }
+        if (!ch.cipher_suites.empty()) {
+            std::memcpy(dst, ch.cipher_suites.data(), ch.cipher_suites.size());
+            dst += ch.cipher_suites.size();
+        }
+        if (!ch.compression_methods.empty()) {
+            std::memcpy(dst, ch.compression_methods.data(), ch.compression_methods.size());
+        }
+        hrr_ch1_echo_.commit(echo_len);
+    }
+    hrr_legacy_version_ = ch.legacy_version;
+    hrr_sid_len_ = static_cast<std::uint8_t>(ch.session_id.size());
+    hrr_cs_len_ = static_cast<std::uint16_t>(ch.cipher_suites.size());
+    hrr_comp_len_ = static_cast<std::uint8_t>(ch.compression_methods.size());
+    hrr_ch1_has_psk_ = ch.has_pre_shared_key;
+
     TlsServerHelloInput hrr{};
     hrr.random = kTlsHelloRetryRandom;
-    hrr.session_id = hello_.view.session_id;
+    hrr.session_id = ch.session_id;
     hrr.cipher_suite = static_cast<std::uint16_t>(suite_);
     hrr.tls13 = true;
     hrr.key_share_group = static_cast<std::uint16_t>(hrr_group_);
@@ -384,7 +412,7 @@ void Tls13ServerHandshake::send_hello_retry() noexcept {
     }
     ccs_sent_ = true;
     ctx_.settle_tls13(); // an HRR fixes 1.3: warnings are terminal from here
-    if (hello_.view.has_early_data) {
+    if (ch.has_early_data) {
         // CH1 offered 0-RTT: its early records are in flight and no key of
         // ours can open them — discard outer application_data by type while
         // CH2 is owed (RFC 8446 §4.2.10); 0-RTT after HRR is dead anyway.
@@ -394,17 +422,15 @@ void Tls13ServerHandshake::send_hello_retry() noexcept {
 }
 
 // The second ClientHello (RFC 8446 §4.1.2): the echo fields must equal CH1's
-// (compared against the retained hello_.view — CH2's decode borrows the ctx
-// body, so both views are live at once), the 1.3 offers must survive, and
-// the requested share must now be present. The whole continuation (SH
-// flight) rides this handler; CH2 bytes are never retained.
+// (compared against hello_.client_random and hrr_ch1_echo_), the 1.3 offers
+// must survive, and the requested share must now be present. The whole
+// continuation (SH flight) rides this handler; CH2 bytes are never retained.
 void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> body) noexcept {
     TlsClientHello ch2;
     if (!tls_decode_client_hello(body.data(), body.size(), ch2).has_value()) {
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    const TlsClientHello &ch1 = hello_.view;
 
     if (cfg_.quic != nullptr) {
         // 0x39 (10 §5): RFC 9001 §7.4.1 — the extension must appear in every
@@ -418,16 +444,20 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
     }
 
     // ---- echo-field equality (RFC 8446 §4.1.2: illegal_parameter on any) ----
-    const bool echoes =
-            ch2.legacy_version == ch1.legacy_version && ch2.random.size() == 32 &&
-            0 == std::memcmp(ch2.random.data(), ch1.random.data(), 32) &&
-            ch2.session_id.size() == ch1.session_id.size() &&
-            0 == std::memcmp(ch2.session_id.data(), ch1.session_id.data(), ch1.session_id.size()) &&
-            ch2.cipher_suites.size() == ch1.cipher_suites.size() &&
-            0 == std::memcmp(ch2.cipher_suites.data(), ch1.cipher_suites.data(), ch1.cipher_suites.size()) &&
-            ch2.compression_methods.size() == ch1.compression_methods.size() &&
-            0 == std::memcmp(ch2.compression_methods.data(), ch1.compression_methods.data(),
-                             ch1.compression_methods.size());
+    const std::uint8_t *echo_base = hrr_ch1_echo_.valid() ? hrr_ch1_echo_.readable_data() : nullptr;
+    const std::span<const std::uint8_t> ch1_sid =
+            hrr_sid_len_ > 0 ? std::span<const std::uint8_t>{echo_base, hrr_sid_len_} : std::span<const std::uint8_t>{};
+    const std::span<const std::uint8_t> ch1_cs =
+            hrr_cs_len_ > 0 ? std::span<const std::uint8_t>{echo_base + hrr_sid_len_, hrr_cs_len_}
+                            : std::span<const std::uint8_t>{};
+    const std::span<const std::uint8_t> ch1_comp =
+            hrr_comp_len_ > 0 ? std::span<const std::uint8_t>{echo_base + hrr_sid_len_ + hrr_cs_len_, hrr_comp_len_}
+                              : std::span<const std::uint8_t>{};
+    const bool echoes = ch2.legacy_version == hrr_legacy_version_ && ch2.random.size() == 32 &&
+                        0 == std::memcmp(ch2.random.data(), hello_.client_random.data(), 32) &&
+                        span_equal(ch2.session_id, ch1_sid) && span_equal(ch2.cipher_suites, ch1_cs) &&
+                        span_equal(ch2.compression_methods, ch1_comp);
+    hrr_ch1_echo_ = mem::IoBuf{};
     if (!echoes) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
@@ -457,7 +487,7 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
     }
     if (!ch2.has_supported_versions || !tls_server_list_contains(ch2.supported_versions, kTlsVersionTls13) ||
         ch2.has_early_data || ch2_has_cookie || !ch2.has_key_share || !ch2.has_signature_algorithms ||
-        (ch1.has_pre_shared_key && !ch2.has_pre_shared_key)) {
+        (hrr_ch1_has_psk_ && !ch2.has_pre_shared_key)) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
@@ -512,8 +542,6 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
             fail(TlsAlertDesc::InternalError);
             return;
     }
-    hello_.kx = std::move(kx).value();
-    hello_.kx_group = hrr_group_;
 
     if (!tls_random_bytes(hello_.server_random)) {
         fail(TlsAlertDesc::InternalError);
@@ -524,7 +552,7 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    send_server_flight(ch2, z.bytes(), true);
+    send_server_flight(ch2, hrr_group_, kx.value()->public_value().bytes(), z.bytes(), true);
 }
 
 // SH + compat CCS + EE + [Cert/CV] + Fin — everything up to (and including)
@@ -533,16 +561,17 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
 // accepted) drops CertificateRequest/Certificate/CertificateVerify — the PSK
 // IS the authentication (RFC 8446 §4.2) — and echoes pre_shared_key in the
 // SH; `after_hrr` marks the CH2 entry, where 0-RTT is dead by definition.
-void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::span<const std::uint8_t> z,
-                                              bool after_hrr) noexcept {
+void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, TlsNamedGroup kx_group,
+                                              std::span<const std::uint8_t> server_share,
+                                              std::span<const std::uint8_t> z, bool after_hrr) noexcept {
     // ---- ServerHello (plaintext record; session_id echoed) ----
     TlsServerHelloInput sh{};
     sh.random = hello_.server_random;
     sh.session_id = ch.session_id;
     sh.cipher_suite = static_cast<std::uint16_t>(suite_);
     sh.tls13 = true;
-    sh.key_share_group = static_cast<std::uint16_t>(hello_.kx_group);
-    sh.key_share = hello_.kx->public_value().bytes();
+    sh.key_share_group = static_cast<std::uint16_t>(kx_group);
+    sh.key_share = server_share;
     sh.selected_identity = psk_accepted_; // pre_shared_key echo, always identity 0, LAST extension
     const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     const auto sh_len = tls_encode_server_hello(sh, scratch);
@@ -675,9 +704,8 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
             fail(TlsAlertDesc::InternalError);
             return;
         }
-        const auto cv_len =
-                tls_encode_certificate_verify(static_cast<std::uint16_t>(scheme), {sig.data(), sig_len.value()},
-                                              scratch);
+        const auto cv_len = tls_encode_certificate_verify(static_cast<std::uint16_t>(scheme),
+                                                          {sig.data(), sig_len.value()}, scratch);
         if (!cv_len.has_value() || !t13_.update({scratch.data(), cv_len.value()}) ||
             !emit_message({scratch.data(), cv_len.value()})) {
             fail(TlsAlertDesc::InternalError);
@@ -1016,15 +1044,9 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
         // §6.1): the stateless service seals both into the ticket.
         request.quic = cfg_.quic != nullptr;
         request.quic_early_data_context = cfg_.quic_early_data_context;
-        // ALPN lands in the QUIC result, not state_, in that mode
-        // (record_alpn) — read whichever holds the negotiated protocol.
-        request.alpn = cfg_.quic != nullptr
-                               ? std::string_view{reinterpret_cast<const char *>(quic_result_.alpn.data()),
-                                                  quic_result_.alpn_len}
-                               : std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len};
-        // The CH's SNI rides the retained copy (hello_.ch) — stable storage,
-        // and the minter call is synchronous, so the borrow is sound.
-        request.name = hello_.view.server_name;
+        request.alpn = alpn_len_ > 0 ? std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_}
+                                     : std::string_view{};
+        request.name = hello_.sni_view();
         const std::size_t ticket_len = minter_->mint(minter_->ctx, request, {scratch.data() + cap, cap});
         if (ticket_len == 0) {
             // The hook declined (e.g. no session store) — no NST this connection.
@@ -1047,41 +1069,54 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
     }
 
     // ---- Done ----
-    const std::string_view sni = hello_.view.server_name;
-    const std::size_t sni_len = std::min(sni.size(), kTlsMaxSniLen);
-    if (cfg_.quic != nullptr) {
-        // QUIC tail delivery (10 §8): the single handoff — no record
-        // ciphers, no ConnectedState.
-        quic_result_.suite = suite_;
-        quic_result_.resumption_master = std::move(resumption_master_);
-        if (sni_len > 0) {
-            std::memcpy(quic_result_.sni.data(), sni.data(), sni_len);
-        }
-        quic_result_.sni_len = static_cast<std::uint16_t>(sni_len);
-        quic_result_.session_resumed = psk_accepted_;
-        quic_result_.early_data_accepted = early_accepted_;
-        quic_result_.peer_chain = std::move(peer_chain_);
-    } else {
-        state_.version = TlsProtocolVersion::Tls13;
-        state_.suite = suite_;
-        state_.read_cipher = std::move(ctx_.read_cipher());
-        state_.write_cipher = std::move(ctx_.write_cipher());
-        state_.client_app_secret = std::move(client_app0_);
-        state_.server_app_secret = std::move(server_app0_);
-        state_.resumption_master = std::move(resumption_master_);
-        if (sni_len > 0) {
-            std::memcpy(state_.sni.data(), sni.data(), sni_len);
-        }
-        state_.sni_len = static_cast<std::uint16_t>(sni_len);
-        state_.session_resumed = psk_accepted_;
-        state_.early_data_accepted = early_accepted_;
-        state_.peer_chain = std::move(peer_chain_);
-    }
     out_.done = true;
     st_ = St::Done;
     // Reader bytes arriving after the client Fin stay buffered —
     // post-handshake messages belong to 08/09 (QUIC: the CRYPTO-stream tail
     // drains via take_inbound_leftover).
+}
+
+TlsConnectedState Tls13ServerHandshake::take_state() noexcept {
+    TlsConnectedState state{};
+    state.version = TlsProtocolVersion::Tls13;
+    state.suite = suite_;
+    state.read_cipher = std::move(ctx_.read_cipher());
+    state.write_cipher = std::move(ctx_.write_cipher());
+    state.client_app_secret = std::move(client_app0_);
+    state.server_app_secret = std::move(server_app0_);
+    state.resumption_master = std::move(resumption_master_);
+    if (alpn_len_ > 0) {
+        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
+        state.alpn_len = alpn_len_;
+    }
+    if (hello_.sni_len > 0) {
+        std::memcpy(state.sni.data(), hello_.sni.data(), hello_.sni_len);
+        state.sni_len = hello_.sni_len;
+    }
+    state.session_resumed = psk_accepted_;
+    state.early_data_accepted = early_accepted_;
+    state.peer_chain = std::move(peer_chain_);
+    return state;
+}
+
+TlsQuicHandshakeResult Tls13ServerHandshake::take_quic_result() noexcept {
+    TlsQuicHandshakeResult result{};
+    result.suite = suite_;
+    result.resumption_master = std::move(resumption_master_);
+    client_app0_.wipe();
+    server_app0_.wipe();
+    if (alpn_len_ > 0) {
+        std::memcpy(result.alpn.data(), alpn_.data(), alpn_len_);
+        result.alpn_len = alpn_len_;
+    }
+    if (hello_.sni_len > 0) {
+        std::memcpy(result.sni.data(), hello_.sni.data(), hello_.sni_len);
+        result.sni_len = hello_.sni_len;
+    }
+    result.session_resumed = psk_accepted_;
+    result.early_data_accepted = early_accepted_;
+    result.peer_chain = std::move(peer_chain_);
+    return result;
 }
 
 } // namespace fiber::tls

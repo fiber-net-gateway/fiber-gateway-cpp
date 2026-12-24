@@ -65,11 +65,11 @@ public:
     }
 
     // Requires done && !failed (the outer's take_state asserts it).
-    [[nodiscard]] TlsConnectedState take_state() noexcept { return std::move(state_); }
+    [[nodiscard]] TlsConnectedState take_state() noexcept;
 
     // QUIC mode twin of take_state (the outer's take_quic_result asserts
     // done && !failed; only this mode fills it).
-    [[nodiscard]] TlsQuicHandshakeResult take_quic_result() noexcept { return std::move(quic_result_); }
+    [[nodiscard]] TlsQuicHandshakeResult take_quic_result() noexcept;
 
 private:
     enum class St : std::uint8_t {
@@ -94,7 +94,6 @@ private:
     St st_ = St::WaitClientFin;
     TlsTranscript13 t13_;
     std::array<std::uint8_t, 64> hash_buf_{};
-    std::array<std::uint8_t, 64> ch_hash_{}; // Hash(ClientHello) — client_early_traffic_secret input
     std::optional<TlsKeySchedule13> sched_;
     TlsSecret client_hs_{};
     TlsSecret server_hs_{};
@@ -105,17 +104,24 @@ private:
     TlsSecret resumed_psk_{}; // the accepted ticket's PSK (copied; CH2 binder re-verify)
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
     TlsNamedGroup hrr_group_ = TlsNamedGroup::X25519; // the group the HRR requested
+    // ---- HRR echo check (allocated only when an HRR is sent, freed at CH2) ----
+    mem::IoBuf hrr_ch1_echo_{}; // CH1 session_id || cipher_suites || compression_methods
+    std::uint16_t hrr_legacy_version_ = 0;
+    std::uint16_t hrr_cs_len_ = 0;
+    std::uint8_t hrr_sid_len_ = 0;
+    std::uint8_t hrr_comp_len_ = 0;
+    bool hrr_ch1_has_psk_ = false;
     // ---- resumption / 0-RTT (P5; §2.4 cascade outcome) ----
     std::array<char, 255> resumed_alpn_{}; // copied from lookup so it stays valid across HRR
     std::uint8_t resumed_alpn_len_ = 0;
+    std::array<std::uint8_t, 255> alpn_{}; // negotiated ALPN (copied into take_* DTO on handoff)
+    std::uint8_t alpn_len_ = 0;
     std::uint32_t resumed_max_early_ = 0;
     bool psk_accepted_ = false;
     bool psk_dhe_ke_offered_ = false; // CH offered mode 1 (NST mint precondition)
     bool early_accepted_ = false;
     bool ccs_sent_ = false; // the one compat CCS went out (after HRR or SH; RFC 8446 D.4)
     TlsCertificateChain peer_chain_; // the mTLS client chain (empty otherwise)
-    TlsConnectedState state_{};
-    TlsQuicHandshakeResult quic_result_{}; // filled instead of state_ in QUIC mode (10 §8)
 
     // ---- helpers ----
 
@@ -180,21 +186,21 @@ private:
     // fires on both the TCP and QUIC faces (the log sees the raw TLS secrets
     // wherever they were derived), and it is fire-and-forget — a logging
     // failure never fails the handshake. Null callback = free no-op.
-    // `client_random` is the retained CH's random (hello_.view.random).
+    // `client_random` is the retained CH's random (hello_.client_random).
     void keylog_secret(std::string_view label, const TlsSecret &secret) const noexcept {
         if (cfg_.keylog != nullptr) {
-            cfg_.keylog(cfg_.keylog_ctx, label, hello_.view.random, secret.bytes());
+            cfg_.keylog(cfg_.keylog_ctx, label, {hello_.client_random.data(), hello_.client_random.size()},
+                        secret.bytes());
         }
     }
 
-    // Negotiated ALPN lands in whichever result the mode hands over (the
-    // flight builder is the single fill point).
+    // Negotiated ALPN (filled in send_server_flight; copied into take_* DTO on handoff).
     void record_alpn(std::string_view alpn) noexcept {
-        std::array<std::uint8_t, 256> &bytes = cfg_.quic != nullptr ? quic_result_.alpn : state_.alpn;
-        std::uint16_t &len = cfg_.quic != nullptr ? quic_result_.alpn_len : state_.alpn_len;
-        FIBER_ASSERT(alpn.size() <= bytes.size());
-        std::memcpy(bytes.data(), alpn.data(), alpn.size());
-        len = static_cast<std::uint16_t>(alpn.size());
+        FIBER_ASSERT(alpn.size() <= alpn_.size());
+        if (!alpn.empty()) {
+            std::memcpy(alpn_.data(), alpn.data(), alpn.size());
+        }
+        alpn_len_ = static_cast<std::uint8_t>(alpn.size());
     }
 
     // ---- flight builders / handlers ----
@@ -220,9 +226,11 @@ private:
                                          const TlsClientHello &ch, std::span<const std::uint8_t> body,
                                          const TlsTranscript13 *base, TlsAlertDesc &alert) noexcept;
 
-    void send_hello_retry() noexcept; // HRR shell + compat CCS → WaitClientHello2
+    void send_hello_retry(const TlsClientHello &ch) noexcept; // HRR shell + compat CCS → WaitClientHello2
     void handle_client_hello2(std::span<const std::uint8_t> body) noexcept;
-    void send_server_flight(const TlsClientHello &ch, std::span<const std::uint8_t> z, bool after_hrr) noexcept;
+    void send_server_flight(const TlsClientHello &ch, TlsNamedGroup kx_group,
+                            std::span<const std::uint8_t> server_share, std::span<const std::uint8_t> z,
+                            bool after_hrr) noexcept;
     void handle_client_certificate_13(std::span<const std::uint8_t> body) noexcept; // mTLS
     void handle_client_certificate_verify_13(std::span<const std::uint8_t> body) noexcept; // mTLS
     void handle_end_of_early_data(std::span<const std::uint8_t> body) noexcept;

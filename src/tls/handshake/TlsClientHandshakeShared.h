@@ -16,6 +16,7 @@
 
 #include "TlsSuitePreference.h"
 
+#include <fiber/common/mem/IoBuf.h>
 #include <fiber/tls/TlsConfig.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>
 #include <fiber/tls/crypto/TlsKeyExchange.h>
@@ -115,13 +116,14 @@ template<std::size_t N>
 
 // The retained ClientHello and its keying material. Outer-owned from
 // construction (the first flight is version-neutral); the forked sub-flow
-// borrows it MUTABLY — the 1.3 HRR path rewrites CH2 in place, the 1.2 SKE
-// path rebuilds the exchange onto the server's curve.
+// borrows it MUTABLY — CH1's exact bytes live in `ch` only until the
+// ServerHello/HRR read point hashes them into the version transcript, after
+// which `release_ch()` frees them; the 1.2 SKE path may rebuild `kx` onto the
+// server's curve.
 struct TlsClientHelloState {
-    static constexpr std::size_t kCap = 8192; // retained ClientHello bytes
+    static constexpr std::size_t kCap = 8192; // retained ClientHello bytes cap
 
-    std::array<std::uint8_t, kCap> ch; // only [0, len) is ever read: no zero-init
-    std::size_t len = 0;
+    mem::IoBuf ch{}; // exact-sized retained CH1 bytes; released once hashed into transcript
     std::size_t binder_off = 0; // message-relative binder-block offset (0 = no PSK)
     std::unique_ptr<TlsKeyExchange> kx; // the share in `ch` (rebuilt at HRR / 1.2 SKE)
     TlsNamedGroup kx_group = TlsNamedGroup::X25519; // group of the share in `ch`
@@ -131,14 +133,26 @@ struct TlsClientHelloState {
     // config override. ServerHello suite validation checks membership here.
     // Borrows the static order or the config span — both outlive the engine.
     std::span<const std::uint16_t> offered_suites{};
+
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
+        return ch.valid() ? std::span<const std::uint8_t>{ch.readable_data(), ch.readable()}
+                          : std::span<const std::uint8_t>{};
+    }
+
+    void release_ch() noexcept {
+        ch = mem::IoBuf{};
+        binder_off = 0;
+    }
 };
 
 // The 0-RTT write window. Opened before the version is known (the early
 // flight follows CH1), so the outer shell owns it — write_early_data() needs
 // no version dispatch. Only the 1.3 sub-flow closes it (SH read point, HRR,
 // EOED); a 1.2 fork closes it at the read point in the outer shell.
+// `write` is lazily heap-allocated ONLY on TCP 0-RTT clients (non-0-RTT,
+// TLS 1.2, and QUIC clients pay 8 B instead of ~600 B).
 struct TlsClientEarlyWindow {
-    TlsRecordCipher write; // early-traffic cipher (initialized when offered)
+    std::unique_ptr<TlsRecordCipher> write; // early-traffic cipher (TCP 0-RTT only)
     std::size_t written = 0; // cumulative early bytes vs session->max_early_data
     bool offered_ext = false; // early_data extension is in the CH
     bool closed = false; // write_early_data() is no longer valid
@@ -161,28 +175,30 @@ struct TlsClientHandshakeOutcome {
 
 // Rebuilds `hello.kx` for `share_group` (fresh keypair every call — the CH1
 // generator and the HRR rebuild both arrive here), encodes the hello into
-// `hello.ch`, and draws fresh random/session_id bytes only when !second
-// (RFC 8446 §4.1.4: CH2 keeps CH1's). `psk_offered` requires `session` and
-// pre-fills the binder placeholder the caller backfills.
+// `dst` (writing its encoded length to `out_len`), and draws fresh
+// random/session_id bytes only when !second (RFC 8446 §4.1.4: CH2 keeps
+// CH1's). `psk_offered` requires `session` and pre-fills the binder
+// placeholder the caller backfills.
 [[nodiscard]] bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &cfg,
                                           const TlsSessionOffer *session, bool psk_offered, bool early_data_ext,
-                                          bool second, std::uint16_t share_group,
-                                          std::span<const std::uint8_t> cookie) noexcept;
+                                          bool second, std::uint16_t share_group, std::span<const std::uint8_t> cookie,
+                                          std::span<std::uint8_t> dst, std::size_t &out_len) noexcept;
 
-// Computes and backfills the PSK binder over the truncated retained CH
-// (writes into hello.ch). Requires `sched` freshly set_psk'd: binder_key is
-// once-per-instance, so HRR rebuilds the schedule before calling this again.
-// When `base` is non-null (CH2 after HRR), the binder hashes
-// `base || Truncate(CH2)` (RFC 8446 §4.2.11.2: MessageHash(Hash(CH1)) || HRR
-// || Truncate(CH2)).
-[[nodiscard]] bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello,
+// Computes and backfills the PSK binder over the truncated ClientHello in
+// `ch_bytes` (writing into `ch_bytes` at `binder_off + 3`). Requires `sched`
+// freshly set_psk'd: binder_key is once-per-instance, so HRR rebuilds the
+// schedule before calling this again. When `base` is non-null (CH2 after
+// HRR), the binder hashes `base || Truncate(CH2)` (RFC 8446 §4.2.11.2:
+// MessageHash(Hash(CH1)) || HRR || Truncate(CH2)).
+[[nodiscard]] bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint8_t> ch_bytes,
+                                                  std::size_t binder_off,
                                                   const TlsTranscript13 *base = nullptr) noexcept;
 
 // Derives client_early_traffic_secret from Hash(CH) — the derivation half
 // of the 0-RTT write path, split for QUIC (10 定谳 5: early data is STREAM
 // frames there, so only the secret is wanted, never a record cipher).
 [[nodiscard]] common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
-                                                                  const TlsClientHelloState &hello) noexcept;
+                                                                  std::span<const std::uint8_t> ch_bytes) noexcept;
 
 // Builds the early-traffic record cipher from the pre-derived early secret
 // (tls_client_early_secret) — the pre-fork 0-RTT write instance (both

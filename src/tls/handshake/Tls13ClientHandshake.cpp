@@ -121,8 +121,12 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         sched_.emplace(suite_);
     }
     early_.closed = true;
+    if (!psk_accepted_) {
+        early_.write.reset();
+    }
 
     const TlsKxShared z = hello_.kx->decap(sh.key_share);
+    hello_.kx.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter);
         return;
@@ -136,10 +140,11 @@ void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
     // first, then the SH. After an HRR the transcript already holds
     // message_hash + CH2 — only the SH is appended.
     if (hrr_count_ == 0) {
-        if (!t13_.init(info->hash) || !t13_.update({hello_.ch.data(), hello_.len})) {
+        if (!t13_.init(info->hash) || !t13_.update(hello_.bytes())) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
+        hello_.release_ch();
     }
     feed13(TlsHandshakeType::ServerHello, body);
     snapshot13(); // Hash(CH..SH)
@@ -217,17 +222,18 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
     // restarted transcript (BoringSSL hashes CH1, calls
     // UpdateForHelloRetryRequest, and add_message(HRR) lands after the
     // restart) — pinned by interop: Hash(msg_hash(Hash(CH1)) || HRR || CH2 || SH).
-    if (!t13_.init(info->hash) || !t13_.update({hello_.ch.data(), hello_.len}) || !t13_.restart_message_hash()) {
+    if (!t13_.init(info->hash) || !t13_.update(hello_.bytes()) || !t13_.restart_message_hash()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    hello_.release_ch();
     feed13(TlsHandshakeType::ServerHello, body); // HRR is hashed as an SH
 
     // The 02 contract: schedule and key exchange are destroyed, not reused
     // (the restart invalidates their state); 0-RTT died with the HRR.
     hello_.kx.reset();
     sched_.reset();
-    early_.write = TlsRecordCipher{};
+    early_.write.reset();
     early_.closed = true;
     early_.offered_ext = false;
 
@@ -240,8 +246,10 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
         }
     }
 
+    const std::span<std::uint8_t> ch2_scratch = tls_handshake_flight_scratch().first(TlsClientHelloState::kCap);
+    std::size_t ch2_len = 0;
     if (!tls_client_hello_build(hello_, cfg_, session_, psk_offered_, early_.offered_ext, true, selected,
-                                sh.has_cookie ? sh.cookie : std::span<const std::uint8_t>{})) {
+                                sh.has_cookie ? sh.cookie : std::span<const std::uint8_t>{}, ch2_scratch, ch2_len)) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -250,7 +258,8 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
         // MessageHash(Hash(CH1)) || HRR || Truncate(CH2) (RFC 8446 §4.2.11.2)
         // with a fresh schedule (binder_key is once-per-instance).
         sched_.emplace(session_->suite);
-        if (!sched_->set_psk(session_->psk).has_value() || !tls_client_backfill_psk_binder(*sched_, hello_, &t13_)) {
+        if (!sched_->set_psk(session_->psk).has_value() ||
+            !tls_client_backfill_psk_binder(*sched_, {ch2_scratch.data(), ch2_len}, hello_.binder_off, &t13_)) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
@@ -258,8 +267,8 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
     // The one compat CCS flushes immediately before the second flight — here
     // CH2 — at legacy_record_version 0x0303 (BoringSSL queues it there; after
     // CH1 it only went out with early data, hence the once-flag).
-    if ((!ccs_sent_ && !ctx_.send_ccs().has_value()) || !t13_.update({hello_.ch.data(), hello_.len}) ||
-        !emit_message({hello_.ch.data(), hello_.len})) {
+    if ((!ccs_sent_ && !ctx_.send_ccs().has_value()) || !t13_.update({ch2_scratch.data(), ch2_len}) ||
+        !emit_message({ch2_scratch.data(), ch2_len})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -388,6 +397,9 @@ void Tls13ClientHandshake::handle_encrypted_extensions(std::span<const std::uint
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
+    if (!ee.has_early_data) {
+        early_.write.reset();
+    }
     if (cfg_.quic != nullptr) {
         // 0x39 extraction (10 §5): the QUIC server's transport parameters
         // ride the EE; the span borrows the inbound stream (the callback
@@ -407,7 +419,7 @@ void Tls13ClientHandshake::handle_encrypted_extensions(std::span<const std::uint
                 break;
             }
         }
-        if (!offered || ee.alpn.size() > quic_result_.alpn.size()) {
+        if (!offered || ee.alpn.size() > alpn_.size()) {
             fail(TlsAlertDesc::IllegalParameter);
             return;
         }
@@ -657,14 +669,16 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         // entirely, transcript included (RFC 9001 §8.3: the transport's
         // shift to the Handshake CRYPTO stream closes the early window; a
         // peer that receives one treats it as unexpected_message).
+        FIBER_ASSERT(early_.write != nullptr);
         const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
         const auto eoed = tls_encode_handshake_message(TlsHandshakeType::EndOfEarlyData, {}, scratch);
         if (!eoed.has_value() || !t13_.update({scratch.data(), eoed.value()}) ||
-            !ctx_.emit(TlsContentType::Handshake, {scratch.data(), eoed.value()}, &early_.write).has_value()) {
+            !ctx_.emit(TlsContentType::Handshake, {scratch.data(), eoed.value()}, early_.write.get()).has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
     }
+    early_.write.reset();
     early_.closed = true;
     if (cfg_.quic == nullptr && !swap_cipher(ctx_.write_cipher(), client_hs_)) {
         fail(TlsAlertDesc::InternalError);
@@ -722,40 +736,56 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
     }
 
     // ---- Done ----
-    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
-    if (cfg_.quic != nullptr) {
-        // QUIC tail delivery (10 §8): the single handoff — no record
-        // ciphers, no ConnectedState.
-        quic_result_.suite = suite_;
-        quic_result_.resumption_master = std::move(resumption_master_);
-        if (sni_len > 0) {
-            std::memcpy(quic_result_.sni.data(), cfg_.sni_host.data(), sni_len);
-        }
-        quic_result_.sni_len = static_cast<std::uint16_t>(sni_len);
-        quic_result_.session_resumed = psk_accepted_;
-        quic_result_.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
-        quic_result_.peer_chain = std::move(peer_chain_);
-    } else {
-        state_.version = TlsProtocolVersion::Tls13;
-        state_.suite = suite_;
-        state_.read_cipher = std::move(ctx_.read_cipher());
-        state_.write_cipher = std::move(ctx_.write_cipher());
-        state_.client_app_secret = std::move(client_app0_);
-        state_.server_app_secret = std::move(server_app0_);
-        state_.resumption_master = std::move(resumption_master_);
-        if (sni_len > 0) {
-            std::memcpy(state_.sni.data(), cfg_.sni_host.data(), sni_len);
-        }
-        state_.sni_len = static_cast<std::uint16_t>(sni_len);
-        state_.session_resumed = psk_accepted_;
-        state_.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
-        state_.peer_chain = std::move(peer_chain_);
-    }
     out_.done = true;
     st_ = St::Done;
     // Reader bytes arriving after the server Fin (e.g. an NST in the same
     // feed) stay buffered — post-handshake messages belong to 08/09 (QUIC:
     // the CRYPTO-stream tail drains via take_inbound_leftover).
+}
+
+TlsConnectedState Tls13ClientHandshake::take_state() noexcept {
+    TlsConnectedState state{};
+    state.version = TlsProtocolVersion::Tls13;
+    state.suite = suite_;
+    state.read_cipher = std::move(ctx_.read_cipher());
+    state.write_cipher = std::move(ctx_.write_cipher());
+    state.client_app_secret = std::move(client_app0_);
+    state.server_app_secret = std::move(server_app0_);
+    state.resumption_master = std::move(resumption_master_);
+    if (alpn_len_ > 0) {
+        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
+        state.alpn_len = alpn_len_;
+    }
+    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
+    if (sni_len > 0) {
+        std::memcpy(state.sni.data(), cfg_.sni_host.data(), sni_len);
+        state.sni_len = static_cast<std::uint16_t>(sni_len);
+    }
+    state.session_resumed = psk_accepted_;
+    state.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
+    state.peer_chain = std::move(peer_chain_);
+    return state;
+}
+
+TlsQuicHandshakeResult Tls13ClientHandshake::take_quic_result() noexcept {
+    TlsQuicHandshakeResult result{};
+    result.suite = suite_;
+    result.resumption_master = std::move(resumption_master_);
+    client_app0_.wipe();
+    server_app0_.wipe();
+    if (alpn_len_ > 0) {
+        std::memcpy(result.alpn.data(), alpn_.data(), alpn_len_);
+        result.alpn_len = alpn_len_;
+    }
+    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
+    if (sni_len > 0) {
+        std::memcpy(result.sni.data(), cfg_.sni_host.data(), sni_len);
+        result.sni_len = static_cast<std::uint16_t>(sni_len);
+    }
+    result.session_resumed = psk_accepted_;
+    result.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
+    result.peer_chain = std::move(peer_chain_);
+    return result;
 }
 
 } // namespace fiber::tls

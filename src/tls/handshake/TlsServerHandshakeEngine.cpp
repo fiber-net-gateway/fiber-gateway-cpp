@@ -118,7 +118,7 @@ bool config_invariants_hold(const TlsServerConfig &cfg) noexcept {
 TlsServerHandshakeEngine::TlsServerHandshakeEngine(const TlsServerConfig &config, const TlsResumptionLookup *resumption,
                                                    const TlsTicketMinter *minter,
                                                    const TlsServerConfigSource *source) noexcept :
-    cfg_(config), resumption_(resumption), minter_(minter), source_(source) {
+    cfg_(config), resumption_(resumption), minter_(minter), source_(source), ctx_(config.quic) {
     // Server plaintext records are 0x0303 from the very first one (the
     // client's 0x0301 first-flight convention is client-only, 06 §2.3).
     ctx_.set_legacy_version(kTlsRecordVersionTls12);
@@ -129,7 +129,6 @@ TlsServerHandshakeEngine::TlsServerHandshakeEngine(const TlsServerConfig &config
         // callbacks here — a per-ClientHello selector may not change them
         // (asserted at the fork).
         FIBER_ASSERT(cfg_.min_version == kTlsVersionTls13 && cfg_.max_version == kTlsVersionTls13);
-        ctx_.enable_quic(*cfg_.quic);
     }
 
     // Configuration invariants at the boundary (no PSK-only mode exists).
@@ -232,20 +231,16 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
         fail_local(TlsAlertDesc::UnexpectedMessage);
         return;
     }
-    // Retain the body BEFORE decoding — the decoded view's spans must
-    // survive past this step()'s borrow (the mounted sub-flow keeps using
-    // them through the whole handshake).
-    if (body.size() > TlsServerHelloState::kCap) {
-        fail_local(TlsAlertDesc::HandshakeFailure); // retained-copy policy bound (16 KiB ≫ real CHs)
-        return;
-    }
-    std::memcpy(hello_.ch.data(), body.data(), body.size());
-    hello_.ch_len = body.size();
-    if (!tls_decode_client_hello(hello_.ch.data(), hello_.ch_len, hello_.view).has_value()) {
+    // Decode directly from the context's borrowed body — valid for the entire
+    // synchronous fork and sub.start() call; only client_random and SNI are
+    // retained on `hello_` for later flights.
+    TlsClientHello ch;
+    if (!tls_decode_client_hello(body.data(), body.size(), ch).has_value()) {
         fail_local(TlsAlertDesc::DecodeError);
         return;
     }
-    const TlsClientHello &ch = hello_.view;
+    std::memcpy(hello_.client_random.data(), ch.random.data(), hello_.client_random.size());
+    hello_.record_sni(ch.server_name);
 
     // Per-ClientHello config selection (09 §4.1): the selector runs right
     // after the decode, before any version/policy decision — the returned
@@ -311,7 +306,7 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
                                                                                     .hello = hello_,
                                                                                     .early = early_,
                                                                                     .out = out_});
-        sub.start(ch, {hello_.ch.data(), hello_.ch_len});
+        sub.start(ch, body);
         return;
     }
     if (allow12) {
@@ -320,13 +315,9 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
             return;
         }
         FIBER_ASSERT(cfg_.quic == nullptr); // the allow12 gate above is QUIC-blind by construction
-        auto &sub = flow_.emplace<Tls12ServerHandshake>(Tls12ServerHandshake::Mount{.ctx = ctx_,
-                                                                                    .cfg = cfg_,
-                                                                                    .resumption = resumption_,
-                                                                                    .minter = minter_,
-                                                                                    .hello = hello_,
-                                                                                    .out = out_});
-        sub.start(ch, {hello_.ch.data(), hello_.ch_len});
+        auto &sub = flow_.emplace<Tls12ServerHandshake>(Tls12ServerHandshake::Mount{
+                .ctx = ctx_, .cfg = cfg_, .resumption = resumption_, .minter = minter_, .hello = hello_, .out = out_});
+        sub.start(ch, body);
         return;
     }
     fail_local(TlsAlertDesc::ProtocolVersion);

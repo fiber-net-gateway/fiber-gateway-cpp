@@ -24,7 +24,8 @@ common::IoResult<std::unique_ptr<TlsKeyExchange>> tls_client_kx_offer(TlsNamedGr
 
 bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &cfg, const TlsSessionOffer *session,
                             bool psk_offered, bool early_data_ext, bool second, std::uint16_t share_group,
-                            std::span<const std::uint8_t> cookie) noexcept {
+                            std::span<const std::uint8_t> cookie, std::span<std::uint8_t> dst,
+                            std::size_t &out_len) noexcept {
     if (!second) {
         // CH1 draws fresh entropy; CH2 keeps CH1's random and session_id
         // (RFC 8446 §4.1.4 — only key_share/cookie change).
@@ -103,18 +104,18 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
         in.early_data = early_data_ext && !second; // HRR kills 0-RTT (06 §2.2)
     }
 
-    const auto encoded = tls_encode_client_hello(in, hello.ch);
+    const auto encoded = tls_encode_client_hello(in, dst);
     if (!encoded.has_value()) {
         return false;
     }
-    hello.len = encoded->len;
+    out_len = encoded->len;
     hello.binder_off = in.has_psk ? encoded->binder_block_offset : 0;
     return true;
 }
 
-bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello,
+bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, std::span<std::uint8_t> ch_bytes, std::size_t binder_off,
                                     const TlsTranscript13 *base) noexcept {
-    if (hello.binder_off == 0) {
+    if (binder_off == 0) {
         return true;
     }
     auto binder_key = sched.binder_key(TlsPskBinderKind::Resumption);
@@ -125,28 +126,26 @@ bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState
     std::array<std::uint8_t, 64> digest{};
     if (base != nullptr) {
         TlsTranscript13 truncated = base->fork();
-        if (!truncated.update({hello.ch.data(), hello.binder_off}) ||
-            !truncated.snapshot_digest({digest.data(), mac_len})) {
+        if (!truncated.update({ch_bytes.data(), binder_off}) || !truncated.snapshot_digest({digest.data(), mac_len})) {
             return false;
         }
     } else {
         TlsHash truncated;
-        if (!truncated.init(sched.hash()) || !truncated.update({hello.ch.data(), hello.binder_off}) ||
+        if (!truncated.init(sched.hash()) || !truncated.update({ch_bytes.data(), binder_off}) ||
             !truncated.final(digest)) {
             return false;
         }
     }
     // Binder bytes start 3 past the binders-length prefix: be16(1+len),
     // u8(len), then the MAC.
-    return tls13_psk_binder_mac(*binder_key, {digest.data(), mac_len},
-                                {hello.ch.data() + hello.binder_off + 3, mac_len})
+    return tls13_psk_binder_mac(*binder_key, {digest.data(), mac_len}, {ch_bytes.data() + binder_off + 3, mac_len})
             .has_value();
 }
 
 common::IoResult<TlsSecret> tls_client_early_secret(TlsKeySchedule13 &sched,
-                                                    const TlsClientHelloState &hello) noexcept {
+                                                    std::span<const std::uint8_t> ch_bytes) noexcept {
     TlsHash one_shot;
-    if (!one_shot.init(sched.hash()) || !one_shot.update({hello.ch.data(), hello.len})) {
+    if (!one_shot.init(sched.hash()) || !one_shot.update(ch_bytes)) {
         return std::unexpected(common::IoErr::Invalid);
     }
     std::array<std::uint8_t, 64> digest{};

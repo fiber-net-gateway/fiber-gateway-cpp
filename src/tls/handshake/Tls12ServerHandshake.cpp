@@ -69,16 +69,16 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
     }
     // Group: server preference walk (the 1.2 CH carries no key_share — the
     // curve arrives here; a fresh ephemeral pair is generated for the SKE).
-    if (!tls_server_group_select(ch, hello_.kx_group)) {
+    if (!tls_server_group_select(ch, kx_group_)) {
         fail(TlsAlertDesc::HandshakeFailure);
         return;
     }
-    auto kx = TlsKeyExchange::create(hello_.kx_group);
+    auto kx = TlsKeyExchange::create(kx_group_);
     if (!kx.has_value() || !(*kx)->generate().has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    hello_.kx = std::move(*kx);
+    kx_ = std::move(*kx);
 
     ems_negotiated_ = ch.has_extended_master_secret;
     // EMS rides the gate (08): tickets only ever mint for EMS sessions, so a
@@ -95,9 +95,11 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         return;
     }
     if (alpn_result == TlsServerAlpnResult::Matched) {
-        FIBER_ASSERT(alpn.size() <= state_.alpn.size());
-        std::memcpy(state_.alpn.data(), alpn.data(), alpn.size());
-        state_.alpn_len = static_cast<std::uint16_t>(alpn.size());
+        FIBER_ASSERT(alpn.size() <= alpn_.size());
+        if (!alpn.empty()) {
+            std::memcpy(alpn_.data(), alpn.data(), alpn.size());
+        }
+        alpn_len_ = static_cast<std::uint8_t>(alpn.size());
     }
 
     // The client flight stays plaintext until its CCS.
@@ -132,8 +134,7 @@ bool Tls12ServerHandshake::try_resume_12(const TlsClientHello &ch) noexcept {
     TlsResumedSession resumed{};
     // 1.2 never runs on QUIC, so the early-data context span is always empty
     // here — the gate is 1.3-only (10 §6.1).
-    if (!resumption_->lookup(resumption_->ctx, ch.session_ticket, hello_.view.server_name, cfg_.now_unix_ms, {},
-                             resumed)) {
+    if (!resumption_->lookup(resumption_->ctx, ch.session_ticket, ch.server_name, cfg_.now_unix_ms, {}, resumed)) {
         return false;
     }
     // The lookup is version-blind — only a 1.2-payload ticket resumes here.
@@ -174,9 +175,9 @@ bool Tls12ServerHandshake::try_resume_12(const TlsClientHello &ch) noexcept {
     ems_negotiated_ = true; // the SH echoes what the minted session used
     ticket_wanted_ = minter_ != nullptr && minter_->mint != nullptr; // presenting the ticket IS a 5077 offer
     if (!resumed.alpn.empty()) {
-        FIBER_ASSERT(resumed.alpn.size() <= state_.alpn.size());
-        std::memcpy(state_.alpn.data(), resumed.alpn.data(), resumed.alpn.size());
-        state_.alpn_len = static_cast<std::uint16_t>(resumed.alpn.size());
+        FIBER_ASSERT(resumed.alpn.size() <= alpn_.size());
+        std::memcpy(alpn_.data(), resumed.alpn.data(), resumed.alpn.size());
+        alpn_len_ = static_cast<std::uint8_t>(resumed.alpn.size());
     }
     resumed12_ = true;
     return true;
@@ -206,8 +207,8 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
     sh.tls13 = false;
     sh.extended_master_secret = true; // the minted session's EMS, re-echoed
     sh.renegotiation_info = true;
-    if (state_.alpn_len > 0) {
-        sh.alpn = std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len};
+    if (alpn_len_ > 0) {
+        sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
     const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     sh.session_ticket = ticket_wanted_; // empty-payload echo; the NST follows
@@ -221,22 +222,24 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
     // ---- NewSessionTicket (rotation, plaintext, before the CCS) ----
     // The re-sealed master rides a fresh nonce; the server Fin MACs it in.
     if (ticket_wanted_) {
+        constexpr std::size_t kMaxTicketLen = 1024;
+        const std::size_t cap = scratch.size() / 2;
+        const std::span<std::uint8_t> ticket_buf{scratch.data() + cap, kMaxTicketLen};
         TlsTicketRequest req{};
         req.resumption_master = master12_.bytes(); // 1.2's resumption secret IS the master
         req.ticket_nonce = 0;
         req.suite = suite_;
-        req.alpn = state_.alpn_len > 0
-                           ? std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len}
-                           : std::string_view{};
+        req.alpn = alpn_len_ > 0 ? std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_}
+                                 : std::string_view{};
         req.max_early_data = 0; // 0-RTT is a 1.3-only property
         req.timeout_s = cfg_.session_timeout_s;
         req.now_unix_ms = cfg_.now_unix_ms;
         req.version = TlsProtocolVersion::Tls12;
-        req.name = hello_.view.server_name; // the CH's SNI over the retained copy — stable
-        const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf_);
-        if (ticket_len > 0 && ticket_len <= ticket_buf_.size()) {
-            const auto nst_len = tls_encode_new_session_ticket_12(cfg_.session_timeout_s,
-                                                                  {ticket_buf_.data(), ticket_len}, scratch);
+        req.name = hello_.sni_view();
+        const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf);
+        if (ticket_len > 0 && ticket_len <= ticket_buf.size()) {
+            const auto nst_len = tls_encode_new_session_ticket_12(
+                    cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, {scratch.data(), cap});
             if (!nst_len.has_value() || !t12_.update({scratch.data(), nst_len.value()}) ||
                 !emit_message({scratch.data(), nst_len.value()})) {
                 fail(TlsAlertDesc::InternalError);
@@ -289,8 +292,8 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     sh.tls13 = false;
     sh.extended_master_secret = ems_negotiated_;
     sh.renegotiation_info = true; // empty RI, always (RFC 5746 §3.4 server answer)
-    if (state_.alpn_len > 0) {
-        sh.alpn = std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len};
+    if (alpn_len_ > 0) {
+        sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
     const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     sh.session_ticket = ticket_wanted_; // empty-payload echo; the NST follows the client Fin
@@ -332,8 +335,8 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     std::memcpy(content.data(), ch.random.data(), 32);
     std::memcpy(content.data() + 32, hello_.server_random.data(), 32);
     std::size_t off = 64;
-    const std::uint16_t group_raw = static_cast<std::uint16_t>(hello_.kx_group);
-    const TlsKeySharePub &point = hello_.kx->public_value();
+    const std::uint16_t group_raw = static_cast<std::uint16_t>(kx_group_);
+    const TlsKeySharePub &point = kx_->public_value();
     content[off++] = 0x03; // curve_type named_curve
     content[off++] = static_cast<std::uint8_t>(group_raw >> 8);
     content[off++] = static_cast<std::uint8_t>(group_raw);
@@ -506,7 +509,8 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    const TlsKxShared z = hello_.kx->decap(cke.public_key);
+    const TlsKxShared z = kx_->decap(cke.public_key);
+    kx_.reset(); // ephemeral private key is no longer needed
     if (z.status == TlsKxStatus::BadPeerData) {
         fail(TlsAlertDesc::IllegalParameter); // length/point violations
         return;
@@ -535,14 +539,14 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         }
         master12_ = std::move(master).value();
     } else {
-        auto master = tls12_master_secret(suite_, z12_.bytes(), hello_.view.random, hello_.server_random);
+        auto master = tls12_master_secret(suite_, z12_.bytes(), hello_.client_random, hello_.server_random);
         if (!master.has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
         master12_ = std::move(master).value();
     }
-    auto keys = tls12_key_block(suite_, master12_, hello_.view.random, hello_.server_random);
+    auto keys = tls12_key_block(suite_, master12_, hello_.client_random, hello_.server_random);
     if (!keys.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -636,22 +640,24 @@ bool Tls12ServerHandshake::send_final_flight_12() noexcept {
     // Before the CCS and transcript-hashed, so the server Fin MAC covers it
     // (the 06 client feeds the NST the same way before verifying our Fin).
     if (ticket_wanted_) {
+        constexpr std::size_t kMaxTicketLen = 1024;
+        const std::size_t cap = scratch.size() / 2;
+        const std::span<std::uint8_t> ticket_buf{scratch.data() + cap, kMaxTicketLen};
         TlsTicketRequest req{};
         req.resumption_master = master12_.bytes(); // 1.2's resumption secret IS the master
         req.ticket_nonce = 0;
         req.suite = suite_;
-        req.alpn = state_.alpn_len > 0
-                           ? std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len}
-                           : std::string_view{};
+        req.alpn = alpn_len_ > 0 ? std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_}
+                                 : std::string_view{};
         req.max_early_data = 0; // 0-RTT is a 1.3-only property
         req.timeout_s = cfg_.session_timeout_s;
         req.now_unix_ms = cfg_.now_unix_ms;
         req.version = TlsProtocolVersion::Tls12;
-        req.name = hello_.view.server_name; // the CH's SNI over the retained copy — stable
-        const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf_);
-        if (ticket_len > 0 && ticket_len <= ticket_buf_.size()) {
-            const auto nst_len = tls_encode_new_session_ticket_12(cfg_.session_timeout_s,
-                                                                  {ticket_buf_.data(), ticket_len}, scratch);
+        req.name = hello_.sni_view();
+        const std::size_t ticket_len = minter_->mint(minter_->ctx, req, ticket_buf);
+        if (ticket_len > 0 && ticket_len <= ticket_buf.size()) {
+            const auto nst_len = tls_encode_new_session_ticket_12(
+                    cfg_.session_timeout_s, {ticket_buf.data(), ticket_len}, {scratch.data(), cap});
             if (!nst_len.has_value() || !t12_.update({scratch.data(), nst_len.value()}) ||
                 !emit_message({scratch.data(), nst_len.value()})) {
                 fail(TlsAlertDesc::InternalError);
@@ -687,25 +693,32 @@ bool Tls12ServerHandshake::send_final_flight_12() noexcept {
 }
 
 void Tls12ServerHandshake::finish_1_2() noexcept {
-    state_.version = TlsProtocolVersion::Tls12;
-    state_.suite = suite_;
-    state_.read_cipher = std::move(ctx_.read_cipher());
-    state_.write_cipher = std::move(ctx_.write_cipher());
-    state_.tls12_master = std::move(master12_);
-    const std::string_view sni = hello_.view.server_name;
-    const std::size_t sni_len = std::min(sni.size(), kTlsMaxSniLen);
-    if (sni_len > 0) {
-        std::memcpy(state_.sni.data(), sni.data(), sni_len);
-    }
-    state_.sni_len = static_cast<std::uint16_t>(sni_len);
-    state_.session_resumed = resumed12_;
-    state_.early_data_accepted = false;
-    state_.peer_chain = std::move(peer_chain_);
     wipe_kb12(); // both ciphers hold the key_block material now
     out_.done = true;
     st_ = St::Done;
     // Reader bytes after the server Fin stay buffered — post-handshake
     // messages belong to 08.
+}
+
+TlsConnectedState Tls12ServerHandshake::take_state() noexcept {
+    TlsConnectedState state{};
+    state.version = TlsProtocolVersion::Tls12;
+    state.suite = suite_;
+    state.read_cipher = std::move(ctx_.read_cipher());
+    state.write_cipher = std::move(ctx_.write_cipher());
+    state.tls12_master = std::move(master12_);
+    if (alpn_len_ > 0) {
+        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
+        state.alpn_len = alpn_len_;
+    }
+    if (hello_.sni_len > 0) {
+        std::memcpy(state.sni.data(), hello_.sni.data(), hello_.sni_len);
+        state.sni_len = hello_.sni_len;
+    }
+    state.session_resumed = resumed12_;
+    state.early_data_accepted = false;
+    state.peer_chain = std::move(peer_chain_);
+    return state;
 }
 
 } // namespace fiber::tls

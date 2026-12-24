@@ -5,9 +5,11 @@
 // and its two version sub-flows (07 §6.1) — the mirror of the client's
 // TlsClientHandshakeShared. Internal to src/tls.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -15,6 +17,7 @@
 #include "TlsSuitePreference.h"
 
 #include <fiber/tls/TlsConfig.h>
+#include <fiber/tls/TlsInfo.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>
 #include <fiber/tls/crypto/TlsKeyExchange.h>
 #include <fiber/tls/crypto/TlsSignature.h>
@@ -88,19 +91,27 @@ inline constexpr std::size_t kMaxPskIdentityLen = 4096;
 
 // ---- pre-fork state owned by the outer shell, borrowed by the sub-flows ----
 
-// The retained ClientHello (raw body bytes) and its negotiation
-// intermediates. The shell copies the CH body here BEFORE decoding so the
-// decoded view's spans survive past the step() borrow; the forked sub-flow
-// borrows it mutably (the HRR path re-decodes CH2 over the same storage).
+// Lightweight ClientHello fields that must outlive the first-flight decode
+// (client_random for 1.2 key derivation / keylog, SNI for ticket minting and
+// take_state/take_quic_result, plus server_random). The raw ClientHello body
+// is decoded directly from the context's inbound buffer during the fork and
+// never retained on the normal path (1.3 HRR lazily retains only the echo
+// fields it needs until CH2 arrives).
 struct TlsServerHelloState {
-    static constexpr std::size_t kCap = 16384; // retained ClientHello body bytes
-
-    std::array<std::uint8_t, kCap> ch; // only [0, ch_len) is ever read: no zero-init
-    std::size_t ch_len = 0;
-    TlsClientHello view; // decoded; spans borrow ch
-    std::unique_ptr<TlsKeyExchange> kx; // the server's share (encap'd at SH build)
-    TlsNamedGroup kx_group = TlsNamedGroup::X25519; // group of kx
+    std::array<std::uint8_t, 32> client_random{};
     std::array<std::uint8_t, 32> server_random{};
+    std::array<char, kTlsMaxSniLen> sni{};
+    std::uint16_t sni_len = 0;
+
+    [[nodiscard]] std::string_view sni_view() const noexcept { return {sni.data(), sni_len}; }
+
+    void record_sni(std::string_view host) noexcept {
+        const std::size_t n = std::min(host.size(), sni.size());
+        if (n > 0) {
+            std::memcpy(sni.data(), host.data(), n);
+        }
+        sni_len = static_cast<std::uint16_t>(n);
+    }
 };
 
 // Terminal handshake outcome — written by whichever sub-flow ran (or by the

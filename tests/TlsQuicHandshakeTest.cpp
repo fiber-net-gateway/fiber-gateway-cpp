@@ -1966,13 +1966,118 @@ TEST(TlsHandshakeContextRecordMode, Sealed12EmptyHandshakeFragmentIsIgnored) {
     });
 }
 
-// Regression tests for #12: flight scratch (32 KiB) and open scratch (18 KiB)
-// no longer bloat every concurrent handshake engine, while interleaved
-// straddling records across two TlsHandshakeContext instances remain isolated.
+// Regression tests for #12 & #13: flight scratch (32 KiB), open scratch
+// (18 KiB), inline retained ClientHello buffers (8 KiB / 16 KiB), early-write
+// cipher (600 B), and dual output DTOs (~3 KiB) no longer bloat every
+// concurrent handshake engine.
 TEST(TlsHandshakeContextRecordMode, EngineFootprintsExcludeTransientScratchBuffers) {
     EXPECT_LE(sizeof(fiber::tls::TlsHandshakeContext), 2048U);
-    EXPECT_LE(sizeof(fiber::tls::TlsClientHandshakeEngine), 16384U);
-    EXPECT_LE(sizeof(fiber::tls::TlsServerHandshakeEngine), 24576U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientHelloState), 256U);
+    EXPECT_LE(sizeof(fiber::tls::TlsServerHelloState), 512U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientEarlyWindow), 64U);
+    EXPECT_LE(sizeof(fiber::tls::Tls13ClientHandshake), 2560U);
+    EXPECT_LE(sizeof(fiber::tls::Tls13ServerHandshake), 3072U);
+    EXPECT_LE(sizeof(fiber::tls::Tls12ClientHandshake), 2048U);
+    EXPECT_LE(sizeof(fiber::tls::Tls12ServerHandshake), 2048U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientHandshakeEngine), 5120U);
+    EXPECT_LE(sizeof(fiber::tls::TlsServerHandshakeEngine), 6144U);
+}
+
+TEST(TlsHandshakeContextRecordMode, StraddlingMessageBufferReleasedOnNextStepInRecordMode) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::tls::TlsHandshakeContext ctx;
+        auto feed_record = [&](std::span<const std::uint8_t> frag) {
+            auto buf = fiber::mem::IoBuf::allocate(fiber::tls::kTlsRecordHeaderSize + frag.size());
+            ASSERT_TRUE(buf);
+            fiber::tls::tls_encode_record_header(buf.writable_data(), fiber::tls::TlsContentType::Handshake,
+                                                 fiber::tls::kTlsRecordVersionTls12,
+                                                 static_cast<std::uint16_t>(frag.size()));
+            std::memcpy(buf.writable_data() + fiber::tls::kTlsRecordHeaderSize, frag.data(), frag.size());
+            buf.commit(fiber::tls::kTlsRecordHeaderSize + frag.size());
+            ASSERT_TRUE(ctx.feed(std::move(buf)));
+        };
+
+        // Split one 10-byte handshake message (type=11, body=6 bytes) across two records.
+        const std::array<std::uint8_t, 5> part1{11, 0, 0, 6, 0x11};
+        const std::array<std::uint8_t, 5> part2{0x22, 0x33, 0x44, 0x55, 0x66};
+        feed_record(part1);
+        EXPECT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+        EXPECT_FALSE(ctx.has_message_buf());
+
+        feed_record(part2);
+        const auto msg1 = ctx.step();
+        ASSERT_EQ(msg1.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg1.type, fiber::tls::TlsHandshakeType::Certificate);
+        ASSERT_EQ(msg1.body.size(), 6U);
+        EXPECT_EQ(msg1.body[0], 0x11);
+        EXPECT_EQ(msg1.body[5], 0x66);
+        EXPECT_TRUE(ctx.has_message_buf());
+
+        // Next step expires the borrowed body and immediately releases message_buf_.
+        EXPECT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+        EXPECT_FALSE(ctx.has_message_buf());
+
+        // A subsequent contiguous message still takes the zero-allocation fast path.
+        const std::array<std::uint8_t, 6> fin{20, 0, 0, 2, 0xAA, 0xBB};
+        feed_record(fin);
+        const auto msg2 = ctx.step();
+        ASSERT_EQ(msg2.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg2.type, fiber::tls::TlsHandshakeType::Finished);
+        ASSERT_EQ(msg2.body.size(), 2U);
+        EXPECT_EQ(msg2.body[0], 0xAA);
+        EXPECT_EQ(msg2.body[1], 0xBB);
+        EXPECT_FALSE(ctx.has_message_buf());
+    });
+}
+
+TEST(TlsHandshakeContextRecordMode, QuicModeDirectConstructionAndRecordNoOps) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        const fiber::tls::TlsQuicCallbacks callbacks{
+                .set_secret = [](void *, TlsQuicLevel, bool, fiber::tls::TlsCipherSuiteId,
+                                 std::span<const std::uint8_t>) noexcept -> bool { return true; },
+                .add_handshake_data = [](void *, TlsQuicLevel, std::span<const std::uint8_t>) noexcept -> bool {
+                    return true;
+                },
+                .on_peer_transport_params = [](void *, std::span<const std::uint8_t>) noexcept {},
+                .send_alert = [](void *, TlsAlertDesc) noexcept {},
+                .ctx = nullptr,
+        };
+        fiber::tls::TlsHandshakeContext ctx(&callbacks);
+        EXPECT_TRUE(ctx.quic());
+        EXPECT_TRUE(ctx.take_output().empty());
+        EXPECT_EQ(ctx.early_data_received(), 0U);
+
+        // TCP-only mutators are safe no-ops in QUIC mode.
+        ctx.set_legacy_version(fiber::tls::kTlsRecordVersionTls12);
+        ctx.set_inbound_mode(fiber::tls::TlsInboundMode::Sealed13);
+        ctx.settle_tls13();
+        ctx.arm_early_data_skip(1024);
+        ctx.disarm_early_data();
+        EXPECT_TRUE(ctx.send_ccs().has_value());
+        EXPECT_TRUE(ctx.take_output().empty());
+
+        // Inbound CRYPTO stream works cleanly and releases message_buf_ on next step.
+        const std::array<std::uint8_t, 6> msg{20, 0, 0, 2, 0x5A, 0xA5};
+        fiber::mem::IoBufChain chain;
+        auto buf = fiber::mem::IoBuf::allocate(msg.size());
+        ASSERT_TRUE(buf);
+        std::memcpy(buf.writable_data(), msg.data(), msg.size());
+        buf.commit(msg.size());
+        ASSERT_TRUE(chain.append(std::move(buf)));
+        ASSERT_TRUE(ctx.provide_quic(TlsQuicLevel::Handshake, chain));
+        EXPECT_EQ(ctx.pending_bytes(), msg.size());
+
+        const auto step1 = ctx.step();
+        ASSERT_EQ(step1.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(step1.type, fiber::tls::TlsHandshakeType::Finished);
+        ASSERT_EQ(step1.body.size(), 2U);
+        EXPECT_EQ(step1.body[0], 0x5A);
+        EXPECT_EQ(step1.body[1], 0xA5);
+        EXPECT_TRUE(ctx.has_message_buf());
+
+        EXPECT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+        EXPECT_FALSE(ctx.has_message_buf());
+    });
 }
 
 TEST(TlsHandshakeContextRecordMode, InterleavedStraddlingSealedRecordsRemainIsolated) {

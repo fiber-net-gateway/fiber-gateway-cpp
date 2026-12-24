@@ -44,7 +44,14 @@ const std::uint8_t *gather_small(const mem::IoBufChain &chain, std::span<std::ui
 
 } // namespace
 
-TlsHandshakeContext::TlsHandshakeContext() noexcept = default;
+TlsHandshakeContext::TlsHandshakeContext() noexcept : transport_(std::in_place_type<RecordState>) {}
+
+TlsHandshakeContext::TlsHandshakeContext(const TlsQuicCallbacks *quic) noexcept :
+    transport_(std::in_place_type<RecordState>) {
+    if (quic != nullptr) {
+        enable_quic(*quic);
+    }
+}
 
 TlsHandshakeContext::~TlsHandshakeContext() noexcept = default;
 
@@ -54,62 +61,85 @@ std::span<std::uint8_t> tls_handshake_flight_scratch() noexcept {
 }
 
 bool TlsHandshakeContext::feed(mem::IoBuf &&bytes) noexcept {
-    FIBER_ASSERT(quic_ == nullptr); // QUIC mode feeds via provide_quic
-    return reader_.feed(std::move(bytes));
+    FIBER_ASSERT(!quic()); // QUIC mode feeds via provide_quic
+    return record().reader.feed(std::move(bytes));
 }
 
 bool TlsHandshakeContext::feed(mem::IoBufChain &&bytes) noexcept {
-    FIBER_ASSERT(quic_ == nullptr); // QUIC mode feeds via provide_quic
-    return reader_.feed(std::move(bytes));
+    FIBER_ASSERT(!quic()); // QUIC mode feeds via provide_quic
+    return record().reader.feed(std::move(bytes));
 }
 
 void TlsHandshakeContext::enable_quic(const TlsQuicCallbacks &callbacks) noexcept {
-    FIBER_ASSERT(quic_ == nullptr && callbacks.set_secret != nullptr && callbacks.add_handshake_data != nullptr &&
+    FIBER_ASSERT(!quic() && callbacks.set_secret != nullptr && callbacks.add_handshake_data != nullptr &&
                  callbacks.on_peer_transport_params != nullptr && callbacks.send_alert != nullptr);
-    quic_ = &callbacks;
+    transport_.emplace<QuicState>(QuicState{.callbacks = &callbacks});
 }
 
 void TlsHandshakeContext::set_quic_level(TlsQuicLevel level) noexcept {
-    FIBER_ASSERT(static_cast<std::uint8_t>(level) >= static_cast<std::uint8_t>(quic_level_));
-    quic_level_ = level;
+    QuicState &q = quic_state();
+    FIBER_ASSERT(static_cast<std::uint8_t>(level) >= static_cast<std::uint8_t>(q.level));
+    q.level = level;
 }
 
 bool TlsHandshakeContext::provide_quic(TlsQuicLevel level, mem::IoBufChain &bytes) noexcept {
-    FIBER_ASSERT(quic_ != nullptr && static_cast<std::uint8_t>(level) >=
-                                             static_cast<std::uint8_t>(quic_provided_level_)); // RFC 9001 §4.1.3 gate
-    quic_provided_level_ = level;
+    FIBER_ASSERT(quic());
+    QuicState &q = quic_state();
+    FIBER_ASSERT(static_cast<std::uint8_t>(level) >= static_cast<std::uint8_t>(q.provided_level)); // RFC 9001 §4.1.3
+    q.provided_level = level;
     FIBER_ASSERT(!bytes.complete());
     return reassembly_.append_chain(std::move(bytes));
 }
 
-mem::IoBufChain TlsHandshakeContext::take_output() noexcept { return std::move(out_); }
+mem::IoBufChain TlsHandshakeContext::take_output() noexcept {
+    if (auto *rec = record_if()) {
+        return std::move(rec->out);
+    }
+    return mem::IoBufChain{};
+}
 
 std::size_t TlsHandshakeContext::pending_bytes() const noexcept {
-    return reader_.pending_bytes() + reassembly_.readable_bytes() + (has_current_ ? plain_len_ - current_off_ : 0);
+    if (const auto *rec = record_if()) {
+        return rec->reader.pending_bytes() + reassembly_.readable_bytes() +
+               (rec->has_current ? rec->plain_len - rec->current_off : 0);
+    }
+    return reassembly_.readable_bytes();
 }
 
 // ---- inbound ----
 
 TlsInboundStep TlsHandshakeContext::step() noexcept {
-    if (quic_ != nullptr) {
+    if (quic()) {
         return quic_step();
     }
+    RecordState &rec = record();
+    if (message_buf_.valid()) {
+        // The previous straddling message's borrowed body expires on this step
+        // (matching quic_step): release up to kMaxCertificateMessage (100 KiB)
+        // immediately instead of pinning it for the rest of the handshake.
+        message_buf_ = mem::IoBuf{};
+        if (rec.current_off == rec.plain_len) {
+            rec.plain = nullptr;
+            rec.plain_len = 0;
+            rec.current_off = 0;
+        }
+    }
     for (;;) {
-        if ((has_current_ && current_off_ < plain_len_) || reassembly_.readable_bytes() > 0) {
+        if ((rec.has_current && rec.current_off < rec.plain_len) || reassembly_.readable_bytes() > 0) {
             const TlsInboundStep message = extract_message();
             if (message.kind != TlsInboundStep::Kind::NeedMore) {
                 return message;
             }
         }
-        if (has_current_) {
-            current_ = TlsRecord{};
-            open_scratch_ = mem::IoBuf{};
-            has_current_ = false;
-            plain_ = nullptr;
-            plain_len_ = 0;
-            current_off_ = 0;
+        if (rec.has_current) {
+            rec.current = TlsRecord{};
+            rec.open_scratch = mem::IoBuf{};
+            rec.has_current = false;
+            rec.plain = nullptr;
+            rec.plain_len = 0;
+            rec.current_off = 0;
         }
-        TlsRecordReader::Result next = reader_.next();
+        TlsRecordReader::Result next = rec.reader.next();
         if (next.status == TlsRecordReader::Result::Status::Fatal) {
             return step_fatal(next.alert);
         }
@@ -135,11 +165,12 @@ TlsInboundStep TlsHandshakeContext::step() noexcept {
 // a row is unexpected_message. Every other alert (fatal, close_notify, any
 // other 1.3 warning) is surfaced and terminal.
 TlsInboundStep TlsHandshakeContext::alert_step(const std::uint8_t *bytes) noexcept {
+    RecordState &rec = record();
     const bool close_notify = bytes[1] == static_cast<std::uint8_t>(TlsAlertDesc::CloseNotify);
-    const bool tls13 = mode_ == TlsInboundMode::Sealed13 || tls13_settled_;
+    const bool tls13 = rec.mode == TlsInboundMode::Sealed13 || rec.tls13_settled;
     if (bytes[0] == static_cast<std::uint8_t>(TlsAlertLevel::Warning) && !close_notify &&
         (!tls13 || bytes[1] == static_cast<std::uint8_t>(TlsAlertDesc::UserCanceled))) {
-        if (++warning_alerts_ > kMaxWarningAlerts) {
+        if (++rec.warning_alerts > kMaxWarningAlerts) {
             return step_fatal(TlsAlertDesc::UnexpectedMessage);
         }
         return step_need_more();
@@ -151,30 +182,31 @@ TlsInboundStep TlsHandshakeContext::alert_step(const std::uint8_t *bytes) noexce
     return step;
 }
 
-TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&record) noexcept {
-    if (record.type != TlsContentType::Alert && record.type != TlsContentType::ApplicationData) {
+TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&tls_record) noexcept {
+    RecordState &rec = record();
+    if (tls_record.type != TlsContentType::Alert && tls_record.type != TlsContentType::ApplicationData) {
         // The warning budget counts consecutive alerts only. A sealed record
         // (outer application_data) may be a 1.3 alert: open_current resets
         // on its decrypted inner type instead.
-        warning_alerts_ = 0;
+        rec.warning_alerts = 0;
     }
-    switch (record.type) {
+    switch (tls_record.type) {
         case TlsContentType::Alert: {
-            if (mode_ == TlsInboundMode::Sealed12) {
+            if (rec.mode == TlsInboundMode::Sealed12) {
                 // 1.2: alerts after the CCS fly sealed (RFC 5246 §6.2.3.3) —
                 // open first; the inner-alert branch of open_current decodes
                 // and routes. A plaintext alert there is unreachable by
                 // construction (the outer type under 1.2 encryption IS the
                 // AAD-bound inner type).
-                return open_current(record);
+                return open_current(tls_record);
             }
-            if (record.length != 2) {
+            if (tls_record.length != 2) {
                 return step_fatal(TlsAlertDesc::DecodeError);
             }
             std::array<std::uint8_t, 2> alert{};
-            const std::uint8_t *bytes = record.contiguous_payload();
+            const std::uint8_t *bytes = tls_record.contiguous_payload();
             if (bytes == nullptr) {
-                bytes = gather_small(record.payload, alert);
+                bytes = gather_small(tls_record.payload, alert);
             }
             if (bytes == nullptr) {
                 return step_fatal(TlsAlertDesc::DecodeError);
@@ -185,13 +217,13 @@ TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&record) noexcept {
             // RFC 8446 §5: any CCS value other than a single 0x01 aborts the
             // handshake — enforced here for both versions; the semantics (1.3
             // ignore vs 1.2 read-cipher switch) are the engine's.
-            if (mode_ == TlsInboundMode::Sealed12 || record.length != 1) {
+            if (rec.mode == TlsInboundMode::Sealed12 || tls_record.length != 1) {
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
             std::array<std::uint8_t, 1> ccs{};
-            const std::uint8_t *bytes = record.contiguous_payload();
+            const std::uint8_t *bytes = tls_record.contiguous_payload();
             if (bytes == nullptr) {
-                bytes = gather_small(record.payload, ccs);
+                bytes = gather_small(tls_record.payload, ccs);
             }
             if (bytes == nullptr || bytes[0] != 1) {
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
@@ -201,82 +233,84 @@ TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&record) noexcept {
             return step;
         }
         case TlsContentType::Handshake: {
-            if (mode_ == TlsInboundMode::Sealed13) {
+            if (rec.mode == TlsInboundMode::Sealed13) {
                 // 06 §2.6: everything after the 1.3 ServerHello must be sealed.
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
-            if (mode_ == TlsInboundMode::Plaintext13 && record.length > 0 &&
-                ++plaintext_records_13_ > kMaxPlaintextHandshakeRecords13) {
+            if (rec.mode == TlsInboundMode::Plaintext13 && tls_record.length > 0 &&
+                ++rec.plaintext_records_13 > kMaxPlaintextHandshakeRecords13) {
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
-            if (mode_ == TlsInboundMode::Plaintext13 && early_skip_armed_) {
+            if (rec.mode == TlsInboundMode::Plaintext13 && rec.early_skip_armed) {
                 // Post-HRR early-data skip, type variant: the first plaintext
                 // handshake record is CH2 — the skip window ends with it.
-                early_skip_armed_ = false;
+                rec.early_skip_armed = false;
             }
-            if (mode_ == TlsInboundMode::Sealed12) {
+            if (rec.mode == TlsInboundMode::Sealed12) {
                 // 1.2 preserves the record type under encryption; the AAD-bound
                 // inner type is this outer Handshake by construction.
-                const TlsInboundStep opened = open_current(record);
+                const TlsInboundStep opened = open_current(tls_record);
                 if (opened.kind != TlsInboundStep::Kind::NeedMore) {
                     return opened;
                 }
-                if (plain_len_ == 0) {
+                if (rec.plain_len == 0) {
                     return step_need_more();
                 }
                 return extract_message();
             }
-            return route_current(std::move(record));
+            return route_current(std::move(tls_record));
         }
         case TlsContentType::ApplicationData: {
-            if (mode_ == TlsInboundMode::Plaintext13 && early_skip_armed_) {
+            if (rec.mode == TlsInboundMode::Plaintext13 && rec.early_skip_armed) {
                 // Post-HRR early-data skip (RFC 8446 §4.2.10): undecryptable
                 // in-flight 0-RTT records are discarded by type up to the
                 // budget while CH2 is owed.
-                early_used_ += record.length;
-                if (early_used_ > early_budget_) {
+                rec.early_used += tls_record.length;
+                if (rec.early_used > rec.early_budget) {
                     return step_fatal(TlsAlertDesc::UnexpectedMessage);
                 }
                 return step_need_more();
             }
-            if (mode_ != TlsInboundMode::Sealed13 && mode_ != TlsInboundMode::Sealed12) {
+            if (rec.mode != TlsInboundMode::Sealed13 && rec.mode != TlsInboundMode::Sealed12) {
                 // Unencrypted app data is never legitimate inside a handshake.
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
-            return open_current(record);
+            return open_current(tls_record);
         }
     }
     return step_fatal(TlsAlertDesc::UnexpectedMessage);
 }
 
-// Decrypts `record` in place and adopts it as the current fragment (plain_
-// into the record's own bytes, or open_scratch_ when the chain topology
-// forced a transcription). Surfaces non-handshake inner outcomes; NeedMore
-// means "handshake plaintext installed — caller may extract".
-TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
+// Decrypts `tls_record` in place and adopts it as the current fragment (plain
+// into the record's own bytes, or open_scratch when the chain topology forced
+// a transcription). Surfaces non-handshake inner outcomes; NeedMore means
+// "handshake plaintext installed — caller may extract".
+TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &tls_record) noexcept {
+    RecordState &rec = record();
     // Length bounds before any buffer arithmetic (as TlsConnection does): a
     // sealed 1.2 GCM record shorter than its explicit nonce would otherwise
     // size the open workspace from a wrapped subtraction and abort on the
     // scratch-capacity assert — a remote crash for any peer past its CCS.
     // Out-of-range lengths are framing faults, fatal even in the rejected-
     // 0-RTT skip window (which only forgives authentication failures).
-    if (record.length < read_cipher_.min_ciphertext_size() || record.length > read_cipher_.max_ciphertext_size()) {
+    if (tls_record.length < rec.read_cipher.min_ciphertext_size() ||
+        tls_record.length > rec.read_cipher.max_ciphertext_size()) {
         return step_fatal(TlsAlertDesc::BadRecordMac);
     }
-    const std::size_t dst_len = tls_record_open_dst_size(read_cipher_, record.length);
+    const std::size_t dst_len = tls_record_open_dst_size(rec.read_cipher, tls_record.length);
     alignas(64) thread_local std::array<std::uint8_t, kOpenScratchSize> open_tmp;
     FIBER_ASSERT(dst_len <= open_tmp.size());
     const TlsRecordOpenChainResult result =
-            tls_record_open_in_place(read_cipher_, record.type, record.legacy_version, record.length, record.payload,
-                                     {open_tmp.data(), dst_len});
+            tls_record_open_in_place(rec.read_cipher, tls_record.type, tls_record.legacy_version, tls_record.length,
+                                     tls_record.payload, {open_tmp.data(), dst_len});
     if (result.open.status != TlsRecordCipher::Status::Ok) {
-        if (early_skip_armed_ && result.open.status == TlsRecordCipher::Status::AuthFail) {
+        if (rec.early_skip_armed && result.open.status == TlsRecordCipher::Status::AuthFail) {
             // Rejected-0-RTT trial open (RFC 8446 §4.2.10): this record was
             // sealed under early keys we never derived — discard it up to the
             // ciphertext budget and keep pumping for the client's second
             // flight. Malformed framing stays fatal.
-            early_used_ += record.length;
-            if (early_used_ > early_budget_) {
+            rec.early_used += tls_record.length;
+            if (rec.early_used > rec.early_budget) {
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
             return step_need_more();
@@ -288,31 +322,31 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
         // bad_record_mac — no decrypt-oracle distinction is surfaced.
         return step_fatal(TlsAlertDesc::BadRecordMac);
     }
-    if (early_skip_armed_) {
+    if (rec.early_skip_armed) {
         // The first record that opens under the handshake key IS the client's
         // second flight (Fin or its first sealed message).
-        early_skip_armed_ = false;
+        rec.early_skip_armed = false;
     }
-    current_ = std::move(record);
-    open_scratch_ = mem::IoBuf{};
-    has_current_ = true;
-    current_off_ = 0;
-    plain_len_ = result.open.plain_len;
-    plain_ = nullptr;
+    rec.current = std::move(tls_record);
+    rec.open_scratch = mem::IoBuf{};
+    rec.has_current = true;
+    rec.current_off = 0;
+    rec.plain_len = result.open.plain_len;
+    rec.plain = nullptr;
     const std::uint8_t *opened_plain = nullptr;
     bool in_tmp = false;
     if (result.in_chain) {
-        const mem::IoBuf *front = current_.payload.first_readable();
-        if (front != nullptr && front->readable() == plain_len_) {
+        const mem::IoBuf *front = rec.current.payload.first_readable();
+        if (front != nullptr && front->readable() == rec.plain_len) {
             opened_plain = front->readable_data();
         }
     }
-    if (opened_plain == nullptr && plain_len_ > 0) {
+    if (opened_plain == nullptr && rec.plain_len > 0) {
         // Not in-chain contiguous: the plaintext is (or lands) in open_tmp.
         if (result.in_chain) {
             // Defensive transcription of a non-contiguous in-chain plaintext
             // (not produced by the 05 eligibility rules).
-            opened_plain = gather_small(current_.payload, {open_tmp.data(), plain_len_});
+            opened_plain = gather_small(rec.current.payload, {open_tmp.data(), rec.plain_len});
             if (opened_plain == nullptr) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
@@ -323,35 +357,35 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
     }
 
     if (result.open.inner_type != TlsContentType::Alert) {
-        warning_alerts_ = 0; // a non-alert record, by its inner type
+        rec.warning_alerts = 0; // a non-alert record, by its inner type
     }
     if (result.open.inner_type == TlsContentType::Alert) {
-        if (plain_len_ != 2) {
+        if (rec.plain_len != 2) {
             return step_fatal(TlsAlertDesc::DecodeError);
         }
-        current_off_ = plain_len_; // consumed
+        rec.current_off = rec.plain_len; // consumed
         return alert_step(opened_plain);
     }
-    if (result.open.inner_type == TlsContentType::ApplicationData && early_sink_armed_) {
+    if (result.open.inner_type == TlsContentType::ApplicationData && rec.early_sink_armed) {
         // Accepted-0-RTT window: the content bytes (the inner type byte and
         // padding are already stripped) are 0-RTT application data — budget,
         // copy into the sink, and keep pumping records.
-        early_used_ += plain_len_;
-        if (early_used_ > early_budget_) {
+        rec.early_used += rec.plain_len;
+        if (rec.early_used > rec.early_budget) {
             return step_fatal(TlsAlertDesc::UnexpectedMessage);
         }
-        if (plain_len_ > 0) {
-            mem::IoBuf fragment = mem::IoBuf::allocate(plain_len_);
+        if (rec.plain_len > 0) {
+            mem::IoBuf fragment = mem::IoBuf::allocate(rec.plain_len);
             if (!fragment.valid()) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
-            std::memcpy(fragment.writable_data(), opened_plain, plain_len_);
-            fragment.commit(plain_len_);
-            if (!early_sink_->append(std::move(fragment))) {
+            std::memcpy(fragment.writable_data(), opened_plain, rec.plain_len);
+            fragment.commit(rec.plain_len);
+            if (!rec.early_sink->append(std::move(fragment))) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
         }
-        current_off_ = plain_len_; // consumed as early data
+        rec.current_off = rec.plain_len; // consumed as early data
         return step_need_more();
     }
     if (result.open.inner_type != TlsContentType::Handshake) {
@@ -360,47 +394,48 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
     }
     if (in_tmp) {
         // Rare straddling handshake record: promote from thread-local open_tmp
-        // into owned open_scratch_ so plain_ remains valid across step() calls.
-        open_scratch_ = mem::IoBuf::allocate(plain_len_);
-        if (!open_scratch_.valid()) {
+        // into owned open_scratch so plain remains valid across step() calls.
+        rec.open_scratch = mem::IoBuf::allocate(rec.plain_len);
+        if (!rec.open_scratch.valid()) {
             return step_fatal(TlsAlertDesc::InternalError);
         }
-        std::memcpy(open_scratch_.writable_data(), opened_plain, plain_len_);
-        open_scratch_.commit(plain_len_);
-        plain_ = open_scratch_.readable_data();
+        std::memcpy(rec.open_scratch.writable_data(), opened_plain, rec.plain_len);
+        rec.open_scratch.commit(rec.plain_len);
+        rec.plain = rec.open_scratch.readable_data();
     } else {
-        plain_ = opened_plain;
+        rec.plain = opened_plain;
     }
     return step_need_more();
 }
 
 // Adopts a plaintext (never sealed) Handshake record as the current fragment
 // and tries to complete a message from it.
-TlsInboundStep TlsHandshakeContext::route_current(TlsRecord &&record) noexcept {
-    if (record.length == 0) {
+TlsInboundStep TlsHandshakeContext::route_current(TlsRecord &&tls_record) noexcept {
+    if (tls_record.length == 0) {
         // Empty handshake fragments are tolerated and carry no message bytes.
         return step_need_more();
     }
-    const std::uint8_t *contiguous = record.contiguous_payload();
-    current_ = std::move(record); // chain move steals pointers; storage stays put
-    open_scratch_ = mem::IoBuf{};
-    has_current_ = true;
-    plain_len_ = current_.length;
-    current_off_ = 0;
+    RecordState &rec = record();
+    const std::uint8_t *contiguous = tls_record.contiguous_payload();
+    rec.current = std::move(tls_record); // chain move steals pointers; storage stays put
+    rec.open_scratch = mem::IoBuf{};
+    rec.has_current = true;
+    rec.plain_len = rec.current.length;
+    rec.current_off = 0;
     if (contiguous != nullptr) {
-        plain_ = contiguous;
+        rec.plain = contiguous;
     } else {
-        // Straddling plaintext: transcribe into owned open_scratch_ — the one
+        // Straddling plaintext: transcribe into owned open_scratch — the one
         // copy the codec's contiguous-body requirement costs (06 §5.1).
-        open_scratch_ = mem::IoBuf::allocate(current_.length);
-        if (!open_scratch_.valid()) {
+        rec.open_scratch = mem::IoBuf::allocate(rec.current.length);
+        if (!rec.open_scratch.valid()) {
             return step_fatal(TlsAlertDesc::InternalError);
         }
-        if (gather_small(current_.payload, {open_scratch_.writable_data(), current_.length}) == nullptr) {
+        if (gather_small(rec.current.payload, {rec.open_scratch.writable_data(), rec.current.length}) == nullptr) {
             return step_fatal(TlsAlertDesc::InternalError);
         }
-        open_scratch_.commit(current_.length);
-        plain_ = open_scratch_.readable_data();
+        rec.open_scratch.commit(rec.current.length);
+        rec.plain = rec.open_scratch.readable_data();
     }
     return extract_message();
 }
@@ -423,14 +458,15 @@ bool TlsHandshakeContext::append_fragment(std::span<const std::uint8_t> bytes) n
 }
 
 TlsInboundStep TlsHandshakeContext::extract_message() noexcept {
+    RecordState &rec = record();
     // A message is already accumulating: top the reassembly chain up with the
     // current fragment, then try to complete from the chain.
     if (!reassembly_.empty()) {
-        if (current_off_ < plain_len_) {
-            if (!append_fragment({plain_ + current_off_, plain_len_ - current_off_})) {
+        if (rec.current_off < rec.plain_len) {
+            if (!append_fragment({rec.plain + rec.current_off, rec.plain_len - rec.current_off})) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
-            current_off_ = plain_len_;
+            rec.current_off = rec.plain_len;
         }
         const std::size_t total = reassembly_.readable_bytes();
         if (total < kTlsHandshakeHeaderSize) {
@@ -467,43 +503,43 @@ TlsInboundStep TlsHandshakeContext::extract_message() noexcept {
             reassembly_.consume_and_compact(take);
         }
         message_buf_.commit(message_len);
-        plain_ = message_buf_.readable_data();
-        plain_len_ = message_len;
-        current_off_ = message_len; // fully consumed; span owned by message_buf_
+        rec.plain = message_buf_.readable_data();
+        rec.plain_len = message_len;
+        rec.current_off = message_len; // fully consumed; span owned by message_buf_
         TlsInboundStep step;
         step.kind = TlsInboundStep::Kind::Message;
         step.type = static_cast<TlsHandshakeType>(header[0]);
-        step.body = {plain_ + kTlsHandshakeHeaderSize, body_len};
+        step.body = {rec.plain + kTlsHandshakeHeaderSize, body_len};
         return step;
     }
 
     // Fast path: the whole message inside the current contiguous fragment.
-    if (plain_len_ - current_off_ < kTlsHandshakeHeaderSize) {
-        if (!append_fragment({plain_ + current_off_, plain_len_ - current_off_})) {
+    if (rec.plain_len - rec.current_off < kTlsHandshakeHeaderSize) {
+        if (!append_fragment({rec.plain + rec.current_off, rec.plain_len - rec.current_off})) {
             return step_fatal(TlsAlertDesc::InternalError);
         }
-        current_off_ = plain_len_;
+        rec.current_off = rec.plain_len;
         return step_need_more();
     }
-    const std::size_t off = current_off_;
-    const std::size_t body_len = (static_cast<std::size_t>(plain_[off + 1]) << 16) |
-                                 (static_cast<std::size_t>(plain_[off + 2]) << 8) |
-                                 static_cast<std::size_t>(plain_[off + 3]);
-    if (body_len > max_body_len(plain_[off])) {
+    const std::size_t off = rec.current_off;
+    const std::size_t body_len = (static_cast<std::size_t>(rec.plain[off + 1]) << 16) |
+                                 (static_cast<std::size_t>(rec.plain[off + 2]) << 8) |
+                                 static_cast<std::size_t>(rec.plain[off + 3]);
+    if (body_len > max_body_len(rec.plain[off])) {
         return step_fatal(TlsAlertDesc::DecodeError);
     }
-    if (off + kTlsHandshakeHeaderSize + body_len <= plain_len_) {
-        current_off_ = off + kTlsHandshakeHeaderSize + body_len;
+    if (off + kTlsHandshakeHeaderSize + body_len <= rec.plain_len) {
+        rec.current_off = off + kTlsHandshakeHeaderSize + body_len;
         TlsInboundStep step;
         step.kind = TlsInboundStep::Kind::Message;
-        step.type = static_cast<TlsHandshakeType>(plain_[off]);
-        step.body = {plain_ + off + kTlsHandshakeHeaderSize, body_len};
+        step.type = static_cast<TlsHandshakeType>(rec.plain[off]);
+        step.body = {rec.plain + off + kTlsHandshakeHeaderSize, body_len};
         return step;
     }
-    if (!append_fragment({plain_ + off, plain_len_ - off})) {
+    if (!append_fragment({rec.plain + off, rec.plain_len - off})) {
         return step_fatal(TlsAlertDesc::InternalError);
     }
-    current_off_ = plain_len_;
+    rec.current_off = rec.plain_len;
     return step_need_more();
 }
 
@@ -564,19 +600,21 @@ TlsInboundStep TlsHandshakeContext::quic_step() noexcept {
 
 common::IoResult<void> TlsHandshakeContext::emit(TlsContentType type, std::span<const std::uint8_t> payload,
                                                  TlsRecordCipher *cipher) noexcept {
-    if (quic_ != nullptr) {
+    if (auto *q = quic_if()) {
         // QUIC: the payload is one fully-encoded handshake message; the QUIC
         // layer frames it as CRYPTO at the current outbound level. Records
         // never exist — type and any cipher argument are TCP concepts.
-        return quic_->add_handshake_data(quic_->ctx, quic_level_, payload) ? common::IoResult<void>{}
-                                                                           : std::unexpected(common::IoErr::NoMem);
+        return q->callbacks->add_handshake_data(q->callbacks->ctx, q->level, payload)
+                       ? common::IoResult<void>{}
+                       : std::unexpected(common::IoErr::NoMem);
     }
+    RecordState &rec = record();
     TlsRecordCipher *seal_with = nullptr;
     if (cipher != nullptr) {
         FIBER_ASSERT(cipher->initialized());
         seal_with = cipher;
-    } else if (write_cipher_.initialized()) {
-        seal_with = &write_cipher_;
+    } else if (rec.write_cipher.initialized()) {
+        seal_with = &rec.write_cipher;
     }
 
     if (seal_with == nullptr) {
@@ -588,7 +626,7 @@ common::IoResult<void> TlsHandshakeContext::emit(TlsContentType type, std::span<
         }
         std::memcpy(staged.writable_data(), payload.data(), payload.size());
         staged.commit(payload.size());
-        return writer_.write(type, std::move(staged), out_);
+        return rec.writer.write(type, std::move(staged), rec.out);
     }
 
     // Sealed: one record per <=14KiB chunk. 1.3 rewrites the outer type to
@@ -612,7 +650,7 @@ common::IoResult<void> TlsHandshakeContext::emit(TlsContentType type, std::span<
             return std::unexpected(common::IoErr::Invalid);
         }
         record_buf.commit(kTlsRecordHeaderSize + sealed.out_len);
-        if (!out_.append(std::move(record_buf))) {
+        if (!rec.out.append(std::move(record_buf))) {
             return std::unexpected(common::IoErr::NoMem);
         }
         off += chunk;
@@ -623,9 +661,10 @@ common::IoResult<void> TlsHandshakeContext::emit(TlsContentType type, std::span<
 common::IoResult<void> TlsHandshakeContext::send_ccs() noexcept {
     // QUIC: the compat CCS is forbidden (RFC 9001 §5.3) — a successful
     // no-op keeps the sub-flow call sites mode-blind.
-    if (quic_ != nullptr) {
+    if (quic()) {
         return {};
     }
+    RecordState &rec = record();
     // Always plaintext, independent of the write-cipher state (a CCS by
     // definition precedes the cipher it announces).
     mem::IoBuf staged = mem::IoBuf::allocate(1);
@@ -634,7 +673,7 @@ common::IoResult<void> TlsHandshakeContext::send_ccs() noexcept {
     }
     staged.writable_data()[0] = 0x01;
     staged.commit(1);
-    return writer_.write(TlsContentType::ChangeCipherSpec, std::move(staged), out_);
+    return rec.writer.write(TlsContentType::ChangeCipherSpec, std::move(staged), rec.out);
 }
 
 void TlsHandshakeContext::fail(TlsAlertDesc desc) noexcept {
@@ -643,10 +682,10 @@ void TlsHandshakeContext::fail(TlsAlertDesc desc) noexcept {
     }
     failed_ = true;
     failure_alert_ = desc;
-    if (quic_ != nullptr) {
+    if (auto *q = quic_if()) {
         // QUIC: nothing is encoded — the layer translates the alert into a
         // CONNECTION_CLOSE 0x0100|desc (10 定谳 2).
-        quic_->send_alert(quic_->ctx, desc);
+        q->callbacks->send_alert(q->callbacks->ctx, desc);
         return;
     }
     const std::uint8_t alert[] = {kAlertLevelFatal, static_cast<std::uint8_t>(desc)};

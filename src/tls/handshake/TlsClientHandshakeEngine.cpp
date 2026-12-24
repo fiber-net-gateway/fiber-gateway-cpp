@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstring>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -90,7 +92,7 @@ common::IoResult<TlsClientHandshakeEngine::Event> TlsClientHandshakeEngine::pump
 
 TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config,
                                                    const TlsSessionOffer *session) noexcept :
-    cfg_(config), session_(session) {
+    cfg_(config), session_(session), ctx_(config.quic) {
     ctx_.set_legacy_version(kTlsRecordVersionTls10); // first flight (06 §2.3)
     // The client talks to a server it chose: every in-handshake message may
     // use the chain-sized cap (BoringSSL client parity, see the ctx caps).
@@ -101,7 +103,6 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
         // CRYPTO. The glue pins the version window to 1.3 (QUIC is 1.3-only)
         // — asserted here, enforced at the fork by the 09 version gates.
         FIBER_ASSERT(cfg_.min_version == kTlsVersionTls13 && cfg_.max_version == kTlsVersionTls13);
-        ctx_.enable_quic(*cfg_.quic);
         // ALPN is mandatory in QUIC (RFC 9001 §8.1) — BoringSSL refuses the
         // CH build with an empty offer list; answer the config bug up front.
         if (cfg_.alpn.empty()) {
@@ -142,10 +143,22 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
         }
     }
 
+    const std::span<std::uint8_t> ch_scratch = tls_handshake_flight_scratch().first(TlsClientHelloState::kCap);
+    std::size_t ch_len = 0;
     if (!tls_client_hello_build(hello_, cfg_, session, psk_offered_, early_.offered_ext, false,
-                                static_cast<std::uint16_t>(TlsNamedGroup::X25519), {}) ||
-        (psk_offered_ && !tls_client_backfill_psk_binder(*sched_, hello_)) ||
-        !ctx_.emit(TlsContentType::Handshake, {hello_.ch.data(), hello_.len}).has_value()) {
+                                static_cast<std::uint16_t>(TlsNamedGroup::X25519), {}, ch_scratch, ch_len) ||
+        (psk_offered_ && !tls_client_backfill_psk_binder(*sched_, {ch_scratch.data(), ch_len}, hello_.binder_off))) {
+        fail_local(TlsAlertDesc::InternalError);
+        return;
+    }
+    hello_.ch = mem::IoBuf::allocate(ch_len);
+    if (!hello_.ch.valid()) {
+        fail_local(TlsAlertDesc::InternalError);
+        return;
+    }
+    std::memcpy(hello_.ch.writable_data(), ch_scratch.data(), ch_len);
+    hello_.ch.commit(ch_len);
+    if (!ctx_.emit(TlsContentType::Handshake, hello_.bytes()).has_value()) {
         fail_local(TlsAlertDesc::InternalError);
         return;
     }
@@ -155,7 +168,7 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
         // and the QUIC layer seals them itself. The early secret is derived
         // once: the QUIC export, the TCP cipher init, and the key log all
         // want the same bytes.
-        auto early_secret = tls_client_early_secret(*sched_, hello_);
+        auto early_secret = tls_client_early_secret(*sched_, hello_.bytes());
         if (!early_secret.has_value()) {
             fail_local(TlsAlertDesc::InternalError);
             return;
@@ -175,9 +188,13 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
                 fail_local(TlsAlertDesc::InternalError);
                 return;
             }
-        } else if (!tls_client_init_early_write(*session, *early_secret, early_.write)) {
-            fail_local(TlsAlertDesc::InternalError);
-            return;
+        } else {
+            early_.write.reset(new (std::nothrow) TlsRecordCipher());
+            if (!early_.write || !tls_client_init_early_write(*session, *early_secret, *early_.write)) {
+                early_.write.reset();
+                fail_local(TlsAlertDesc::InternalError);
+                return;
+            }
         }
         // NOLINTEND(clang-analyzer-core.NonNullParamChecker)
         // NOLINTEND(clang-analyzer-core.NullDereference)
@@ -227,13 +244,13 @@ common::IoResult<TlsClientHandshakeEngine::Event> TlsClientHandshakeEngine::feed
 }
 
 common::IoResult<void> TlsClientHandshakeEngine::write_early_data(std::span<const std::uint8_t> data) noexcept {
-    if (!early_.offered_ext || early_.closed || out_.done || !early_.write.initialized()) {
+    if (!early_.offered_ext || early_.closed || out_.done || !early_.write || !early_.write->initialized()) {
         return std::unexpected(common::IoErr::Invalid);
     }
     if (early_.written + data.size() > session_->max_early_data) {
         return std::unexpected(common::IoErr::MessageTooLarge); // nothing written, earlier bytes kept
     }
-    const auto emitted = ctx_.emit(TlsContentType::ApplicationData, data, &early_.write);
+    const auto emitted = ctx_.emit(TlsContentType::ApplicationData, data, early_.write.get());
     if (!emitted.has_value()) {
         return std::unexpected(emitted.error());
     }
@@ -342,6 +359,7 @@ void TlsClientHandshakeEngine::handle_first_message(TlsHandshakeType type,
         // A 1.2 negotiation kills any PSK/0-RTT offer at the read point;
         // the 1.2 sub-flow never sees the early window.
         early_.closed = true;
+        early_.write.reset();
         Tls12ClientHandshake::Mount mount{.ctx = ctx_, .cfg = cfg_, .hello = hello_, .out = out_};
         flow_.emplace<Tls12ClientHandshake>(mount);
         std::get<Tls12ClientHandshake>(flow_).start(sh, body);

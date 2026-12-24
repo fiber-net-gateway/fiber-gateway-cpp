@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <variant>
 
 #include <fiber/common/IoError.h>
 #include <fiber/common/NonCopyable.h>
@@ -97,6 +98,7 @@ public:
     static constexpr std::size_t kOpenScratchSize = kTlsMaxCiphertextRecordSize;
 
     TlsHandshakeContext() noexcept;
+    explicit TlsHandshakeContext(const TlsQuicCallbacks *quic) noexcept;
     ~TlsHandshakeContext() noexcept;
 
     // ---- inbound ----
@@ -115,17 +117,25 @@ public:
     // Mutually exclusive with feed().
     [[nodiscard]] bool provide_quic(TlsQuicLevel level, mem::IoBufChain &bytes) noexcept;
 
-    void set_inbound_mode(TlsInboundMode mode) noexcept { mode_ = mode; }
+    void set_inbound_mode(TlsInboundMode mode) noexcept {
+        if (auto *rec = record_if()) {
+            rec->mode = mode;
+        }
+    }
 
     // Marks the version as settled to TLS 1.3 while inbound records are
     // still plaintext (HRR sent / received). From here, and in Sealed13,
     // warning alerts are terminal: 1.3 has no warning level (RFC 8446 §6).
-    void settle_tls13() noexcept { tls13_settled_ = true; }
+    void settle_tls13() noexcept {
+        if (auto *rec = record_if()) {
+            rec->tls13_settled = true;
+        }
+    }
 
     // Ordinary (non-Certificate) message cap; default kMaxHandshakeMessage.
     // Certificate messages are always capped at kMaxCertificateMessage.
     void set_max_handshake_message(std::size_t limit) noexcept { max_message_ = limit; }
-    [[nodiscard]] TlsInboundMode inbound_mode() const noexcept { return mode_; }
+    [[nodiscard]] TlsInboundMode inbound_mode() const noexcept { return record().mode; }
 
     // Pulls the next protocol event: a complete handshake message (possibly
     // reassembled across records), a validated 0x01 CCS, a decoded peer
@@ -140,7 +150,7 @@ public:
     // fail() reports via send_alert instead of encoding bytes. ----
 
     void enable_quic(const TlsQuicCallbacks &callbacks) noexcept;
-    [[nodiscard]] bool quic() const noexcept { return quic_ != nullptr; }
+    [[nodiscard]] bool quic() const noexcept { return std::holds_alternative<QuicState>(transport_); }
 
     // Advances the outbound CRYPTO level (the engine sets it at the flight
     // boundaries: client CH→Initial then Handshake at the hs secrets;
@@ -153,7 +163,11 @@ public:
     // Legacy_record_version for PLAINTEXT records (sealed records are always
     // 0x0303, matching the cipher's AAD). The engine sets 0x0301 for the
     // first flight and 0x0303 after the ServerHello (06 §2.3).
-    void set_legacy_version(std::uint16_t version) noexcept { writer_.set_legacy_version(version); }
+    void set_legacy_version(std::uint16_t version) noexcept {
+        if (auto *rec = record_if()) {
+            rec->writer.set_legacy_version(version);
+        }
+    }
 
     // Frames `payload` as records of `type` into out_. Plaintext while no
     // write cipher is active (via the Writer: zero framing copies); sealed
@@ -173,8 +187,8 @@ public:
 
     // ---- record-protection swap points (engine-driven) ----
 
-    [[nodiscard]] TlsRecordCipher &read_cipher() noexcept { return read_cipher_; }
-    [[nodiscard]] TlsRecordCipher &write_cipher() noexcept { return write_cipher_; }
+    [[nodiscard]] TlsRecordCipher &read_cipher() noexcept { return record().read_cipher; }
+    [[nodiscard]] TlsRecordCipher &write_cipher() noexcept { return record().write_cipher; }
 
     // ---- 0-RTT early data (RFC 8446 §4.2.10; engine-driven windows) ----
 
@@ -184,10 +198,12 @@ public:
     // RFC 8446 §4.6.1), and copied into `out`. The window ends when the
     // engine disarms at EndOfEarlyData.
     void arm_early_data_sink(mem::IoBufChain &out, std::size_t budget) noexcept {
-        early_sink_ = &out;
-        early_budget_ = budget;
-        early_used_ = 0;
-        early_sink_armed_ = true;
+        if (auto *rec = record_if()) {
+            rec->early_sink = &out;
+            rec->early_budget = budget;
+            rec->early_used = 0;
+            rec->early_sink_armed = true;
+        }
     }
 
     // Skip: 0-RTT rejected but the client may still have early records in
@@ -199,16 +215,20 @@ public:
     // type alone — no key exists to try — and the first handshake record ends
     // the window.
     void arm_early_data_skip(std::size_t budget) noexcept {
-        early_sink_ = nullptr;
-        early_budget_ = budget;
-        early_used_ = 0;
-        early_skip_armed_ = true;
+        if (auto *rec = record_if()) {
+            rec->early_sink = nullptr;
+            rec->early_budget = budget;
+            rec->early_used = 0;
+            rec->early_skip_armed = true;
+        }
     }
 
     void disarm_early_data() noexcept {
-        early_sink_armed_ = false;
-        early_skip_armed_ = false;
-        early_sink_ = nullptr;
+        if (auto *rec = record_if()) {
+            rec->early_sink_armed = false;
+            rec->early_skip_armed = false;
+            rec->early_sink = nullptr;
+        }
     }
 
     // ---- connected phase handoff ----
@@ -219,11 +239,18 @@ public:
     // QUIC mode: the unconsumed CRYPTO-stream tail (e.g. an NST that
     // arrived in the same provide) — the post-handshake consumer's input.
     [[nodiscard]] mem::IoBufChain take_inbound_leftover() noexcept {
-        return quic_ != nullptr ? std::move(reassembly_) : reader_.take_pending();
+        return quic() ? std::move(reassembly_) : record().reader.take_pending();
     }
 
     // Sink-window content bytes handed over so far (tests/diagnostics).
-    [[nodiscard]] std::size_t early_data_received() const noexcept { return early_sink_armed_ ? early_used_ : 0; }
+    [[nodiscard]] std::size_t early_data_received() const noexcept {
+        const auto *rec = record_if();
+        return rec != nullptr && rec->early_sink_armed ? rec->early_used : 0;
+    }
+
+    // Whether the materialized straddling-message buffer is currently held
+    // (tests/diagnostics).
+    [[nodiscard]] bool has_message_buf() const noexcept { return message_buf_.valid(); }
 
     // ---- failure ----
 
@@ -246,6 +273,48 @@ public:
     [[nodiscard]] std::size_t pending_bytes() const noexcept;
 
 private:
+    struct RecordState {
+        mem::IoBufChain out{};
+        TlsRecord current{}; // record whose plaintext bytes are being consumed
+        TlsRecordReader reader{};
+        TlsRecordWriter writer{};
+        TlsRecordCipher read_cipher{};
+        TlsRecordCipher write_cipher{};
+        // Lazy owned storage for the rare straddling-record fallback (zero bytes
+        // allocated on QUIC and on contiguous TCP reads; released once `current`
+        // finishes so interleaved TlsHandshakeContext instances stay isolated).
+        mem::IoBuf open_scratch{};
+        const std::uint8_t *plain = nullptr; // current handshake-plaintext span (record bytes or scratch)
+        std::size_t current_off = 0; // bytes of plain[0..plain_len) already consumed
+        std::size_t plain_len = 0;
+        std::size_t plaintext_records_13 = 0;
+        // ---- 0-RTT window state (see the arm/disarm API above) ----
+        mem::IoBufChain *early_sink = nullptr; // sink target while armed
+        std::size_t early_budget = 0; // content (sink) / ciphertext (skip) ceiling
+        std::size_t early_used = 0;
+        TlsInboundMode mode = TlsInboundMode::Plaintext13;
+        std::uint8_t warning_alerts = 0; // consecutive dropped warnings (see alert_step)
+        bool tls13_settled = false;
+        bool has_current = false;
+        bool early_sink_armed = false;
+        bool early_skip_armed = false;
+    };
+
+    struct QuicState {
+        const TlsQuicCallbacks *callbacks = nullptr;
+        TlsQuicLevel level = TlsQuicLevel::Initial; // outbound CRYPTO level
+        TlsQuicLevel provided_level = TlsQuicLevel::Initial; // inbound gate contract check
+    };
+
+    [[nodiscard]] RecordState &record() noexcept { return std::get<RecordState>(transport_); }
+    [[nodiscard]] const RecordState &record() const noexcept { return std::get<RecordState>(transport_); }
+    [[nodiscard]] RecordState *record_if() noexcept { return std::get_if<RecordState>(&transport_); }
+    [[nodiscard]] const RecordState *record_if() const noexcept { return std::get_if<RecordState>(&transport_); }
+    [[nodiscard]] QuicState &quic_state() noexcept { return std::get<QuicState>(transport_); }
+    [[nodiscard]] const QuicState &quic_state() const noexcept { return std::get<QuicState>(transport_); }
+    [[nodiscard]] QuicState *quic_if() noexcept { return std::get_if<QuicState>(&transport_); }
+    [[nodiscard]] const QuicState *quic_if() const noexcept { return std::get_if<QuicState>(&transport_); }
+
     [[nodiscard]] TlsInboundStep take_record(TlsRecord &&record) noexcept;
     [[nodiscard]] TlsInboundStep route_current(TlsRecord &&record) noexcept;
     [[nodiscard]] TlsInboundStep open_current(TlsRecord &record) noexcept;
@@ -255,39 +324,12 @@ private:
     [[nodiscard]] std::size_t max_body_len(std::uint8_t type) const noexcept;
     [[nodiscard]] TlsInboundStep alert_step(const std::uint8_t *bytes) noexcept;
 
-    mem::IoBufChain out_{};
     mem::IoBufChain reassembly_{};
-    TlsRecord current_{}; // record whose plaintext bytes are being consumed
-    mem::IoBuf message_buf_{}; // materialized straddling message (owns the body span)
-    TlsRecordReader reader_{};
-    TlsRecordWriter writer_{};
-    TlsRecordCipher read_cipher_{};
-    TlsRecordCipher write_cipher_{};
-    TlsInboundMode mode_ = TlsInboundMode::Plaintext13;
-    TlsAlertDesc failure_alert_ = TlsAlertDesc::InternalError;
-    const std::uint8_t *plain_ = nullptr; // current handshake-plaintext span (record bytes or scratch)
-    std::size_t current_off_ = 0; // bytes of plain_[0..plain_len_) already consumed
-    std::size_t plain_len_ = 0;
-    std::size_t plaintext_records_13_ = 0;
+    mem::IoBuf message_buf_{}; // materialized straddling message (owns the body span; cleared on next step)
     std::size_t max_message_ = kMaxHandshakeMessage;
-    std::uint8_t warning_alerts_ = 0; // consecutive dropped warnings (see alert_step)
-    bool tls13_settled_ = false;
-    bool has_current_ = false;
+    TlsAlertDesc failure_alert_ = TlsAlertDesc::InternalError;
     bool failed_ = false;
-    // ---- 0-RTT window state (see the arm/disarm API above) ----
-    mem::IoBufChain *early_sink_ = nullptr; // sink target while armed
-    std::size_t early_budget_ = 0; // content (sink) / ciphertext (skip) ceiling
-    std::size_t early_used_ = 0;
-    bool early_sink_armed_ = false;
-    bool early_skip_armed_ = false;
-    // ---- QUIC mode (see enable_quic) ----
-    const TlsQuicCallbacks *quic_ = nullptr; // null = TCP record mode
-    TlsQuicLevel quic_level_ = TlsQuicLevel::Initial; // outbound CRYPTO level
-    TlsQuicLevel quic_provided_level_ = TlsQuicLevel::Initial; // inbound gate contract check
-    // Lazy owned storage for the rare straddling-record fallback (zero bytes
-    // allocated on QUIC and on contiguous TCP reads; released once `current_`
-    // finishes so interleaved TlsHandshakeContext instances stay isolated).
-    mem::IoBuf open_scratch_{};
+    std::variant<RecordState, QuicState> transport_;
 };
 
 } // namespace fiber::tls

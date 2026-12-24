@@ -88,12 +88,14 @@ void Tls12ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
                 break;
             }
         }
-        if (!offered || sh.alpn.size() > state_.alpn.size()) {
+        if (!offered || sh.alpn.size() > alpn_.size()) {
             fail(TlsAlertDesc::IllegalParameter); // RFC 7301 §3.1
             return;
         }
-        std::memcpy(state_.alpn.data(), sh.alpn.data(), sh.alpn.size());
-        state_.alpn_len = static_cast<std::uint16_t>(sh.alpn.size());
+        if (!sh.alpn.empty()) {
+            std::memcpy(alpn_.data(), sh.alpn.data(), sh.alpn.size());
+        }
+        alpn_len_ = static_cast<std::uint8_t>(sh.alpn.size());
     }
 
     std::memcpy(server_random_.data(), sh.random.data(), server_random_.size());
@@ -102,10 +104,11 @@ void Tls12ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
     // server's own choice in 1.2 (it names ITS session, not ours).
     ctx_.set_inbound_mode(TlsInboundMode::Plaintext12);
 
-    if (!t12_.init(info->hash) || !t12_.update({hello_.ch.data(), hello_.len})) {
+    if (!t12_.init(info->hash) || !t12_.update(hello_.bytes())) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
+    hello_.release_ch();
     if (!feed12(TlsHandshakeType::ServerHello, body)) {
         return;
     }
@@ -383,6 +386,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
 
     // ---- ClientKeyExchange (plaintext): u8(point_len) || point ----
     const auto cke_len = tls_encode_client_key_exchange(hello_.kx->public_value().bytes(), scratch);
+    hello_.kx.reset(); // ephemeral keypair is no longer needed
     if (!cke_len.has_value() || !t12_.update({scratch.data(), cke_len.value()}) ||
         !emit_message({scratch.data(), cke_len.value()})) {
         fail(TlsAlertDesc::InternalError);
@@ -448,9 +452,8 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
-        const auto cv_len =
-                tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()},
-                                              scratch);
+        const auto cv_len = tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen),
+                                                          {sig.data(), sig_len.value()}, scratch);
         if (!cv_len.has_value() || !t12_.update({scratch.data(), cv_len.value()}) ||
             !emit_message({scratch.data(), cv_len.value()})) {
             fail(TlsAlertDesc::InternalError);
@@ -518,24 +521,33 @@ void Tls12ClientHandshake::handle_finished_12(std::span<const std::uint8_t> body
 }
 
 void Tls12ClientHandshake::finish_1_2() noexcept {
-    state_.version = TlsProtocolVersion::Tls12;
-    state_.suite = suite_;
-    state_.read_cipher = std::move(ctx_.read_cipher());
-    state_.write_cipher = std::move(ctx_.write_cipher());
-    state_.tls12_master = std::move(master12_);
-    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
-    if (sni_len > 0) {
-        std::memcpy(state_.sni.data(), cfg_.sni_host.data(), sni_len);
-    }
-    state_.sni_len = static_cast<std::uint16_t>(sni_len);
-    state_.session_resumed = false;
-    state_.early_data_accepted = false;
-    state_.peer_chain = std::move(peer_chain_);
     wipe_kb12(); // both ciphers hold the key_block material now
     out_.done = true;
     st_ = St::Done;
     // Reader bytes after the server Fin stay buffered — post-handshake
     // messages (tickets under a renegotiated-connection banner) belong to 08.
+}
+
+TlsConnectedState Tls12ClientHandshake::take_state() noexcept {
+    TlsConnectedState state{};
+    state.version = TlsProtocolVersion::Tls12;
+    state.suite = suite_;
+    state.read_cipher = std::move(ctx_.read_cipher());
+    state.write_cipher = std::move(ctx_.write_cipher());
+    state.tls12_master = std::move(master12_);
+    if (alpn_len_ > 0) {
+        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
+        state.alpn_len = alpn_len_;
+    }
+    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
+    if (sni_len > 0) {
+        std::memcpy(state.sni.data(), cfg_.sni_host.data(), sni_len);
+        state.sni_len = static_cast<std::uint16_t>(sni_len);
+    }
+    state.session_resumed = false;
+    state.early_data_accepted = false;
+    state.peer_chain = std::move(peer_chain_);
+    return state;
 }
 
 } // namespace fiber::tls

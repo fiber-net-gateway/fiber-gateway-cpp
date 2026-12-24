@@ -62,7 +62,7 @@ public:
     void on_ccs() noexcept;
 
     // Requires done && !failed (the outer's take_state asserts it).
-    [[nodiscard]] TlsConnectedState take_state() noexcept { return std::move(state_); }
+    [[nodiscard]] TlsConnectedState take_state() noexcept;
 
 private:
     // RFC 5246 §7.3 client flight order: Certificate, ClientKeyExchange,
@@ -89,6 +89,8 @@ private:
     TlsTranscript12 t12_;
     std::array<std::uint8_t, 64> hash_buf_{};
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
+    std::unique_ptr<TlsKeyExchange> kx_; // SKE ephemeral pair; released right after CKE decap
+    TlsNamedGroup kx_group_ = TlsNamedGroup::X25519;
     TlsKxShared z12_{};
     TlsSecret master12_{};
     Tls12WriteKeys kb12_{}; // key_block; wiped once both ciphers hold the material
@@ -98,9 +100,9 @@ private:
     bool ticket_wanted_ = false;
     bool resumed12_ = false; // this connection runs the abbreviated shape
     bool peer_sent_cert12_ = false; // the client's Certificate was non-empty
-    std::array<std::uint8_t, 1024> ticket_buf_{}; // the minter's staging (NST body)
+    std::array<std::uint8_t, 255> alpn_{};
+    std::uint8_t alpn_len_ = 0;
     TlsCertificateChain peer_chain_; // the mTLS client chain (empty otherwise)
-    TlsConnectedState state_{};
 
     // ---- helpers ----
 

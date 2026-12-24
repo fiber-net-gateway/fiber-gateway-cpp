@@ -54,7 +54,7 @@ public:
     void on_ccs() noexcept;
 
     // Requires done && !failed (the outer's take_state asserts it).
-    [[nodiscard]] TlsConnectedState take_state() noexcept { return std::move(state_); }
+    [[nodiscard]] TlsConnectedState take_state() noexcept;
 
 private:
     // SH(1.2) → Cert → SKE → [CertReq] → SHD → client flight → [NST] →
@@ -89,8 +89,9 @@ private:
     std::array<std::uint16_t, kClientMaxCrSigalgs> cr_sigalgs_{};
     std::size_t cr_sigalgs_n_ = 0; // our schemes the CR lists (tls_client_keep_cr_sigalgs)
     bool cr_sigalgs_present_ = false; // the CR carried a list at all
+    std::array<std::uint8_t, 255> alpn_{};
+    std::uint8_t alpn_len_ = 0;
     TlsCertificateChain peer_chain_;
-    TlsConnectedState state_{};
 
     // ---- helpers ----
 

@@ -67,11 +67,11 @@ public:
     }
 
     // Requires done && !failed (the outer's take_state asserts it).
-    [[nodiscard]] TlsConnectedState take_state() noexcept { return std::move(state_); }
+    [[nodiscard]] TlsConnectedState take_state() noexcept;
 
     // QUIC mode twin of take_state (the outer's take_quic_result asserts
     // done && !failed; only this mode fills it).
-    [[nodiscard]] TlsQuicHandshakeResult take_quic_result() noexcept { return std::move(quic_result_); }
+    [[nodiscard]] TlsQuicHandshakeResult take_quic_result() noexcept;
 
 private:
     enum class St : std::uint8_t {
@@ -113,9 +113,9 @@ private:
     std::size_t cr_sigalgs_n_ = 0;
     std::array<std::uint8_t, 255> cr_context_{};
     std::size_t cr_ctx_len_ = 0;
+    std::array<std::uint8_t, 255> alpn_{};
+    std::uint8_t alpn_len_ = 0;
     TlsCertificateChain peer_chain_;
-    TlsConnectedState state_{};
-    TlsQuicHandshakeResult quic_result_{}; // filled instead of state_ in QUIC mode (10 §8)
 
     // ---- helpers ----
 
@@ -186,14 +186,13 @@ private:
         }
     }
 
-    // Negotiated ALPN lands in whichever result the mode hands over (the EE
-    // handler is the single fill point).
+    // Negotiated ALPN (filled in EE; copied into the take_* DTO on handoff).
     void record_alpn(std::string_view alpn) noexcept {
-        std::array<std::uint8_t, 256> &bytes = cfg_.quic != nullptr ? quic_result_.alpn : state_.alpn;
-        std::uint16_t &len = cfg_.quic != nullptr ? quic_result_.alpn_len : state_.alpn_len;
-        FIBER_ASSERT(alpn.size() <= bytes.size());
-        std::memcpy(bytes.data(), alpn.data(), alpn.size());
-        len = static_cast<std::uint16_t>(alpn.size());
+        FIBER_ASSERT(alpn.size() <= alpn_.size());
+        if (!alpn.empty()) {
+            std::memcpy(alpn_.data(), alpn.data(), alpn.size());
+        }
+        alpn_len_ = static_cast<std::uint8_t>(alpn.size());
     }
 
     // ---- message handlers ----
