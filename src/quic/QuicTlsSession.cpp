@@ -500,13 +500,7 @@ const tls::TlsServerConfig *QuicTlsSession::select_server_config(const tls::TlsC
     std::size_t credential_count = 0;
     net::TlsServerHandshakeConfig config(hs->cfg, credential_count, hs->credential_owner);
     const tls::TlsClientHelloView view = client_hello.view();
-    if (!view.server_name.empty()) {
-        const std::size_t copy_len = std::min(view.server_name.size(), sni_.size());
-        std::memcpy(sni_.data(), view.server_name.data(), copy_len);
-        sni_len_ = static_cast<std::uint16_t>(copy_len);
-    } else {
-        sni_len_ = 0;
-    }
+    (void) metadata_.set_sni(view.server_name);
     common::IoErr error = hs->server_param->configure_callback(hs->server_param->configure_ctx, config, view);
     if (error == common::IoErr::None && credential_count == 0) {
         error = common::IoErr::Invalid;
@@ -832,11 +826,15 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
             client_role ? client_hs->engine().take_quic_result() : server_hs->engine().take_quic_result();
     negotiated_suite_ = result.suite;
     suite_negotiated_ = true;
-    resumption_master_ = std::move(result.resumption_master);
-    alpn_ = result.alpn;
-    alpn_len_ = result.alpn_len;
-    sni_ = result.sni;
-    sni_len_ = result.sni_len;
+    if (client_role) {
+        resumption_master_ = std::move(result.resumption_master);
+    } else {
+        // Server never consumes post-handshake NSTs: wipe sensitive master immediately.
+        result.resumption_master.wipe();
+    }
+    const std::string_view alpn{reinterpret_cast<const char *>(result.alpn.data()), result.alpn_len};
+    const std::string_view sni{result.sni.data(), result.sni_len};
+    (void) metadata_.set(alpn, sni);
     session_resumed_ = result.session_resumed;
     early_data_accepted_ = result.early_data_accepted;
     auto leftover = take_engine_leftover();
@@ -1121,8 +1119,11 @@ common::IoResult<void> QuicTlsSession::handle_new_session_ticket(std::span<const
     state.ticket_age_add = nst.ticket_age_add;
     state.ticket_lifetime_s = nst.lifetime_s;
     state.max_early_data = nst.max_early_data;
-    state.alpn = alpn_;
-    state.alpn_len = alpn_len_;
+    const std::span<const std::uint8_t> alpn = metadata_.alpn_bytes();
+    if (!alpn.empty()) {
+        std::memcpy(state.alpn.data(), alpn.data(), alpn.size());
+    }
+    state.alpn_len = static_cast<std::uint16_t>(alpn.size());
     state.issued_ms = system_now_unix_ms();
     (void) connection_.on_new_tls_session(std::move(state)); // store-and-return contract
     return {};
@@ -1142,11 +1143,9 @@ bool QuicTlsSession::handshake_done() const noexcept { return result_taken_; }
 
 bool QuicTlsSession::session_reused() const noexcept { return result_taken_ && session_resumed_; }
 
-std::string_view QuicTlsSession::selected_alpn() const noexcept {
-    return {reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
-}
+std::string_view QuicTlsSession::selected_alpn() const noexcept { return metadata_.alpn(); }
 
-std::string_view QuicTlsSession::server_name() const noexcept { return {sni_.data(), sni_len_}; }
+std::string_view QuicTlsSession::server_name() const noexcept { return metadata_.sni(); }
 
 std::optional<tls::TlsInfoView> QuicTlsSession::tls_info() const noexcept {
     if (!result_taken_ && !suite_negotiated_) {

@@ -369,10 +369,9 @@ TEST(QuicTlsSessionTest, MalformedShortNewSessionTicketFailsProcessPostHandshake
 }
 
 TEST(QuicTlsSessionTest, SessionFootprintExcludesHandshakeStaging) {
-    // Handshake-only staging buffers (transport params, configs, resumption
-    // offer) live inside the role-specific handshake allocation, not inline on
-    // QuicTlsSession.
-    EXPECT_LE(sizeof(fiber::quic::QuicTlsSession), 1024U);
+    // Handshake-only staging buffers live inside the role-specific handshake
+    // allocation, and steady-state ALPN/SNI use 64-byte compact SBO storage.
+    EXPECT_LE(sizeof(fiber::quic::QuicTlsSession), 256U);
 }
 
 TEST(QuicTlsSessionTest, TerminalFailureReleasesHandshakeStateAndLatchesError) {

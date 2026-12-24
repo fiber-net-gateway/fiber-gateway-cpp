@@ -174,6 +174,32 @@ bool version_bounds_ok(int min_version, int max_version) noexcept {
     return in_domain(min_version) && in_domain(max_version) && min_version <= max_version;
 }
 
+// Per-worker 1-slot spare wire buffer for read_inbound(): avoids allocating
+// and immediately freeing a 20-64 KiB IoBuf on WouldBlock/EOF/control-only
+// reads and tiny records that did not retain a wire slice.
+mem::IoBuf &tls_spare_inbound_buf() noexcept {
+    thread_local mem::IoBuf spare{};
+    return spare;
+}
+
+mem::IoBuf acquire_inbound_buf(std::size_t capacity) noexcept {
+    mem::IoBuf &spare = tls_spare_inbound_buf();
+    if (spare.valid() && spare.capacity() >= capacity && spare.capacity() <= capacity + 4096) {
+        mem::IoBuf buf = std::move(spare);
+        buf.reset();
+        return buf;
+    }
+    return mem::IoBuf::allocate(capacity);
+}
+
+void recycle_inbound_buf(mem::IoBuf &&buf) noexcept {
+    if (!buf.valid()) {
+        return;
+    }
+    buf.reset();
+    tls_spare_inbound_buf() = std::move(buf);
+}
+
 // Per-ClientHello server config selection (09 §4.1): the
 // TlsServerConfigSource ctx, a frame local of the server handshake declared
 // ahead of the engine that borrows it. cfg starts as the template staged from
@@ -229,7 +255,7 @@ std::optional<tls::TlsInfoView> TlsStreamFd::tls_info() const noexcept {
     return conn_->info();
 }
 
-bool TlsStreamFd::handshake_done() const noexcept { return handshake_done_; }
+bool TlsStreamFd::handshake_done() const noexcept { return conn_.has_value(); }
 
 bool TlsStreamFd::has_pending_read() const noexcept {
     if (!conn_) {
@@ -239,7 +265,7 @@ bool TlsStreamFd::has_pending_read() const noexcept {
     // result that no socket byte will ever announce — the peer may have sent
     // its last record in a feed we already consumed. Without this the
     // transport's wait_readable would block on an edge that already fired.
-    return !early_data_.empty() || conn_->pending_plaintext() > 0 || conn_->peer_closed() || conn_->failed();
+    return conn_->pending_plaintext() > 0 || conn_->peer_closed() || conn_->failed();
 }
 
 void TlsStreamFd::close() {
@@ -268,14 +294,12 @@ void TlsStreamFd::close() {
     const ReadyCallback write_callback = std::exchange(write_callback_, nullptr);
     void *const write_callback_ctx = std::exchange(write_callback_ctx_, nullptr);
     inbound_ = mem::IoBuf{};
+    inbound_unshared_ = false;
     // Output the drain above left behind (a close_notify a gone peer refused,
-    // a batch stuck on WouldBlock) and unread 0-RTT go back to this loop's
-    // node pool now: a closed stream may then be destroyed off the loop.
+    // a batch stuck on WouldBlock) goes back to this loop's node pool now:
+    // a closed stream may then be destroyed off the loop.
     out_pending_.clear();
-    early_data_.clear();
     handshake_started_ = false;
-    handshake_done_ = false;
-    shutdown_started_ = false;
     busy_ = false;
     write_error_ = fiber::common::IoErr::None;
     // A mid-handshake close touches no handshake state here: the fd close
@@ -737,16 +761,6 @@ fiber::common::IoResult<std::size_t> TlsStreamFd::try_read(std::size_t size, mem
     // when less is buffered. The wire is read only once nothing is: `size`
     // then sizes that read, so one wire buffer's records come out in one call.
     for (;;) {
-        if (!early_data_.empty()) {
-            // Server 0-RTT: decrypted early data delivers before anything
-            // decrypted under the handshake keys.
-            const std::size_t readable = early_data_.readable_bytes();
-            const std::size_t bytes = readable < size ? readable : size;
-            if (!early_data_.take_prefix(bytes, out)) {
-                return std::unexpected(fiber::common::IoErr::NoMem);
-            }
-            return bytes;
-        }
         std::size_t got = 0;
         // conn_ engagement is checked at function entry; helpers cannot reset it.
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
@@ -816,9 +830,7 @@ fiber::common::IoErr TlsStreamFd::handshake_step(Engine &engine, fiber::event::I
         // a step resumed after a WouldBlock tail flush lands here too: tail
         // output flushed, then done (a leftover-fed record violation
         // surfacing as conn_->failed() reports Invalid here).
-        if (handshake_done_) {
-            // handshake_done_ implies an engaged conn_ (set together with it).
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        if (conn_) {
             return conn_->failed() ? fiber::common::IoErr::Invalid : fiber::common::IoErr::None;
         }
 
@@ -840,11 +852,12 @@ fiber::common::IoErr TlsStreamFd::handshake_step(Engine &engine, fiber::event::I
         // Fed one whole record at a time, the engine's reader is empty at
         // HandshakeDone: the records past the final flight are in inbound_.
         FIBER_ASSERT(engine.take_inbound_leftover().readable_bytes() == 0);
+        mem::IoBufChain early_data;
         if constexpr (kServer) {
-            early_data_ = engine.take_early_data();
+            early_data = engine.take_early_data();
         }
-        install_connection(kServer ? tls::TlsConnectionRole::Server : tls::TlsConnectionRole::Client, std::move(state));
-        handshake_done_ = true;
+        install_connection(kServer ? tls::TlsConnectionRole::Server : tls::TlsConnectionRole::Client, std::move(state),
+                           std::move(early_data));
     }
 }
 
@@ -875,6 +888,7 @@ fiber::common::IoErr TlsStreamFd::feed_handshake_records(Engine &engine) noexcep
             // takes it whole, the slice pins only the buffer it sits in, and
             // the tailroom the next read continues in lies past it.
             const std::size_t record_size = tls::kTlsRecordHeaderSize + batch[i].length;
+            inbound_unshared_ = false;
             auto fed = engine.feed(inbound_.retain_slice(0, record_size));
             inbound_.consume(record_size);
             if (!fed) {
@@ -887,6 +901,7 @@ fiber::common::IoErr TlsStreamFd::feed_handshake_records(Engine &engine) noexcep
         if (framed.fatal) {
             // The engine's reader frames by the same rules: handed the
             // violating bytes, it fails with the same alert.
+            inbound_unshared_ = false;
             auto fed = engine.feed(std::move(inbound_));
             inbound_ = mem::IoBuf{};
             if (!fed) {
@@ -899,13 +914,22 @@ fiber::common::IoErr TlsStreamFd::feed_handshake_records(Engine &engine) noexcep
         }
     }
     if (inbound_.readable() == 0) {
-        inbound_ = mem::IoBuf{}; // what the engine still reads stays pinned by its slices
+        if (inbound_unshared_ && inbound_.unique()) {
+            recycle_inbound_buf(std::move(inbound_));
+        } else {
+            inbound_ = mem::IoBuf{}; // what the engine still reads stays pinned by its slices
+        }
+        inbound_unshared_ = false;
     }
     return fiber::common::IoErr::None;
 }
 
-void TlsStreamFd::install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state) noexcept {
+void TlsStreamFd::install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state,
+                                     mem::IoBufChain &&early_data) noexcept {
     conn_.emplace(role, std::move(state));
+    if (!early_data.empty()) {
+        conn_->prepend_plaintext(std::move(early_data));
+    }
     // Records past the final flight (app data piggybacked behind it) are
     // still in inbound_, behind the engine's last record: framed in place.
     if (inbound_.readable() > 0) {
@@ -921,19 +945,15 @@ fiber::common::IoErr TlsStreamFd::shutdown_once(fiber::event::IoEvent &event) no
     // calls). Its flush may finish a drain inline, leaving the socket Ready:
     // no edge follows, so a standing write subscriber would never hear of it.
     FIBER_ASSERT(write_callback_ == nullptr);
-    if (!handshake_done_ || !conn_) {
+    if (!conn_) {
         // Nothing to close gracefully (never started / mid-handshake).
         return fiber::common::IoErr::None;
     }
     if (write_error_ != fiber::common::IoErr::None) {
         return write_error_; // no graceful close for a stream that lost integrity
     }
-    if (!shutdown_started_) {
-        auto closed = conn_->close_notify();
-        if (!closed) {
-            return closed.error();
-        }
-        shutdown_started_ = true;
+    if (auto closed = conn_->close_notify(); !closed) {
+        return closed.error();
     }
     // Send our close_notify — behind any output still draining — and be
     // done: waiting for the peer's echo is the reader's business (read_once
@@ -1206,18 +1226,20 @@ fiber::common::IoErr TlsStreamFd::read_inbound(std::size_t capacity) noexcept {
         inbound_.commit(*read_result);
         return fiber::common::IoErr::None;
     }
-    mem::IoBuf wire = mem::IoBuf::allocate(capacity);
+    mem::IoBuf wire = acquire_inbound_buf(capacity);
     if (!wire.valid()) {
         return fiber::common::IoErr::NoMem;
     }
-    // Read past the carry slot first: a WouldBlock costs no carry copy and
-    // leaves inbound_ as it was.
+    // Read past the carry slot first: a WouldBlock costs no carry copy,
+    // recycles the unused wire buffer, and leaves inbound_ as it was.
     auto read_result = stream_fd_.try_read(wire.writable_data() + carry, wire.writable() - carry);
     if (!read_result) {
+        recycle_inbound_buf(std::move(wire));
         return read_result.error();
     }
     if (*read_result == 0) {
         // EOF without close_notify: truncation.
+        recycle_inbound_buf(std::move(wire));
         return fiber::common::IoErr::ConnReset;
     }
     if (carry > 0) {
@@ -1227,6 +1249,7 @@ fiber::common::IoErr TlsStreamFd::read_inbound(std::size_t capacity) noexcept {
     // The previous buffer lives on only through slices already delivered
     // (plaintext, or records the handshake engine still reads).
     inbound_ = std::move(wire);
+    inbound_unshared_ = true;
     return fiber::common::IoErr::None;
 }
 
@@ -1238,6 +1261,9 @@ void TlsStreamFd::process_inbound() noexcept {
                 tls::tls_frame_records({inbound_.readable_data(), inbound_.readable()}, batch);
         if (framed.count > 0) {
             conn_->on_records(inbound_, {batch.data(), framed.count});
+            if (inbound_unshared_ && !inbound_.unique()) {
+                inbound_unshared_ = false;
+            }
             inbound_.consume(framed.consumed);
         }
         // A terminal latched by the records outranks a framing violation
@@ -1251,14 +1277,24 @@ void TlsStreamFd::process_inbound() noexcept {
         }
         if (framed.count < batch.size()) {
             // Stopped at an incomplete record (kept for the next read) or
-            // the end of the buffer (released: an idle connection pins none).
+            // the end of the buffer (recycled if unshared, else released).
             if (inbound_.readable() == 0) {
-                inbound_ = mem::IoBuf{};
+                if (inbound_unshared_ && inbound_.unique()) {
+                    recycle_inbound_buf(std::move(inbound_));
+                } else {
+                    inbound_ = mem::IoBuf{};
+                }
+                inbound_unshared_ = false;
             }
             return;
         }
     }
-    inbound_ = mem::IoBuf{};
+    if (inbound_unshared_ && inbound_.unique()) {
+        recycle_inbound_buf(std::move(inbound_));
+    } else {
+        inbound_ = mem::IoBuf{};
+    }
+    inbound_unshared_ = false;
 }
 
 } // namespace fiber::net::detail

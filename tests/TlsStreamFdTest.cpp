@@ -3039,9 +3039,8 @@ TEST(TlsStreamFdTest, ServerHandshakeConfigPartialProtocolVersionsAndDisableMtls
             // Lowering max to TLS 1.2 while floor is now TLS 1.3 must fail without mutating bounds.
             self->inverted_rejected = (config.set_protocol_versions(0, 0x0303) == fiber::common::IoErr::Invalid);
             // Disable server-wide Required mTLS for this connection.
-            self->disable_mtls_ok =
-                    (config.set_client_certificate_mode(fiber::net::TlsClientCertificateMode::None) ==
-                     fiber::common::IoErr::None);
+            self->disable_mtls_ok = (config.set_client_certificate_mode(fiber::net::TlsClientCertificateMode::None) ==
+                                     fiber::common::IoErr::None);
             return (self->raise_floor_ok && self->inverted_rejected && self->disable_mtls_ok)
                            ? fiber::common::IoErr::None
                            : fiber::common::IoErr::Invalid;
@@ -3217,6 +3216,10 @@ TEST(TlsStreamFdTest, TryWriteBatchOrdersKeyUpdateBeforeAppData) {
         group.stop();
         group.join();
     });
+}
+
+TEST(TlsStreamFdTest, SteadyStateFootprintExcludesInlineMetadataAndEarlyDataChain) {
+    EXPECT_LE(sizeof(fiber::net::detail::TlsStreamFd), 2048U);
 }
 
 } // namespace

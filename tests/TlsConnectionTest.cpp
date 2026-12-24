@@ -1652,11 +1652,95 @@ TEST(TlsConnectionWriteBatch, WriteIntoSealsDirectlyAndOrdersPendingKeyUpdateFir
         std::vector<std::uint8_t> received(reply.size());
         std::size_t total = 0;
         while (total < received.size()) {
-            const int n = SSL_read(boring_client->ssl(), received.data() + total,
-                                   static_cast<int>(received.size() - total));
+            const int n =
+                    SSL_read(boring_client->ssl(), received.data() + total, static_cast<int>(received.size() - total));
             ASSERT_GT(n, 0);
             total += static_cast<std::size_t>(n);
         }
         EXPECT_EQ(received, reply);
+    });
+}
+
+// Regression tests for #14: compact metadata SBO, steady-state footprint,
+// short-slice slab protection, prepend_plaintext ordering, and post-handshake
+// message buffer cleanup.
+TEST(TlsConnectionSteadyState, MetadataStorageUsesInlineSboAndSpillsCleanly) {
+    using fiber::tls::TlsMetadataStorage;
+    EXPECT_EQ(sizeof(TlsMetadataStorage), 64U);
+
+    TlsMetadataStorage meta;
+    EXPECT_FALSE(meta.on_heap());
+    EXPECT_TRUE(meta.alpn().empty());
+    EXPECT_TRUE(meta.sni().empty());
+
+    // Combined <= 56 B stays inline with zero heap allocation.
+    ASSERT_TRUE(meta.set("h2", "api.example.com"));
+    EXPECT_FALSE(meta.on_heap());
+    EXPECT_EQ(meta.alpn(), "h2");
+    EXPECT_EQ(meta.sni(), "api.example.com");
+
+    // Combined > 56 B spills to a single heap allocation.
+    const std::string long_sni(80, 'a');
+    ASSERT_TRUE(meta.set("http/1.1", long_sni));
+    EXPECT_TRUE(meta.on_heap());
+    EXPECT_EQ(meta.alpn(), "http/1.1");
+    EXPECT_EQ(meta.sni(), long_sni);
+
+    // Aliasing-safe set_sni() shrinking back into inline SBO releases heap.
+    ASSERT_TRUE(meta.set_sni("short.test"));
+    EXPECT_FALSE(meta.on_heap());
+    EXPECT_EQ(meta.alpn(), "http/1.1");
+    EXPECT_EQ(meta.sni(), "short.test");
+
+    // Self-aliasing set() stays valid on both inline and heap paths.
+    ASSERT_TRUE(meta.set(meta.alpn(), long_sni));
+    EXPECT_TRUE(meta.on_heap());
+    EXPECT_EQ(meta.alpn(), "http/1.1");
+    EXPECT_EQ(meta.sni(), long_sni);
+
+    meta.clear();
+    EXPECT_FALSE(meta.on_heap());
+    EXPECT_TRUE(meta.alpn().empty());
+    EXPECT_TRUE(meta.sni().empty());
+}
+
+TEST(TlsConnectionSteadyState, FootprintShortPlaintextAndPrependEarlyData) {
+    EXPECT_LE(sizeof(TlsConnection), 1792U);
+
+    ::fiber::test::run_in_loop([&](IoBufNodePool &) {
+        ServerMaterial material;
+        PairStates states = complete_pair(material);
+
+        // Short plaintext (<= 256 B) arriving inside a 20 KiB wire slab must be
+        // copied into a compact IoBuf so the large wire slab stays unique.
+        const std::vector<std::uint8_t> short_payload(64, 0x3CU);
+        const std::vector<std::uint8_t> wire =
+                craft_13_record(states.client, TlsContentType::ApplicationData, short_payload);
+        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+
+        // Prepend early data before any 1-RTT record arrives.
+        const std::string_view early_str = "early-0rtt-prefix";
+        IoBufChain early_chain;
+        IoBuf early_buf = IoBuf::allocate(early_str.size());
+        ASSERT_TRUE(early_buf.valid());
+        std::memcpy(early_buf.writable_data(), early_str.data(), early_str.size());
+        early_buf.commit(early_str.size());
+        ASSERT_TRUE(early_chain.append(std::move(early_buf)));
+        server.prepend_plaintext(std::move(early_chain));
+
+        IoBuf slab = IoBuf::allocate(20 * 1024);
+        ASSERT_TRUE(slab.valid());
+        std::memcpy(slab.writable_data(), wire.data(), wire.size());
+        slab.commit(wire.size());
+        std::array<TlsRecordSpan, fiber::tls::kTlsRecordBatchMax> batch{};
+        const TlsFrameResult framed = fiber::tls::tls_frame_records({slab.readable_data(), slab.readable()}, batch);
+        ASSERT_EQ(1U, framed.count);
+        server.on_records(slab, {batch.data(), framed.count});
+        EXPECT_TRUE(slab.unique()) << "short plaintext should not pin a 20 KiB wire slab";
+
+        const std::vector<std::uint8_t> all = read_all(server);
+        std::vector<std::uint8_t> expected(early_str.begin(), early_str.end());
+        expected.insert(expected.end(), short_payload.begin(), short_payload.end());
+        EXPECT_EQ(all, expected);
     });
 }

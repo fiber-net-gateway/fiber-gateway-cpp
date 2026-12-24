@@ -130,11 +130,8 @@ private:
     Engine engine_;
 
     // Handshake tail (take_quic_result), latched once at the done-transition.
-    tls::TlsSecret resumption_master_{}; // NST→PSK base for the receipt path
-    std::array<std::uint8_t, 256> alpn_{};
-    std::uint16_t alpn_len_ = 0;
-    std::array<char, tls::kTlsMaxSniLen> sni_{};
-    std::uint16_t sni_len_ = 0;
+    tls::TlsSecret resumption_master_{}; // client NST→PSK base (wiped on server)
+    tls::TlsMetadataStorage metadata_{};
     tls::TlsCipherSuiteId negotiated_suite_ = tls::TlsCipherSuiteId::TlsAes128GcmSha256;
     common::IoErr terminal_error_ = common::IoErr::None;
     bool suite_negotiated_ = false;

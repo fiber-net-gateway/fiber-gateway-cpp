@@ -288,6 +288,14 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
    - `TlsStreamFd::read_inbound`（`:1126-1136`）在调用 `stream_fd_.try_read` **之前**分配 20~64 KiB `IoBuf`，首次读或满读后的紧接 `try_read` 若遇到 `EAGAIN` 会白做一次大块分配+释放；
    - `deliver_plaintext` 通过 `wire.retain_slice()` 返回切片时，若慢速上层长期仅持有极小切片会钉住整块 20~64 KiB slab（可评估短切片拷贝阈值或由上层流控兜底）。
 
+> ✅ **已修复 2026-12-24**：
+> - 在 `include/fiber/tls/TlsInfo.h` 新增单缓存行紧凑元数据存储 `TlsMetadataStorage`（`sizeof == 64 B`，56 B 共享内联 SBO + 超长单次精确堆分配，支持自别名安全更新），替换 `TlsConnection` 与 `QuicTlsSession` 中原本各占 516 B 的 `alpn_[256]` + `sni_[255]`，每连接稳态立省 **~452 B**（`QuicTlsSession` 压至 ≤ 256 B，`TlsConnection` 压至 ≤ 1792 B，`TlsStreamFd` 压至 ≤ 2048 B）；
+> - 移除 `TlsConnection::message_buf_`（-40 B，改为 `feed_handshake_fragment` 局部 `IoBuf` 派发后即释放，并将 `reassembly_.consume()` 修正为 `consume_and_compact()` 立即归还已消费节点）；
+> - 移除 `TlsStreamFd::early_data_`（-48 B，通过 `TlsConnection::prepend_plaintext()` 在 `install_connection` 直接拼到 `plaintext_` 前端，消除每次 `try_read()`/`has_pending_read()` 分支）及冗余标志 `handshake_done_`/`shutdown_started_`；
+> - `QuicTlsSession::finish_handshake()` 改为按实际 `alpn_len`/`sni_len` 拷贝元数据，且服务端立即擦除 `resumption_master` 不再常驻内存；
+> - `TlsStreamFd::read_inbound()` 增加每线程 1-slot `spare` 入站 wire `IoBuf` 复用（配合 `inbound_unshared_` 单线程跟踪），避免 `WouldBlock`/EOF/控制帧/短帧反复分配释放 20~64 KiB；`TlsConnection::deliver_plaintext()` 对大块 wire slab（≥ 4 KiB）中的短明文（≤ 256 B）拷贝至紧凑 `IoBuf`，避免慢速上层钉住大 slab 且允许原 wire 缓冲立即回收到 `spare`；
+> - 更新/新增回归单测：`TlsConnectionSteadyState.MetadataStorageUsesInlineSboAndSpillsCleanly`、`TlsConnectionSteadyState.FootprintShortPlaintextAndPrependEarlyData`、`TlsStreamFdTest.SteadyStateFootprintExcludesInlineMetadataAndEarlyDataChain`、`QuicTlsSessionTest.SessionFootprintExcludesHandshakeStaging`。
+
 ---
 
 ### #15. `TlsTranscript12` 对所有 TLS 1.2 握手无条件分配 `>= 16 KiB` 堆缓冲

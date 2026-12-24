@@ -23,6 +23,13 @@ constexpr std::size_t kMaxPostHandshakeMessage = 16U << 10;
 // 1.2 consecutive warning alerts tolerated (BoringSSL kMaxWarningAlerts).
 constexpr std::uint8_t kMaxWarningAlerts = 4;
 
+// Short-slice copy threshold: when a tiny plaintext record arrives inside a
+// large (>= 4 KiB) wire buffer, copy it into an exact-sized small IoBuf so a
+// slow upper layer never pins a 20-64 KiB wire slab (and the wire buffer stays
+// unique for immediate recycling). Larger records stay zero-copy slices.
+constexpr std::size_t kShortPlaintextCopyThreshold = 256;
+constexpr std::size_t kLargeWireSlabThreshold = 4096;
+
 // Gathers `out.size()` bytes off a chain's readable prefix into `out` (a
 // reassembling message's header can straddle nodes); nullptr when the chain
 // holds fewer bytes.
@@ -47,14 +54,10 @@ TlsConnection::TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) 
     peer_secret_(std::move(role == TlsConnectionRole::Client ? state.server_app_secret : state.client_app_secret)),
     version_(state.version), suite_(state.suite), session_resumed_(state.session_resumed),
     early_data_accepted_(state.early_data_accepted) {
-    alpn_len_ = state.alpn_len;
-    if (alpn_len_ > 0) {
-        std::memcpy(alpn_.data(), state.alpn.data(), alpn_len_);
-    }
-    sni_len_ = state.sni_len;
-    if (sni_len_ > 0) {
-        std::memcpy(sni_.data(), state.sni.data(), sni_len_);
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(state.alpn.data()), state.alpn_len};
+    const std::string_view sni{state.sni.data(), state.sni_len};
+    // Fits inline up to 56 B; OOM on rare oversized metadata leaves it empty.
+    (void) metadata_.set(alpn, sni);
     // Role picks which app secret is ours (write-side rekey base) — the
     // ciphers themselves are already endpoint-oriented by the engines' move.
 }
@@ -298,6 +301,18 @@ void TlsConnection::deliver_plaintext(mem::IoBuf &wire, std::size_t offset, std:
     if (plain_len == 0) {
         return; // empty inner app data (the 1.3 keep-alive form): nothing to deliver
     }
+    if (plain_len <= kShortPlaintextCopyThreshold && wire.capacity() >= kLargeWireSlabThreshold) {
+        mem::IoBuf compact = mem::IoBuf::allocate(plain_len);
+        if (compact.valid()) {
+            std::memcpy(compact.writable_data(), wire.readable_data() + offset, plain_len);
+            compact.commit(plain_len);
+            if (!plaintext_.append(std::move(compact))) {
+                latch_fatal(TlsAlertDesc::InternalError);
+            }
+            return;
+        }
+        // Allocation failure falls back cleanly to zero-copy retain_slice.
+    }
     // The atomic retain: delivered plaintext may leave the loop's thread.
     if (!plaintext_.append(wire.retain_slice(offset, plain_len))) {
         latch_fatal(TlsAlertDesc::InternalError);
@@ -338,12 +353,13 @@ void TlsConnection::feed_handshake_fragment(const std::uint8_t *frag, std::size_
             if (total < message_len) {
                 return;
             }
-            if (!materialize_message(message_len)) {
+            mem::IoBuf msg_buf;
+            if (!materialize_message(message_len, msg_buf)) {
                 latch_fatal(TlsAlertDesc::InternalError);
                 return;
             }
             if (!dispatch_post_handshake(static_cast<TlsHandshakeType>(header[0]),
-                                         {message_buf_.readable_data() + kTlsHandshakeHeaderSize, body_len})) {
+                                         {msg_buf.readable_data() + kTlsHandshakeHeaderSize, body_len})) {
                 return;
             }
             continue; // the chain may hold more complete messages
@@ -393,11 +409,11 @@ bool TlsConnection::append_fragment(std::span<const std::uint8_t> bytes) noexcep
     return reassembly_.append(std::move(fragment));
 }
 
-bool TlsConnection::materialize_message(std::size_t message_len) noexcept {
+bool TlsConnection::materialize_message(std::size_t message_len, mem::IoBuf &out) noexcept {
     // Copy the complete message out of the chain (the one materializing
-    // copy for straddling messages) and consume what it held.
-    message_buf_ = mem::IoBuf::allocate(message_len);
-    if (!message_buf_.valid()) {
+    // copy for straddling messages) and release drained reassembly nodes.
+    out = mem::IoBuf::allocate(message_len);
+    if (!out.valid()) {
         return false;
     }
     std::size_t done = 0;
@@ -407,11 +423,11 @@ bool TlsConnection::materialize_message(std::size_t message_len) noexcept {
             return false;
         }
         const std::size_t take = std::min(front->readable(), message_len - done);
-        std::memcpy(message_buf_.writable_data() + done, front->readable_data(), take);
+        std::memcpy(out.writable_data() + done, front->readable_data(), take);
         done += take;
-        reassembly_.consume(take);
+        reassembly_.consume_and_compact(take);
     }
-    message_buf_.commit(message_len);
+    out.commit(message_len);
     return true;
 }
 
@@ -480,6 +496,18 @@ void TlsConnection::on_records(mem::IoBuf &wire, std::span<const TlsRecordSpan> 
 }
 
 void TlsConnection::on_framing_fatal(TlsAlertDesc alert) noexcept { latch_fatal(alert); }
+
+void TlsConnection::prepend_plaintext(mem::IoBufChain &&early) noexcept {
+    if (early.empty()) {
+        return;
+    }
+    if (plaintext_.empty()) {
+        plaintext_ = std::move(early);
+        return;
+    }
+    FIBER_ASSERT(early.append_chain(std::move(plaintext_)));
+    plaintext_ = std::move(early);
+}
 
 TlsConnection::ReadStatus TlsConnection::read(void *buf, std::size_t len, std::size_t &out_len) noexcept {
     out_len = 0;
@@ -577,14 +605,14 @@ bool TlsConnection::peer_closed() const noexcept { return peer_closed_; }
 
 bool TlsConnection::failed() const noexcept { return failed_; }
 
-std::span<const std::uint8_t> TlsConnection::alpn() const noexcept { return {alpn_.data(), alpn_len_}; }
+std::span<const std::uint8_t> TlsConnection::alpn() const noexcept { return metadata_.alpn_bytes(); }
 
 TlsInfoView TlsConnection::info() const noexcept {
     return TlsInfoView{
             .version = version_,
             .cipher = suite_,
-            .sni = {sni_.data(), sni_len_},
-            .alpn = {reinterpret_cast<const char *>(alpn_.data()), alpn_len_},
+            .sni = metadata_.sni(),
+            .alpn = metadata_.alpn(),
             .session_resumed = session_resumed_,
             .early_data_accepted = early_data_accepted_,
     };

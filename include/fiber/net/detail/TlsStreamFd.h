@@ -200,9 +200,10 @@ private:
     // hands the rest to the engine's reader (same rules), which fails on it.
     template<class Engine>
     fiber::common::IoErr feed_handshake_records(Engine &engine) noexcept;
-    // HandshakeDone: builds the connection from the engine's state and opens
-    // the records already in inbound_.
-    void install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state) noexcept;
+    // HandshakeDone: builds the connection from the engine's state, prepends
+    // any server 0-RTT early data, and opens the records already in inbound_.
+    void install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state,
+                            mem::IoBufChain &&early_data) noexcept;
     fiber::common::IoErr shutdown_once(fiber::event::IoEvent &event) noexcept;
     // Seals one write batch off the head of `buf` directly into contiguous
     // `wire_dst`: groups back to back until kWriteBatchBytes of plaintext or
@@ -261,7 +262,6 @@ private:
     // ever sees whole, contiguous records.
     mem::IoBuf inbound_{};
     mem::IoBufChain out_pending_{}; // sealed records not yet on the wire
-    mem::IoBufChain early_data_{}; // server: decrypted 0-RTT, delivered first
     // The TLS-level write subscriber (a callback, or a WaitWritableAwaiter).
     ReadyCallback write_callback_ = nullptr;
     void *write_callback_ctx_ = nullptr;
@@ -270,12 +270,13 @@ private:
     bool draining_ = false;
     // on_stream_writable is installed on stream_fd_'s write direction.
     bool write_subscribed_ = false;
+    // No slice has ever been retained from inbound_, so when drained it can
+    // safely recycle into the thread-local spare slot without atomic races.
+    bool inbound_unshared_ = false;
     // NoMem while sealing a batch (records may sit sealed but unreported) or
     // a failed flush: the stream's integrity is gone — latched until close().
     fiber::common::IoErr write_error_ = fiber::common::IoErr::None;
     bool handshake_started_ = false;
-    bool handshake_done_ = false;
-    bool shutdown_started_ = false;
     bool busy_ = false;
 };
 

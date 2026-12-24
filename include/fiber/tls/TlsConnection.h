@@ -90,6 +90,10 @@ public:
     // record): latches the fatal terminal with the reader's alert.
     void on_framing_fatal(TlsAlertDesc alert) noexcept;
 
+    // Prepends already-decrypted plaintext (server 0-RTT early data) ahead of
+    // any 1-RTT plaintext so callers read everything through one queue.
+    void prepend_plaintext(mem::IoBufChain &&early) noexcept;
+
     // Drains delivered plaintext into buf (a memcpy API). Ok with out_len >
     // 0; once empty, the latched terminal (or NeedMore) surfaces.
     [[nodiscard]] ReadStatus read(void *buf, std::size_t len, std::size_t &out_len) noexcept;
@@ -143,7 +147,7 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> alpn() const noexcept; // the negotiated protocol
     [[nodiscard]] TlsProtocolVersion version() const noexcept { return version_; }
     [[nodiscard]] TlsCipherSuiteId cipher() const noexcept { return suite_; }
-    [[nodiscard]] std::string_view sni() const noexcept { return {sni_.data(), sni_len_}; }
+    [[nodiscard]] std::string_view sni() const noexcept { return metadata_.sni(); }
     [[nodiscard]] bool session_resumed() const noexcept { return session_resumed_; }
     [[nodiscard]] bool early_data_accepted() const noexcept { return early_data_accepted_; }
     [[nodiscard]] TlsInfoView info() const noexcept;
@@ -188,7 +192,7 @@ private:
     // dispatch per complete message (borrowed bodies).
     void feed_handshake_fragment(const std::uint8_t *frag, std::size_t len) noexcept;
     [[nodiscard]] bool append_fragment(std::span<const std::uint8_t> bytes) noexcept;
-    [[nodiscard]] bool materialize_message(std::size_t message_len) noexcept;
+    [[nodiscard]] bool materialize_message(std::size_t message_len, mem::IoBuf &out) noexcept;
     // 1.3 rewrites every sealed record's outer type to application_data;
     // 1.2 preserves the payload's true type under encryption (the AAD binds
     // it either way). Both fly at 0x0303.
@@ -198,9 +202,8 @@ private:
     // Seals payload as contiguous records into caller-provided `dst`
     // (<=16 KiB per record; 1.3 outer application_data, 1.2 type-preserved,
     // both at 0x0303; empty payload → one zero-length record).
-    [[nodiscard]] common::IoResult<std::size_t> seal_records_into(TlsContentType type,
-                                                                  std::span<const std::uint8_t> payload,
-                                                                  std::span<std::uint8_t> dst) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t>
+    seal_records_into(TlsContentType type, std::span<const std::uint8_t> payload, std::span<std::uint8_t> dst) noexcept;
     // Frames payload as sealed records into out_, packed into one IoBuf.
     [[nodiscard]] common::IoResult<void> emit_sealed(TlsContentType type,
                                                      std::span<const std::uint8_t> payload) noexcept;
@@ -210,15 +213,11 @@ private:
     mem::IoBufChain out_{};
     mem::IoBufChain plaintext_{}; // delivered app data awaiting read()
     mem::IoBufChain reassembly_{}; // straddling post-handshake message bytes
-    mem::IoBuf message_buf_{}; // materialized straddling message (owns the dispatched body)
     TlsSecret own_secret_; // 1.3 write-side rekey base; empty on 1.2
     TlsSecret peer_secret_; // 1.3 read-side rekey base; empty on 1.2
-    std::array<std::uint8_t, 256> alpn_{};
-    std::array<char, kTlsMaxSniLen> sni_{};
+    TlsMetadataStorage metadata_{};
     TlsProtocolVersion version_;
     TlsCipherSuiteId suite_;
-    std::uint16_t alpn_len_ = 0;
-    std::uint16_t sni_len_ = 0;
     std::uint8_t warning_alerts_ = 0; // consecutive dropped warnings (see on_alert_bytes)
     bool session_resumed_ = false;
     bool early_data_accepted_ = false;
