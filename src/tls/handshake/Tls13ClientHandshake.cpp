@@ -232,16 +232,26 @@ void Tls13ClientHandshake::start_hello_retry_request(const TlsServerHello &sh,
     early_.closed = true;
     early_.offered_ext = false;
 
+    // RFC 8446 §4.1.4: a PSK offered in CH1 survives an HRR only if its hash
+    // matches the HRR-selected cipher suite's hash; otherwise drop the PSK.
+    if (psk_offered_) {
+        const TlsSuiteInfo *psk_info = tls_suite_info(session_->suite);
+        if (psk_info == nullptr || psk_info->hash != info->hash) {
+            psk_offered_ = false;
+        }
+    }
+
     if (!tls_client_hello_build(hello_, cfg_, session_, psk_offered_, early_.offered_ext, true, selected,
                                 sh.has_cookie ? sh.cookie : std::span<const std::uint8_t>{})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
     if (psk_offered_) {
-        // PSK survives the HRR; the binder is recomputed over truncated CH2
+        // PSK survives the HRR; the binder is recomputed over
+        // MessageHash(Hash(CH1)) || HRR || Truncate(CH2) (RFC 8446 §4.2.11.2)
         // with a fresh schedule (binder_key is once-per-instance).
         sched_.emplace(session_->suite);
-        if (!sched_->set_psk(session_->psk).has_value() || !tls_client_backfill_psk_binder(*sched_, hello_)) {
+        if (!sched_->set_psk(session_->psk).has_value() || !tls_client_backfill_psk_binder(*sched_, hello_, &t13_)) {
             fail(TlsAlertDesc::InternalError);
             return;
         }

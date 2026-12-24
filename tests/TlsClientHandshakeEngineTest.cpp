@@ -1535,6 +1535,116 @@ TEST(TlsClientHandshake13Psk, EarlyDataRejectedStillResumes) {
     });
 }
 
+// Regression test for #5: when a server answers a PSK-offering CH1 with an
+// HRR (same hash family, P-256 group), CH2's PSK binder must hash
+// MessageHash(Hash(CH1)) || HRR || Truncate(CH2) per RFC 8446 §4.2.11.2.
+TEST(TlsClientHandshake13Psk, HrrSameHashResumesWithValidCh2Binder) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        Hop1Result hop1;
+        ASSERT_TRUE(drive_hop1(hop1));
+        auto server2 = BoringServer::make_on_ctx(hop1.server->ctx());
+        ASSERT_NE(nullptr, server2);
+        ASSERT_EQ(1, SSL_set1_groups_list(server2->ssl(), "P-256"));
+
+        ClientMaterial material;
+        const TlsClientConfig cfg = material.config("example.com", certfix::kRefNowMs);
+        TlsSessionOffer offer = make_offer(hop1, 0);
+        TlsClientHandshakeEngine engine(cfg, &offer);
+        DriveLog log;
+        ASSERT_TRUE(drive(*server2, engine, false, log));
+
+        // Confirm HRR actually flew on the wire.
+        const auto &sentinel = fiber::tls::kTlsHelloRetryRandom;
+        const std::span<const std::uint8_t> wire(log.server_to_client);
+        bool hrr_seen = false;
+        for (std::size_t i = 0; i + sentinel.size() <= wire.size(); ++i) {
+            if (std::memcmp(wire.data() + i, sentinel.data(), sentinel.size()) == 0) {
+                hrr_seen = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(hrr_seen);
+
+        TlsConnectedState state = engine.take_state();
+        EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
+        EXPECT_TRUE(state.session_resumed);
+        EXPECT_FALSE(state.early_data_accepted);
+        EXPECT_TRUE(state.peer_chain.empty());
+        EXPECT_EQ(1, SSL_session_reused(server2->ssl()));
+        EXPECT_EQ(SSL_GROUP_SECP256R1, SSL_get_group_id(server2->ssl()));
+    });
+}
+
+// Regression test for #5 (RFC 8446 §4.1.4): when HRR selects a cipher suite
+// with a different hash than the offered PSK, CH2 must drop pre_shared_key.
+TEST(TlsClientHandshake13Psk, HrrDifferentHashDropsPskInCh2) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        ClientMaterial material;
+        const TlsClientConfig cfg = material.config("example.com", certfix::kRefNowMs);
+        const std::array<std::uint8_t, 16> id{1, 2, 3, 4};
+        const std::array<std::uint8_t, 32> psk{5, 6, 7, 8};
+        TlsSessionOffer offer{};
+        offer.identity = id;
+        offer.suite = fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256; // SHA-256
+        offer.psk = psk;
+
+        TlsClientHandshakeEngine engine(cfg, &offer);
+        const std::vector<std::uint8_t> ch1_wire = chain_bytes(engine.take_output());
+        ASSERT_GT(ch1_wire.size(), fiber::tls::kTlsRecordHeaderSize + fiber::tls::kTlsHandshakeHeaderSize);
+        fiber::tls::TlsClientHello ch1{};
+        const std::size_t ch1_rec_len = (static_cast<std::size_t>(ch1_wire[3]) << 8) | ch1_wire[4];
+        ASSERT_TRUE(fiber::tls::tls_decode_client_hello(
+                            ch1_wire.data() + fiber::tls::kTlsRecordHeaderSize + fiber::tls::kTlsHandshakeHeaderSize,
+                            ch1_rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch1)
+                            .has_value());
+        ASSERT_TRUE(ch1.has_pre_shared_key);
+
+        // Craft an HRR selecting SHA-384 suite + P-256.
+        fiber::tls::TlsServerHelloInput hrr_in{};
+        hrr_in.random = fiber::tls::kTlsHelloRetryRandom;
+        hrr_in.session_id = ch1.session_id;
+        hrr_in.cipher_suite = static_cast<std::uint16_t>(fiber::tls::TlsCipherSuiteId::TlsAes256GcmSha384);
+        hrr_in.tls13 = true;
+        hrr_in.key_share_group = static_cast<std::uint16_t>(fiber::tls::TlsNamedGroup::Secp256r1);
+        std::array<std::uint8_t, 512> hrr_msg{};
+        const auto hrr_len = fiber::tls::tls_encode_server_hello(hrr_in, hrr_msg);
+        ASSERT_TRUE(hrr_len.has_value());
+
+        auto hrr_rec = fiber::mem::IoBuf::allocate(fiber::tls::kTlsRecordHeaderSize + *hrr_len);
+        ASSERT_TRUE(hrr_rec);
+        fiber::tls::tls_encode_record_header(hrr_rec.writable_data(), fiber::tls::TlsContentType::Handshake,
+                                             fiber::tls::kTlsRecordVersionTls12, static_cast<std::uint16_t>(*hrr_len));
+        std::memcpy(hrr_rec.writable_data() + fiber::tls::kTlsRecordHeaderSize, hrr_msg.data(), *hrr_len);
+        hrr_rec.commit(fiber::tls::kTlsRecordHeaderSize + *hrr_len);
+
+        ASSERT_TRUE(engine.feed(std::move(hrr_rec)).has_value());
+        EXPECT_FALSE(engine.failed());
+
+        // Find the Handshake record (past the optional compat CCS) carrying CH2.
+        const std::vector<std::uint8_t> ch2_flight = chain_bytes(engine.take_output());
+        std::size_t off = 0;
+        bool saw_ch2 = false;
+        while (off + fiber::tls::kTlsRecordHeaderSize <= ch2_flight.size()) {
+            const auto rec_type = static_cast<fiber::tls::TlsContentType>(ch2_flight[off]);
+            const std::size_t rec_len = (static_cast<std::size_t>(ch2_flight[off + 3]) << 8) | ch2_flight[off + 4];
+            if (rec_type == fiber::tls::TlsContentType::Handshake) {
+                fiber::tls::TlsClientHello ch2{};
+                ASSERT_TRUE(fiber::tls::tls_decode_client_hello(
+                                    ch2_flight.data() + off + fiber::tls::kTlsRecordHeaderSize +
+                                            fiber::tls::kTlsHandshakeHeaderSize,
+                                    rec_len - fiber::tls::kTlsHandshakeHeaderSize, ch2)
+                                    .has_value());
+                EXPECT_FALSE(ch2.has_pre_shared_key);
+                EXPECT_FALSE(ch2.has_early_data);
+                saw_ch2 = true;
+                break;
+            }
+            off += fiber::tls::kTlsRecordHeaderSize + rec_len;
+        }
+        EXPECT_TRUE(saw_ch2);
+    });
+}
+
 // =====================================================================
 // 09 §4.2 — version bounds, §4.3 — check_host split
 // =====================================================================

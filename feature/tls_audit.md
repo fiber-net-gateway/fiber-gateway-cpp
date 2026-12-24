@@ -24,7 +24,7 @@
 | #2 | 🔴 HIGH | 死锁 | `TlsHandshakeContext::step()` 在跨记录消息重组后未继续消费 `reassembly_` 剩余消息，导致握手死锁 | ✅ 已修复 |
 | #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ✅ 已修复 |
 | #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ✅ 已修复 |
-| #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ⬜ 待修复 |
+| #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ✅ 已修复 |
 | #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ⬜ 待修复 |
 | #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ⬜ 待修复 |
 | #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ⬜ 待修复 |
@@ -127,6 +127,8 @@ BoringSSL 的 `d2i_AutoPrivateKey` 与 `X509_parse_from_buffer` 均会解析 `EV
 2. 若 HRR 选中的套件哈希算法与 `session_->suite` 不同，客户端未按 RFC 8446 §4.1.4 撤回 PSK 扩展。
 
 **修复方向**：CH2 回填 binder 时应从已吸收 `MessageHash(Hash(CH1)) || HRR` 的 `t13_` 快照（`fork()`）继续吸收 `Truncate(CH2)`；并在 HRR 切换不同哈希族套件时停止携带 PSK 扩展。
+
+> ✅ **已修复 2026-12-24**：`tls_client_backfill_psk_binder()` 增加可选 `const TlsTranscript13 *base` 参数，在 HRR 路径下从已包含 `MessageHash(Hash(CH1)) || HRR` 的 `t13_` fork 后追加 `Truncate(CH2)` 计算 binder；HRR 切换不同哈希族套件时将 `psk_offered_` 置 `false` 撤回 PSK；新增 BoringSSL 互操作回归测试 `TlsClientHandshake13Psk.HrrSameHashResumesWithValidCh2Binder` 及 `HrrDifferentHashDropsPskInCh2`。
 
 ---
 

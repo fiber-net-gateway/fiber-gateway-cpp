@@ -93,7 +93,7 @@ private:
     TlsClientEarlyWindow &early_;
     TlsClientHandshakeOutcome &out_;
     std::span<std::uint8_t> scratch_;
-    const bool psk_offered_;
+    bool psk_offered_;
     bool ccs_sent_;
 
     // ---- owned flow state ----

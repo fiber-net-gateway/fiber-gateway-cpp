@@ -24,6 +24,8 @@
 
 namespace fiber::tls {
 
+class TlsTranscript13;
+
 // ---- engine-fixed offer tables (06 §5.4: registry constants, not config) ----
 
 // Suites: kTlsSuitePreference in its hardware-aware effective form
@@ -169,8 +171,12 @@ struct TlsClientHandshakeOutcome {
 
 // Computes and backfills the PSK binder over the truncated retained CH
 // (writes into hello.ch). Requires `sched` freshly set_psk'd: binder_key is
-// once-per-schedule, so HRR rebuilds the schedule before calling this again.
-[[nodiscard]] bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello) noexcept;
+// once-per-instance, so HRR rebuilds the schedule before calling this again.
+// When `base` is non-null (CH2 after HRR), the binder hashes
+// `base || Truncate(CH2)` (RFC 8446 §4.2.11.2: MessageHash(Hash(CH1)) || HRR
+// || Truncate(CH2)).
+[[nodiscard]] bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello,
+                                                  const TlsTranscript13 *base = nullptr) noexcept;
 
 // Derives client_early_traffic_secret from Hash(CH) — the derivation half
 // of the 0-RTT write path, split for QUIC (10 定谳 5: early data is STREAM

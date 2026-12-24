@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "../crypto/TlsCryptoPrimitives.h"
+#include "TlsTranscript.h"
 
 #include <fiber/tls/handshake/TlsHandshakeCodec.h>
 
@@ -111,7 +112,8 @@ bool tls_client_hello_build(TlsClientHelloState &hello, const TlsClientConfig &c
     return true;
 }
 
-bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello) noexcept {
+bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState &hello,
+                                    const TlsTranscript13 *base) noexcept {
     if (hello.binder_off == 0) {
         return true;
     }
@@ -120,13 +122,19 @@ bool tls_client_backfill_psk_binder(TlsKeySchedule13 &sched, TlsClientHelloState
         return false;
     }
     const std::size_t mac_len = binder_key->len();
-    TlsHash truncated;
-    if (!truncated.init(sched.hash()) || !truncated.update({hello.ch.data(), hello.binder_off})) {
-        return false;
-    }
     std::array<std::uint8_t, 64> digest{};
-    if (!truncated.final(digest)) {
-        return false;
+    if (base != nullptr) {
+        TlsTranscript13 truncated = base->fork();
+        if (!truncated.update({hello.ch.data(), hello.binder_off}) ||
+            !truncated.snapshot_digest({digest.data(), mac_len})) {
+            return false;
+        }
+    } else {
+        TlsHash truncated;
+        if (!truncated.init(sched.hash()) || !truncated.update({hello.ch.data(), hello.binder_off}) ||
+            !truncated.final(digest)) {
+            return false;
+        }
     }
     // Binder bytes start 3 past the binders-length prefix: be16(1+len),
     // u8(len), then the MAC.
