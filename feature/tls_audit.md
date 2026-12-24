@@ -21,7 +21,7 @@
 | 编号 | 级别 | 类别 | 摘要 | 状态 |
 |---|---|---|---|---|
 | #1 | 🔴 HIGH | 崩溃/DoS | `Tls13KeySchedule::expand_label` `info[255]` 导致合法 236~255 B `ticket_nonce` 触发 `FIBER_ASSERT` 崩溃 | ✅ 已修复 |
-| #2 | 🔴 HIGH | 死锁 | `TlsHandshakeContext::step()` 在跨记录消息重组后未继续消费 `reassembly_` 剩余消息，导致握手死锁 | ⬜ 待修复 |
+| #2 | 🔴 HIGH | 死锁 | `TlsHandshakeContext::step()` 在跨记录消息重组后未继续消费 `reassembly_` 剩余消息，导致握手死锁 | ✅ 已修复 |
 | #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ⬜ 待修复 |
 | #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ⬜ 待修复 |
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ⬜ 待修复 |
@@ -76,6 +76,8 @@ FIBER_ASSERT(2 + 1 + kTls13LabelPrefix.size() + label.size() + 1 + context.size(
 另外，`:211-218` 的 `Sealed12` 空明文 `Handshake` 记录直接调 `extract_message()`（缺少 `plain_len_ > 0` 保护），会触发 0 字节 `append_fragment`；`:449` 使用 `reassembly_.consume(take)` 而非 `consume_and_compact(take)`（与 `quic_step()` `:521` 不一致）。
 
 **修复方向**：在 `step()` 循环头部同时检查 `reassembly_.readable_bytes() > 0`（或将 `extract_message` 拆分为"先从 `reassembly_` 排干完整消息，再处理 `current_`"），并补齐跨记录多消息回归测试；顺带修复 `Sealed12` 空明文分支与 `consume_and_compact`。
+
+> ✅ **已修复 2026-12-24**：`TlsHandshakeContext::step()` 入口增加 `reassembly_.readable_bytes() > 0` 判断，`extract_message()` 改用 `consume_and_compact()`，`Sealed12` 空明文分支直接返回 `NeedMore`，`append_fragment()` 对空 span 提前返回；新增 `TlsHandshakeContextRecordMode.ReassembledMessageFollowedByTrailingMessagesInSameRecord` 与 `Sealed12EmptyHandshakeFragmentIsIgnored` 回归测试。
 
 ---
 

@@ -1865,3 +1865,103 @@ TEST(TlsQuicHandshake, ChainInputReassemblesSplitHeaderBodyAndPartialTail) {
         }
     });
 }
+
+TEST(TlsHandshakeContextRecordMode, ReassembledMessageFollowedByTrailingMessagesInSameRecord) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::tls::TlsHandshakeContext ctx;
+
+        auto feed_record = [&](std::span<const std::uint8_t> payload) {
+            auto buf = fiber::mem::IoBuf::allocate(fiber::tls::kTlsRecordHeaderSize + payload.size());
+            ASSERT_TRUE(buf);
+            fiber::tls::tls_encode_record_header(buf.writable_data(), fiber::tls::TlsContentType::Handshake,
+                                                 fiber::tls::kTlsRecordVersionTls12,
+                                                 static_cast<std::uint16_t>(payload.size()));
+            if (!payload.empty()) {
+                std::memcpy(buf.writable_data() + fiber::tls::kTlsRecordHeaderSize, payload.data(), payload.size());
+            }
+            buf.commit(fiber::tls::kTlsRecordHeaderSize + payload.size());
+            ASSERT_TRUE(ctx.feed(std::move(buf)));
+        };
+
+        // Record 1: first half of message A (type 11, body len 6: 0x10..0x15).
+        const std::array<std::uint8_t, 6> rec1{11, 0, 0, 6, 0x10, 0x11};
+        // Record 2: tail of A (4 bytes) + complete B (type 15, body len 2) + complete C (type 20, body len 1).
+        const std::array<std::uint8_t, 15> rec2{0x12, 0x13, 0x14, 0x15, 15, 0, 0, 2, 0x20, 0x21, 20, 0, 0, 1, 0x30};
+
+        feed_record(rec1);
+        ASSERT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+
+        feed_record(rec2);
+        const auto msg_a = ctx.step();
+        ASSERT_EQ(msg_a.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg_a.type, fiber::tls::TlsHandshakeType::Certificate);
+        ASSERT_EQ(msg_a.body.size(), 6U);
+        EXPECT_EQ(msg_a.body[0], 0x10);
+        EXPECT_EQ(msg_a.body[5], 0x15);
+
+        // Must drain B and C immediately without waiting for another wire record.
+        const auto msg_b = ctx.step();
+        ASSERT_EQ(msg_b.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg_b.type, fiber::tls::TlsHandshakeType::CertificateVerify);
+        ASSERT_EQ(msg_b.body.size(), 2U);
+        EXPECT_EQ(msg_b.body[0], 0x20);
+        EXPECT_EQ(msg_b.body[1], 0x21);
+
+        const auto msg_c = ctx.step();
+        ASSERT_EQ(msg_c.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg_c.type, fiber::tls::TlsHandshakeType::Finished);
+        ASSERT_EQ(msg_c.body.size(), 1U);
+        EXPECT_EQ(msg_c.body[0], 0x30);
+
+        EXPECT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+        EXPECT_EQ(ctx.pending_bytes(), 0U);
+    });
+}
+
+TEST(TlsHandshakeContextRecordMode, Sealed12EmptyHandshakeFragmentIsIgnored) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::tls::TlsHandshakeContext ctx;
+        const std::array<std::uint8_t, 16> key{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const std::array<std::uint8_t, 4> iv{0xaa, 0xbb, 0xcc, 0xdd};
+
+        fiber::tls::TlsRecordCipher reader_cipher;
+        ASSERT_TRUE(reader_cipher
+                            .init(fiber::tls::TlsCipherSuiteId::EcdheRsaAes128GcmSha256,
+                                  fiber::tls::TlsRecordProtectionKind::Tls12, key, iv)
+                            .has_value());
+        ctx.read_cipher() = std::move(reader_cipher);
+        ctx.set_inbound_mode(fiber::tls::TlsInboundMode::Sealed12);
+
+        fiber::tls::TlsRecordCipher writer_cipher;
+        ASSERT_TRUE(writer_cipher
+                            .init(fiber::tls::TlsCipherSuiteId::EcdheRsaAes128GcmSha256,
+                                  fiber::tls::TlsRecordProtectionKind::Tls12, key, iv)
+                            .has_value());
+
+        auto feed_sealed = [&](std::span<const std::uint8_t> plain) {
+            const std::size_t ct_len = writer_cipher.seal_output_size(plain.size());
+            auto buf = fiber::mem::IoBuf::allocate(fiber::tls::kTlsRecordHeaderSize + ct_len);
+            ASSERT_TRUE(buf);
+            fiber::tls::tls_encode_record_header(buf.writable_data(), fiber::tls::TlsContentType::Handshake,
+                                                 fiber::tls::kTlsRecordVersionTls12,
+                                                 static_cast<std::uint16_t>(ct_len));
+            const auto sealed = writer_cipher.seal(fiber::tls::TlsContentType::Handshake, plain,
+                                                   {buf.writable_data() + fiber::tls::kTlsRecordHeaderSize, ct_len});
+            ASSERT_EQ(sealed.status, fiber::tls::TlsRecordCipher::Status::Ok);
+            buf.commit(fiber::tls::kTlsRecordHeaderSize + sealed.out_len);
+            ASSERT_TRUE(ctx.feed(std::move(buf)));
+        };
+
+        // Empty sealed TLS 1.2 handshake fragment followed by a real Finished message.
+        feed_sealed({});
+        EXPECT_EQ(ctx.step().kind, fiber::tls::TlsInboundStep::Kind::NeedMore);
+
+        const std::array<std::uint8_t, 5> fin{20, 0, 0, 1, 0x77};
+        feed_sealed(fin);
+        const auto msg = ctx.step();
+        ASSERT_EQ(msg.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        EXPECT_EQ(msg.type, fiber::tls::TlsHandshakeType::Finished);
+        ASSERT_EQ(msg.body.size(), 1U);
+        EXPECT_EQ(msg.body[0], 0x77);
+    });
+}

@@ -90,7 +90,7 @@ TlsInboundStep TlsHandshakeContext::step() noexcept {
         return quic_step();
     }
     for (;;) {
-        if (has_current_ && current_off_ < plain_len_) {
+        if ((has_current_ && current_off_ < plain_len_) || reassembly_.readable_bytes() > 0) {
             const TlsInboundStep message = extract_message();
             if (message.kind != TlsInboundStep::Kind::NeedMore) {
                 return message;
@@ -214,6 +214,9 @@ TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&record) noexcept {
                 const TlsInboundStep opened = open_current(record);
                 if (opened.kind != TlsInboundStep::Kind::NeedMore) {
                     return opened;
+                }
+                if (plain_len_ == 0) {
+                    return step_need_more();
                 }
                 return extract_message();
             }
@@ -377,6 +380,9 @@ std::size_t TlsHandshakeContext::max_body_len(std::uint8_t type) const noexcept 
 }
 
 bool TlsHandshakeContext::append_fragment(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.empty()) {
+        return true;
+    }
     mem::IoBuf fragment = mem::IoBuf::allocate(bytes.size());
     if (!fragment.valid()) {
         return false;
@@ -428,7 +434,7 @@ TlsInboundStep TlsHandshakeContext::extract_message() noexcept {
             const std::size_t take = std::min(front->readable(), message_len - done);
             std::memcpy(message_buf_.writable_data() + done, front->readable_data(), take);
             done += take;
-            reassembly_.consume(take);
+            reassembly_.consume_and_compact(take);
         }
         message_buf_.commit(message_len);
         plain_ = message_buf_.readable_data();
