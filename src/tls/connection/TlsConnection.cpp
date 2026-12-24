@@ -415,28 +415,53 @@ bool TlsConnection::materialize_message(std::size_t message_len) noexcept {
     return true;
 }
 
-common::IoResult<void> TlsConnection::emit_sealed(TlsContentType type, std::span<const std::uint8_t> payload) noexcept {
+std::size_t TlsConnection::sealed_app_data_size(std::size_t plaintext_len) const noexcept {
+    const std::size_t record_count =
+            plaintext_len == 0 ? 1 : (plaintext_len + kTlsMaxPlaintextSize - 1) / kTlsMaxPlaintextSize;
+    const std::size_t per_record_overhead = kTlsRecordHeaderSize + write_cipher_.seal_output_size(0);
+    return plaintext_len + record_count * per_record_overhead;
+}
+
+common::IoResult<std::size_t> TlsConnection::seal_records_into(TlsContentType type,
+                                                               std::span<const std::uint8_t> payload,
+                                                               std::span<std::uint8_t> dst) noexcept {
+    const std::size_t needed = sealed_app_data_size(payload.size());
+    if (dst.size() < needed) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const TlsContentType outer_type = outer_record_type(type);
     std::size_t off = 0;
+    std::size_t wire_off = 0;
     do {
         const std::size_t chunk = std::min(payload.size() - off, kTlsMaxPlaintextSize);
         const std::size_t sealed_len = write_cipher_.seal_output_size(chunk);
-        mem::IoBuf record_buf = mem::IoBuf::allocate(kTlsRecordHeaderSize + sealed_len);
-        if (!record_buf.valid()) {
-            return std::unexpected(common::IoErr::NoMem);
-        }
-        tls_encode_record_header(record_buf.writable_data(), outer_record_type(type), kTlsRecordVersionTls12,
+        tls_encode_record_header(dst.data() + wire_off, outer_type, kTlsRecordVersionTls12,
                                  static_cast<std::uint16_t>(sealed_len));
         const TlsRecordCipher::SealResult sealed = write_cipher_.seal(
-                type, {payload.data() + off, chunk}, {record_buf.writable_data() + kTlsRecordHeaderSize, sealed_len});
+                type, {payload.data() + off, chunk}, {dst.data() + wire_off + kTlsRecordHeaderSize, sealed_len});
         if (sealed.status != TlsRecordCipher::Status::Ok) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        record_buf.commit(kTlsRecordHeaderSize + sealed.out_len);
-        if (!out_.append(std::move(record_buf))) {
-            return std::unexpected(common::IoErr::NoMem);
-        }
+        wire_off += kTlsRecordHeaderSize + sealed.out_len;
         off += chunk;
     } while (off < payload.size());
+    return wire_off;
+}
+
+common::IoResult<void> TlsConnection::emit_sealed(TlsContentType type, std::span<const std::uint8_t> payload) noexcept {
+    const std::size_t total_wire = sealed_app_data_size(payload.size());
+    mem::IoBuf record_buf = mem::IoBuf::allocate(total_wire);
+    if (!record_buf.valid()) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    const auto written = seal_records_into(type, payload, {record_buf.writable_data(), total_wire});
+    if (!written.has_value()) {
+        return std::unexpected(written.error());
+    }
+    record_buf.commit(*written);
+    if (!out_.append(std::move(record_buf))) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
     return {};
 }
 
@@ -512,6 +537,18 @@ common::IoResult<void> TlsConnection::write(std::span<const std::uint8_t> payloa
         return guard;
     }
     return emit_sealed(TlsContentType::ApplicationData, payload);
+}
+
+common::IoResult<std::size_t> TlsConnection::write_into(std::span<const std::uint8_t> payload,
+                                                        std::span<std::uint8_t> dst) noexcept {
+    if (dst.size() < sealed_app_data_size(payload.size())) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const auto guard = write_guard();
+    if (!guard.has_value()) {
+        return std::unexpected(guard.error());
+    }
+    return seal_records_into(TlsContentType::ApplicationData, payload, dst);
 }
 
 common::IoResult<void> TlsConnection::close_notify() noexcept {

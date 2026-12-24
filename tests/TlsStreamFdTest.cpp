@@ -3117,4 +3117,106 @@ TEST(TlsStreamFdTest, ServerHandshakeConfigPartialProtocolVersionsAndDisableMtls
     });
 }
 
+// Regression test for #11: TlsStreamFd::try_write's zero-alloc batch path must
+// preserve RFC 8446 §4.6.1 wire ordering when a passive KeyUpdate response is
+// armed ahead of a multi-record application-data batch.
+TEST(TlsStreamFdTest, TryWriteBatchOrdersKeyUpdateBeforeAppData) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        SigpipeGuard sigpipe_guard;
+        TempFile cert("cert_ku_batch", kSelfSignedCertPem);
+        TempFile key("key_ku_batch", kSelfSignedKeyPem);
+        ASSERT_TRUE(cert.ok);
+        ASSERT_TRUE(key.ok);
+
+        const fiber::net::TlsCredential cred = make_identity(cert.path, key.path);
+        ASSERT_FALSE(cred.empty());
+        fiber::net::TlsServerParam param{};
+        param.configure_callback = &fiber::net::configure_tls_with_credential;
+        param.configure_ctx = const_cast<fiber::net::TlsCredential *>(&cred);
+
+        int fds[2] = {-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds), 0);
+        arm_receive_timeout(fds[1]);
+
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+
+        std::unique_ptr<BsslSocketClient> client;
+        ASSERT_TRUE(BsslSocketClient::make(false, false, client));
+        client->attach_fd(fds[1]);
+
+        auto *server_stream = new fiber::net::detail::TlsStreamFd(group.at(0), fds[0]);
+        std::string payload(50000, '\0');
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>('A' + (i % 26));
+        }
+
+        std::promise<fiber::common::IoResult<void>> server_promise;
+        auto server_future = server_promise.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+            auto hs = co_await server_stream->handshake(param);
+            if (!hs) {
+                server_promise.set_value(std::unexpected(hs.error()));
+                co_return;
+            }
+            // Read the client's post-KeyUpdate trigger record.
+            fiber::mem::IoBufChain in;
+            auto got = co_await server_stream->readv(64, in, 5s);
+            if (!got || *got == 0) {
+                server_promise.set_value(std::unexpected(got ? fiber::common::IoErr::ConnReset : got.error()));
+                co_return;
+            }
+            // Write a 50 KiB multi-record batch: must emit KeyUpdate response
+            // first under old keys, then 50 KiB app data under new keys.
+            fiber::mem::IoBufChain out;
+            auto buf = fiber::mem::IoBuf::allocate(payload.size());
+            if (!buf) {
+                server_promise.set_value(std::unexpected(fiber::common::IoErr::NoMem));
+                co_return;
+            }
+            std::memcpy(buf.writable_data(), payload.data(), payload.size());
+            buf.commit(payload.size());
+            if (!out.append(std::move(buf))) {
+                server_promise.set_value(std::unexpected(fiber::common::IoErr::NoMem));
+                co_return;
+            }
+            while (out.readable_bytes() > 0) {
+                auto wrote = co_await server_stream->writev(out, 5s);
+                if (!wrote) {
+                    server_promise.set_value(std::unexpected(wrote.error()));
+                    co_return;
+                }
+            }
+            server_promise.set_value({});
+        });
+
+        ASSERT_TRUE(client->handshake());
+        ASSERT_EQ(1, SSL_key_update(client->ssl, SSL_KEY_UPDATE_REQUESTED));
+        const char kTrigger[] = "go";
+        ASSERT_EQ(static_cast<int>(sizeof(kTrigger) - 1),
+                  SSL_write(client->ssl, kTrigger, static_cast<int>(sizeof(kTrigger) - 1)));
+
+        std::string received(payload.size(), '\0');
+        std::size_t total = 0;
+        while (total < received.size()) {
+            const int n = SSL_read(client->ssl, received.data() + total, static_cast<int>(received.size() - total));
+            ASSERT_GT(n, 0);
+            total += static_cast<std::size_t>(n);
+        }
+        EXPECT_EQ(received, payload);
+
+        ASSERT_EQ(server_future.wait_for(5s), std::future_status::ready);
+        EXPECT_TRUE(server_future.get().has_value());
+
+        (void) SSL_shutdown(client->ssl);
+        ::close(fds[1]);
+        std::promise<void> close_done;
+        auto close_future = close_done.get_future();
+        fiber::async::spawn(group.at(0), [&]() { return close_tls_streams(server_stream, nullptr, &close_done); });
+        ASSERT_EQ(close_future.wait_for(2s), std::future_status::ready);
+        group.stop();
+        group.join();
+    });
+}
+
 } // namespace

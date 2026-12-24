@@ -4,7 +4,9 @@
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #include "../../async/Task.h"
@@ -202,11 +204,16 @@ private:
     // the records already in inbound_.
     void install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state) noexcept;
     fiber::common::IoErr shutdown_once(fiber::event::IoEvent &event) noexcept;
-    // Seals one write batch off the head of `buf` into the connection's
-    // output: groups back to back until kWriteBatchBytes of plaintext (a soft
-    // cap — one record may overshoot) or the chain's end. `batch_len` reports
-    // the plaintext sealed.
-    fiber::common::IoErr seal_write_batch(const mem::IoBufChain &buf, std::size_t &batch_len) noexcept;
+    // Seals one write batch off the head of `buf` directly into contiguous
+    // `wire_dst`: groups back to back until kWriteBatchBytes of plaintext or
+    // the chain's end. `batch_len` reports the plaintext sealed and `wire_len`
+    // the sealed wire bytes written to `wire_dst`.
+    fiber::common::IoErr seal_write_batch(const mem::IoBufChain &buf, std::span<std::uint8_t> wire_dst,
+                                          std::size_t &batch_len, std::size_t &wire_len) noexcept;
+    // Fast-path flush of a contiguous sealed batch: writes directly to the
+    // socket without heap allocation; only an unsent WouldBlock tail allocates
+    // one exact-sized IoBuf for out_pending_ and arms the drain.
+    fiber::common::IoErr flush_wire_batch(std::span<const std::uint8_t> wire) noexcept;
     // Moves the connection's output (once connected) into out_pending_ and
     // writes it out; the handshake step queues the engine's output itself.
     fiber::common::IoErr flush_output(fiber::event::IoEvent &event) noexcept;

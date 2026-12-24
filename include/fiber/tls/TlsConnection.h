@@ -104,13 +104,26 @@ public:
 
     // ---- outbound ----
 
+    // Exact wire bytes needed to seal `plaintext_len` bytes as one or more
+    // application-data records (5-byte headers + AEAD overhead included;
+    // empty payload -> one zero-length record).
+    [[nodiscard]] std::size_t sealed_app_data_size(std::size_t plaintext_len) const noexcept;
+
     // Seals payload as application-data records into the outbound chain
-    // (<= 16384 plaintext bytes per record; 1.3 outer application_data,
-    // 1.2 type-preserved; empty payload → one zero-length record). A
-    // pending KeyUpdate response goes out first. Invalid on a terminal
-    // connection or after close_notify; NoMem is connection-fatal (the
-    // chain may hold a prefix of the records).
+    // (<= 16384 plaintext bytes per record, packed contiguously into one
+    // IoBuf; 1.3 outer application_data, 1.2 type-preserved; empty payload →
+    // one zero-length record). A pending KeyUpdate response goes out first.
+    // Invalid on a terminal connection or after close_notify; NoMem is
+    // connection-fatal.
     [[nodiscard]] common::IoResult<void> write(std::span<const std::uint8_t> payload) noexcept;
+
+    // Zero-allocation record sealing directly into caller-owned `dst`
+    // (requires dst.size() >= sealed_app_data_size(payload.size())). Returns
+    // the exact wire bytes written to `dst`. A pending KeyUpdate response is
+    // still emitted into the outbound chain ahead of these bytes — callers
+    // must drain take_output() before sending `dst` whenever it is non-empty.
+    [[nodiscard]] common::IoResult<std::size_t> write_into(std::span<const std::uint8_t> payload,
+                                                           std::span<std::uint8_t> dst) noexcept;
 
     // Graceful close: close_notify into the outbound chain (a pending
     // KeyUpdate response goes out first — RFC 8446 §4.6.1 MUST). The glue
@@ -182,9 +195,13 @@ private:
     [[nodiscard]] TlsContentType outer_record_type(TlsContentType type) const noexcept {
         return version_ == TlsProtocolVersion::Tls13 ? TlsContentType::ApplicationData : type;
     }
-    // Frames payload as sealed records into out_ (<=16 KiB per record; 1.3
-    // outer application_data, 1.2 type-preserved, both at 0x0303; empty
-    // payload → one zero-length record).
+    // Seals payload as contiguous records into caller-provided `dst`
+    // (<=16 KiB per record; 1.3 outer application_data, 1.2 type-preserved,
+    // both at 0x0303; empty payload → one zero-length record).
+    [[nodiscard]] common::IoResult<std::size_t> seal_records_into(TlsContentType type,
+                                                                  std::span<const std::uint8_t> payload,
+                                                                  std::span<std::uint8_t> dst) noexcept;
+    // Frames payload as sealed records into out_, packed into one IoBuf.
     [[nodiscard]] common::IoResult<void> emit_sealed(TlsContentType type,
                                                      std::span<const std::uint8_t> payload) noexcept;
 

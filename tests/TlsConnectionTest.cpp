@@ -1557,3 +1557,106 @@ TEST(TlsConnectionTest, MetadataViewAndNginxStyleNames) {
         }
     });
 }
+
+// Regression tests for #11: multi-record TlsConnection::write() packs into a
+// single IoBuf, and write_into() seals directly into caller storage while
+// preserving passive KeyUpdate ordering ahead of app data.
+TEST(TlsConnectionWriteBatch, MultiRecordWritePacksIntoSingleIoBuf) {
+    ::fiber::test::run_in_loop([&](IoBufNodePool &) {
+        ServerMaterial material;
+        PairStates states = complete_pair(material);
+        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
+        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        std::vector<std::uint8_t> payload(50000);
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::uint8_t>((i * 29U + 7U) & 0xFFU);
+        }
+
+        ASSERT_TRUE(client.write(payload).has_value());
+        IoBufChain out = client.take_output();
+        EXPECT_EQ(out.size(), 1U); // all 4 records packed in one contiguous IoBuf
+        EXPECT_EQ(out.readable_bytes(), client.sealed_app_data_size(payload.size()));
+
+        const std::vector<std::uint8_t> wire = chain_bytes(out);
+        EXPECT_EQ(count_records(wire), 4U);
+
+        WireFeeder server_feeds;
+        ASSERT_TRUE(server_feeds.feed(server, wire));
+        const std::vector<std::uint8_t> got = read_all(server);
+        EXPECT_EQ(got, payload);
+    });
+}
+
+TEST(TlsConnectionWriteBatch, WriteIntoSealsDirectlyAndOrdersPendingKeyUpdateFirst) {
+    ::fiber::test::run_in_loop([&](IoBufNodePool &) {
+        ServerMaterial pair_material;
+        PairStates states = complete_pair(pair_material);
+        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
+        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        WireFeeder server_feeds;
+
+        // Undersized dst fails without mutating connection state.
+        std::vector<std::uint8_t> small_dst(client.sealed_app_data_size(100) - 1);
+        const std::vector<std::uint8_t> sample(100, 0xAB);
+        auto too_small = client.write_into(sample, small_dst);
+        ASSERT_FALSE(too_small.has_value());
+        EXPECT_EQ(too_small.error(), fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(client.failed());
+
+        // Normal multi-record write_into produces zero output in take_output()
+        // and seals all records directly into caller dst.
+        std::vector<std::uint8_t> big(40000);
+        for (std::size_t i = 0; i < big.size(); ++i) {
+            big[i] = static_cast<std::uint8_t>(i & 0xFFU);
+        }
+        std::vector<std::uint8_t> dst(client.sealed_app_data_size(big.size()));
+        auto wrote = client.write_into(big, dst);
+        ASSERT_TRUE(wrote.has_value());
+        EXPECT_EQ(*wrote, dst.size());
+        EXPECT_TRUE(client.take_output().empty());
+
+        ASSERT_TRUE(server_feeds.feed(server, dst));
+        EXPECT_EQ(read_all(server), big);
+
+        // Trigger a peer KeyUpdate(update_requested=1) -> server must emit its
+        // KeyUpdate response in take_output() under OLD write keys, then seal
+        // app data into dst under NEW write keys.
+        auto boring_client = BoringClient::make(BoringClientOptions{.tls12_only = false});
+        ASSERT_NE(nullptr, boring_client);
+        ServerMaterial material;
+        TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
+        ASSERT_TRUE(drive(*boring_client, engine));
+        TlsConnection srv(TlsConnectionRole::Server, engine.take_state());
+
+        ASSERT_EQ(1, SSL_key_update(boring_client->ssl(), SSL_KEY_UPDATE_REQUESTED));
+        const char kTrigger[] = "rekey-now";
+        ASSERT_EQ(sizeof(kTrigger) - 1,
+                  SSL_write(boring_client->ssl(), kTrigger, static_cast<int>(sizeof(kTrigger) - 1)));
+        WireFeeder srv_feeds;
+        ASSERT_TRUE(srv_feeds.feed(srv, boring_client->drain_wbio()));
+        const std::vector<std::uint8_t> req = read_all(srv);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(req.data()), req.size()), kTrigger);
+
+        std::vector<std::uint8_t> reply(35000, 0x5A);
+        std::vector<std::uint8_t> reply_wire(srv.sealed_app_data_size(reply.size()));
+        auto reply_written = srv.write_into(reply, reply_wire);
+        ASSERT_TRUE(reply_written.has_value());
+        EXPECT_EQ(*reply_written, reply_wire.size());
+
+        // KeyUpdate response must sit in take_output() ahead of reply_wire.
+        const std::vector<std::uint8_t> prefix = chain_bytes(srv.take_output());
+        ASSERT_FALSE(prefix.empty());
+        ASSERT_TRUE(boring_client->ship(prefix));
+        ASSERT_TRUE(boring_client->ship(reply_wire));
+
+        std::vector<std::uint8_t> received(reply.size());
+        std::size_t total = 0;
+        while (total < received.size()) {
+            const int n = SSL_read(boring_client->ssl(), received.data() + total,
+                                   static_cast<int>(received.size() - total));
+            ASSERT_GT(n, 0);
+            total += static_cast<std::size_t>(n);
+        }
+        EXPECT_EQ(received, reply);
+    });
+}

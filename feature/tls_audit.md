@@ -30,7 +30,7 @@
 | #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ✅ 已修复 |
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ✅ 已修复 |
 | #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ✅ 已修复 |
-| #11 | 🟠 MEDIUM | 热路径写内存 | `TlsConnection::emit_sealed` + `TlsStreamFd::seal_write_batch` 每 record 单独分配且 16,422 B 溢出 16 KiB size class | ⬜ 待修复 |
+| #11 | 🟠 MEDIUM | 热路径写内存 | `TlsConnection::emit_sealed` + `TlsStreamFd::seal_write_batch` 每 record 单独分配且 16,422 B 溢出 16 KiB size class | ✅ 已修复 |
 | #12 | 🟠 MEDIUM | 并发握手内存 | `scratch_[32 KiB]` + `open_scratch_[18 KiB]` 持久内嵌在引擎，单并发握手占 65~73 KiB | ⬜ 待修复 |
 | #13 | 🟠 MEDIUM | 握手内存/布局 | 握手状态机提前内嵌互斥的 `state_` + `quic_result_`（~3 KiB）；QUIC 模式下 `TlsHandshakeContext` 冗余 20 KiB TCP 成员；`hello_.ch` 与杂项成员滞留 | ⬜ 待修复 |
 | #14 | 🟠 MEDIUM | 稳态内存/读热路径 | `TlsStreamFd`（~2.46 KiB）与 `QuicTlsSession`（~656 B）内联 511 B `alpn_+sni_` 及冗余状态；`read_inbound` 遇 `WouldBlock` 预分配；`message_buf_` 永不释放 | ⬜ 待修复 |
@@ -217,6 +217,12 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 **优化方向**：
 1. 在 `TlsConnection` 提供批量 `seal` 接口（或预估批次密文总长一次性分配单个 size-class 对齐 `IoBuf`，如 `64 KiB - 16` 内连续写入多条记录）；若保留单记录分配，可将单记录默认明文上限设为 `16384 - 16 - 5 - 17 = 16346`（1.2 GCM 减 24）以严丝合缝命中 16 KiB slab；
 2. 短写后若已写出部分字节且小于本次待写总长，可评估是否直接退出等待可写事件，减少一次无效 `EAGAIN` 系统调用。
+
+> ✅ **已修复 2026-12-24**：
+> - `TlsConnection` 新增 `sealed_app_data_size()` 与零分配直写接口 `write_into()`，并重构 `emit_sealed()` 复用共享 `seal_records_into()` 将单次多记录 `write()` 合并进单个 `IoBuf`；
+> - `TlsStreamFd::try_write()` 改为通过 `conn_->write_into()` 直接将整批（≤64 KiB 明文，至多 4 条记录）封装入每线程复用的连续 `wire_buf`（`kWriteBatchWireCap = 65652 B`），在非阻塞快路径上通过单次 `stream_fd_.try_write()` 直接写出——**0 次堆分配、0 次 `IoBufNode` 池操作、0 次 `iovec` 组装**；仅在 `WouldBlock` 时按实际未写出尾部长度精确分配 1 块 `IoBuf` 交由自排干机制继续发送；被动 `KeyUpdate` 响应场景仍严格保序于应用数据之前；
+> - 注：`flush_output` / `flush_wire_batch` 经核验 `StreamFd::finish_stream_write` 依赖 EPOLLET 下的 `EAGAIN` 才将写状态切为 `Blocked`，故保留循环直至 `WouldBlock` 以维持订阅不变量；
+> - 新增回归单测：`TlsConnectionWriteBatch.MultiRecordWritePacksIntoSingleIoBuf`、`TlsConnectionWriteBatch.WriteIntoSealsDirectlyAndOrdersPendingKeyUpdateFirst` 与 `TlsStreamFdTest.TryWriteBatchOrdersKeyUpdateBeforeAppData`。
 
 ---
 

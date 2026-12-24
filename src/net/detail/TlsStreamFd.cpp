@@ -83,10 +83,16 @@ static_assert(kHandshakeReadCapacity >= kInboundMinCapacity);
 constexpr int kMaxIov = 16;
 // One TLS record's maximum plaintext — the write-side grouping granularity.
 constexpr std::size_t kRecordPlaintextMax = tls::kTlsMaxPlaintextSize;
-// Plaintext sealed per try_write before the one flush (feature/tls/13): ~4
+// Plaintext sealed per try_write before the one flush (feature/tls/13): 4
 // records, so a chain of small nodes (H2's 9-byte frame headers between
-// payloads) costs one sendmsg per batch instead of one per record.
+// payloads) costs one send per batch instead of one per record.
 constexpr std::size_t kWriteBatchBytes = static_cast<const std::size_t>(64 * 1024);
+static_assert(kWriteBatchBytes % kRecordPlaintextMax == 0);
+constexpr std::size_t kWriteBatchMaxRecords = kWriteBatchBytes / kRecordPlaintextMax;
+// Worst-case per-record wire overhead: 5-byte header + TLS 1.2 GCM (8-byte
+// explicit nonce + 16-byte tag); TLS 1.3 is 5 + 17 = 22.
+constexpr std::size_t kMaxRecordWireOverhead = tls::kTlsRecordHeaderSize + 24;
+constexpr std::size_t kWriteBatchWireCap = kWriteBatchBytes + kWriteBatchMaxRecords * kMaxRecordWireOverhead;
 
 // Read-only walk over a chain's readable bytes: the current node and the
 // offset into its readable region. Empty nodes are skipped.
@@ -951,7 +957,8 @@ fiber::common::IoErr TlsStreamFd::shutdown_once(fiber::event::IoEvent &event) no
 // is a full record whenever the chain holds enough data. Groups seal back to
 // back into one batch (feature/tls/13) and the batch takes one flush: one
 // sendmsg per ~64 KiB instead of one per record.
-fiber::common::IoErr TlsStreamFd::seal_write_batch(const mem::IoBufChain &buf, std::size_t &batch_len) noexcept {
+fiber::common::IoErr TlsStreamFd::seal_write_batch(const mem::IoBufChain &buf, std::span<std::uint8_t> wire_dst,
+                                                   std::size_t &batch_len, std::size_t &wire_len) noexcept {
     ChainCursor cursor(buf);
     FIBER_ASSERT(!cursor.at_end()); // readable_bytes() > 0 with no pending batch
     // Coalescing scratch on the stack: a group is copied in and sealed out
@@ -978,20 +985,72 @@ fiber::common::IoErr TlsStreamFd::seal_write_batch(const mem::IoBufChain &buf, s
         }
         // conn_ engagement is a write-path precondition (checked by callers).
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        auto sealed = conn_->write(group);
+        auto sealed = conn_->write_into(group, wire_dst.subspan(wire_len));
         if (!sealed) {
             // Invalid (a terminal connection) only ever fails the first group,
-            // before anything is sealed. NoMem may leave records of this or
-            // earlier groups sealed but unreported: latch it.
+            // before anything is sealed. NoMem (from send_pending_rekey)
+            // latches write_error_.
             if (sealed.error() == fiber::common::IoErr::NoMem) {
                 write_error_ = fiber::common::IoErr::NoMem;
             }
             return sealed.error();
         }
+        wire_len += *sealed;
         cursor.advance(group.size());
         batch_len += group.size();
     }
     return fiber::common::IoErr::None;
+}
+
+fiber::common::IoErr TlsStreamFd::flush_wire_batch(std::span<const std::uint8_t> wire) noexcept {
+    std::size_t sent = 0;
+    fiber::common::IoErr err = fiber::common::IoErr::None;
+    while (sent < wire.size()) {
+        auto written = stream_fd_.try_write(wire.data() + sent, wire.size() - sent);
+        if (!written) {
+            err = written.error();
+            break;
+        }
+        if (*written == 0) {
+            err = fiber::common::IoErr::BrokenPipe;
+            break;
+        }
+        sent += *written;
+    }
+    if (err == fiber::common::IoErr::None) {
+        return fiber::common::IoErr::None;
+    }
+    if (err == fiber::common::IoErr::WouldBlock) {
+        const std::size_t remaining = wire.size() - sent;
+        mem::IoBuf tail = mem::IoBuf::allocate(remaining);
+        if (!tail.valid()) {
+            fail_write(fiber::common::IoErr::NoMem);
+            if (write_callback_ == nullptr) {
+                unsubscribe_stream_write();
+            }
+            return fiber::common::IoErr::NoMem;
+        }
+        std::memcpy(tail.writable_data(), wire.data() + sent, remaining);
+        tail.commit(remaining);
+        if (!out_pending_.append(std::move(tail))) {
+            fail_write(fiber::common::IoErr::NoMem);
+            if (write_callback_ == nullptr) {
+                unsubscribe_stream_write();
+            }
+            return fiber::common::IoErr::NoMem;
+        }
+        const fiber::common::IoErr sub_err = subscribe_stream_write();
+        if (sub_err == fiber::common::IoErr::None) {
+            draining_ = true;
+            return fiber::common::IoErr::WouldBlock;
+        }
+        err = sub_err;
+    }
+    fail_write(err);
+    if (write_callback_ == nullptr) {
+        unsubscribe_stream_write();
+    }
+    return err;
 }
 
 fiber::common::IoResult<std::size_t> TlsStreamFd::try_write(mem::IoBufChain &buf) noexcept {
@@ -1010,12 +1069,39 @@ fiber::common::IoResult<std::size_t> TlsStreamFd::try_write(mem::IoBufChain &buf
         return std::size_t{0};
     }
 
+    // Per-worker contiguous seal buffer: avoids per-record IoBuf allocations
+    // and 16 KiB size-class spills on the synchronous non-blocking write path.
+    // try_write never invokes user callbacks while this buffer is live; any
+    // unsent WouldBlock tail is copied into an owned IoBuf in out_pending_.
+    alignas(64) thread_local std::array<std::uint8_t, kWriteBatchWireCap> wire_buf;
     std::size_t batch_len = 0;
-    fiber::common::IoErr err = seal_write_batch(buf, batch_len);
+    std::size_t wire_len = 0;
+    fiber::common::IoErr err = seal_write_batch(buf, wire_buf, batch_len, wire_len);
     if (err != fiber::common::IoErr::None) {
         return std::unexpected(err); // terminal/closed (Invalid) or NoMem (latched)
     }
-    err = flush_connected();
+
+    // Rare path: write_guard() emitted a passive KeyUpdate response into
+    // conn_->out_ ahead of this batch — queue the sealed batch behind it so
+    // wire order (KeyUpdate under old keys, app data under new keys) holds.
+    mem::IoBufChain prefix = conn_->take_output();
+    if (!prefix.empty()) {
+        FIBER_ASSERT(out_pending_.append_chain(std::move(prefix)));
+        mem::IoBuf batch_wire = mem::IoBuf::allocate(wire_len);
+        if (!batch_wire.valid()) {
+            fail_write(fiber::common::IoErr::NoMem);
+            return std::unexpected(fiber::common::IoErr::NoMem);
+        }
+        std::memcpy(batch_wire.writable_data(), wire_buf.data(), wire_len);
+        batch_wire.commit(wire_len);
+        if (!out_pending_.append(std::move(batch_wire))) {
+            fail_write(fiber::common::IoErr::NoMem);
+            return std::unexpected(fiber::common::IoErr::NoMem);
+        }
+        err = flush_connected();
+    } else {
+        err = flush_wire_batch({wire_buf.data(), wire_len});
+    }
     if (err != fiber::common::IoErr::None && err != fiber::common::IoErr::WouldBlock) {
         return std::unexpected(err); // latched; the chain stays as it was
     }
