@@ -1965,3 +1965,95 @@ TEST(TlsHandshakeContextRecordMode, Sealed12EmptyHandshakeFragmentIsIgnored) {
         EXPECT_EQ(msg.body[0], 0x77);
     });
 }
+
+// Regression tests for #12: flight scratch (32 KiB) and open scratch (18 KiB)
+// no longer bloat every concurrent handshake engine, while interleaved
+// straddling records across two TlsHandshakeContext instances remain isolated.
+TEST(TlsHandshakeContextRecordMode, EngineFootprintsExcludeTransientScratchBuffers) {
+    EXPECT_LE(sizeof(fiber::tls::TlsHandshakeContext), 2048U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientHandshakeEngine), 16384U);
+    EXPECT_LE(sizeof(fiber::tls::TlsServerHandshakeEngine), 24576U);
+}
+
+TEST(TlsHandshakeContextRecordMode, InterleavedStraddlingSealedRecordsRemainIsolated) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        const std::array<std::uint8_t, 16> key_a{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const std::array<std::uint8_t, 12> iv_a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b};
+        const std::array<std::uint8_t, 16> key_b{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+        const std::array<std::uint8_t, 12> iv_b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b};
+
+        auto setup_ctx = [](fiber::tls::TlsHandshakeContext &ctx, fiber::tls::TlsRecordCipher &writer,
+                            std::span<const std::uint8_t> key, std::span<const std::uint8_t> iv) {
+            fiber::tls::TlsRecordCipher reader;
+            ASSERT_TRUE(reader.init(fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+                                    fiber::tls::TlsRecordProtectionKind::Tls13, key, iv)
+                                .has_value());
+            ctx.read_cipher() = std::move(reader);
+            ctx.set_inbound_mode(fiber::tls::TlsInboundMode::Sealed13);
+            ASSERT_TRUE(writer.init(fiber::tls::TlsCipherSuiteId::TlsAes128GcmSha256,
+                                    fiber::tls::TlsRecordProtectionKind::Tls13, key, iv)
+                                .has_value());
+        };
+
+        auto feed_straddling_sealed = [](fiber::tls::TlsHandshakeContext &ctx, fiber::tls::TlsRecordCipher &writer,
+                                         std::span<const std::uint8_t> plain) {
+            const std::size_t ct_len = writer.seal_output_size(plain.size());
+            std::vector<std::uint8_t> wire(fiber::tls::kTlsRecordHeaderSize + ct_len);
+            fiber::tls::tls_encode_record_header(wire.data(), fiber::tls::TlsContentType::ApplicationData,
+                                                 fiber::tls::kTlsRecordVersionTls12,
+                                                 static_cast<std::uint16_t>(ct_len));
+            const auto sealed = writer.seal(fiber::tls::TlsContentType::Handshake, plain,
+                                            {wire.data() + fiber::tls::kTlsRecordHeaderSize, ct_len});
+            ASSERT_EQ(sealed.status, fiber::tls::TlsRecordCipher::Status::Ok);
+            // Feed in tiny 3-byte chunks so ciphertext straddles chain nodes and
+            // forces the open_scratch_ fallback path.
+            for (std::size_t off = 0; off < wire.size(); off += 3) {
+                const std::size_t n = std::min<std::size_t>(3, wire.size() - off);
+                auto chunk = fiber::mem::IoBuf::allocate(n);
+                ASSERT_TRUE(chunk);
+                std::memcpy(chunk.writable_data(), wire.data() + off, n);
+                chunk.commit(n);
+                ASSERT_TRUE(ctx.feed(std::move(chunk)));
+            }
+        };
+
+        fiber::tls::TlsHandshakeContext ctx_a;
+        fiber::tls::TlsHandshakeContext ctx_b;
+        fiber::tls::TlsRecordCipher writer_a;
+        fiber::tls::TlsRecordCipher writer_b;
+        setup_ctx(ctx_a, writer_a, key_a, iv_a);
+        setup_ctx(ctx_b, writer_b, key_b, iv_b);
+
+        // Two messages packed inside one straddling sealed record per context.
+        const std::array<std::uint8_t, 12> plain_a{8, 0, 0, 2, 0xA1, 0xA2, 20, 0, 0, 2, 0xA3, 0xA4};
+        const std::array<std::uint8_t, 12> plain_b{8, 0, 0, 2, 0xB1, 0xB2, 20, 0, 0, 2, 0xB3, 0xB4};
+        feed_straddling_sealed(ctx_a, writer_a, plain_a);
+        feed_straddling_sealed(ctx_b, writer_b, plain_b);
+
+        // Step A's first message, then step B's first message (must NOT clobber
+        // A's buffered second message in open_scratch_), then finish both.
+        const auto a1 = ctx_a.step();
+        ASSERT_EQ(a1.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        ASSERT_EQ(a1.body.size(), 2U);
+        EXPECT_EQ(a1.body[0], 0xA1);
+        EXPECT_EQ(a1.body[1], 0xA2);
+
+        const auto b1 = ctx_b.step();
+        ASSERT_EQ(b1.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        ASSERT_EQ(b1.body.size(), 2U);
+        EXPECT_EQ(b1.body[0], 0xB1);
+        EXPECT_EQ(b1.body[1], 0xB2);
+
+        const auto a2 = ctx_a.step();
+        ASSERT_EQ(a2.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        ASSERT_EQ(a2.body.size(), 2U);
+        EXPECT_EQ(a2.body[0], 0xA3);
+        EXPECT_EQ(a2.body[1], 0xA4);
+
+        const auto b2 = ctx_b.step();
+        ASSERT_EQ(b2.kind, fiber::tls::TlsInboundStep::Kind::Message);
+        ASSERT_EQ(b2.body.size(), 2U);
+        EXPECT_EQ(b2.body[0], 0xB3);
+        EXPECT_EQ(b2.body[1], 0xB4);
+    });
+}

@@ -99,8 +99,6 @@ public:
     }
 
 private:
-    static constexpr std::size_t kScratchCap = 32768; // server-flight staging (chains ≪ 32 KiB)
-
     void fail_local(TlsAlertDesc alert) noexcept;
     void fail_peer(TlsAlertDesc alert) noexcept;
     // Digests inbound bytes to quiescence. Pre-fork this includes the
@@ -128,9 +126,6 @@ private:
     TlsServerHelloState hello_; // retained ClientHello + negotiation intermediates
     mem::IoBufChain early_; // decrypted 0-RTT plaintext (P5 fills; take_early_data drains)
     TlsServerHandshakeOutcome out_; // terminal channel both halves write
-    // Staged flights (sub-exclusive post-fork). Not zero-initialized: every
-    // encoder writes the full span it reports before anything reads it.
-    std::array<std::uint8_t, kScratchCap> scratch_;
 
     // ---- version sub-flow, mounted at the ClientHello fork ----
     std::variant<std::monostate, Tls13ServerHandshake, Tls12ServerHandshake> flow_;

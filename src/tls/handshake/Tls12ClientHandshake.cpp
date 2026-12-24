@@ -15,7 +15,7 @@
 namespace fiber::tls {
 
 Tls12ClientHandshake::Tls12ClientHandshake(const Mount &mount) noexcept :
-    ctx_(mount.ctx), cfg_(mount.cfg), hello_(mount.hello), out_(mount.out), scratch_(mount.scratch) {}
+    ctx_(mount.ctx), cfg_(mount.cfg), hello_(mount.hello), out_(mount.out) {}
 
 Tls12ClientHandshake::~Tls12ClientHandshake() {
     // Explicit wipes at the handoff points the 02 contract names; the key
@@ -344,6 +344,7 @@ void Tls12ClientHandshake::handle_server_hello_done_12(std::span<const std::uint
 // client Cert/CKE/CV fly plaintext; the CCS swaps the write cipher, so the
 // client Fin is the first sealed record.
 bool Tls12ClientHandshake::send_client_flight_12() noexcept {
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     // ---- client Certificate (only under a CertificateRequest) ----
     if (cr12_received_) {
         const bool have_credential =
@@ -357,8 +358,7 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             for (std::size_t i = 0; i < chain.intermediates().size(); ++i) {
                 ders[i + 1] = chain.intermediates()[i].der();
             }
-            const auto encoded =
-                    tls_encode_certificate_12({ders.data(), chain.size()}, {scratch_.data(), scratch_.size()});
+            const auto encoded = tls_encode_certificate_12({ders.data(), chain.size()}, scratch);
             if (!encoded.has_value()) {
                 fail(TlsAlertDesc::InternalError);
                 return false;
@@ -368,24 +368,23 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
         } else {
             // No credential: an empty chain — structurally valid; the server
             // that asked decides whether that ends the handshake.
-            const auto encoded = tls_encode_certificate_12({}, {scratch_.data(), scratch_.size()});
+            const auto encoded = tls_encode_certificate_12({}, scratch);
             if (!encoded.has_value()) {
                 fail(TlsAlertDesc::InternalError);
                 return false;
             }
             cert_len = encoded.value();
         }
-        if (!t12_.update({scratch_.data(), cert_len}) || !emit_message({scratch_.data(), cert_len})) {
+        if (!t12_.update({scratch.data(), cert_len}) || !emit_message({scratch.data(), cert_len})) {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
     }
 
     // ---- ClientKeyExchange (plaintext): u8(point_len) || point ----
-    const auto cke_len =
-            tls_encode_client_key_exchange(hello_.kx->public_value().bytes(), {scratch_.data(), scratch_.size()});
-    if (!cke_len.has_value() || !t12_.update({scratch_.data(), cke_len.value()}) ||
-        !emit_message({scratch_.data(), cke_len.value()})) {
+    const auto cke_len = tls_encode_client_key_exchange(hello_.kx->public_value().bytes(), scratch);
+    if (!cke_len.has_value() || !t12_.update({scratch.data(), cke_len.value()}) ||
+        !emit_message({scratch.data(), cke_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return false;
     }
@@ -449,10 +448,11 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
-        const auto cv_len = tls_encode_certificate_verify(
-                static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()}, {scratch_.data(), scratch_.size()});
-        if (!cv_len.has_value() || !t12_.update({scratch_.data(), cv_len.value()}) ||
-            !emit_message({scratch_.data(), cv_len.value()})) {
+        const auto cv_len =
+                tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()},
+                                              scratch);
+        if (!cv_len.has_value() || !t12_.update({scratch.data(), cv_len.value()}) ||
+            !emit_message({scratch.data(), cv_len.value()})) {
             fail(TlsAlertDesc::InternalError);
             return false;
         }
@@ -471,9 +471,9 @@ bool Tls12ClientHandshake::send_client_flight_12() noexcept {
         fail(TlsAlertDesc::InternalError);
         return false;
     }
-    const auto fin_len = tls_encode_finished({verify->data(), verify->size()}, {scratch_.data(), scratch_.size()});
-    if (!fin_len.has_value() || !t12_.update({scratch_.data(), fin_len.value()}) ||
-        !emit_message({scratch_.data(), fin_len.value()})) {
+    const auto fin_len = tls_encode_finished({verify->data(), verify->size()}, scratch);
+    if (!fin_len.has_value() || !t12_.update({scratch.data(), fin_len.value()}) ||
+        !emit_message({scratch.data(), fin_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return false;
     }

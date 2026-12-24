@@ -46,7 +46,6 @@ public:
         const TlsTicketMinter *minter; // nullptr = never mint an NST
         TlsServerHelloState &hello; // retained CH + the SKE exchange + server_random
         TlsServerHandshakeOutcome &out; // terminal channel
-        std::span<std::uint8_t> scratch; // flight staging (outer array)
     };
 
     explicit Tls12ServerHandshake(const Mount &mount) noexcept;
@@ -84,7 +83,6 @@ private:
     const TlsTicketMinter *minter_;
     TlsServerHelloState &hello_;
     TlsServerHandshakeOutcome &out_;
-    std::span<std::uint8_t> scratch_;
 
     // ---- owned flow state ----
     St st_ = St::ExpectCke12;

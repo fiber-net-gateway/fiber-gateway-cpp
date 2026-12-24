@@ -41,8 +41,7 @@ void build_cert_verify_content(std::span<std::uint8_t> out, std::span<const char
 
 Tls13ClientHandshake::Tls13ClientHandshake(const Mount &mount) noexcept :
     ctx_(mount.ctx), cfg_(mount.cfg), session_(mount.session), hello_(mount.hello), sched_(mount.sched),
-    early_(mount.early), out_(mount.out), scratch_(mount.scratch), psk_offered_(mount.psk_offered),
-    ccs_sent_(mount.ccs_sent) {}
+    early_(mount.early), out_(mount.out), psk_offered_(mount.psk_offered), ccs_sent_(mount.ccs_sent) {}
 
 Tls13ClientHandshake::~Tls13ClientHandshake() {
     // Explicit wipes at the handoff points the 02 contract names; the
@@ -555,15 +554,15 @@ void Tls13ClientHandshake::handle_finished_13(std::span<const std::uint8_t> body
 // Client Cert (+ CV when a credential is configured; an empty Cert when not).
 // False = failure the caller raises (handshake_failure / internal_error).
 bool Tls13ClientHandshake::send_client_certificate_13() noexcept {
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
     const bool have_credential =
             cfg_.client_chain != nullptr && cfg_.client_key != nullptr && !cfg_.client_chain->empty();
     if (!have_credential) {
         // No credential: an empty chain — structurally valid, the server
         // decides whether that ends the handshake.
-        const auto cert_len =
-                tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {}, {scratch_.data(), scratch_.size()});
-        return !(!cert_len.has_value() || !t13_.update({scratch_.data(), cert_len.value()}) ||
-                 !emit_message({scratch_.data(), cert_len.value()}));
+        const auto cert_len = tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {}, scratch);
+        return !(!cert_len.has_value() || !t13_.update({scratch.data(), cert_len.value()}) ||
+                 !emit_message({scratch.data(), cert_len.value()}));
     }
 
     const TlsCertificateChain &chain = *cfg_.client_chain;
@@ -572,10 +571,10 @@ bool Tls13ClientHandshake::send_client_certificate_13() noexcept {
     for (std::size_t i = 0; i < chain.intermediates().size(); ++i) {
         ders[i + 1] = chain.intermediates()[i].der();
     }
-    const auto cert_len = tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {ders.data(), chain.size()},
-                                                    {scratch_.data(), scratch_.size()});
-    if (!cert_len.has_value() || !t13_.update({scratch_.data(), cert_len.value()}) ||
-        !emit_message({scratch_.data(), cert_len.value()})) {
+    const auto cert_len =
+            tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {ders.data(), chain.size()}, scratch);
+    if (!cert_len.has_value() || !t13_.update({scratch.data(), cert_len.value()}) ||
+        !emit_message({scratch.data(), cert_len.value()})) {
         return false;
     }
 
@@ -610,10 +609,10 @@ bool Tls13ClientHandshake::send_client_certificate_13() noexcept {
     if (!sig_len.has_value()) {
         return false;
     }
-    const auto cv_len = tls_encode_certificate_verify(
-            static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()}, {scratch_.data(), scratch_.size()});
-    return !(!cv_len.has_value() || !t13_.update({scratch_.data(), cv_len.value()}) ||
-             !emit_message({scratch_.data(), cv_len.value()}));
+    const auto cv_len =
+            tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()}, scratch);
+    return !(!cv_len.has_value() || !t13_.update({scratch.data(), cv_len.value()}) ||
+             !emit_message({scratch.data(), cv_len.value()}));
 }
 
 void Tls13ClientHandshake::finish_1_3() noexcept {
@@ -658,10 +657,10 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         // entirely, transcript included (RFC 9001 §8.3: the transport's
         // shift to the Handshake CRYPTO stream closes the early window; a
         // peer that receives one treats it as unexpected_message).
-        const auto eoed =
-                tls_encode_handshake_message(TlsHandshakeType::EndOfEarlyData, {}, {scratch_.data(), scratch_.size()});
-        if (!eoed.has_value() || !t13_.update({scratch_.data(), eoed.value()}) ||
-            !ctx_.emit(TlsContentType::Handshake, {scratch_.data(), eoed.value()}, &early_.write).has_value()) {
+        const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+        const auto eoed = tls_encode_handshake_message(TlsHandshakeType::EndOfEarlyData, {}, scratch);
+        if (!eoed.has_value() || !t13_.update({scratch.data(), eoed.value()}) ||
+            !ctx_.emit(TlsContentType::Handshake, {scratch.data(), eoed.value()}, &early_.write).has_value()) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
@@ -693,9 +692,10 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    const auto fin_len = tls_encode_finished({verify_data.data(), hash_len()}, {scratch_.data(), scratch_.size()});
-    if (!fin_len.has_value() || !t13_.update({scratch_.data(), fin_len.value()}) ||
-        !emit_message({scratch_.data(), fin_len.value()})) {
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+    const auto fin_len = tls_encode_finished({verify_data.data(), hash_len()}, scratch);
+    if (!fin_len.has_value() || !t13_.update({scratch.data(), fin_len.value()}) ||
+        !emit_message({scratch.data(), fin_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }

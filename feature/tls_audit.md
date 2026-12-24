@@ -31,7 +31,7 @@
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ✅ 已修复 |
 | #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ✅ 已修复 |
 | #11 | 🟠 MEDIUM | 热路径写内存 | `TlsConnection::emit_sealed` + `TlsStreamFd::seal_write_batch` 每 record 单独分配且 16,422 B 溢出 16 KiB size class | ✅ 已修复 |
-| #12 | 🟠 MEDIUM | 并发握手内存 | `scratch_[32 KiB]` + `open_scratch_[18 KiB]` 持久内嵌在引擎，单并发握手占 65~73 KiB | ⬜ 待修复 |
+| #12 | 🟠 MEDIUM | 并发握手内存 | `scratch_[32 KiB]` + `open_scratch_[18 KiB]` 持久内嵌在引擎，单并发握手占 65~73 KiB | ✅ 已修复 |
 | #13 | 🟠 MEDIUM | 握手内存/布局 | 握手状态机提前内嵌互斥的 `state_` + `quic_result_`（~3 KiB）；QUIC 模式下 `TlsHandshakeContext` 冗余 20 KiB TCP 成员；`hello_.ch` 与杂项成员滞留 | ⬜ 待修复 |
 | #14 | 🟠 MEDIUM | 稳态内存/读热路径 | `TlsStreamFd`（~2.46 KiB）与 `QuicTlsSession`（~656 B）内联 511 B `alpn_+sni_` 及冗余状态；`read_inbound` 遇 `WouldBlock` 预分配；`message_buf_` 永不释放 | ⬜ 待修复 |
 | #15 | 🟠 MEDIUM | 握手内存/CPU | `TlsTranscript12` 对所有 TLS 1.2 握手无条件 `malloc(16 KiB+)` 并拷贝全量握手消息（仅 mTLS 需要） | ⬜ 待修复 |
@@ -237,6 +237,12 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 - `open_scratch_`（18 KiB）：仅用于 `TlsHandshakeContext` 非连续记录的同步解密暂存（QUIC 与大多数连续 TCP 读根本不用）。
 
 **优化方向**：将 `scratch_`（32 KiB）与 `open_scratch_`（18 KiB）移出每个连接对象，改为 **per-EventLoop / `thread_local` 可复用临时缓冲**（单线程事件循环内非重入同步使用），单此一项即可将每并发握手内存从 **~73 KiB 压降至 ~22 KiB（降幅 ~70%）**，并大幅缩小 TCP 握手协程帧尺寸。
+
+> ✅ **已修复 2026-12-24**：
+> - 将 `TlsClientHandshakeEngine` / `TlsServerHandshakeEngine` 内嵌的 `scratch_[32768]`（32 KiB）外移为统一的每线程同步暂存 `tls_handshake_flight_scratch()`，并移除 4 个版本子状态机中的 `Mount::scratch` / `scratch_` 成员；
+> - 将 `TlsHandshakeContext` 内嵌的 `open_scratch_[18432]`（18 KiB）改为按需懒分配的 `mem::IoBuf open_scratch_`（40 B 内联，QUIC 及常规连续 TCP 读路径 0 分配；仅在罕见的跨节点记录解密时才从 `thread_local open_tmp` 提升到自有 `IoBuf` 并在 `current_` 结束后立即释放，保证交错调用的上下文完全隔离）；
+> - 单并发握手对象体积：`TlsHandshakeContext` ≤ 2 KiB、`TlsClientHandshakeEngine` ≤ 16 KiB（原 ~65 KiB，-75%+）、`TlsServerHandshakeEngine` ≤ 24 KiB（原 ~73 KiB，-68%+）；
+> - 新增回归单测：`TlsHandshakeContextRecordMode.EngineFootprintsExcludeTransientScratchBuffers` 与 `InterleavedStraddlingSealedRecordsRemainIsolated`。
 
 ---
 

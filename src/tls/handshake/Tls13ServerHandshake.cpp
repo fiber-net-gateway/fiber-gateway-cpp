@@ -36,7 +36,7 @@ void build_cert_verify_content(std::span<std::uint8_t> out, std::span<const char
 
 Tls13ServerHandshake::Tls13ServerHandshake(const Mount &mount) noexcept :
     ctx_(mount.ctx), cfg_(mount.cfg), resumption_(mount.resumption), minter_(mount.minter), hello_(mount.hello),
-    early_(mount.early), out_(mount.out), scratch_(mount.scratch) {}
+    early_(mount.early), out_(mount.out) {}
 
 Tls13ServerHandshake::~Tls13ServerHandshake() {
     // Explicit wipes at the handoff points the 02 contract names; the
@@ -371,9 +371,10 @@ void Tls13ServerHandshake::send_hello_retry() noexcept {
     hrr.tls13 = true;
     hrr.key_share_group = static_cast<std::uint16_t>(hrr_group_);
     hrr.key_share = {}; // empty => the HRR selected_group form
-    const auto hrr_len = tls_encode_server_hello(hrr, scratch_);
-    if (!hrr_len.has_value() || !t13_.update({scratch_.data(), hrr_len.value()}) ||
-        !emit_message({scratch_.data(), hrr_len.value()})) {
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+    const auto hrr_len = tls_encode_server_hello(hrr, scratch);
+    if (!hrr_len.has_value() || !t13_.update({scratch.data(), hrr_len.value()}) ||
+        !emit_message({scratch.data(), hrr_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -543,9 +544,10 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
     sh.key_share_group = static_cast<std::uint16_t>(hello_.kx_group);
     sh.key_share = hello_.kx->public_value().bytes();
     sh.selected_identity = psk_accepted_; // pre_shared_key echo, always identity 0, LAST extension
-    const auto sh_len = tls_encode_server_hello(sh, scratch_);
-    if (!sh_len.has_value() || !t13_.update({scratch_.data(), sh_len.value()}) ||
-        !emit_message({scratch_.data(), sh_len.value()})) {
+    const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+    const auto sh_len = tls_encode_server_hello(sh, scratch);
+    if (!sh_len.has_value() || !t13_.update({scratch.data(), sh_len.value()}) ||
+        !emit_message({scratch.data(), sh_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -622,9 +624,9 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
     if (alpn_result == TlsServerAlpnResult::Matched) {
         record_alpn(ee.alpn);
     }
-    const auto ee_len = tls_encode_encrypted_extensions(ee, scratch_);
-    if (!ee_len.has_value() || !t13_.update({scratch_.data(), ee_len.value()}) ||
-        !emit_message({scratch_.data(), ee_len.value()})) {
+    const auto ee_len = tls_encode_encrypted_extensions(ee, scratch);
+    if (!ee_len.has_value() || !t13_.update({scratch.data(), ee_len.value()}) ||
+        !emit_message({scratch.data(), ee_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -633,9 +635,9 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         // ---- full-handshake authentication flight ----
         // [CertificateRequest]: mTLS only (client_trust non-null = request)
         if (cfg_.client_trust != nullptr) {
-            const auto cr_len = tls_encode_certificate_request_13(kServerCrSigalgs, scratch_);
-            if (!cr_len.has_value() || !t13_.update({scratch_.data(), cr_len.value()}) ||
-                !emit_message({scratch_.data(), cr_len.value()})) {
+            const auto cr_len = tls_encode_certificate_request_13(kServerCrSigalgs, scratch);
+            if (!cr_len.has_value() || !t13_.update({scratch.data(), cr_len.value()}) ||
+                !emit_message({scratch.data(), cr_len.value()})) {
                 fail(TlsAlertDesc::InternalError);
                 return;
             }
@@ -648,9 +650,9 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         for (std::size_t i = 0; i < chain.intermediates().size(); ++i) {
             ders[i + 1] = chain.intermediates()[i].der();
         }
-        const auto cert_len = tls_encode_certificate_13({}, {ders.data(), chain.size()}, scratch_);
-        if (!cert_len.has_value() || !t13_.update({scratch_.data(), cert_len.value()}) ||
-            !emit_message({scratch_.data(), cert_len.value()})) {
+        const auto cert_len = tls_encode_certificate_13({}, {ders.data(), chain.size()}, scratch);
+        if (!cert_len.has_value() || !t13_.update({scratch.data(), cert_len.value()}) ||
+            !emit_message({scratch.data(), cert_len.value()})) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
@@ -673,10 +675,11 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
             fail(TlsAlertDesc::InternalError);
             return;
         }
-        const auto cv_len = tls_encode_certificate_verify(static_cast<std::uint16_t>(scheme),
-                                                          {sig.data(), sig_len.value()}, scratch_);
-        if (!cv_len.has_value() || !t13_.update({scratch_.data(), cv_len.value()}) ||
-            !emit_message({scratch_.data(), cv_len.value()})) {
+        const auto cv_len =
+                tls_encode_certificate_verify(static_cast<std::uint16_t>(scheme), {sig.data(), sig_len.value()},
+                                              scratch);
+        if (!cv_len.has_value() || !t13_.update({scratch.data(), cv_len.value()}) ||
+            !emit_message({scratch.data(), cv_len.value()})) {
             fail(TlsAlertDesc::InternalError);
             return;
         }
@@ -689,9 +692,9 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    const auto fin_len = tls_encode_finished({verify_data.data(), hash_len()}, scratch_);
-    if (!fin_len.has_value() || !t13_.update({scratch_.data(), fin_len.value()}) ||
-        !emit_message({scratch_.data(), fin_len.value()})) {
+    const auto fin_len = tls_encode_finished({verify_data.data(), hash_len()}, scratch);
+    if (!fin_len.has_value() || !t13_.update({scratch.data(), fin_len.value()}) ||
+        !emit_message({scratch.data(), fin_len.value()})) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
@@ -992,7 +995,8 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
                                         (static_cast<std::uint32_t>(age_add[1]) << 16) |
                                         (static_cast<std::uint32_t>(age_add[2]) << 8) |
                                         static_cast<std::uint32_t>(age_add[3]);
-        const std::size_t cap = scratch_.size() / 2;
+        const std::span<std::uint8_t> scratch = tls_handshake_flight_scratch();
+        const std::size_t cap = scratch.size() / 2;
         TlsTicketRequest request{};
         request.resumption_master = resumption_master_.bytes();
         request.ticket_nonce = 0;
@@ -1021,7 +1025,7 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
         // The CH's SNI rides the retained copy (hello_.ch) — stable storage,
         // and the minter call is synchronous, so the borrow is sound.
         request.name = hello_.view.server_name;
-        const std::size_t ticket_len = minter_->mint(minter_->ctx, request, {scratch_.data() + cap, cap});
+        const std::size_t ticket_len = minter_->mint(minter_->ctx, request, {scratch.data() + cap, cap});
         if (ticket_len == 0) {
             // The hook declined (e.g. no session store) — no NST this connection.
         } else if (ticket_len > cap) {
@@ -1032,10 +1036,10 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
             nst.lifetime_s = cfg_.session_timeout_s;
             nst.ticket_age_add = age_add_v;
             nst.ticket_nonce = 0;
-            nst.ticket = {scratch_.data() + cap, ticket_len};
+            nst.ticket = {scratch.data() + cap, ticket_len};
             nst.max_early_data = request.max_early_data;
-            const auto nst_len = tls_encode_new_session_ticket_13(nst, {scratch_.data(), cap});
-            if (!nst_len.has_value() || !emit_message({scratch_.data(), nst_len.value()})) {
+            const auto nst_len = tls_encode_new_session_ticket_13(nst, {scratch.data(), cap});
+            if (!nst_len.has_value() || !emit_message({scratch.data(), nst_len.value()})) {
                 fail(TlsAlertDesc::InternalError);
                 return;
             }

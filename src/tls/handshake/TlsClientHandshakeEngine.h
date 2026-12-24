@@ -107,8 +107,6 @@ public:
     [[nodiscard]] mem::IoBufChain take_inbound_leftover() noexcept;
 
 private:
-    static constexpr std::size_t kScratchCap = 32768; // client-flight staging (mTLS chains ≪ 32 KiB)
-
     void fail_local(TlsAlertDesc alert) noexcept;
     void fail_peer(TlsAlertDesc alert) noexcept;
     // Digests inbound bytes to quiescence. Pre-fork this includes the
@@ -137,9 +135,6 @@ private:
     TlsClientHandshakeOutcome out_; // terminal channel both halves write
     bool psk_offered_ = false;
     bool ccs_sent_ = false; // the one compat CCS went out (RFC 8446 D.4)
-    // Staged flights (sub-exclusive post-fork). Not zero-initialized: every
-    // encoder writes the full span it reports before anything reads it.
-    std::array<std::uint8_t, kScratchCap> scratch_;
 
     // ---- version sub-flow, mounted at the ServerHello read point ----
     std::variant<std::monostate, Tls13ClientHandshake, Tls12ClientHandshake> flow_;

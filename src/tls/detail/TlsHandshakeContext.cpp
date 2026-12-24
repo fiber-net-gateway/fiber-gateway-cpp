@@ -48,6 +48,11 @@ TlsHandshakeContext::TlsHandshakeContext() noexcept = default;
 
 TlsHandshakeContext::~TlsHandshakeContext() noexcept = default;
 
+std::span<std::uint8_t> tls_handshake_flight_scratch() noexcept {
+    alignas(64) thread_local std::array<std::uint8_t, kTlsHandshakeFlightScratchCap> scratch;
+    return scratch;
+}
+
 bool TlsHandshakeContext::feed(mem::IoBuf &&bytes) noexcept {
     FIBER_ASSERT(quic_ == nullptr); // QUIC mode feeds via provide_quic
     return reader_.feed(std::move(bytes));
@@ -98,6 +103,7 @@ TlsInboundStep TlsHandshakeContext::step() noexcept {
         }
         if (has_current_) {
             current_ = TlsRecord{};
+            open_scratch_ = mem::IoBuf{};
             has_current_ = false;
             plain_ = nullptr;
             plain_len_ = 0;
@@ -258,10 +264,11 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
         return step_fatal(TlsAlertDesc::BadRecordMac);
     }
     const std::size_t dst_len = tls_record_open_dst_size(read_cipher_, record.length);
-    FIBER_ASSERT(dst_len <= open_scratch_.size());
+    alignas(64) thread_local std::array<std::uint8_t, kOpenScratchSize> open_tmp;
+    FIBER_ASSERT(dst_len <= open_tmp.size());
     const TlsRecordOpenChainResult result =
             tls_record_open_in_place(read_cipher_, record.type, record.legacy_version, record.length, record.payload,
-                                     {open_scratch_.data(), dst_len});
+                                     {open_tmp.data(), dst_len});
     if (result.open.status != TlsRecordCipher::Status::Ok) {
         if (early_skip_armed_ && result.open.status == TlsRecordCipher::Status::AuthFail) {
             // Rejected-0-RTT trial open (RFC 8446 §4.2.10): this record was
@@ -287,28 +294,32 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
         early_skip_armed_ = false;
     }
     current_ = std::move(record);
+    open_scratch_ = mem::IoBuf{};
     has_current_ = true;
     current_off_ = 0;
     plain_len_ = result.open.plain_len;
     plain_ = nullptr;
+    const std::uint8_t *opened_plain = nullptr;
+    bool in_tmp = false;
     if (result.in_chain) {
         const mem::IoBuf *front = current_.payload.first_readable();
         if (front != nullptr && front->readable() == plain_len_) {
-            plain_ = front->readable_data();
+            opened_plain = front->readable_data();
         }
     }
-    if (plain_ == nullptr) {
-        // Not in-chain contiguous: the plaintext is (or lands) in the scratch.
+    if (opened_plain == nullptr && plain_len_ > 0) {
+        // Not in-chain contiguous: the plaintext is (or lands) in open_tmp.
         if (result.in_chain) {
             // Defensive transcription of a non-contiguous in-chain plaintext
             // (not produced by the 05 eligibility rules).
-            plain_ = gather_small(current_.payload, {open_scratch_.data(), plain_len_});
-            if (plain_ == nullptr) {
+            opened_plain = gather_small(current_.payload, {open_tmp.data(), plain_len_});
+            if (opened_plain == nullptr) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
         } else {
-            plain_ = open_scratch_.data();
+            opened_plain = open_tmp.data();
         }
+        in_tmp = true;
     }
 
     if (result.open.inner_type != TlsContentType::Alert) {
@@ -319,7 +330,7 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
             return step_fatal(TlsAlertDesc::DecodeError);
         }
         current_off_ = plain_len_; // consumed
-        return alert_step(plain_);
+        return alert_step(opened_plain);
     }
     if (result.open.inner_type == TlsContentType::ApplicationData && early_sink_armed_) {
         // Accepted-0-RTT window: the content bytes (the inner type byte and
@@ -334,7 +345,7 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
             if (!fragment.valid()) {
                 return step_fatal(TlsAlertDesc::InternalError);
             }
-            std::memcpy(fragment.writable_data(), plain_, plain_len_);
+            std::memcpy(fragment.writable_data(), opened_plain, plain_len_);
             fragment.commit(plain_len_);
             if (!early_sink_->append(std::move(fragment))) {
                 return step_fatal(TlsAlertDesc::InternalError);
@@ -346,6 +357,19 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &record) noexcept {
     if (result.open.inner_type != TlsContentType::Handshake) {
         // Inner CCS or app data outside the early window: unexpected (06 §2.6).
         return step_fatal(TlsAlertDesc::UnexpectedMessage);
+    }
+    if (in_tmp) {
+        // Rare straddling handshake record: promote from thread-local open_tmp
+        // into owned open_scratch_ so plain_ remains valid across step() calls.
+        open_scratch_ = mem::IoBuf::allocate(plain_len_);
+        if (!open_scratch_.valid()) {
+            return step_fatal(TlsAlertDesc::InternalError);
+        }
+        std::memcpy(open_scratch_.writable_data(), opened_plain, plain_len_);
+        open_scratch_.commit(plain_len_);
+        plain_ = open_scratch_.readable_data();
+    } else {
+        plain_ = opened_plain;
     }
     return step_need_more();
 }
@@ -359,18 +383,24 @@ TlsInboundStep TlsHandshakeContext::route_current(TlsRecord &&record) noexcept {
     }
     const std::uint8_t *contiguous = record.contiguous_payload();
     current_ = std::move(record); // chain move steals pointers; storage stays put
+    open_scratch_ = mem::IoBuf{};
     has_current_ = true;
     plain_len_ = current_.length;
     current_off_ = 0;
     if (contiguous != nullptr) {
         plain_ = contiguous;
     } else {
-        // Straddling plaintext: transcribe into the scratch — the one copy
-        // the codec's contiguous-body requirement costs (06 §5.1).
-        plain_ = gather_small(current_.payload, {open_scratch_.data(), current_.length});
-        if (plain_ == nullptr) {
+        // Straddling plaintext: transcribe into owned open_scratch_ — the one
+        // copy the codec's contiguous-body requirement costs (06 §5.1).
+        open_scratch_ = mem::IoBuf::allocate(current_.length);
+        if (!open_scratch_.valid()) {
             return step_fatal(TlsAlertDesc::InternalError);
         }
+        if (gather_small(current_.payload, {open_scratch_.writable_data(), current_.length}) == nullptr) {
+            return step_fatal(TlsAlertDesc::InternalError);
+        }
+        open_scratch_.commit(current_.length);
+        plain_ = open_scratch_.readable_data();
     }
     return extract_message();
 }

@@ -40,7 +40,6 @@ public:
         const TlsClientConfig &cfg;
         TlsClientHelloState &hello; // transcript seed + the CKE exchange (SKE may rebuild it)
         TlsClientHandshakeOutcome &out; // terminal channel
-        std::span<std::uint8_t> scratch; // client-flight staging (outer array)
     };
 
     explicit Tls12ClientHandshake(const Mount &mount) noexcept;
@@ -74,7 +73,6 @@ private:
     const TlsClientConfig &cfg_;
     TlsClientHelloState &hello_;
     TlsClientHandshakeOutcome &out_;
-    std::span<std::uint8_t> scratch_;
 
     // ---- owned flow state ----
     St st_ = St::ExpectServerCert12;

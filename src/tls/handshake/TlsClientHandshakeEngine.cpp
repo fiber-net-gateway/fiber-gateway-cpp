@@ -342,8 +342,7 @@ void TlsClientHandshakeEngine::handle_first_message(TlsHandshakeType type,
         // A 1.2 negotiation kills any PSK/0-RTT offer at the read point;
         // the 1.2 sub-flow never sees the early window.
         early_.closed = true;
-        Tls12ClientHandshake::Mount mount{
-                .ctx = ctx_, .cfg = cfg_, .hello = hello_, .out = out_, .scratch = {scratch_.data(), scratch_.size()}};
+        Tls12ClientHandshake::Mount mount{.ctx = ctx_, .cfg = cfg_, .hello = hello_, .out = out_};
         flow_.emplace<Tls12ClientHandshake>(mount);
         std::get<Tls12ClientHandshake>(flow_).start(sh, body);
         return;
@@ -356,7 +355,6 @@ void TlsClientHandshakeEngine::handle_first_message(TlsHandshakeType type,
                                       .sched = sched_,
                                       .early = early_,
                                       .out = out_,
-                                      .scratch = {scratch_.data(), scratch_.size()},
                                       .psk_offered = psk_offered_,
                                       .ccs_sent = ccs_sent_};
     flow_.emplace<Tls13ClientHandshake>(mount);

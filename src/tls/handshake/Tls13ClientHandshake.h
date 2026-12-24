@@ -44,7 +44,6 @@ public:
         std::optional<TlsKeySchedule13> &sched; // PSK binder tree; reset/continued here
         TlsClientEarlyWindow &early; // 0-RTT window (closes at SH/HRR/EOED)
         TlsClientHandshakeOutcome &out; // terminal channel
-        std::span<std::uint8_t> scratch; // client-flight staging (outer array)
         bool psk_offered;
         bool ccs_sent; // the compat CCS already went out with the early flight
     };
@@ -92,7 +91,6 @@ private:
     std::optional<TlsKeySchedule13> &sched_;
     TlsClientEarlyWindow &early_;
     TlsClientHandshakeOutcome &out_;
-    std::span<std::uint8_t> scratch_;
     bool psk_offered_;
     bool ccs_sent_;
 

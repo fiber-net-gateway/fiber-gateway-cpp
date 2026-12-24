@@ -43,6 +43,15 @@
 
 namespace fiber::tls {
 
+// Per-thread synchronous staging buffer for encoding outbound handshake
+// messages (SH, EE, Cert, CV, Finished, NST). Every caller encodes, hashes
+// into the transcript, and emits within one synchronous call — nothing ever
+// borrows this across feed()/step() returns or callbacks. Keeping it
+// thread-local instead of embedding 32 KiB per engine cuts concurrent
+// handshake memory by 32 KiB per connection.
+inline constexpr std::size_t kTlsHandshakeFlightScratchCap = 32768;
+[[nodiscard]] std::span<std::uint8_t> tls_handshake_flight_scratch() noexcept;
+
 // Which protection state the INBOUND stream is in. A mode flag rather than
 // "cipher active?" because the two disagree in TLS 1.2: after the client's
 // own CCS its write cipher is live while server records stay plaintext until
@@ -275,10 +284,10 @@ private:
     const TlsQuicCallbacks *quic_ = nullptr; // null = TCP record mode
     TlsQuicLevel quic_level_ = TlsQuicLevel::Initial; // outbound CRYPTO level
     TlsQuicLevel quic_provided_level_ = TlsQuicLevel::Initial; // inbound gate contract check
-    // In-place-open / materialization scratch; also the straddle destination
-    // for tls_record_open_in_place. Not zero-initialized: reads stay within
-    // the plaintext an open or gather just wrote.
-    std::array<std::uint8_t, kOpenScratchSize> open_scratch_;
+    // Lazy owned storage for the rare straddling-record fallback (zero bytes
+    // allocated on QUIC and on contiguous TCP reads; released once `current_`
+    // finishes so interleaved TlsHandshakeContext instances stay isolated).
+    mem::IoBuf open_scratch_{};
 };
 
 } // namespace fiber::tls

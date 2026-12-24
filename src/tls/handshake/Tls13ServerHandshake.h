@@ -46,7 +46,6 @@ public:
         TlsServerHelloState &hello; // retained CH + negotiation intermediates
         mem::IoBufChain &early; // decrypted 0-RTT plaintext (P5; the take_early_data backing)
         TlsServerHandshakeOutcome &out; // terminal channel
-        std::span<std::uint8_t> scratch; // server-flight staging (outer array)
     };
 
     explicit Tls13ServerHandshake(const Mount &mount) noexcept;
@@ -90,7 +89,6 @@ private:
     TlsServerHelloState &hello_;
     mem::IoBufChain &early_;
     TlsServerHandshakeOutcome &out_;
-    std::span<std::uint8_t> scratch_;
 
     // ---- owned flow state ----
     St st_ = St::WaitClientFin;
