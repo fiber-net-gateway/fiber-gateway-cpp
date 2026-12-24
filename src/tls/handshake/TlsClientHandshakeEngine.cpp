@@ -151,14 +151,8 @@ TlsClientHandshakeEngine::TlsClientHandshakeEngine(const TlsClientConfig &config
         fail_local(TlsAlertDesc::InternalError);
         return;
     }
-    hello_.ch = mem::IoBuf::allocate(ch_len);
-    if (!hello_.ch.valid()) {
-        fail_local(TlsAlertDesc::InternalError);
-        return;
-    }
-    std::memcpy(hello_.ch.writable_data(), ch_scratch.data(), ch_len);
-    hello_.ch.commit(ch_len);
-    if (!ctx_.emit(TlsContentType::Handshake, hello_.bytes()).has_value()) {
+    if (!hello_.retain_ch({ch_scratch.data(), ch_len}) ||
+        !ctx_.emit(TlsContentType::Handshake, hello_.bytes()).has_value()) {
         fail_local(TlsAlertDesc::InternalError);
         return;
     }

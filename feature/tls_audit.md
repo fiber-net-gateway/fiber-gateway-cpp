@@ -267,7 +267,7 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 > ✅ **已修复 2026-12-24**：
 > - 4 个版本子状态机（`Tls13ClientHandshake`/`Tls13ServerHandshake`/`Tls12ClientHandshake`/`Tls12ServerHandshake`）全部移除预内嵌的 `TlsConnectedState state_` 与 `TlsQuicHandshakeResult quic_result_`，握手中仅保存轻量的 `alpn_[255]` + `alpn_len_`，在 `take_state()`/`take_quic_result()` 交接点就地构造返回；同时移除 `Tls12ServerHandshake::ticket_buf_[1024]`（改用线程复用 `scratch` 后半段）与 `Tls13ServerHandshake::ch_hash_[64]`（延迟到非 HRR 路径直接 `snapshot13()`）；
 > - `TlsHandshakeContext` 将 TCP 记录层状态与 QUIC 回调状态拆入 `std::variant<RecordState, QuicState>`，并在 TCP 模式 `step()` 入口立即释放上一条跨记录消息的 `message_buf_`（避免 100 KiB 证书缓冲钉住至握手结束）；
-> - `TlsClientHelloState` 移除 8 KiB 内联 `ch[8192]`，改为按实际 CH1 长度懒分配 `IoBuf` 并在写入 transcript 后立即释放（HRR CH2 直接在 `scratch` 中零分配构建发送）；`TlsClientEarlyWindow::write` 改为 `std::unique_ptr<TlsRecordCipher>` 仅在 TCP 0-RTT 场景按需分配并在窗口关闭后立即释放；
+> - `TlsClientHelloState` 移除 8 KiB 内联 `ch[8192]`，改为 512 B 小对象内联缓冲（SBO）+ 超长精确尺寸 `IoBuf` 并在写入 transcript 后立即释放（常规 CH1 零堆分配，HRR CH2 直接在 `scratch` 中零分配构建发送）；`TlsClientEarlyWindow::write` 改为 `std::unique_ptr<TlsRecordCipher>` 仅在 TCP 0-RTT 场景按需分配并在窗口关闭后立即释放；
 > - `TlsServerHelloState` 移除 16 KiB 内联 `ch[16384]` 与 `TlsClientHello view`，首包直接在上下文借用缓冲上零拷贝解码并仅保留 `client_random`/`server_random`/`sni`（HRR 仅按需保存少量回显校验字段并在 CH2 后立即释放）；各子流程在 `encap()`/`decap()`/CKE 编码后立即释放 `kx`（1.3 服务端改为函数局部变量）；
 > - 单并发握手对象体积进一步压降：`TlsClientHandshakeEngine` ≤ 5 KiB（`#12` 后 ~14.5 KiB，原 ~65 KiB）、`TlsServerHandshakeEngine` ≤ 6 KiB（`#12` 后 ~23.5 KiB，原 ~73 KiB）；
 > - 更新/新增回归单测：`EngineFootprintsExcludeTransientScratchBuffers`、`StraddlingMessageBufferReleasedOnNextStepInRecordMode` 与 `QuicModeDirectConstructionAndRecordNoOps`。

@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 
@@ -116,14 +117,18 @@ template<std::size_t N>
 
 // The retained ClientHello and its keying material. Outer-owned from
 // construction (the first flight is version-neutral); the forked sub-flow
-// borrows it MUTABLY — CH1's exact bytes live in `ch` only until the
-// ServerHello/HRR read point hashes them into the version transcript, after
-// which `release_ch()` frees them; the 1.2 SKE path may rebuild `kx` onto the
-// server's curve.
+// borrows it MUTABLY — CH1's exact bytes stay inline up to kInlineCap (512 B,
+// zero heap allocation for typical ClientHellos) and spill to an exact-sized
+// IoBuf only when larger; either way `release_ch()` clears them as soon as the
+// ServerHello/HRR read point hashes CH1 into the version transcript. The 1.2
+// SKE path may rebuild `kx` onto the server's curve.
 struct TlsClientHelloState {
     static constexpr std::size_t kCap = 8192; // retained ClientHello bytes cap
+    static constexpr std::size_t kInlineCap = 512; // SBO: covers normal CH1 with zero heap alloc
 
-    mem::IoBuf ch{}; // exact-sized retained CH1 bytes; released once hashed into transcript
+    std::array<std::uint8_t, kInlineCap> inline_ch; // only [0, inline_len) is read: no zero-init
+    mem::IoBuf heap_ch{}; // fallback when CH1 exceeds kInlineCap
+    std::size_t inline_len = 0;
     std::size_t binder_off = 0; // message-relative binder-block offset (0 = no PSK)
     std::unique_ptr<TlsKeyExchange> kx; // the share in `ch` (rebuilt at HRR / 1.2 SKE)
     TlsNamedGroup kx_group = TlsNamedGroup::X25519; // group of the share in `ch`
@@ -134,13 +139,37 @@ struct TlsClientHelloState {
     // Borrows the static order or the config span — both outlive the engine.
     std::span<const std::uint16_t> offered_suites{};
 
-    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
-        return ch.valid() ? std::span<const std::uint8_t>{ch.readable_data(), ch.readable()}
-                          : std::span<const std::uint8_t>{};
+    [[nodiscard]] bool retain_ch(std::span<const std::uint8_t> src) noexcept {
+        heap_ch = mem::IoBuf{};
+        inline_len = 0;
+        if (src.size() <= kInlineCap) {
+            if (!src.empty()) {
+                std::memcpy(inline_ch.data(), src.data(), src.size());
+            }
+            inline_len = src.size();
+            return true;
+        }
+        heap_ch = mem::IoBuf::allocate(src.size());
+        if (!heap_ch.valid()) {
+            return false;
+        }
+        std::memcpy(heap_ch.writable_data(), src.data(), src.size());
+        heap_ch.commit(src.size());
+        return true;
     }
 
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
+        if (heap_ch.valid()) {
+            return {heap_ch.readable_data(), heap_ch.readable()};
+        }
+        return {inline_ch.data(), inline_len};
+    }
+
+    [[nodiscard]] bool uses_heap_ch() const noexcept { return heap_ch.valid(); }
+
     void release_ch() noexcept {
-        ch = mem::IoBuf{};
+        heap_ch = mem::IoBuf{};
+        inline_len = 0;
         binder_off = 0;
     }
 };

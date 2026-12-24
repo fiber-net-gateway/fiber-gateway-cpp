@@ -1972,7 +1972,7 @@ TEST(TlsHandshakeContextRecordMode, Sealed12EmptyHandshakeFragmentIsIgnored) {
 // concurrent handshake engine.
 TEST(TlsHandshakeContextRecordMode, EngineFootprintsExcludeTransientScratchBuffers) {
     EXPECT_LE(sizeof(fiber::tls::TlsHandshakeContext), 2048U);
-    EXPECT_LE(sizeof(fiber::tls::TlsClientHelloState), 256U);
+    EXPECT_LE(sizeof(fiber::tls::TlsClientHelloState), 768U);
     EXPECT_LE(sizeof(fiber::tls::TlsServerHelloState), 512U);
     EXPECT_LE(sizeof(fiber::tls::TlsClientEarlyWindow), 64U);
     EXPECT_LE(sizeof(fiber::tls::Tls13ClientHandshake), 2560U);
@@ -1981,6 +1981,36 @@ TEST(TlsHandshakeContextRecordMode, EngineFootprintsExcludeTransientScratchBuffe
     EXPECT_LE(sizeof(fiber::tls::Tls12ServerHandshake), 2048U);
     EXPECT_LE(sizeof(fiber::tls::TlsClientHandshakeEngine), 5120U);
     EXPECT_LE(sizeof(fiber::tls::TlsServerHandshakeEngine), 6144U);
+}
+
+TEST(TlsHandshakeContextRecordMode, ClientHelloStateUsesInlineSboAndSpillsToHeapAbove512B) {
+    fiber::tls::TlsClientHelloState hello;
+    EXPECT_FALSE(hello.uses_heap_ch());
+    EXPECT_TRUE(hello.bytes().empty());
+
+    // Exactly kInlineCap (512 B) stays inline with zero heap allocation.
+    std::array<std::uint8_t, fiber::tls::TlsClientHelloState::kInlineCap> small_ch{};
+    for (std::size_t i = 0; i < small_ch.size(); ++i) {
+        small_ch[i] = static_cast<std::uint8_t>(i & 0xFFU);
+    }
+    ASSERT_TRUE(hello.retain_ch(small_ch));
+    EXPECT_FALSE(hello.uses_heap_ch());
+    ASSERT_EQ(hello.bytes().size(), small_ch.size());
+    EXPECT_EQ(std::memcmp(hello.bytes().data(), small_ch.data(), small_ch.size()), 0);
+
+    // Above kInlineCap spills to an exact-sized IoBuf.
+    std::vector<std::uint8_t> large_ch(fiber::tls::TlsClientHelloState::kInlineCap + 129, 0x5AU);
+    large_ch.front() = 0x01;
+    large_ch.back() = 0xFE;
+    ASSERT_TRUE(hello.retain_ch(large_ch));
+    EXPECT_TRUE(hello.uses_heap_ch());
+    ASSERT_EQ(hello.bytes().size(), large_ch.size());
+    EXPECT_EQ(std::memcmp(hello.bytes().data(), large_ch.data(), large_ch.size()), 0);
+
+    // release_ch drops the heap buffer and resets the retained view.
+    hello.release_ch();
+    EXPECT_FALSE(hello.uses_heap_ch());
+    EXPECT_TRUE(hello.bytes().empty());
 }
 
 TEST(TlsHandshakeContextRecordMode, StraddlingMessageBufferReleasedOnNextStepInRecordMode) {
