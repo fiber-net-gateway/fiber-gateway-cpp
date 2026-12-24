@@ -1,0 +1,467 @@
+# QUIC 子系统深度审查与优化建议报告
+
+- **审查日期**：2026-12-24
+- **审查范围**：`include/fiber/quic/`（26 个头文件）与 `src/quic/`（34 个源文件），共 25,956 行代码，及直接交互的 `src/net/detail/DatagramFd.cpp`、`src/common/mem/IoBuf*.cpp`、`src/common/json/JsonEncode.cpp`
+- **审查方式**：基于当前代码库从零进行的一阶源码审查与编译期结构体布局实测（未参考历史审计报告）
+- **审查维度**：正确性与安全、成员变量生命周期与所有权、CPU 热路径性能、内存占用与布局
+
+---
+
+## 0. 核心数据结构实测基线与总览
+
+在当前构建配置（x86_64 Linux，C++23）下对核心 QUIC 类型执行编译期 `sizeof` / `alignof` 实测，结果如下：
+
+| 类型 | 实测 `sizeof` | 对齐 | 关键内存构成与主要冗余 |
+| --- | ---: | ---: | --- |
+| `QuicConnection` | **9,776 B** | 8 | `packet_number_spaces_[3]` (3,072 B) + `crypto_` (2,528 B) + `local/remote_cids_` (1,096 B) + `path_manager_` (824 B) + `options_` (536 B) + 7 个 `TimerEntry` (392 B) + `tls_` (216 B) + 握手/客户端专用字段 (224 B) |
+| `QuicPacketNumberSpace` | **1,024 B** | 8 | `ack_ranges[32]` (512 B) + `ack_frame` (176 B) + `crypto_recv` (104 B) + 3×ECN (72 B) + 链表/标量/padding；**Initial + Handshake（2,048 B）在握手完成后全程闲置** |
+| `QuicCryptoState` | **2,528 B** | 8 | `QuicApplicationCrypto` (2,440 B)：3×`QuicPacketProtectionKeys` (1,776 B，其中 `EVP_AEAD_CTX`=576 B) + 2×`AES_KEY` (496 B) + 3×secret (144 B) |
+| `QuicTransientCryptoBlock` | **5,960 B** | 8 | 7×`QuicProtectionKeySlot` (7×848 B)，池上限 64 个（最高 381 KiB/Endpoint） |
+| `QuicPathManager` / `QuicPath` | **824 B** / **248 B** | 8 | 内联 3 个 `QuicPath` (744 B) + `TimerEntry` (56 B)；每个 `QuicPath` 有 48 B 冗余/死字段/padding |
+| `QuicTlsSession` | **216 B** | 8 | 服务端永久闲置 `resumption_master_` (56 B) + `post_buf_` (48 B) |
+| `QuicStream` | **368 B** | 8 | `recv_queue_` (176 B) + `send_queue_` (96 B) + 标量/padding（可回收 ~48–56 B/流） |
+| `QuicOutputFrame` | **176 B** | 8 | 用于 `pending`/`sending`/`sent_frames`；高 BDP 下 `sent_frames` 每个在途帧占用 176 B 堆节点 |
+| `QuicPacketHeader` / `QuicInputFrame` | **176 B** / **96 B** | 8 | 收发热路径存在多次按值拷贝与整块清零 |
+| `QuicUdpEndpoint` | **26,856 B** | 8 | `reset_token_buckets_[2048]` (16,384 B) + `stateless_rate_` (8,224 B) + `recv_slots_[16]` (1,408 B)；另含 **1.125 MiB 堆收发缓冲**（`read_buffer_` 1 MiB + `send_buffer_` 64 KiB + `send_plaintext_buffer_` 64 KiB） |
+| `QuicQlogTrace` | **8,920 B** | 8 | `FixedRecordSink` (8,216 B) + `json::Generator` (584 B)，跨事件完全无状态 |
+| `QuicQlogFrameSummary` | **136 B** | 8 | `std::array<QuicQlogFrameSummary, 64>{}` = **8,704 B**，在 TX/RX 每包无条件栈清零 |
+| `QuicQlogAsyncWriter::Chunk` | **16,424 B** | 8 | 超出 16 KiB 仅 40 B，2^N 分配器向上取整至 20–32 KiB |
+
+### 全局问题优先级总览
+
+| 优先级 | 类别 | 核心问题摘要 |
+| --- | --- | --- |
+| **P0** | 内存安全 / 并发 | `QuicPacketNumberSpace::on_packet_received` 间隙分裂 16 B 越界写 + 颠倒区间伪造 ACK；`QuicStreamSendQueue::mark_failed` 合并后 UAF/遍历 free-list；`QuicQlogAsyncWriter::submit_close` 并发 `::close(fd)` 与 `::write(fd)` 导致 FD 复用串写 |
+| **P0** | 生命周期 / 死锁 | `QuicStream::try_read`/`read`/`reset` 漏调 `try_release_stream` 导致流泄漏与 `MAX_STREAMS` 耗尽；`detach_from_connection` 孤立等待协程且 `WriteAwaiter` 无法摘链；`QuicUdpEndpoint::start()` 忽略 `io_pump_again_` 致读死锁；`QuicPathManager::arm_validation_timer` 每包推迟到期定时器致路径验证/PMTUD 饿死 |
+| **P0** | 协议 / `noexcept` | `recv_max_stream_data_frame` 复活已退役对端双向流；`drop_ack_ranges()` 为死代码致 `ack_ranges` 永久饱和在 32；单一 `reset_packet_number_` 致迁移后 `in_flight` 永久泄漏；`handle_peer_stateless_reset` 触发 Stateless Reset 反射；`version_information` 反转 `owner` 校验；`finish_handshake` 提前置 `result_taken_`；`noexcept` 中调用抛异常的 `make_unique`/`std::vector`/`std::thread` |
+| **P1** | CPU 热路径 | `qlog_frames[64]` 8.5 KiB 每包栈清零（即使 QLog 关闭）；`flush_connection` + `DatagramFd` 每批 ~30–50 KiB 栈清零与空转第二轮；每包/批内 64× Timer 二叉堆 `cancel+post_at` 抖动；`handle_ack_range` 反向扫链表 `O(BDP²)`；`mark_acked`/`mark_failed` 无早停 `O(N²)`；`quic_decode_packet` 每包堆分配 `IoBuf`；`dcid_tree_` 红黑树 + 无种子 FNV-1a Hash-Flooding DoS |
+| **P1** | 生命周期与内存滞留 | 非 TLS 告警关闭时 `QuicTlsSession::engine_` (~64–72 KiB) / `post_buf_` / `crypto_.transient_` / `initial_token_` 滞留至析构；`original_dcid_index` 握手后永不注销；`QuicUdpEndpoint::close()` 滞留 561 KiB 池对象；每次 QLog 异步关闭分配 16 KiB `Chunk` 仅作 close 哨兵 |
+| **P2** | CPU 深度优化 | Varint 跨 TU 逐字节编解码与双 pass 帧编码；`QuicPacketHeader`(176 B)/`QuicInputFrame`(96 B) 多次值拷贝；1-RTT TX 双缓冲；`QuicStream::read()` 双层协程帧；`QuicPacer` x87 `long double` + 7 次除法；`QuicCongestion` `w_est` 归零/RTT 冻结/Newton 过冲；未认证 Initial 预分配连接；`QuicToken`/Retry/HMAC 每次重建密钥上下文；`read_buffer_` 64 KiB 缓存组冲突 & 缺 `UDP_GRO`；QLog 阻塞 `::open()` 与 `json::Generator` 虚调用 |
+| **P2** | 内存瘦身 | `QuicConnection` 9,776 B 可压缩至 ~4,600–5,200 B（约减半）；`QuicSentPacket` 64 B 环缓冲替代 176 B `QuicOutputFrame` 在途节点；`QuicStream` 368 B → ~312 B + `QuicStreamTable` 滞回缩容；`QuicUdpEndpoint` 26.8 KiB 按角色/容量瘦身；`QuicQlogTrace` 8,920 B → ~120 B |
+
+---
+
+## 一、P0 严重缺陷：内存安全、死锁、生命周期与协议正确性
+
+### 1.1 `QuicPacketNumberSpace::on_packet_received` 间隙分裂越界写 + 颠倒区间伪造 ACK
+- **类别**：内存安全 / 协议正确性
+- **位置**：`src/quic/QuicPacketNumberSpace.cpp:355-383`
+- **问题分析**：
+  当乱序包 `pn < base` 严格落入第 `i` 个 gap 内部（`gs < pn < ge`）时：
+  ```cpp
+  const std::uint64_t new_gap = ge - pn - 1;
+  r.gap = pn - gs - 1;
+  const std::uint32_t insert_pos = i + 1;
+  if (ack_range_count < kQuicMaxAckRanges) {
+      ++ack_range_count;
+  }
+  if (ack_range_count > insert_pos) {
+      std::memmove(&ack_ranges[insert_pos + 1], &ack_ranges[insert_pos],
+                   sizeof(QuicAckRange) * (ack_range_count - insert_pos - 1));
+  }
+  ack_ranges[insert_pos].gap = new_gap;
+  ack_ranges[insert_pos].range = 0;
+  ```
+  此处存在两个严重缺陷：
+  1. **结构体缓冲区越界写（16 B）**：当 `ack_range_count == kQuicMaxAckRanges`（32）且 `i == 31` 时，`insert_pos == 32`。第 381–382 行写入 `ack_ranges[32].gap` 与 `ack_ranges[32].range`，越界 16 字节直接覆盖紧邻成员 `ecn_counters.ect0` 和 `ecn_counters.ect1`。
+  2. **所有 `i` 的分裂顺序全部颠倒**：`ack_ranges` 按包号降序排列（索引 `0` 最大，索引越大包号越小）。新收到的单包 `{pn}` 对应上侧间隙 `ge - pn - 1`、`range = 0`，应放在位置 `i`；原区间 `old_range` 与下侧间隙 `pn - gs - 1` 应后移到 `i + 1`。当前代码反放，导致 ACK 帧**确认从未收到过的包号**并**丢弃已收到的包号**（例如已收 `{10}` 和 `{1,2}` 时再收 `pn=7`，会构造出确认 `{4,5}` 与 `{1}`、丢失 `{2}` 和 `{7}` 的错误 ACK）。
+- **优化/修复建议**：
+  先保存 `old_range = r.range`。若 `i + 1 < kQuicMaxAckRanges`，递增 `ack_range_count`（上限 `kQuicMaxAckRanges`），若 `ack_range_count > i + 2` 则 `memmove(&ack_ranges[i + 2], &ack_ranges[i + 1], ...)`，然后设 `ack_ranges[i + 1] = {.gap = pn - gs - 1, .range = old_range}`、`ack_ranges[i] = {.gap = ge - pn - 1, .range = 0}`；若 `i == kQuicMaxAckRanges - 1`，直接覆写 `ack_ranges[i] = {.gap = ge - pn - 1, .range = 0}`（前置第 360 行已发出强制 ACK 保护旧区间）。
+
+---
+
+### 1.2 `QuicStreamSendQueue::mark_failed` 合并后解引用已释放节点（UAF / Free-List 遍历）
+- **类别**：生命周期 / 内存安全
+- **位置**：`src/quic/QuicStreamSendQueue.cpp:410-426, 500-525`
+- **问题分析**：
+  ```cpp
+  while (cur != nullptr) {
+      mem::IoBufNode *next = cur->next;   // 合并前提前缓存 next
+      ...
+      if (cur->state == Inflight && cur->offset >= offset && extent_end <= end) {
+          cur->state = Ready;
+          ...
+          try_merge_with_next(cur);       // 若 next 是同存储 Ready 切片，会调用 pool_->release(next)！
+      }
+      cur = next;                         // 下一轮直接解引用已被 release/delete 的 next！
+  }
+  ```
+  当大块写入经 `encode_stream_frame` 切分为 `Inflight` MTU 切片 + 同 backing `IoBuf` 的 `Ready` 剩余切片，随后触发丢包或 `WouldBlock` 回滚（`rollback_send_datagram`）时，`try_merge_with_next(cur)` 必然合并并调用 `pool_->release(next)`：
+  - 若 `IoBufNodePool` 缓存已满（`>= 1000`），`release` 直接 `delete next`，下一轮立即 **堆 UAF**；
+  - 若未满，`next` 挂回全局 `free_head_`，`cur = next` 将导致循环沿着整个空闲链表遍历。
+- **修复建议**：
+  `try_merge_with_next(cur)` 不会释放 `cur` 本身，循环末尾直接推进 `cur = cur->next;`；同时加上 `if (cur->offset >= end) break;` 早停。
+
+---
+
+### 1.3 `QuicConnection::recv_max_stream_data_frame` 复活已退役对端双向流 + 误拒已关闭本地流
+- **类别**：生命周期 / 协议正确性
+- **位置**：`src/quic/QuicConnection.cpp:2170-2221, 2416-2446`
+- **问题分析**：
+  ```cpp
+  QuicStream *stream = find_stream(frame.id);
+  if (stream == nullptr) {
+      if (is_peer_stream(frame.id) && is_bidirectional_stream(frame.id)) {
+          if (peer_stream_exceeds_advertised_limit(frame.id)) { ... }
+          auto created = get_or_create_peer_stream(frame.id); // 未检查 is_gone_peer_stream！
+  ```
+  1. 当对端发起的双向流（如 stream 0）已完成并退役（`window.opened_count == 1`，`streams_.find(0) == nullptr`）后，若网络乱序到达迟到的 `MAX_STREAM_DATA(0)`：`recv_max_stream_data_frame` 未检查 `is_gone_peer_stream(frame.id)`；进入 `get_or_create_peer_stream(0)` 后，`can_accept_peer_stream(0)` 因 `sequence (0) < opened_count (1)` 返回 `true`，随后 `lower = std::min(from_seq, target_seq) = 0`，`create_peer_stream(0)` **将已退役流重新创建并回调给应用层**，造成流复活、重复计数与资源泄漏。
+  2. 对已退役的本地流收到迟到 `MAX_STREAM_DATA`，第 2441 行直接返回 `IoErr::Invalid`，导致当前包处理中断（而 RFC 9000 §19.10 要求忽略已关闭流的 `MAX_STREAM_DATA`）。
+- **修复建议**：
+  在 `stream == nullptr` 分支中：对端流先检查 `if (is_gone_peer_stream(frame.id)) return {};`；本地流检查 `stream_sequence(frame.id) < stream_sequence(next)` 则静默 `return {};`，仅对尚未打开的未来本地流返回 `StreamStateError`。
+
+---
+
+### 1.4 `QuicStream::try_read` / `read` / `reset` 未触发流退役，导致流泄漏与 `MAX_STREAMS` 耗尽
+- **类别**：生命周期 / 内存泄漏
+- **位置**：`src/quic/QuicStream.cpp:210-247, 502-532, 712-733`
+- **问题分析**：
+  - `ready_for_connection_release()` 要求 `recv_queue_.finished()`（`has_final_size_ && next_read_offset() == received_end_offset_`）与发送侧排空同时成立。
+  - 当带数据的 FIN 帧到达时，`recv_stream_frame()` 调用了 `try_release_stream()`，但此时应用尚未读完数据，`finished()` 为 `false`。随后应用调用 `try_read()` / `read()` 读至 EOF，使 `finished()` 变为 `true`，但两处**均未调用 `conn_->try_release_stream(*this)`**。同理，`QuicStream::reset()` 清空发送队列后也未调用 `try_release_stream()`。
+  - 伴生缺陷：`try_read()`/`read()` 在第 217/237 行先判断 `if (!attached_to_connection_) return Invalid;`，导致对端 0 字节 FIN 单向流（在 `recv_stream_frame` 已被自动退役 detach）在应用首次 `read()` 时误报 `IoErr::Invalid` 而非 EOF（`0` + `complete`）。
+- **影响**：只要应用未在 EOF 后显式补调 `stream.close()`，所有对端单向流及先写完后读完的双向流将永久滞留在 `QuicStreamTable`，耗尽默认 128 个 `MAX_STREAMS` 并发额度，并阻塞 `GracefulClosing` 直至 30s 超时。
+- **修复建议**：
+  1. 在 `try_read()`、`read()`、`reset()` 末尾保存返回值后，若 `conn_ != nullptr && !conn_->terminal_closing()` 则调用 `conn_->try_release_stream(*this)`（调用后不再访问 `this`）。
+  2. 在 `try_read()`/`read()` 中，若 `recv_queue_.finished()` 为真，允许在 `!attached_to_connection_` 时直接标记 `out.mark_complete()` 并返回 `0`。
+
+---
+
+### 1.5 `QuicStream::detach_from_connection` 孤立等待协程且 `WriteAwaiter` 无法摘链
+- **类别**：生命周期 / 协程安全
+- **位置**：`src/quic/QuicStream.cpp:121-127, 188, 779-788`；`src/quic/QuicConnection.cpp:659, 3089-3100`
+- **问题分析**：
+  - `QuicConnection::on_early_data_rejected()` 直接调用 `retire_stream(*early_stream)` -> `detach_from_connection()`，跳过 `close()`。
+  - `detach_from_connection()` 直接置 `conn_ = nullptr`，既未唤醒 `write_waiter_` 和 `recv_queue_` 的 `read_waiter_`，也未触发 `mark_send_aborted()`。
+  - 更严重的是，`WriteAwaiter::detach_from_connection_window()`（第 123 行）写成：
+    ```cpp
+    if (self.stream_ == nullptr || self.stream_->conn_ == nullptr || !self.peer_data_wait_link_.linked()) {
+        return;
+    }
+    self.stream_->conn_->cancel_peer_data_wait(self);
+    ```
+    一旦 `conn_` 已置空，即使超时/析构触发 `detach()` 也直接跳过 `unlink_self()`，使已销毁/完成的 `WriteAwaiter` 节点残留于 `QuicConnection::peer_data_wait_anchor_`，在 `~QuicConnection()` 触发断言失败或野指针访问。
+  - 此外，`~QuicStream()` 缺少 `FIBER_ASSERT(write_waiter_ == nullptr);`。
+- **修复建议**：
+  1. `detach_from_connection_window()` 仅判断 `if (self.peer_data_wait_link_.linked()) self.peer_data_wait_link_.unlink_self();`（无需访问 `conn_`）。
+  2. `detach_from_connection()` 在置空 `conn_` 前唤醒 `write_waiter_`、停止/唤醒未完成的 `recv_queue_` 并调用 `mark_send_aborted()`。
+  3. 在 `~QuicStream()` 补加 `FIBER_ASSERT(write_waiter_ == nullptr)`。
+
+---
+
+### 1.6 `QuicUdpEndpoint::start()` 忽略 `io_pump_again_` 导致永久读死锁
+- **类别**：生命周期 / 死锁
+- **位置**：`src/quic/QuicUdpEndpoint.cpp:561-583, 895-914`；`src/net/detail/DatagramFd.cpp:745-748`
+- **问题分析**：
+  `sync_socket_callbacks()` 在 `socket_->read_ready()` 为 `true` 时**不会注册读回调**，仅置 `read_ready_ = true; io_pump_again_ = true;` 依赖调用方启动 pump。但 `start()` 调用 `sync_socket_callbacks()` 后仅检查 `if (send_scheduler_.has_work() && !write_blocked_)`，完全未检查 `io_pump_again_`。若 `start()` 前调用过 `recv_once()`（令 `rwfd_` 保持 `Ready`），端点会陷入“未注册读回调且无 pump 调度”的永久读挂起。
+- **修复建议**：
+  在 `start()` 中改为 `if (io_pump_again_ || (send_scheduler_.has_work() && !write_blocked_)) { io_pump_again_ = false; schedule_io_pump(); }`。
+
+---
+
+### 1.7 `QuicUdpEndpoint::build_send_datagram` 缺失 `rollback_encoded()` 孤立 `sending_frames`
+- **类别**：生命周期 / 状态一致性
+- **位置**：`src/quic/QuicUdpEndpoint.cpp:2320-2326`
+- **问题分析**：
+  多级别合包循环中，若前一级别（如 Initial）已将帧移入 `sending_frames`，下一级别调用 `generate_ack_frame_into_pending()` 失败（例如 `NoMem`）时直接 `return std::unexpected(...)`，漏掉了其他所有错误分支都执行的 `rollback_encoded()`；同时 `generate_ack_frame_into_pending()` 在检查 `keys.ready()` 和 `min_packet_len` 之前执行，可能浪费 `IoBuf` 或遗留陈旧 `ack_frame`。
+- **修复建议**：
+  将 `keys.ready()` 与 `min_packet_len` 检查前置到 `generate_ack_frame_into_pending()` 之前，并在其失败分支补齐 `rollback_encoded()`。
+
+---
+
+### 1.8 `QuicQlogAsyncWriter::submit_close` / `stop` 并发关闭 FD 引发 FD 复用串写与 Chunk 永久泄漏
+- **类别**：并发安全 / 生命周期 / 内存泄漏
+- **位置**：`src/quic/QuicQlogFileSink.cpp:213-228, 270-338, 340-393, 530-534`
+- **问题分析**：
+  1. **并发 `::close(fd)` 与 `::write(fd)` 竞态**：`stop()` 在锁内设置 `stopping_ = true` 后解锁并 `worker_.join()`。此时后台 `writer_loop()` 仍在批量写出该 `fd` 的历史 chunk；若并发到达 `submit_close()`，它看到 `stopping_ == true` 后置 `run_inline = true`，在调用线程立即 `write_all_fd(fd)` 并 `::close(fd)`。后台线程仍在对同一 `fd` 执行 `::write()`，不仅乱序/报 `EBADF`，在 Linux 立即复用 fd 号时会把 QLog JSON **写入无关业务 socket/文件**。
+  2. **停机后 16 KiB Chunk 永久泄漏**：`stop()` 在 join 后清空 `free_head_`；此后任何 `submit_chunk`/`submit_close` 看到 `stopping_ == true` 仍将非临时 chunk 挂回 `free_head_`，析构再次调 `stop()` 因 `if (stopping_ && !worker_.joinable()) return;` 直接返回，永久泄漏。
+  3. **析构顺序无断言**：`~QuicQlogDirectoryFactory()` 未断言 `active_traces_.load() == 0`，先于连接销毁将造成 `async_writer_`/`&active_traces_` 悬垂 UAF。
+- **修复建议**：
+  在 `worker_` 未退出前，禁止 `submit_close()` 绕过队列直接 `::close(fd)`（仍按 FIFO 投递给 `writer_` 顺序收尾，或仅允许在 `worker_` 已退出后 inline close）；`stopping_` 且 `worker_` 已退出后直接 `delete` 归还的 chunk，析构中无条件释放 `free_head_`；在 `~QuicQlogDirectoryFactory()` 增加 `FIBER_ASSERT(active_traces_.load(std::memory_order_acquire) == 0)`。
+
+---
+
+### 1.9 `QuicPathManager::arm_validation_timer` 每包推迟到期定时器导致路径验证/PMTUD 饿死
+- **类别**：生命周期 / 正确性 / CPU
+- **位置**：`src/quic/QuicPathManager.cpp:736-772`；`src/quic/QuicUdpEndpoint.cpp:2050`
+- **问题分析**：
+  `handle_receive_result()` 在**每个收到的数据报**后都会调用 `connection.paths().arm_validation_timer()`。该函数无条件 `cancel()` 已在堆中的 `validation_timer_entry_`，再将 `left = path.expires - now` 钳制为 `>= 1ms` 并重新 `post_at(now + left)`。当某条路径已到达超时点（`path.expires <= now`），只要连接持续收包（>1 pkt/ms），定时器就会被不断取消并推迟到 `now + 1ms`，`on_validation_timer` **永远无法触发**，彻底饿死路径验证超时与 PMTUD 探测。
+- **修复建议**：
+  在 `QuicPathManager` 中缓存当前已武装的绝对超时 `armed_expires_` 与活跃非 Idle 路径计数：无非 Idle 路径时 O(1) 返回；已武装且新最早超时 `>= armed_expires_` 时直接返回不重插；仅在出现更早超时或原路径被释放/变 Idle 时更新堆；已过期（`earliest <= now`）应投递 `loop_.now()`（0 延迟）而非 `+1ms`。
+
+---
+
+### 1.10 包内/合包间路径槽位失效与 `find_path_by_remote_cid_sequence` 漏改 `active_` CID
+- **类别**：生命周期 / 正确性
+- **位置**：`src/quic/QuicPacketProcessor.cpp:312-318, 561-681, 1034-1059`；`src/quic/QuicPathManager.cpp:145-189`；`src/quic/QuicConnection.cpp:3337-3368`
+- **问题分析**：
+  1. **槽位中途被释放**：`process_decoded_packet` 开头绑定 `result.path = *bound_path`，随后帧循环中若 `NEW_CONNECTION_ID` 的 `retire_prior_to` 触发 `retire_remote_connection_id` -> `path_manager_.free(*path)`，该槽位被析构并重建为 `allocated=false`。但帧循环后续的 `PATH_CHALLENGE`、握手验证（`result.path->validated = true`）、迁移、以及合包尾包对 `aggregate.validated_path` 的使用均未复核该槽位是否仍存活且 `seqnum` 匹配。
+  2. **迁移后 CID 退役漏改活跃路径**：当迁移复用原 CID 时，`paths_[0]`（`Backup`）与 `paths_[1]`（`Active`）共享同一 `remote_connection_id_sequence`。`find_path_by_remote_cid_sequence()` 只返回第一个命中的 `paths_[0]`，`retire_remote_connection_id` 判定 `path != active_` 后仅释放 `paths_[0]` 就发出 `RETIRE_CONNECTION_ID`，**导致 `active_` 继续使用已退役的 DCID**（违反 RFC 9000 §5.1.2）。
+- **修复建议**：
+  1. 在 `retire_remote_connection_id` 中优先检查 `active_` 是否绑定该 `sequence`，若是则换绑新 CID 并释放同序非活跃路径；否则释放所有绑定的非活跃路径。
+  2. 在 `process_decoded_packet` / `quic_process_datagram` 中记录绑定时的 `path->seqnum`，在帧循环后与 `quic_apply_receive_result` 前核验 `path->allocated && path->seqnum == bound_seqnum`。
+
+---
+
+### 1.11 `noexcept` 函数内调用可抛异常 STL API（OOM/线程失败触发 `std::terminate()`）
+- **类别**：生命周期 / 异常安全（违反仓库禁用异常规范）
+- **位置**：
+  - `src/quic/QuicUdpEndpoint.cpp:529-536, 545-549, 613`（`QuicUdpEndpoint::init_internal`）
+  - `src/quic/QuicTlsSession.cpp:565, 1147`（`init_client`, `handle_new_session_ticket`）
+  - `src/quic/QuicQlogFileSink.cpp:172-174`（`QuicQlogAsyncWriter` 构造函数）
+- **问题分析**：
+  1. `QuicUdpEndpoint::init_internal() noexcept` 使用 `std::make_unique` 分配 `socket_` 与 1.125 MiB 缓冲（OOM 抛 `std::bad_alloc` -> `std::terminate()`，随后的判空是死代码；且 `make_unique<uint8_t[]>` 强行 zero-fill 约 288 个内存页）。并且当 `socket_->bind()` 失败时调用 `close()`，因 `!initialized_ && !socket_->valid()` 在第 613 行直接早退，**导致 1.125 MiB 缓冲与 `server_admission_enabled_ = true` 在未初始化对象上泄漏**。
+  2. `QuicTlsSession::init_client() noexcept`（第 565 行 `hs->resumption_identity = session->identity`）与 `handle_new_session_ticket() noexcept`（第 1147 行 `state.identity.assign(...)`）均在 `noexcept` 中向 `std::vector` 分配内存。
+  3. `QuicQlogAsyncWriter(Options) noexcept` 直接构造 `std::thread`，`pthread_create` 失败时抛 `std::system_error` 直接崩溃。
+- **修复建议**：
+  - `QuicUdpEndpoint` 将 `socket_` 改为内联成员，收发缓冲用 `new (std::nothrow) std::uint8_t[N]`（不零初始化），并添加独立 `reset_init_state()` 彻底回滚失败的 `init_internal()`（同时重置全部 7 个统计计数）。
+  - `QuicTlsSession` / `TlsSessionState::identity` 改用 `mem::IoBuf` 或 `nothrow` 缓冲区。
+  - `QuicQlogAsyncWriter` 改为两阶段初始化 `bool start() noexcept`（内部用 `pthread_create`）。
+
+---
+
+### 1.12 其他 P0 协议与状态机缺陷
+| 编号 | 位置 | 缺陷详情与修复建议 |
+| --- | --- | --- |
+| **1.12a** | `src/quic/QuicUdpEndpoint.cpp:2619-2622`<br>`src/quic/QuicAckHandler.cpp:252-254`<br>`src/quic/QuicLossRecovery.cpp:265-270` | **`drop_ack_ranges()` 成为死代码**：`commit_send_datagram` 在入队 `sent_frames` 之前就把所有 `Ack`/`AckEcn` 帧提前 `release_frame` 了，导致 `QuicAckHandler` 中按已确认 ACK 裁剪旧区间的逻辑和 `QuicLossRecovery` 中丢 ACK 重发逻辑**永远不会触发**。任何丢包后 `ack_ranges` 永久饱和在 32 段，触发持续强制 ACK 与每包堆分配 `IoBuf`。<br>**修复**：在 `QuicPacketNumberSpace`（或紧凑 `QuicSentPacket`）中用 16 项环形记录 `{sent_pn, ack_largest}` 追踪发出的 ACK，在 `sent_pn` 被确认时调用 `drop_ack_ranges(ack_largest)`。 |
+| **1.12b** | `src/quic/QuicConnection.cpp:3481-3512`<br>`src/quic/QuicCongestion.cpp:115-127, 167-171` | **单一 `reset_packet_number_` 跨三空间导致 `in_flight` 永久泄漏**：路径迁移时 `reset_packet_number_` 设为 `Application.next_packet_number`（如 50），但随后若 Handshake 空间尚未丢弃并发送了 PN=6，`on_packet_sent` 会加 `in_flight`，而确认/丢包/丢弃时因 `6 < 50` 跳过扣减，永久抬高 `in_flight` 直至堵死发送。<br>**修复**：将 `reset_packet_number` 下沉到每个 `QuicPacketNumberSpace` 独立维护。 |
+| **1.12c** | `src/quic/QuicUdpEndpoint.cpp:1293-1324, 1769-1796` | **Stateless Reset 反射违反 RFC 9000 §10.3.3**：对处于 `Draining`/`Closing` 的连接再次收到重复的对端 Stateless Reset 时，`handle_peer_stateless_reset` 因 `!terminal_closing()` 为假而返回 `false`，导致 `process_datagram` 落入未识别短头分支并**回发 Stateless Reset**。<br>**修复**：匹配 token 且连接仍挂接即置 `matched = true`，仅用 `if (!terminal_closing())` 保护 `begin_draining()`。 |
+| **1.12d** | `src/quic/QuicTransportParamsCodec.cpp:404-415` | **`version_information` 角色校验反转**：注释写明“客户端的 Available Versions 必须包含 Chosen Version”，但第 406/413 行误判 `owner == QuicTransportParamOwner::Server`（`owner` 是发送方角色），导致服务端解析客户端参数时**完全跳过校验**。<br>**修复**：改为 `owner == QuicTransportParamOwner::Client`（或双端均强制非空且包含 Chosen Version）。 |
+| **1.12e** | `src/quic/QuicTlsSession.cpp:855-916` | **`finish_handshake()` 提前置 `result_taken_ = true`**：在 `take_engine_leftover`、`apply_peer_transport_params`、`on_early_data_accepted` 之前就设置了 `result_taken_ = true`。任一步骤失败后，`handshake_done()` 误返 `true`、`resumption_master_` 未擦除、`post_buf_` 未清空，后续 CRYPTO 误走后握手路径。<br>**修复**：将 `result_taken_ = true` 移至所有校验成功之后，失败路径清理 `resumption_master_`/`post_buf_` 并置 `handshake_failed_ = true`。 |
+| **1.12f** | `src/quic/QuicConnection.cpp:1379-1380`<br>`src/quic/QuicLossRecovery.cpp:30` | **3×PTO 关闭定时器与 `GracefulClosing` PTO 漏算 `max_ack_delay`**：`arm_close_timer()` 在 `publish_state(Closing/Draining)` 之后调用，传给 `quic_pto()` 的 `state_ == Established` 恒为 `false`，导致 3×PTO 始终漏加 `max_ack_delay`；`QuicLossRecovery.cpp:30` 在 `GracefulClosing` 态同样漏加。<br>**修复**：改用 `handshake_confirmed()`（及 `crypto_.application_write_ready()`）。 |
+
+---
+
+## 二、成员变量生命周期、所有权与资源滞留优化
+
+### 2.1 关闭/握手后瞬态对象与密钥未及时释放
+1. **非 TLS 告警关闭时滞留 ~64–72 KiB 握手引擎与 `post_buf_`**（`src/quic/QuicConnection.cpp:1162-1230`；`src/quic/QuicTlsSession.cpp:1019-1138`）
+   - `QuicTlsSession::engine_`（含 TLS 握手状态机、双 `TlsRecordCipher`、`local_transport_params[512]`、`peer_transport_params`、证书链 `TlsCredential`）仅在 `finish_handshake()` / `fail_terminal()` / 析构时释放。若握手阶段因空闲超时、对端 `CONNECTION_CLOSE`、Stateless Reset 或本地 `close()` 进入 `Closing`/`Draining`，这些大对象会在整个 3×PTO 窗口甚至外部持有 `Lease` 期间持续驻留。后握手致命错误分支也未调用 `post_buf_.clear()`（最高滞留 64 KiB）。
+   - **建议**：新增 `QuicTlsSession::release_on_close() noexcept`（销毁 `engine_`、清空 `post_buf_`、擦除 `resumption_master_`）并在 `enter_closing()`/`enter_draining()`/`detach_from_endpoint()` 调用；后握手错误分支立即 `post_buf_.clear()`。
+2. **`QuicConnection::initial_token_`（最高 16 KiB）全生命周期不释放**（`include/fiber/quic/QuicConnection.h:1241`）
+   - 客户端仅在发送 Initial 包期间使用 `initial_token_`，但丢弃 Initial 空间（`discard_packet_number_space(Initial)`）或关闭连接时从未置空，导致 `IoBuf` 一直持有到 `~QuicConnection()`。
+   - **建议**：在丢弃 Initial 空间及 `enter_closing()`/`detach_from_endpoint()` 时立即 `initial_token_ = {}`。
+3. **`enter_draining()` / `detach_from_endpoint()` 未归还 `QuicTransientCryptoBlock` 与释放密钥**（`src/quic/QuicConnection.cpp:1205-1230, 3599-3618`）
+   - `Draining` 状态不再收发任何包，`Detached` 连接可能仍被应用层 `Lease` 短暂持有，但 `crypto_.reset()` 未被调用，导致 5,960 B 瞬态密钥块未归还 `QuicCryptoBlockPool`、`previous_read_key`（592 B）未释放。
+   - **建议**：在 `enter_draining()` 与 `detach_from_endpoint()` 中释放瞬态加密块及 `previous_read_key`（在 `detach_from_endpoint()` 中直接 `crypto_.reset()`）。
+4. **`QuicUdpEndpoint::original_dcid_index` 握手完成后永不注销**（`src/quic/QuicUdpEndpoint.cpp:1190, 1725`）
+   - 服务端建连时将客户端原始 DCID 注册进 `dcid_tree_`，但直到连接彻底关闭才注销，长期将端点路由索引表体积放大 **+25%~33%**。
+   - **建议**：服务端在丢弃 Initial 密钥（首包认证 Handshake 或握手完成）时立即注销 `original_dcid_index`，`detach_from_endpoint()` 保留幂等兜底。
+5. **`QuicUdpEndpoint::close()` 滞留约 561 KiB 对象池内存**（`src/quic/QuicUdpEndpoint.cpp:604-642`）
+   - `close()` 释放了 `read_buffer_`/`send_buffer_`，却未清空 `output_frame_pool_`（最高 1,024×176 B ≈ 180 KiB）与 `crypto_block_pool_`（最高 64×5,960 B ≈ 381 KiB）。
+   - **建议**：为 `QuicCryptoBlockPool` 增加 `clear()`，在 `close()` 中当 `external_connections_alive_ == 0` 时清空两个对象池。
+6. **`discard_packet_number_space` 清理不彻底 & `generate_forced_ack` 错误路径泄漏帧**（`src/quic/QuicPacketProcessor.cpp:147-192`；`src/quic/QuicPacketNumberSpace.cpp:71-73, 174-189`）
+   - `release_frame` 对 `&ack_frame` 直接返回不释放 `ack_frame.data`（`IoBuf`），`discard_packet_number_space` 也未调 `space.ack_frame.reset()` 且未清空 `largest_acked_packet_number`/`largest_range`/`ack_range_count`/`pto_probe_time`（使 `quic_detect_lost` 无法快速跳过已丢弃空间）；`generate_forced_ack` 在 `quic_prepare_ack_frame` 失败时未释放从池中分配的 `frame`。
+   - **建议**：补齐错误释放、`ack_frame.data.reset()` 及空间丢弃后的全量字段复位。
+7. **1-RTT 前向安全与密钥擦除漏洞**（`include/fiber/quic/QuicConnection.h:327-333`；`src/quic/QuicConnection.cpp:83, 104, 347-354`）
+   - `quic_derive_next_read_key()` 派生出下一代读密钥后，当代 `application_.read_secret`（48 B）不再被任何代码读取却持续保留在内存中，削弱 RFC 9001 §6.5 前向安全性；此外 `QuicPacketProtectionKeys` 移动构造/赋值用 `EVP_AEAD_CTX_zero`（`memset`）而非 `OPENSSL_cleanse`，LTO 下可能被死存储消除。
+   - **建议**：将 `read_secret` 与 `next_read_secret` 合并为单一槽位（原地更新，立省 49 B/连接），移动操作改用 `OPENSSL_cleanse`。
+
+### 2.2 回调重入、流控与边缘生命周期缺陷
+1. **`QuicUdpEndpoint::shutdown()` / `fail_io()` 同步回调重入导致迭代器失效或 UAF**（`src/quic/QuicUdpEndpoint.cpp:595-598, 680-683`）
+   - `shutdown()` 在调用 `connection->close_immediately()`（触发同步 `on_state_change`）**之后**才取 `connections_.next_of(*connection)`；若回调调用 `remove_connection()`，循环提前终止并令 `co_await hosted_.join()` 永久挂起。
+   - `fail_io()` 先调 `close_immediately()` 再调 `force_detach_connection(*connection)`；若 `on_state_change(Closing)` 已 detach 并释放最后一个 lease，第二次调用即 UAF。
+   - **建议**：`shutdown()` 提前缓存 `next`；`fail_io()` 持有局部 `QuicConnection::Lease`（或直通 `Closed`，跳过在已关闭调度器上入队 CC 帧和武装定时器）。
+2. **`QuicStreamTable::clear()` 析构回调窗口暴露悬空 `Bucket::stream`**（`src/quic/QuicStreamTable.cpp:27-40`）
+   - `clear()` 先 `Lease::reset()`（调用 `on_destroy_`）后才清零 `buckets_[i]` 和 `size_`/`bucket_count_`。
+   - **建议**：先 `std::exchange`/`std::move` 接管 `buckets_` 并清零成员，再逐个 detach 和 release。
+3. **`QuicStream::try_write(mem::IoBufChain &)` 在 `Invalid` 时静默丢弃调用方前缀数据**（`src/quic/QuicStream.cpp:339-383`）
+   - 第 364 行先执行 `chain.take_prefix(append_bytes, prefix)` 截走数据，随后第 371 行若因 `fin_appended_` 返回 `Invalid`，局部 `prefix` 析构导致调用方数据丢失（同时整个流程遍历了 3 次链表）。
+   - **建议**：为 `QuicStreamSendQueue::try_append_chain` 增加 `max_bytes` 参数并前置检查 `can_append()`，一次遍历完成截取与入队。
+4. **连接级接收流控 `MAX_DATA` 按收包推进而非应用消费推进**（`src/quic/QuicConnection.cpp:2305-2306, 4060-4085`；`src/quic/QuicStreamRecvQueue.cpp:248-253`）
+   - `recv_stream_frame()` 在数据刚入接收队列后立即 `commit_recv_data_delta()` 并调 `maybe_extend_recv_data_flow_control()`，导致即使应用层停止读取，`MAX_DATA` 也会不断自动推高至 `kMaxVarint`（完全丧失连接级背压，只能依赖 `recv_storage_budget_` 硬拒绝丢包）。
+   - 同时 `QuicStreamRecvQueue::should_extend_max_stream_data()` 未检查 `has_final_size_`，在已收到 FIN 后仍可能发出多余的 `MAX_STREAM_DATA`（RFC 9000 §4.1 建议禁止）。
+   - **建议**：仅在应用通过 `try_read`/`read`/`stop_read` 实际消费字节（或 `recv_reset` 跳过剩余字节）时累加 `recv_data_consumed_` 并触发 `maybe_extend_recv_data_flow_control()`；在 `should_extend_max_stream_data()` 增加 `if (has_final_size_) return false;`。
+5. **非致命帧错误波及整包/合包状态**（`src/quic/QuicPacketProcessor.cpp:518-520, 1036-1038`）
+   - 已退役流上收到乱序 `STREAM_DATA_BLOCKED` 直接返回 `Invalid`，中止包内剩余帧解析并丢弃该包 ACK；合包中第 2 包在 `process_decoded_packet` 失败时，未像前序所有错误分支那样检查 `if (has_good_packet) return aggregate;`，导致第 1 包的 `handle_receive_result()` 被跳过（新建连接时甚至直接 `force_detach_connection` 误杀连接）。
+   - **建议**：忽略已关闭流的 `STREAM_DATA_BLOCKED`；在 `quic_process_datagram` 中若 `has_good_packet && !conn.closing()` 则返回 `aggregate`。
+6. **PMTUD 与路径状态清理漏洞**（`src/quic/QuicPathManager.cpp:145-180, 208-230, 480-487, 581-689, 799-828`）
+   - `expire_mtu_discovery()` / `handle_mtu_ack()` 未清理残留的未发 `Ping` 探测帧；`expire_mtu_delay()` 中的 `for (;;)` 循环在 `queue_mtu_probe_frame` 返回 `false` 时会空转二分破坏 `path.max_mtu`；`set_active()` 未更新 `congestion().mtu = path.mtu`；`free()` 释放非 Idle 路径后未重设验证定时器；`on_validation_timer()` 在 `NoViablePath` 关闭连接后仍继续遍历剩余路径；`QuicPath::mtu_packet_numbers` 默认初始化为 `0`（合法包号）而非 `kUnsetPacketNumber`。
+7. **构造期不变量与冗余可空指针**：
+   - `QuicUdpEndpoint::socket_`（`unique_ptr`）、`QuicHandshakeGate`/`QuicLocalStreamGate` 的 `connection_`/`gate_`（可空裸指针）、`QuicConnection::destroy_owner_`/`on_destroy_`（与 `options_` 内同名字段完全重复）均可在构造期确立非空引用或消除重复。
+
+---
+
+## 三、CPU 热点性能优化
+
+### 3.1 热路径巨额栈清零与冗余批发送轮次（单包最高节省 >50 KiB `memset`）
+1. **QLog 关闭时每包仍清零 8,704 B 栈数组**（`src/quic/QuicUdpEndpoint.cpp:2591-2609`；`src/quic/QuicPacketProcessor.cpp:388-414`；`include/fiber/quic/QuicQlog.h:139-160`）
+   - `QuicQlogFrameSummary` 大小为 136 B，TX（`commit_send_datagram`）与 RX（`process_decoded_packet`）均无条件声明 `std::array<QuicQlogFrameSummary, 64> qlog_frames{};`（8.5 KiB，136 条缓存行），**即使 `qlog == nullptr` 也每包执行 8.5 KiB `memset`**（200k pps 下约 1.7 GB/s 纯浪费内存写）。
+   - **优化**：将 `QuicQlogFrameSummary` 的 15 个互斥 `uint64_t` 改为 `union`（136 B → 64 B）；将帧暂存数组移至 `QuicQlogTrace` 或 `thread_local` 且仅在 `if (qlog != nullptr) [[unlikely]]` 时按需写入，零栈清零；顺带修复超过 64 帧未置 `frames_truncated` 的问题。
+2. **`QuicSendScheduler::flush_connection` 与 `DatagramFd` 每批 ~30–50 KiB 栈清零**（`src/quic/QuicSendScheduler.cpp:275-278, 327, 347-357`；`src/net/detail/DatagramFd.cpp:571-574, 645-648`）
+   - `flush_connection()` 每轮外层循环清零 `datagrams[64]`（18.9 KiB，128 次 `SocketAddress()`）+ `specs[64]`（5.6 KiB，仅 GSO 失败回退才用！）+ `messages`（6.1 KiB），再调用 `try_send_packets()` 清零 `mmsghdr`/`iovec`/`sockaddr_storage`/`controls[64]`（20.5 KiB）——**发单个 ACK 或单个 GSO super-packet 也要清零 ~51 KiB 栈并调 384 次构造函数**。
+   - 收包侧 `DatagramFd::try_recv_packets(slots, 16)` 每次清零 19.5 KiB（75% 空间从未用过），短批后再探一次 `EAGAIN` 总计清零 **39 KiB** 才收 1 个包。
+   - **优化**：
+     - 将复用 `datagrams`/`messages` 移入 `QuicSendScheduler` 成员（单线程 `loop_` 非重入），按实际 `0..datagram_count-1` 初始化；移除热路径 `specs[64]`，仅在 GSO 失败回退时现场填充；
+     - `messages.count == 1`（包含所有单包和所有单 GSO super-packet）直走 `socket_->try_send_packet(messages.specs[0])` 跳过 `mmsghdr[64]`；
+     - `DatagramFd` 仅初始化前 `count` 项（或使用可复用批缓冲），短批确认 `EAGAIN` 用单包探测。
+3. **每次 Paced / CWND 满批都多空跑一轮 `flush_connection()`**（`src/quic/QuicSendScheduler.cpp:316-345, 397-416`）
+   - 批量发送完 `datagram_count` 个包后，即使已明确因 `pacing_delayed` 或 `Blocked` 退出内层循环，外层 `for (;;)` 仍会无条件多跑一轮（重做栈清零、`make_build_state`、`quic_pacer_check`、`build_send_datagram`）才发现 `datagram_count == 0` 并挂起 pacing 定时器。
+   - **优化**：在 `sent_count == datagram_count` 且 `pacing_delayed || terminal_status != Encoded` 时直接 `remove(connection)`、武装 pacing 定时器并返回。
+
+---
+
+### 3.2 Timer 二叉堆高频抖动（批内 64× / 每包 4× `cancel + post_at`）
+- **位置**：`src/quic/QuicUdpEndpoint.cpp:2042-2051, 2671-2674, 2696-2699`；`src/quic/QuicConnection.cpp:1334-1349, 1607-1625, 1681-1730`；`src/quic/QuicPathManager.cpp:736-772`
+- **问题分析**：
+  - **TX 批内**：`QuicSendScheduler::flush_connection()` 连续调最多 64 次 `commit_send_datagram()`，每次都调用 `on_ack_eliciting_packet_sent()` 与 `arm_loss_detection_timer()`，在同一 `loop_.now()` 上重复执行 **最多 64 次 `O(log T)` 堆删除+重插** 与 64 次 `quic_loss_detection_timer()` 扫描。
+  - **RX 逐包**：`handle_receive_result()` 每收 1 个包都无条件对 `idle_timer_entry_`、`keepalive_timer_entry_`、`loss_timer_entry_`、`validation_timer_entry_` 执行 `cancel + post_at`（即使 16 包 `recvmmsg` 批次共享完全相同的 `loop_.now()`、即使未收到 ACK、即使 30s 空闲超时无需毫秒级刷新）。
+- **优化建议**：
+  1. 将 `on_ack_eliciting_packet_sent()`、`arm_loss_detection_timer()`、`qlog->maybe_emit_recovery_metrics()` 从 `commit_send_datagram()` 下沉到 `finish_send_batch()`（每批 1 次替代 64 次）。
+  2. 对 `idle_timer` / `keepalive_timer` 采用**惰性时间戳（timestamp-on-packet + fire-time re-arm）**：收发包仅写 `last_activity_ = loop_.now()`（O(1)），定时器触发时若 `now - last_activity_ < timeout` 再按剩余时长重插（将每包 `O(log T)` 堆操作降为 1 条 `mov` 指令）。
+  3. 对 `loss_timer` 缓存已武装的 `(mode, deadline)`，deadline 未变化时跳过堆操作；RX 未处理 ACK 且未触发 PTO 状态变化时跳过 `arm_loss_detection_timer()`。
+
+---
+
+### 3.3 ACK 处理、发送队列与重组器算法退化（`O(BDP²)` / `O(N²)`）
+1. **`QuicAckHandler::handle_ack_range` 反向遍历 `sent_frames` 导致 `O(BDP²)`/RTT**（`src/quic/QuicAckHandler.cpp:192-215, 306`）
+   - `scan_cursor` 永远从 `sent_frames.back()`（最新在途包）开始向 `front()`（约 1 RTT 前发出的待确认包）逐节点追指针；过期/重复 ACK 也会从尾扫到头。在 1 Gbps / 100 ms RTT（~10,000 个在途包）下单 ACK 追逐上万个随机堆指针，足以打满单核。
+   - **短期优化**：先 O(1) 判空及 `max_pn < front->packet_number`；单区间或目标更靠近 `front()` 时改为从 `front()` 正向扫描（常态 O(1)）。
+   - **架构优化**：配合 §4.2 改用连续环形 `QuicSentPacket` 缓冲区，实现 O(1) 偏移索引或 O(log N) 二分查找。
+2. **`QuicStreamSendQueue::mark_acked` / `mark_failed` 无早停且重复扫描 `ready_head_`**（`src/quic/QuicStreamSendQueue.cpp:352-438`）
+   - 链表严格按 `offset` 升序，但两函数均无 `if (cur->offset >= end) break;`，每确认一帧即遍历整条链表；随后 `mark_acked` 又从 `head_` 再次遍历重算 `ready_head_`（删除 `Inflight` 节点根本不可能改变 `ready_head_`！）。
+   - **优化**：两循环增加 `if (cur->offset >= end) break;`；删除 `mark_acked` 第 388–391 行冗余扫描；`mark_failed` 单遍维护 `first_ready` O(1) 更新 `ready_head_`，并支持向后与 `prev` 合并。
+3. **`QuicDataReassembler::insert` 缺少顺序追加快路径与 `OutOfOrderOnly` 冗余遍历**（`src/quic/QuicDataReassembler.cpp:56-236`）
+   - 99%+ 顺序到达数据仍走 `insert_cost()` + 主插入循环两遍扫描；`OutOfOrderOnly` 模式下第 84–93 行额外跑了 `contiguous_end_after_insert()` + 第二次 `insert_cost()`（数学上恒等于 `cost->bytes`！）。高乱序下（最高 4,096 个 extent）单链表退化至 O(N²)。
+   - **优化**：增加 `tail_ == nullptr || offset >= tail_end` 的 O(1) 顺序追加快路径；修复第 84–93 行冗余遍历；缓存 `insert_cost` 定位到的 `(prev, cur)` 避免二次从 `head_` 扫描；大 extent 场景可切换至仓库已有的 `IntrusiveRbTree`。
+
+---
+
+### 3.4 端点连接路由（RB-Tree → 随机种子哈希表）与抗 Hash-Flooding DoS
+- **位置**：`include/fiber/quic/QuicUdpEndpoint.h:239-245, 388-389`；`src/quic/QuicUdpEndpoint.cpp:1099-1181, 1235-1324, 1669, 1685`；`src/quic/QuicConnectionId.cpp:7-24`
+- **问题分析**：
+  1. `dcid_tree_` 使用 `IntrusiveRbTree` 但从未有序遍历。10k–100k 连接（40k–400k CID）下每包需 **16–20 次跨堆对象指针追逐**（LLC 缓存未命中）；且 `create_connection` + `register_connection_id` 对同一 DCID 查找 3 次。
+  2. `QuicConnectionId::from_bytes`（跨 TU）、`hash_stateless_reset_token`、`hash_stateless_peer` 全部使用**无种子确定性 FNV-1a**：
+     - 攻击者可构造碰撞的 16 B Stateless Reset Token 使 `reset_token_buckets_`（单向链表）在每包查表退化为 O(N)、在连接销毁/停机时摘链退化为 **O(N²)**；且 `handle_peer_stateless_reset()` 在 `reset_token` 数量为 0 时仍每未知短包读取尾字节并哈希。
+     - 攻击者交替 2 个 FNV-1a 碰撞 IP 即可每次驱逐 `stateless_rate_.peers[256]` 同一槽位，**完全绕过每 IP 限速**。
+- **优化建议**：
+  - `init_internal()` 用 `RAND_bytes` 生成每端点 128-bit 随机哈希种子。
+  - 将 `dcid_tree_` 替换为按 `max_connections` 动态定容的**侵入式哈希表**（`IntrusiveListHook` + 随机种子快速哈希 + 8 字节 `uint64_t` 快路径），将查重与插入合并为一次桶遍历；`QuicConnectionId::from_bytes` 内联至头文件并跳过尾部清零。
+  - `QuicStatelessResetTokenIndex` 改用 `IntrusiveListHook`（O(1) 摘链）+ 随机种子哈希 + `reset_token_count_ == 0` 快路径。
+  - `hash_stateless_peer` 混入端点随机种子消除双 IP 碰撞绕过。
+
+---
+
+### 3.5 收发包堆分配、原子 CAS、结构体大拷贝、重复查找与协程开销
+1. **`quic_decode_packet` 每包堆分配 `IoBuf` & 单 STREAM 帧双原子 CAS**（`src/quic/QuicPacketCodec.cpp:451-520`；`src/quic/QuicPacketProcessor.cpp:43-59, 452-477, 761`）
+   - 当前在去包头保护与 AEAD 验签**之前**就调用 `mem::IoBuf::allocate_trackable(packet.ciphertext_len)`（还多分配了 `pn_len` + 16 B AEAD tag），导致所有纯 ACK/控制包（占 RX 33–50%）及所有伪造包都执行 `operator new/delete`；`quic_process_initial_datagram`（第 761 行）甚至从未保留任何切片也走堆分配。
+   - 在最常见的“单包单 `STREAM` 帧”路径中，`retain_frame_data()` 对独占的 `decoded.payload` 调用 `retain_slice`（原子 `cmpxchg` 1→2）随后立刻析构（原子 `cmpxchg` 2→1），白做两次锁总线原子操作。
+   - **优化**：
+     - 维护端点/循环级可复用的可追踪 `IoBuf`：解密后若帧处理结束 `buf.unique()`（所有纯 ACK/控制/验签失败包），直接 `buf.clear()` 复用（**零堆分配**）；仅当 `STREAM`/`CRYPTO` 帧保留了切片时才补充新缓冲。
+     - 将 `decoded` 改为可变引用传入 `process_decoded_packet`：当 `STREAM`/`CRYPTO` 是包内最后一帧（`payload.empty()`）时，直接 `consume` + `uncommit` 后 `std::move(decoded.payload)`，彻底消除 2 次原子 CAS。
+     - 至少应把分配后移至 HP 解保护与 PN 解析之后，大小缩减为 `ciphertext_len - kAeadTagLength`。
+2. **每帧三重 `find_stream()` 查找 & 写入/切片多次多余原子 CAS & 未合并多段 STREAM**
+   - `QuicConnection::recv_stream_frame()`（第 2234、2242、2247→2174 行）与 `recv_reset_stream_frame()` 对同一 `stream_id` 连续调用 **3 次 `find_stream()`**；`QuicStreamTable::insert()` 经 `attach_stream` 后累计做 **3 次线性探测**。缓存一次指针与单次探测即可消除。
+   - `QuicStreamSendQueue::encode_stream_frame()`（第 284–286 行）对 `cur->buf` 调用 `retain_slice(0, actual_data)` 触发 2 次原子 CAS，改为 `cur->buf.uncommit(data_len - actual_data)` 可零原子操作就地截断；`QuicStream::try_write` / `try_append` 补加右值 `try_append(mem::IoBuf &&)` 并将合并判断前置到 `pool_->alloc()` 之前。
+   - `encode_stream_frame()` 当前单帧只读 1 个 `IoBufNode`，小块写（如 H3 帧头 + 小 body）会拆成多个 STREAM 帧和多个 `QuicOutputFrame`；利用 `mark_acked`/`mark_failed` 已支持跨节点区间的特性，合并编码连续 `Ready` 节点可显著减少帧头与 ACK 处理开销。
+   - `QuicStream::try_write(const void *, ...)` 对连续小写每次 `IoBuf::allocate`；可在 `tail_` 为独占 `Ready` 且有剩余可写空间时直接追加写入。
+3. **双层协程帧分配 & `await_ready()` 违背 `EventLoop::now()` 规范**
+   - `QuicStream::read()`（`QuicStream.cpp:229-247`）`co_await` 另一个协程 `recv_queue_.take()`，每次读（即便数据已就绪）触发 **2 次协程帧堆分配**；改为类似 `write()` 的单协程循环 + `ReadAwaiter` 可减半分配。
+   - `WriteAwaiter::await_ready()`（`QuicStream.cpp:59`）、`ReadAwaiter::await_ready()`（`QuicStreamRecvQueue.cpp:47`）、`QuicHandshakeGate::Waiter::await_ready()`（`QuicHandshakeGate.cpp:30`）均无条件求值 `std::chrono::steady_clock::now()`（即便无超时 `has_timer() == false`），既多余调用 `clock_gettime`，又与 `EventLoop::now()` 混用导致短超时误判。
+4. **`QuicPacketHeader` / `QuicInputFrame` 值拷贝、1-RTT TX 双缓冲与 Varint 编解码**
+   - `QuicPacketHeader` (176 B) 在 RX 路径被值拷贝 3 次，在 TX 路径被 `build_send_datagram` 与 `quic_encode_packet` 重复构造 2 次并重算 `payload_capacity`；`QuicInputFrame` (96 B) 每帧清零 64 B union 并值返回 104 B（`consumed` 全局无人读取）。改为引用出参 + 仅初始化活跃字段。
+   - 1-RTT 短头长度已知且 BoringSSL `EVP_AEAD_CTX_seal` 支持原地加密（`out == in`），可直接向 `datagram.data + header_len` 编码帧并原地 seal，免去经由 64 KiB `send_plaintext_buffer_` 的 L1d 缓存翻倍。
+   - `quic_parse_varint`/`quic_write_varint`/`quic_varint_len` 跨 TU 逐字节循环且每字节重复检查边界；`quic_create_output_frame` 测量/写入混写导致每字段算 2 次 `quic_varint_len`；ACK 区间在 `QuicTransportCodec` 与 `QuicAckHandler` 被解码 2 次。建议内联 Varint 编解码（1 字节快路径 + 2/4/8 字节 `memcpy` + `std::byteswap`）、帧类型表驱动 1 字节快路径、ACK 区间首遍仅按前缀位跳长度。
+5. **其余热路径冗余操作**
+   - `QuicLocalStreamGate::on_capacity_change()` / `on_state_change()` 空队列时仍每流开关做 2 次跨 TU `local_stream_attach_status()` 查询 -> 内联 `if (has_waiters())` 守卫。
+   - `QuicPathManager::find()` 线性扫描未优先检查 `active_`（迁移后每包白比对 `paths_[0]`），且与 `QuicPacketProcessor` 重复手写 `ip_address_equal()` 而非复用 `IpAddress::operator==`。
+   - `QuicPacketProcessor.cpp:699` 服务端每个 1-RTT 包无条件跨 TU 调 `discard_level(EarlyData)` -> 外层加 `if (conn.crypto().has_transient_block())`。
+   - `QuicSendScheduler.cpp:379-415` `sendmmsg` 部分发送后立即回滚并重新 AEAD 加密所有未发包去探测 `EAGAIN` -> 直接用已加密的尾部 `&messages.specs[sent_message_count]` 重试发送，遇错误再回滚。
+
+---
+
+### 3.6 Pacer、CUBIC 拥塞控制与 Loss Recovery 算法/数值优化
+1. **`QuicPacer` x87 `long double`、除法防溢出与批内 32× 重复计算**（`src/quic/QuicPacer.cpp:14-99, 117-159`；`src/quic/QuicSendScheduler.cpp:286-302`）
+   - `pacing_rate()` 用 `long double` 在 x86_64 触发遗留 x87 FPU 指令；`saturating_mul()` 用运行时 64 位除法检查溢出；`refill_budget()` 单次执行多达 7 次 64 位除法；且 `flush_connection()` 在批内每发 1 个 datagram 重复调 `quic_pacer_check()`（`now`/`window`/`rtt`/`mtu` 批内不变）。
+   - **优化**：用 `__uint128_t` 替代 `long double` 与手动拆段，用 `__builtin_mul_overflow` 替代除法防溢出；批内仅在开始时计算一次速率/容量，逐包只比较 `budget_bytes >= mtu`。
+2. **`QuicCongestion` 数值截断/过冲缺陷与每包冗余计算**（`src/quic/QuicCongestion.cpp:86-88, 123-165, 213-258`；`src/quic/QuicAckHandler.cpp:221`）
+   - `handle_ack_range()` 对每个确认包都调用 `quic_oldest_sent_time()` 扫描 3 个空间，而该函数仅在 `now < cg.recovery_start` 时才用到（几乎永不触发）。
+   - 拥塞避免阶段每确认一包做 5 次 64 位除法重复算同一 `w_cubic`。
+   - **`w_est` 截断归零**：`mtu * packet_len * 9 / 17 / cg.window` 在 `cwnd > 762 KB`（1200 B MTU）或 `> 1.15 MB`（1472 B MTU）时整除为 `0`，TCP 友好区完全冻结。
+   - **`cubic_time` 过冲**：固定初值 `x = 5000` + 最多 10 次 Newton 迭代（22 次除法），在高 BDP（`w_max - window >= 30 MB`）下发散过冲近 2×，且大损失下 `static_cast<int64_t>(w_max - window) * cc` 存在有符号溢出风险。
+   - **RTT EWMA 冻结**：`avg_rtt += (adjusted / 8) - (avg_rtt / 8)` 两侧分别整除截断，落入同一 8ms 桶即停止收敛，`rttvar` 无法衰减到 3ms 以下。
+   - **优化**：惰性计算 `oldest_sent_time`；按 ACK 帧批量/缓存 `w_cubic` 与 `cubic_cc`；为 `w_est` 保留定点数余数；用 `std::cbrt` 或 `1ULL << (std::bit_width(v) / 3)` + 3 次迭代替代 `cubic_time`；RTT 改用微秒或 8×/4× 定点存储。
+3. **`QuicLossRecovery` 循环内陈旧阈值与 `pto_backoff` 有符号溢出 UB**（`src/quic/QuicLossRecovery.cpp:33-47, 199-215, 359-401`）
+   - `quic_detect_lost` 仅在循环外算一次 `packet_threshold`，随 `front` 推进后遗漏同批丢包，引发额外的 0 延迟 timer 周期；
+   - `pto_backoff` 饱和到 `INT64_MAX` 后与 `pto_anchor` 相加触发有符号溢出 UB，回卷为负并被钳制为 `0`，引发无限 0 延迟 PTO 自旋；
+   - `quic_loss_detection_timer` 在 `has_lost` 已为 `true` 时仍对后续空间计算被丢弃的 PTO，且未按 RFC 9002 §6.2.1 门控握手确认前的 Application PTO。
+   - **优化**：循环内更新 `packet_threshold`；`pto_backoff` 用 O(1) 移位并封顶（如 24h）；提取 `loss_threshold` 到循环外，`has_lost` 为真时跳过 PTO 计算。
+
+---
+
+### 3.7 加解密上下文复用、抗 Initial 洪水、UDP 收发缓存冲突与 QLog 性能
+1. **未缓存的静态密钥 `EVP_AEAD_CTX` / `HMAC_CTX` 与多余 SHA-1**（`src/quic/QuicToken.cpp:15-38, 66-118`；`src/quic/QuicCrypto.cpp:286-341`；`src/quic/QuicUdpEndpoint.cpp:1326-1352`）
+   - `QuicToken` 每次加/解密都初始化并清理一次 AES-256-GCM `EVP_AEAD_CTX`（且 `validate_initial_address` 在限速之前执行），并用 SHA-1 哈希 6–18 B 的 IP/Port（本身已在 GCM 加密内，零增益反膨胀 13 B）；`quic_create_retry_integrity_tag` 对 RFC 常量 `retry_key` 每次重建 `EVP_AEAD_CTX` 并清零 1.5 KiB 栈；`create_stateless_reset_token` 每次调用 one-shot `HMAC()` 重算 ipad/opad。
+   - **优化**：在 `QuicUdpEndpoint` 预初始化 `address_validation_key` 的 `EVP_AEAD_CTX` 与 `stateless_reset_secret` 的 keyed `HMAC` 状态；全局静态缓存 v1/v2 两个只读 Retry `EVP_AEAD_CTX`；Token 改直接编码原始 IP(+Port) 去掉 SHA-1。
+2. **未认证 Initial 包先建连后验签（默认 `retry = false` 下的 DoS 放大）**（`src/quic/QuicUdpEndpoint.cpp:1663-1743, 1946-1989`）
+   - 每个伪造 >=1200 B Initial 包都会走完 `RAND_bytes` → 分配 `QuicConnection` + 应用包装 → 插入 2 个路由节点 → 分配 `QuicTransientCryptoBlock` 并派生双向密钥 → 堆分配 `IoBuf` → AEAD 失败再全部销毁。
+   - **优化**：建连前先在栈上仅派生客户端读 Initial 密钥，借 `send_plaintext_buffer_` 完成解密与帧语法预检，通过后再构造 `QuicConnection` 并移交读密钥；`encode_invalid_token_close_packet` 直接向栈缓冲写静态 reason 字符串，去掉 `IoBuf` 堆分配。
+3. **`read_buffer_` 64 KiB 2^N 步长导致 L1d 组冲突 + 缺少 `UDP_GRO`**（`include/fiber/quic/QuicUdpEndpoint.h:35-39`；`src/quic/QuicUdpEndpoint.cpp:530-540`）
+   - 16×65,536 B = 1 MiB 按精确 64 KiB 步长切片，全部 16 个槽位映射到 32–48 KiB L1d 缓存的**完全相同 cache set**，批量 `recvmmsg` 引发严重 L1d/L2 冲突淘汰；而当前未支持 `UDP_GRO`，普通 1,200–1,500 B 互联网报文白白浪费 ~98% 内存。
+   - **优化**：槽位步长加 64 B 错位打破 2^N 组冲突；支持配置单槽容量，并实现 Linux `UDP_GRO` 让 64 KiB 槽位真正承载 40+ 个聚合包。
+4. **QLog 开启期的阻塞 I/O、虚调用与跨核锁争用**（`src/quic/QuicQlog.cpp:514-577, 675-974`；`src/quic/QuicQlogFileSink.cpp:254-267, 463-474, 569-586`）
+   - **EventLoop 线程阻塞 `::open()`**：即使 `async_writer = true`（且当前默认是同步阻塞的 `false`！），建连时仍在 EventLoop 线程同步 `::open(O_CREAT|O_TRUNC)`，且同 ODCID 会截断覆盖已有文件。
+   - **每次正常关闭分配 16 KiB `Chunk`**：`QuicQlogTrace::close()` 先 `flush()` 置空 `current_chunk_`，再 `destroy()` -> `submit_close(fd, nullptr)` 每次都 `new Chunk{}`（16,424 B + 16 KiB `memset`）只为传一个关闭信号。
+   - **JSON 序列化重开销**：经由 `json::Generator` 虚接口输出，单个 `packet_sent` 产生 **~110+ 次虚调用** 并逐字节扫描常量 ASCII 键转义；`QuicTime` 本身是整数毫秒，却先 ×1000 再 /1000.0 转 `double` 走 Ryu 浮点格式化。
+   - **跨核争用 & 双锁**：`seen_connections_.fetch_add(1)` 在每条新连接上跨核打爆共享缓存行；切块先 `submit_chunk` 再 `acquire_chunk` 连续加锁两次，后台写未用 `writev()` 合并同 fd 连续块。
+   - **优化**：默认开启 `async_writer` 并将 `::open()` 下沉到异步写线程（文件名附带单调序号防碰撞）；拆分 32 B `OpNode` 处理 close 哨兵并合并 `flush+close`；将 `QuicQlogTrace` 改为直接内联 buffer JSON 写入器（整数定点时间 + 整数 RTT）；采样计数改 `thread_local` + `alignas(64)` 分离只读/可变原子；新增 `submit_and_acquire_chunk()` 与 `writev()` 批写；修复 `kQuicQlogFramesTailReserve`（160 B < 最坏 `AckEcn` 286 B）导致的整条事件丢弃。
+
+---
+
+## 四、内存占用与结构体布局优化
+
+### 4.1 `QuicConnection` 内存瘦身（9,776 B → ~4,600–5,200 B，约降 ~47%–53%）
+在 10 万并发连接下，当前仅 `QuicConnection` 本体就消耗 **~932 MiB**（不含应用对象与流）。通过生命周期分层（分离握手瞬态与稳态）和字段压缩，可显著降低常驻内存：
+
+| 优化项 | 当前占用 | 建议方案 | 单连接节省 |
+| --- | ---: | --- | ---: |
+| Initial + Handshake `QuicPacketNumberSpace` | 2,048 B | 仿照 `QuicTransientCryptoBlock`，迁入端点池化的 `QuicTransientPacketSpaces`，两空间丢弃后归还池 | **~2,040 B** |
+| `QuicApplicationCrypto` 预派生 `next_read_key` + 冗余 `read_secret` | 641 B | 合并 `read_secret`/`next_read_secret`（-49 B）；`next_read_key`（592 B）视安全策略可评估按需/池化或独立冷块（99.99% 短连接从不触发 Key Update） | **49–633 B** |
+| `QuicConnection::options_` 重复与握手字段 + 零散握手成员 | ~760 B | 移除与 `QuicConnection` 重复的 `destroy_owner_`/`on_destroy_`/`local_addr`/`remote_addr`；将 `remembered_peer_transport_`(96 B)、`version_negotiation_list_`(40 B)、握手期 CIDs(160 B)、`early_*`(24 B) 迁入握手瞬态块 | **~380–450 B** |
+| `QuicPathManager` 内联 3 路径 + `QuicPath` 内部膨胀 | 824 B | `QuicPath` 窄化 `mtu`/`mtud`/`max_mtu` 为 `uint16_t`、`tries` 为 `uint8_t`、合并 `challenge[2][8]`→`[8]`、删除死字段 `mtu_unvalidated`/`used`、重排对齐（248 B→200 B，-144 B）；若仅内联 1 条主路径、额外路径按需池化可再省 400 B | **144–544 B** |
+| `QuicConnectionIdIndex`(4×) + `QuicStatelessResetTokenIndex`(8×) | 608 B | RBTreeHook (32 B) → `IntrusiveListHook` (16 B)（-64 B）；ResetToken 用 `IntrusiveListHook` + `container_of` 省掉 `token*` 与 `linked` padding（-64 B）；`QuicConnectionId` 非本地索引无需携带 8 B `hash_` | **128–200 B** |
+| 8 个 `EventLoop::TimerEntry`（含 `QuicPathManager`） | 448 B | 将低频互斥连接级定时器（`idle` / `close` / `keepalive` / `key_update_discard`）复用 1–2 个统一调度入口 | **112–168 B** |
+| `QuicTlsSession` 服务端死字段 | 216 B | 将客户端专用 `resumption_master_`(56 B) + `post_buf_`(48 B) 放入客户端后握手堆/槽位；用 `HandshakeBase*` 替代 `std::variant` | **~112 B**（服务端） |
+| `QuicDataReassembler` 布局与字段收窄（Application 空间） | 104 B | `max_active_extents`/`active_extent_count`/`compact_min_backing_capacity` 改 `uint32_t` 并重排对齐（104 B→80 B） | **24 B**（未池化前 72 B） |
+| `QuicConnection` 零散 `bool`/小枚举字段重排 | ~40 B pad | 将第 1270–1306 行交错排列的 `bool`/`uint8_t`/`uint32_t` 集中紧凑排列 | **~32–40 B** |
+| **合计（稳态服务端连接）** | **9,776 B** | **分层池化 + 布局紧凑化** | **~3,020–4,230 B（31%–43%，含 `next_read_key` 冷化可达 ~50%）** |
+
+---
+
+### 4.2 在途包跟踪瘦身：`QuicSentPacket` 紧凑环缓冲替代 176 B `QuicOutputFrame`
+- **位置**：`include/fiber/quic/QuicFrame.h:233-286`；`include/fiber/quic/QuicPacketNumberSpace.h:77-81`；`src/quic/QuicFrame.cpp:11-40`
+- **现状问题**：
+  - 每个在途帧占用 176 B 独立堆节点（其中 40 B `IoBuf` 对 STREAM 帧全空、56 B union 绝大多数闲置、同包多帧重复保存包号/发包时间/ECN/路径序号），且 `QuicOutputFramePool` 上限仅 1,024（单条 10 MiB cwnd 高 BDP 流需 ~7,000 个在途包即瞬间穿透对象池触发每包 `new`/`delete`），每次归还还用 `destroy_at`+`construct_at` 全量清零 176 B。
+- **优化方案**：
+  - 将“发送中/已发送跟踪”与 `QuicOutputFrame` 解耦：每个活跃空间维护一个可自动缩容的 2^N 连续环形缓冲区，元素为 **64 B `QuicSentPacket`**（包号、发包时间、包长、路径序号、`ack_largest`、标志位 bitfield，加内联单 `STREAM` 范围 `{stream_id, offset, length, fin}` 覆盖 99% 数据包；罕见非 STREAM 可重传帧挂轻量侧表）。
+  - 收益：在途元数据体积降为 **1/2.75**、高 BDP 零堆分配抖动、极佳缓存局部性、并天然支持 O(1)/O(log N) ACK 查找。
+  - 同时将 `QuicFrameType` 从 `uint64_t` 改为 `uint8_t`、打包 `QuicOutputFrame` 标志位、`reset()` 跳过 56 B union 清零，对象池改为 32–64 帧 slab 分配。
+
+---
+
+### 4.3 `QuicStream` / `QuicStreamTable` / `QuicUdpEndpoint` / `QuicQlog` 内存优化
+1. **`QuicStream`（368 B → ~312 B，-15%）**：
+   - `QuicDataReassembler` 104 B → 80 B（-24 B）；
+   - `QuicStreamRecvQueue` 将 `stop_terminal_` (`uint16_t`) 与 4 个 `bool` 紧凑排列消除 8 B padding（-8 B）；
+   - `QuicStreamSendQueue` 删除与 `total_appended_bytes_` 恒等的冗余 `final_size_`（-8 B）；
+   - `QuicStream` 删除非 QLog 构建下写而不读的死成员 `recv_state_`（`recv_state()` 实际是从 `recv_queue_` 现算的！）并重排 `ref_count_`/`terminal_error_`/flags（-8~16 B）。
+2. **`QuicStreamTable` 滞回缩容与单遍早退遍历**（`src/quic/QuicStreamTable.cpp:161-172, 222-237`；`src/quic/QuicConnection.cpp:3089-3100`）：
+   - `QuicStreamTable` 只扩容不缩容，长连接短暂并发 10,000 流后会永久保留 512 KiB 桶数组，且 `for_each()` 永远扫满 `bucket_count_`；`on_early_data_rejected()` 更在死循环里反复重扫全表退化为 `O(K × bucket_count_)`。
+   - **建议**：`erase_at()` 增加滞回缩容（`bucket_count_ > 8 && size_ * 8 <= bucket_count_` 时折半重哈希，忽略 OOM）；提供支持提前停止或安全删除的遍历器。
+3. **`QuicUdpEndpoint`（26,856 B 内联 + 1.125 MiB 堆缓冲）**：
+   - `stateless_rate_`（8,224 B）仅服务端使用：客户端端点完全不分配；同时 `QuicStatelessPeerBucket` 用 `epoch == 0` 哨兵去掉 `bool occupied` 消除 7 B padding（32 B → 24 B，省 2 KiB）。
+   - `reset_token_buckets_`（16,384 B）与新 DCID 哈希桶数组按 `max_connections` 动态定容，小客户端不再浪费 16 KiB，大服务端也不再桶过载。
+   - `QuicPacketHeader`（176 B → 168 B）与 `QuicClientCacheKey`（88 B → 80 B）重排字段消除内部 padding。
+4. **`QuicQlogTrace` 与 `QuicQlogAsyncWriter` 内存优化**：
+   - 移除每连接 `FixedRecordSink`（8,216 B）与 `json::Generator`（584 B），改用单一 `thread_local` 8 KiB 未初始化缓冲，**`QuicQlogTrace` 从 8,920 B 降至 ~120 B（74× 缩减）**。
+   - `QuicQlogAsyncWriter::Chunk` 数据区设为 `kQuicQlogAsyncChunkSize - kChunkHeaderBytes` 使 `static_assert(sizeof(Chunk) == 16384)`，消除 2^N 分配器向上取整至 32 KiB 带来的高达 ~8 MiB 碎片浪费；移除 `Chunk::data`/`QuicQlogFileSink::buf_`/`char path[PATH_MAX]` 的无意义整块零初始化。
+   - 解耦活跃暂存块与排队块配额（修复空闲连接占满 `allocated_chunks_` 饿死活跃连接，同时移除只写不读的 `pending_count_` 冗余字段或用其控制队列背压），并限制 `free_head_` 峰值后滞留上限。
+
+---
+
+## 五、分阶段落地建议（Roadmap）
+
+| 阶段 | 目标 | 推荐落地项 | 预期收益 |
+| --- | --- | --- | --- |
+| **Phase 1：止血修复（P0）** | 消除内存安全、并发竞态、死锁与协议违例 | 1.1（ACK 间隙分裂越界+错序）、1.2（`mark_failed` UAF）、1.3（`MAX_STREAM_DATA` 复活流）、1.4（流退役漏调与 0 字节 EOF）、1.5（`detach` 孤立协程与 `WriteAwaiter` 摘链）、1.6（`start()` 读死锁）、1.7（`build_send_datagram` 漏回滚）、1.8（QLog 并发 `close(fd)` 与 chunk 泄漏）、1.9（路径定时器饿死）、1.10（包内路径失效与迁移 CID 退役）、1.11（`noexcept` 抛异常与 bind 失败泄漏）、1.12a–f（`drop_ack_ranges` 激活、分空间 `reset_packet_number`、Stateless Reset 反射、`version_information`、`finish_handshake`、3×PTO） | 彻底消除已知内存越界/UAF/死锁/流控泄漏风险 |
+| **Phase 2：高性价比 CPU 速赢（P1）** | 最小改动获得最大吞吐与尾延迟提升 | 去掉 `qlog_frames[64]` 8.5 KiB 栈清零；`flush_connection` 与 `DatagramFd` 栈清零消除 + 去掉空转第二轮 + 单包走 `try_send_packet`；Timer 批内合并 + `idle`/`keepalive` 惰性时间戳 + `loss`/`validation` 去重；`handle_ack_range` 正向扫描快路径；`mark_acked`/`mark_failed` 早停；`recv_stream_frame` 消除三重哈希查找；`encode_stream_frame` 改 `uncommit` 零 CAS；单 STREAM 帧 RX 移动零 CAS；内联 Varint 编解码；`QuicPacer` `__uint128_t` 与 `QuicCongestion` 数值修复；关闭/断开立即释放 `tls_.engine_`/`initial_token_`/`crypto_.transient_`/`original_dcid_index` | 显著降低每包 CPU 周期、L1d 抖动与高并发尾延迟 |
+| **Phase 3：架构级性能与内存瘦身（P2）** | 支撑高并发、高 BDP 与抗 DoS 生产部署 | 引入 64 B `QuicSentPacket` 连续环缓冲替代 176 B `QuicOutputFrame` 在途节点；`dcid_tree_` 改随机种子侵入式哈希表 + `reset_token` 双向链表；RX 复用可追踪 `IoBuf` + 1-RTT 原地加密；Initial 预验签后再建连；缓存 Token/Retry/HMAC 密钥上下文；Initial/Handshake 空间与握手字段池化（`QuicConnection` 内存减半）；`QuicStream` 瘦身与 `QuicStreamTable` 缩容；`UDP_GRO` 支持与 `read_buffer_` 步长错位；QLog 异步 `::open()` + 直写 JSON 格式化器 + `QuicQlogTrace` 缩至 ~120 B | 连接常驻内存降 ~40–50%，大 BDP ACK 降为 O(1)/O(log N)，显著提升抗洪水与吞吐上限 |
