@@ -1729,7 +1729,7 @@ TEST(TlsConnectionSteadyState, FootprintShortPlaintextAndPrependEarlyData) {
         ASSERT_TRUE(early_chain.append(std::move(early_buf)));
         server.prepend_plaintext(std::move(early_chain));
 
-        IoBuf slab = IoBuf::allocate(20 * 1024);
+        IoBuf slab = IoBuf::allocate(std::size_t{20} * 1024);
         ASSERT_TRUE(slab.valid());
         std::memcpy(slab.writable_data(), wire.data(), wire.size());
         slab.commit(wire.size());

@@ -265,11 +265,12 @@ void TlsConnection::open_and_route(mem::IoBuf &wire, const TlsRecordSpan &record
         // Overflow is only reported after authentication, so naming it is no
         // oracle. AuthFail and pre-decryption Malformed both collapse to
         // bad_record_mac — no decrypt-oracle distinction is surfaced.
-        const TlsAlertDesc alert =
-                result.status == TlsRecordCipher::Status::Overflow
-                        ? TlsAlertDesc::RecordOverflow
-                        : (result.status == TlsRecordCipher::Status::SeqExhausted ? TlsAlertDesc::InternalError
-                                                                                  : TlsAlertDesc::BadRecordMac);
+        TlsAlertDesc alert = TlsAlertDesc::BadRecordMac;
+        if (result.status == TlsRecordCipher::Status::Overflow) {
+            alert = TlsAlertDesc::RecordOverflow;
+        } else if (result.status == TlsRecordCipher::Status::SeqExhausted) {
+            alert = TlsAlertDesc::InternalError;
+        }
         latch_fatal(alert);
         return;
     }
@@ -469,7 +470,7 @@ std::size_t TlsConnection::sealed_app_data_size(std::size_t plaintext_len) const
     const std::size_t record_count =
             plaintext_len == 0 ? 1 : (plaintext_len + kTlsMaxPlaintextSize - 1) / kTlsMaxPlaintextSize;
     const std::size_t per_record_overhead = kTlsRecordHeaderSize + write_cipher_.seal_output_size(0);
-    return plaintext_len + record_count * per_record_overhead;
+    return plaintext_len + (record_count * per_record_overhead);
 }
 
 common::IoResult<std::size_t> TlsConnection::seal_records_into(TlsContentType type,

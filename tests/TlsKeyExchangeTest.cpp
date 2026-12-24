@@ -365,6 +365,7 @@ TEST(TlsKeyExchange, InlineValueTypeNoVirtualDispatchAndMoveLifecycle) {
         ASSERT_TRUE(a.generate().has_value());
 
         TlsKeyExchange moved(std::move(a));
+        // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move) verifying moved-from invariant
         EXPECT_FALSE(a.valid());
         EXPECT_TRUE(moved.valid());
         EXPECT_EQ(moved.group(), group);

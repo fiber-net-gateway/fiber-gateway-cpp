@@ -133,12 +133,13 @@ TEST(TlsKeyHygiene, ConnectionConstructorWipesUnusedHandshakeSecrets) {
     state.resumption_master = TlsSecret::from_bytes(s32);
     state.tls12_master = TlsSecret::from_bytes(s48);
 
-    // NOLINTNEXTLINE(bugprone-use-after-move) testing moved-from secret scrubbing
     TlsConnection conn(TlsConnectionRole::Client, std::move(state));
+    // NOLINTBEGIN(bugprone-use-after-move) testing moved-from secret scrubbing
     EXPECT_TRUE(state.client_app_secret.empty());
     EXPECT_TRUE(state.server_app_secret.empty());
     EXPECT_TRUE(state.resumption_master.empty());
     EXPECT_TRUE(state.tls12_master.empty());
+    // NOLINTEND(bugprone-use-after-move)
     EXPECT_EQ(TlsProtocolVersion::Tls13, conn.version());
 }
 

@@ -92,7 +92,7 @@ constexpr std::size_t kWriteBatchMaxRecords = kWriteBatchBytes / kRecordPlaintex
 // Worst-case per-record wire overhead: 5-byte header + TLS 1.2 GCM (8-byte
 // explicit nonce + 16-byte tag); TLS 1.3 is 5 + 17 = 22.
 constexpr std::size_t kMaxRecordWireOverhead = tls::kTlsRecordHeaderSize + 24;
-constexpr std::size_t kWriteBatchWireCap = kWriteBatchBytes + kWriteBatchMaxRecords * kMaxRecordWireOverhead;
+constexpr std::size_t kWriteBatchWireCap = kWriteBatchBytes + (kWriteBatchMaxRecords * kMaxRecordWireOverhead);
 
 // Read-only walk over a chain's readable bytes: the current node and the
 // offset into its readable region. Empty nodes are skipped.
@@ -753,6 +753,7 @@ fiber::common::IoResult<std::size_t> TlsStreamFd::try_read(std::size_t size, mem
     if (!stream_fd_.valid() || !conn_) {
         return std::unexpected(fiber::common::IoErr::BadFd);
     }
+    tls::TlsConnection &conn = *conn_;
     if (size == 0) {
         return std::size_t{0};
     }
@@ -1077,6 +1078,7 @@ fiber::common::IoResult<std::size_t> TlsStreamFd::try_write(mem::IoBufChain &buf
     if (!stream_fd_.valid() || !conn_) {
         return std::unexpected(fiber::common::IoErr::BadFd);
     }
+    tls::TlsConnection &conn = *conn_;
     if (write_error_ != fiber::common::IoErr::None) {
         return std::unexpected(write_error_);
     }
@@ -1104,7 +1106,7 @@ fiber::common::IoResult<std::size_t> TlsStreamFd::try_write(mem::IoBufChain &buf
     // Rare path: write_guard() emitted a passive KeyUpdate response into
     // conn_->out_ ahead of this batch — queue the sealed batch behind it so
     // wire order (KeyUpdate under old keys, app data under new keys) holds.
-    mem::IoBufChain prefix = conn_->take_output();
+    mem::IoBufChain prefix = conn.take_output();
     if (!prefix.empty()) {
         FIBER_ASSERT(out_pending_.append_chain(std::move(prefix)));
         mem::IoBuf batch_wire = mem::IoBuf::allocate(wire_len);

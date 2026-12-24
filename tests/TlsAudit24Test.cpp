@@ -65,6 +65,7 @@ TEST(TlsAudit24LayoutAndMove, RecordCipherMoveAssignReplacesLiveCipherCleanly) {
     // Move-assign over an already-initialized cipher (must cleanup without explicit dtor UB).
     a = std::move(b);
     EXPECT_TRUE(a.initialized());
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move) verifying moved-from invariant
     EXPECT_FALSE(b.initialized());
     EXPECT_EQ(a.sequence(), 1U);
 

@@ -2111,7 +2111,7 @@ TEST(TlsServerHandshake13Psk, OversizedMintedTicketCannotOverlapScratchOnNstEnco
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         struct SizedMinter {
             std::size_t ticket_len = 0;
-            static std::size_t mint(void *ctx, const TlsTicketRequest &, std::span<std::uint8_t> out) noexcept {
+            static std::size_t mint(void *ctx, const TlsTicketRequest & /*req*/, std::span<std::uint8_t> out) noexcept {
                 const auto *self = static_cast<const SizedMinter *>(ctx);
                 const std::size_t n = std::min(self->ticket_len, out.size());
                 for (std::size_t i = 0; i < n; ++i) {
@@ -2197,8 +2197,9 @@ TEST(TlsServerHandshake13Psk, ResumedAlpnSurvivesLookupStagingOverwrite) {
         struct EphemeralLookup {
             const TestSessionStore::Entry *entry = nullptr;
             std::string staged_alpn;
-            static bool lookup(void *ctx, std::span<const std::uint8_t>, std::string_view, std::int64_t,
-                               std::span<const std::uint8_t>, TlsResumedSession &out) noexcept {
+            static bool lookup(void *ctx, std::span<const std::uint8_t> /*ticket*/, std::string_view /*sni*/,
+                               std::int64_t /*now_unix_ms*/, std::span<const std::uint8_t> /*early_ctx*/,
+                               TlsResumedSession &out) noexcept {
                 auto *self = static_cast<EphemeralLookup *>(ctx);
                 self->staged_alpn = self->entry->alpn;
                 out.psk = self->entry->psk;

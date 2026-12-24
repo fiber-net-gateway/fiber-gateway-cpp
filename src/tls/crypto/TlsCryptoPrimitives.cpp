@@ -14,8 +14,11 @@
 #include <openssl/rand.h>
 
 #include <cstring>
+#include <utility>
 
 #include <fiber/common/Assert.h>
+
+#include "../handshake/TlsSuitePreference.h"
 
 namespace fiber::tls {
 
@@ -285,7 +288,7 @@ TlsEcSharedStatus tls_ec_encap(TlsEcKey &key, TlsEcCurve curve, std::span<const 
     }
     const int n = ECDH_compute_key(out_shared, field_len, peer_point, ec, nullptr);
     EC_POINT_free(peer_point);
-    if (n != static_cast<int>(field_len)) {
+    if (!std::cmp_equal(n, field_len)) {
         EC_KEY_free(ec);
         EC_GROUP_free(group);
         drain_errors();
@@ -326,7 +329,7 @@ TlsEcSharedStatus tls_ec_shared(const TlsEcKey &key, TlsEcCurve curve, std::span
     }
     const int n = ECDH_compute_key(out_shared, field_len, point, ec, nullptr);
     EC_POINT_free(point);
-    if (n != static_cast<int>(field_len)) {
+    if (!std::cmp_equal(n, field_len)) {
         drain_errors();
         return TlsEcSharedStatus::PrimitiveFail;
     }

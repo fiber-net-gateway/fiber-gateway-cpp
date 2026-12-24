@@ -145,9 +145,7 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
     }
     // No HRR on this path: the saved binder key is no longer needed.
     resumed_binder_key_.wipe();
-    if (!sched_.has_value()) {
-        sched_.emplace(suite_);
-    }
+    TlsKeySchedule13 &sched = sched_.has_value() ? *sched_ : sched_.emplace(suite_);
     if (psk_accepted_) {
         // The early read secret must leave the schedule while it is still in
         // its Early stage — send_server_flight's handshake_secrets() advances
@@ -157,7 +155,7 @@ void Tls13ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
                 (cfg_.enable_early_data && ch.has_early_data && resumed_max_early_ > 0) || cfg_.keylog != nullptr;
         if (need_early_secret) {
             snapshot13();
-            auto early = sched_->client_early_traffic_secret({hash_buf_.data(), hash_len()});
+            auto early = sched.client_early_traffic_secret({hash_buf_.data(), hash_len()});
             if (!early.has_value()) {
                 fail(TlsAlertDesc::InternalError);
                 return;

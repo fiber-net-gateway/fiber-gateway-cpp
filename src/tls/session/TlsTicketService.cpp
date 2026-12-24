@@ -441,7 +441,7 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
                 tls_secure_wipe(data, len);
             }
         }
-    } plain_guard{plain.data(), plain_len};
+    } plain_guard{.data = plain.data(), .len = plain_len};
 
     Reader r{.data = {plain.data(), plain_len}};
     std::uint8_t kind = 0;
@@ -461,7 +461,7 @@ TlsTicketService::OpenStatus TlsTicketService::open(std::span<const std::uint8_t
         return OpenStatus::Rejected;
     }
     std::array<std::uint8_t, TlsSecret::kMaxLen> secret{};
-    PlainWipeGuard secret_guard{secret.data(), secret.size()};
+    PlainWipeGuard secret_guard{.data = secret.data(), .len = secret.size()};
     std::uint16_t suite = 0;
     std::uint8_t alpn_len = 0;
     std::uint32_t timeout_s = 0;
