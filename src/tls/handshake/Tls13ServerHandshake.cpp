@@ -198,6 +198,13 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
     if (!psk_dhe_ke_offered_) {
         return PskOutcome::Reject; // psk_ke-only offer: the ticket is ignored, full handshake
     }
+    // mTLS parity with TLS 1.2 (Tls12ServerHandshake::try_resume_12): tickets
+    // do not bind a client certificate chain, so a server requesting client
+    // certificates must fall back to a full handshake instead of bypassing
+    // CertificateRequest via PSK resumption.
+    if (cfg_.client_trust != nullptr) {
+        return PskOutcome::Reject;
+    }
 
     // ---- identity[0] (§2.4: v1 consults exactly the first offer) ----
     TlsPskIdentityView id{};

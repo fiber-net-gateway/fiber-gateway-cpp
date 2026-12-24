@@ -2053,6 +2053,58 @@ TEST(TlsServerHandshake13Psk, UnknownTicketFallsBackToFull) {
     });
 }
 
+// Regression test for #6: a TLS 1.3 server configured for mTLS
+// (client_trust != nullptr) must not accept PSK resumption and bypass
+// CertificateRequest.
+TEST(TlsServerHandshake13Psk, MtlsServerRejectsPskResumption) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        CollectedSessionsGuard guard;
+        ServerMaterial material;
+        TestSessionStore store;
+        const TlsTicketMinter minter = store.minter_hook();
+        const TlsResumptionLookup lookup = store.lookup_hook();
+
+        // Hop 1: obtain a valid ticket in the store.
+        run_ticketed_hop1(material.config(), minter);
+        ASSERT_EQ(1U, store.size());
+
+        ClientTrustMaterial trust;
+        TlsServerConfig mtls_cfg = material.config();
+        mtls_cfg.client_trust = &*trust.related;
+        mtls_cfg.require_client_cert = true;
+
+        // Hop 2a: client offers the valid ticket WITHOUT a client certificate
+        // -> must fall back to full handshake, request cert, and fail with
+        // CertificateRequired instead of resuming.
+        {
+            auto client = BoringClient::make(ClientOptions{.collect_tickets = false});
+            ASSERT_NE(nullptr, client);
+            ASSERT_EQ(1, SSL_set_session(client->ssl(), g_new_sessions.front()));
+            TlsServerHandshakeEngine engine(mtls_cfg, &lookup, &minter);
+            EXPECT_FALSE(drive(*client, engine, false));
+            EXPECT_TRUE(engine.failed());
+            EXPECT_EQ(TlsAlertDesc::CertificateRequired, engine.failure_alert());
+        }
+
+        // Hop 2b: client offers the valid ticket WITH a valid client
+        // certificate -> falls back to full handshake, verifies client cert,
+        // and completes with session_resumed == false and populated peer_chain.
+        {
+            auto client = BoringClient::make(ClientOptions{.client_cert = true, .collect_tickets = false});
+            ASSERT_NE(nullptr, client);
+            ASSERT_EQ(1, SSL_set_session(client->ssl(), g_new_sessions.front()));
+            TlsServerHandshakeEngine engine(mtls_cfg, &lookup, &minter);
+            ASSERT_TRUE(drive(*client, engine, false));
+            EXPECT_FALSE(engine.failed());
+
+            TlsConnectedState state = engine.take_state();
+            EXPECT_FALSE(state.session_resumed);
+            EXPECT_EQ(0, SSL_session_reused(client->ssl()));
+            ASSERT_EQ(2U, state.peer_chain.size());
+        }
+    });
+}
+
 // The store's PSK no longer matches the binder the client computed over the
 // original: fatal decrypt_error (a binder mismatch is never a fallback).
 TEST(TlsServerHandshake13Psk, BinderMismatchFatal) {

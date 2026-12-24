@@ -25,7 +25,7 @@
 | #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ✅ 已修复 |
 | #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ✅ 已修复 |
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ✅ 已修复 |
-| #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ⬜ 待修复 |
+| #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ✅ 已修复 |
 | #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ⬜ 待修复 |
 | #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ⬜ 待修复 |
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ⬜ 待修复 |
@@ -138,6 +138,8 @@ BoringSSL 的 `d2i_AutoPrivateKey` 与 `X509_parse_from_buffer` 均会解析 `EV
 `Tls12ServerHandshake::try_resume_12()` 在 `cfg_.client_trust != nullptr` 时拒绝会话复用（强制走完整握手以执行 mTLS），但 `Tls13ServerHandshake::try_accept_psk()` 从未检查 `cfg_.client_trust` / `cfg_.require_client_cert`：当服务端启用 mTLS 且 `require_client_cert == true` 时，只要客户端携带有效票据，服务端接受 PSK 后会跳过 `CertificateRequest`，最终以空的 `peer_chain` 完成握手。
 
 **修复方向**：在 `try_accept_psk()` 中对齐 TLS 1.2 策略（`cfg_.client_trust != nullptr` 时直接拒绝复用，除非后续显式实现在票据中绑定并恢复客户端证书身份）。
+
+> ✅ **已修复 2026-12-24**：在 `Tls13ServerHandshake::try_accept_psk()` 中当 `cfg_.client_trust != nullptr` 时返回 `PskOutcome::Reject`，强制回退完整握手以执行 `CertificateRequest`；新增 `TlsServerHandshake13Psk.MtlsServerRejectsPskResumption` 回归测试覆盖无证书拒绝（`CertificateRequired`）与带证书完整握手验证。
 
 ---
 
