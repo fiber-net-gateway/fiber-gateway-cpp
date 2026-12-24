@@ -38,12 +38,13 @@ constexpr std::string_view kLabelIv = "iv";
 [[nodiscard]] bool expand_label(std::span<std::uint8_t> out, TlsHashAlgorithm hash,
                                 std::span<const std::uint8_t> secret, std::string_view label,
                                 std::span<const std::uint8_t> context) noexcept {
+    constexpr std::size_t kMaxHkdfLabelLen = 2 + 1 + 255 + 1 + 255;
     FIBER_ASSERT(!out.empty() && out.size() <= 0xFFFF);
     FIBER_ASSERT(kTls13LabelPrefix.size() + label.size() <= 255);
     FIBER_ASSERT(context.size() <= 255);
-    FIBER_ASSERT(2 + 1 + kTls13LabelPrefix.size() + label.size() + 1 + context.size() <= 255);
+    FIBER_ASSERT(2 + 1 + kTls13LabelPrefix.size() + label.size() + 1 + context.size() <= kMaxHkdfLabelLen);
 
-    std::uint8_t info[255];
+    std::uint8_t info[kMaxHkdfLabelLen];
     std::size_t n = 0;
     info[n++] = static_cast<std::uint8_t>(out.size() >> 8);
     info[n++] = static_cast<std::uint8_t>(out.size());

@@ -434,6 +434,21 @@ TEST(Tls13KeyUpdate, MatchesReferenceAndChains) {
     check(48, TlsHashAlgorithm::Sha384);
 }
 
+TEST(Tls13ResumptionPsk, SupportsMaxRfcTicketNonceLengths) {
+    const auto check = [](std::size_t secret_len, TlsHashAlgorithm hash, std::size_t nonce_len) {
+        const TlsSecret master = TlsSecret::from_bytes(ramp(secret_len, 0x33));
+        const std::vector<std::uint8_t> nonce = ramp(nonce_len, 0xA5);
+        auto psk = tls13_resumption_psk(master, nonce);
+        ASSERT_TRUE(psk.has_value());
+        expect_eq_bytes(psk->bytes(), ref_expand_label(hash, master.bytes(), "resumption", nonce, secret_len));
+    };
+    check(32, TlsHashAlgorithm::Sha256, 0);
+    check(32, TlsHashAlgorithm::Sha256, 236);
+    check(32, TlsHashAlgorithm::Sha256, 255);
+    check(48, TlsHashAlgorithm::Sha384, 236);
+    check(48, TlsHashAlgorithm::Sha384, 255);
+}
+
 // ---------------------------------------------------------------------------
 // TLS 1.2 PRF
 // ---------------------------------------------------------------------------
