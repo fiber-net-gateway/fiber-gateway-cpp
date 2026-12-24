@@ -1406,4 +1406,110 @@ TEST(PskWalk, IdentityAndBinderAtIndex) {
     EXPECT_FALSE(tls_psk_binder_at(bad_binder, 0, binder).has_value());
 }
 
+// Regression tests for #9: prevent silent uint16_t / uint8_t wire-length
+// truncations across ClientHello, ServerHello, EncryptedExtensions, and
+// CertificateRequest13 encoders.
+TEST(TlsHandshakeCodecEncodeBounds, ClientHelloRejectsExtBlockOverflowAndBadAlpnOrPsk) {
+    const std::array<std::uint8_t, 32> random{};
+    const std::array<std::uint16_t, 1> suites{0x1301};
+    const std::array<std::uint16_t, 1> groups{0x001D};
+    const std::array<std::uint16_t, 1> sigalgs{0x0804};
+    std::vector<std::uint8_t> scratch(70000, 0);
+
+    auto base_ch = [&]() {
+        TlsClientHelloInput in{};
+        in.random = random;
+        in.cipher_suites = suites;
+        in.supported_groups = groups;
+        in.signature_algorithms = sigalgs;
+        return in;
+    };
+
+    // Empty ALPN name and > 255-byte ALPN name must be rejected.
+    {
+        const std::array<std::string_view, 1> empty_alpn{""};
+        TlsClientHelloInput in = base_ch();
+        in.alpn = empty_alpn;
+        EXPECT_FALSE(tls_client_hello_size(in).has_value());
+        EXPECT_FALSE(tls_encode_client_hello(in, scratch).has_value());
+    }
+    {
+        const std::string long_proto(256, 'a');
+        const std::array<std::string_view, 1> long_alpn{long_proto};
+        TlsClientHelloInput in = base_ch();
+        in.alpn = long_alpn;
+        EXPECT_FALSE(tls_client_hello_size(in).has_value());
+        EXPECT_FALSE(tls_encode_client_hello(in, scratch).has_value());
+    }
+
+    // Empty PSK identity and PSK identity whose extension payload exceeds 0xFFFF.
+    {
+        TlsClientHelloInput in = base_ch();
+        in.has_psk = true;
+        in.psk_binder_len = 32;
+        in.psk_identity = {};
+        EXPECT_FALSE(tls_client_hello_size(in).has_value());
+        EXPECT_FALSE(tls_encode_client_hello(in, scratch).has_value());
+    }
+    {
+        std::vector<std::uint8_t> huge_id(0xFFFF - 10, 0x42);
+        TlsClientHelloInput in = base_ch();
+        in.has_psk = true;
+        in.psk_binder_len = 32;
+        in.psk_identity = huge_id;
+        EXPECT_FALSE(tls_client_hello_size(in).has_value());
+        EXPECT_FALSE(tls_encode_client_hello(in, scratch).has_value());
+    }
+
+    // Total extension block > 0xFFFF (ticket + cookie each individually valid,
+    // combined ext_block_len > 65535).
+    {
+        std::vector<std::uint8_t> ticket(40000, 0x11);
+        std::vector<std::uint8_t> cookie(30000, 0x22);
+        TlsClientHelloInput in = base_ch();
+        in.session_ticket = ticket;
+        in.cookie = cookie;
+        EXPECT_FALSE(tls_client_hello_size(in).has_value());
+        EXPECT_FALSE(tls_encode_client_hello(in, scratch).has_value());
+    }
+}
+
+TEST(TlsHandshakeCodecEncodeBounds, ServerHelloEncryptedExtensionsAndCr13RejectUint16Overflow) {
+    std::vector<std::uint8_t> scratch(70000, 0);
+
+    // ServerHello: key_share too large for KeyShare ext (0xFFFF - 4) or total ext_len > 0xFFFF.
+    {
+        const std::array<std::uint8_t, 32> random{};
+        std::vector<std::uint8_t> ks(65532, 0x55);
+        TlsServerHelloInput in{};
+        in.random = random;
+        in.cipher_suite = 0x1301;
+        in.tls13 = true;
+        in.key_share_group = 0x001D;
+        in.key_share = ks;
+        EXPECT_FALSE(tls_encode_server_hello(in, scratch).has_value());
+
+        std::vector<std::uint8_t> ks_edge(65520, 0x55);
+        in.key_share = ks_edge; // ext_len = (4+4+65520) + 6 + 6 = 65540 > 0xFFFF
+        in.selected_identity = true;
+        EXPECT_FALSE(tls_encode_server_hello(in, scratch).has_value());
+    }
+
+    // EncryptedExtensions: max quic_transport_params (65531) + acknowledge_server_name (4) = 65539 > 0xFFFF.
+    {
+        std::vector<std::uint8_t> tp(65531, 0x33);
+        TlsEncryptedExtensionsInput in{};
+        in.acknowledge_server_name = true;
+        in.quic_transport_params = tp;
+        EXPECT_FALSE(tls_encode_encrypted_extensions(in, scratch).has_value());
+    }
+
+    // CertificateRequest13: 32766 sigalgs -> 2 + 2*32766 = 65534 <= 0xFFFF,
+    // but ext_len = 4 + 65534 = 65538 > 0xFFFF.
+    {
+        std::vector<std::uint16_t> sigalgs(32766, 0x0804);
+        EXPECT_FALSE(tls_encode_certificate_request_13(sigalgs, scratch).has_value());
+    }
+}
+
 } // namespace

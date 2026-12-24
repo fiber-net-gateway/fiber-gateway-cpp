@@ -473,7 +473,8 @@ public:
 
     // Extension head: type + payload length.
     [[nodiscard]] bool ext(TlsExtensionType type, std::size_t payload_len) noexcept {
-        return be16(static_cast<std::uint16_t>(type)) && be16(static_cast<std::uint16_t>(payload_len));
+        return payload_len <= 0xFFFFU && be16(static_cast<std::uint16_t>(type)) &&
+               be16(static_cast<std::uint16_t>(payload_len));
     }
 
 private:
@@ -1058,7 +1059,7 @@ common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &i
     if (in.early_data && !in.has_psk) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (in.has_psk && in.psk_binder_len != 32 && in.psk_binder_len != 48) {
+    if (in.has_psk && (in.psk_identity.empty() || (in.psk_binder_len != 32 && in.psk_binder_len != 48))) {
         return std::unexpected(common::IoErr::Invalid);
     }
     // Prefix-bound checks: every lengthened field must fit its prefix.
@@ -1067,63 +1068,70 @@ common::IoResult<std::size_t> tls_client_hello_size(const TlsClientHelloInput &i
         return std::unexpected(common::IoErr::Invalid);
     }
     if (in.sni_host.size() > 0xFFFF - 7 || in.session_ticket.size() > 0xFFFF - 4 || in.key_share.size() > 0xFFFF - 6 ||
-        (!in.cookie.empty() && in.cookie.size() > 0xFFFF - 2) || (in.has_psk && in.psk_identity.size() > 0xFFFF - 6)) {
+        (!in.cookie.empty() && in.cookie.size() > 0xFFFF - 2) ||
+        (in.has_psk && in.psk_identity.size() > 0xFFFFU - 11U - in.psk_binder_len)) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    std::size_t size = kTlsHandshakeHeaderSize + 2 + 32 + 1 + in.session_id.size() + 2 + (2 * in.cipher_suites.size()) +
-                       1 + 1 + 2; // header, fixed fields, compression [null], ext-block len
+    const std::size_t fixed_size = kTlsHandshakeHeaderSize + 2 + 32 + 1 + in.session_id.size() + 2 +
+                                   (2 * in.cipher_suites.size()) + 1 + 1 +
+                                   2; // header, fixed fields, compression [null], ext-block len
+    std::size_t ext_block_len = 0;
     if (!in.sni_host.empty()) {
-        size += 4 + 2 + 1 + 2 + in.sni_host.size();
+        ext_block_len += 4 + 2 + 1 + 2 + in.sni_host.size();
     }
     if (in.offer_extended_master_secret) {
-        size += 4;
+        ext_block_len += 4;
     }
     if (in.offer_renegotiation_info) {
-        size += 4 + 1;
+        ext_block_len += 4 + 1;
     }
     if (!in.session_ticket.empty()) {
-        size += 4 + in.session_ticket.size();
+        ext_block_len += 4 + in.session_ticket.size();
     }
     if (!in.alpn.empty()) {
         std::size_t list = 0;
         for (const std::string_view name: in.alpn) {
+            if (name.empty() || name.size() > 0xFFU || 1 + name.size() > 0xFFFFU - 2U - list) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
             list += 1 + name.size();
         }
-        if (2 + list > 0xFFFF) {
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        size += 4 + 2 + list;
+        ext_block_len += 4 + 2 + list;
     }
     if (!in.cookie.empty()) {
-        size += 4 + 2 + in.cookie.size();
+        ext_block_len += 4 + 2 + in.cookie.size();
     }
-    size += 4 + 2 + 2 * in.supported_groups.size();
-    size += 4 + 2 + 2 * in.signature_algorithms.size();
+    ext_block_len += 4 + 2 + 2 * in.supported_groups.size();
+    ext_block_len += 4 + 2 + 2 * in.signature_algorithms.size();
     const std::span<const std::uint16_t> versions = effective_offered_versions(in);
     if (versions.empty() || versions.size() > 127) { // vector length is a 1-byte prefix
         return std::unexpected(common::IoErr::Invalid);
     }
-    size += 4 + 1 + 2 * versions.size();
+    ext_block_len += 4 + 1 + 2 * versions.size();
     // psk_key_exchange_modes rides every CH (engine-fixed constant): a peer
     // that never sees it marks the connection unresumable — BoringSSL's
     // server skips NewSessionTicket issuance entirely (!accept_psk_mode).
-    size += 4 + 2;
+    ext_block_len += 4 + 2;
     if (!in.key_share.empty()) {
-        size += 4 + 2 + 2 + 2 + in.key_share.size();
+        ext_block_len += 4 + 2 + 2 + 2 + in.key_share.size();
     }
     if (in.early_data) {
-        size += 4;
+        ext_block_len += 4;
     }
     if (!in.quic_transport_params.empty()) {
         if (in.quic_transport_params.size() > 0xFFFF - 4) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        size += 4 + in.quic_transport_params.size();
+        ext_block_len += 4 + in.quic_transport_params.size();
     }
     if (in.has_psk) {
-        size += 4 + (2 + 2 + in.psk_identity.size() + 4) + (2 + 1 + in.psk_binder_len);
+        ext_block_len += 4 + (2 + 2 + in.psk_identity.size() + 4) + (2 + 1 + in.psk_binder_len);
     }
+    if (ext_block_len > 0xFFFFU) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const std::size_t size = fixed_size + ext_block_len;
     if (size - kTlsHandshakeHeaderSize > kTlsMaxHandshakeMessageSize) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -1434,7 +1442,7 @@ common::IoResult<std::size_t> tls_encode_server_hello(const TlsServerHelloInput 
     if (!in.alpn.empty() && in.alpn.size() > 0xFF) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (in.key_share.size() > 0xFFFF) {
+    if (in.key_share.size() > 0xFFFFU - 4U) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -1462,6 +1470,9 @@ common::IoResult<std::size_t> tls_encode_server_hello(const TlsServerHelloInput 
         }
     }
 
+    if (ext_len > 0xFFFFU) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
     const std::size_t body_len = 2 + 32 + 1 + in.session_id.size() + 2 + 1 + 2 + ext_len;
     if (body_len > kTlsMaxHandshakeMessageSize || scratch.size() < kTlsHandshakeHeaderSize + body_len) {
         return std::unexpected(common::IoErr::Invalid);
@@ -1537,6 +1548,9 @@ common::IoResult<std::size_t> tls_encode_encrypted_extensions(const TlsEncrypted
         ext_len += 4 + in.quic_transport_params.size();
     }
 
+    if (ext_len > 0xFFFFU) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
     const std::size_t body_len = 2 + ext_len;
     if (scratch.size() < kTlsHandshakeHeaderSize + body_len) {
         return std::unexpected(common::IoErr::Invalid);
@@ -1571,7 +1585,7 @@ common::IoResult<std::size_t> tls_encode_encrypted_extensions(const TlsEncrypted
 
 common::IoResult<std::size_t> tls_encode_certificate_request_13(std::span<const std::uint16_t> signature_algorithms,
                                                                 std::span<std::uint8_t> scratch) noexcept {
-    if (signature_algorithms.empty() || 2 + 2 * signature_algorithms.size() > 0xFFFF) {
+    if (signature_algorithms.empty() || signature_algorithms.size() > (0xFFFFU - 6U) / 2U) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const std::size_t ext_len = 4 + 2 + (2 * signature_algorithms.size());
