@@ -107,7 +107,9 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    feed12(TlsHandshakeType::ClientHello, body);
+    if (!feed12(TlsHandshakeType::ClientHello, body)) {
+        return;
+    }
 
     send_server_flight_12(ch);
 }
@@ -192,7 +194,9 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    feed12(TlsHandshakeType::ClientHello, body);
+    if (!feed12(TlsHandshakeType::ClientHello, body)) {
+        return;
+    }
 
     // ---- ServerHello: the sid echo IS the resumption signal ----
     TlsServerHelloInput sh{};
@@ -462,7 +466,9 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
             fail(TlsAlertDesc::CertificateRequired);
             return;
         }
-        feed12(TlsHandshakeType::Certificate, body);
+        if (!feed12(TlsHandshakeType::Certificate, body)) {
+            return;
+        }
         st_ = St::ExpectCke12; // no credential — no CertificateVerify
         return;
     }
@@ -473,7 +479,9 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
     }
     peer_chain_ = std::move(chain).value();
     peer_sent_cert12_ = true;
-    feed12(TlsHandshakeType::Certificate, body);
+    if (!feed12(TlsHandshakeType::Certificate, body)) {
+        return;
+    }
 
     // Path validation with no name (a client chain has no SNI to match);
     // purpose SslClient, the config's clock and trust anchors.
@@ -506,7 +514,9 @@ void Tls12ServerHandshake::handle_client_key_exchange_12(std::span<const std::ui
         return;
     }
     z12_ = z;
-    feed12(TlsHandshakeType::ClientKeyExchange, body);
+    if (!feed12(TlsHandshakeType::ClientKeyExchange, body)) {
+        return;
+    }
 
     // ---- master secret + key_block at the CKE point ----
     // The EMS session_hash is the LIVE transcript at derivation time — the
@@ -576,7 +586,9 @@ void Tls12ServerHandshake::handle_client_certificate_verify_12(std::span<const s
         fail(TlsAlertDesc::DecryptError);
         return;
     }
-    feed12(TlsHandshakeType::CertificateVerify, body);
+    if (!feed12(TlsHandshakeType::CertificateVerify, body)) {
+        return;
+    }
     st_ = St::ExpectClientCcs12;
 }
 
@@ -599,7 +611,9 @@ void Tls12ServerHandshake::handle_client_finished_12(std::span<const std::uint8_
         fail(TlsAlertDesc::DecryptError);
         return;
     }
-    feed12(TlsHandshakeType::Finished, body);
+    if (!feed12(TlsHandshakeType::Finished, body)) {
+        return;
+    }
     if (resumed12_) {
         // The abbreviated flight already went out — the client Fin closes it.
         finish_1_2();

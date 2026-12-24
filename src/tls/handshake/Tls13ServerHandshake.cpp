@@ -317,7 +317,11 @@ bool Tls13ServerHandshake::verify_psk_binder(TlsCipherSuiteId suite, std::span<c
     if (base == nullptr && !truncated.init(hash)) {
         return false;
     }
-    const std::array<std::uint8_t, 4> header{static_cast<std::uint8_t>(TlsHandshakeType::ClientHello), 0,
+    if (body.size() > 0xFFFFFFU) {
+        return false;
+    }
+    const std::array<std::uint8_t, 4> header{static_cast<std::uint8_t>(TlsHandshakeType::ClientHello),
+                                             static_cast<std::uint8_t>(body.size() >> 16),
                                              static_cast<std::uint8_t>(body.size() >> 8),
                                              static_cast<std::uint8_t>(body.size())};
     if (!truncated.update(header) || !truncated.update({body.data(), ch.psk_binder_block_offset})) {

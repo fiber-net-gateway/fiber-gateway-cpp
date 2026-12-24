@@ -199,4 +199,65 @@ TEST(TlsTranscript12, IncrementalEqualsOneShotAndContractViolationsFail) {
     }
 }
 
+// Regression test for #3: messages >= 64 KiB (e.g. Certificate chains up to
+// 100 KiB) must encode the full 24-bit body length into the reconstructed
+// handshake header instead of truncating byte 1 to 0.
+TEST(TlsTranscriptMessage, Encodes24BitLengthForMessagesOver64KiB) {
+    constexpr std::size_t kBodyLen = 70000; // 0x011170 -> high byte = 0x01
+    std::vector<std::uint8_t> body(kBodyLen);
+    for (std::size_t i = 0; i < kBodyLen; ++i) {
+        body[i] = static_cast<std::uint8_t>((i * 31U) & 0xFFU);
+    }
+    const std::array<std::uint8_t, 4> wire_header{
+            static_cast<std::uint8_t>(TlsHandshakeType::Certificate),
+            static_cast<std::uint8_t>(kBodyLen >> 16),
+            static_cast<std::uint8_t>(kBodyLen >> 8),
+            static_cast<std::uint8_t>(kBodyLen),
+    };
+    const std::array<std::uint8_t, 4> empty_header{
+            static_cast<std::uint8_t>(TlsHandshakeType::ServerHelloDone),
+            0,
+            0,
+            0,
+    };
+
+    for (const TlsHashAlgorithm hash: kAlgos) {
+        const std::size_t hlen = tls_hash_len(hash);
+        const auto want = ref_digest(hash, {wire_header, body, empty_header});
+
+        TlsTranscript13 t13;
+        ASSERT_TRUE(t13.init(hash));
+        ASSERT_TRUE(t13.update_message(TlsHandshakeType::Certificate, body));
+        ASSERT_TRUE(t13.update_message(TlsHandshakeType::ServerHelloDone, {}));
+        std::array<std::uint8_t, 64> got13{};
+        ASSERT_TRUE(t13.snapshot_digest({got13.data(), hlen}));
+        expect_digest({got13.data(), hlen}, want);
+
+        TlsTranscript12 t12;
+        ASSERT_TRUE(t12.init(hash));
+        ASSERT_TRUE(t12.update_message(TlsHandshakeType::Certificate, body));
+        ASSERT_TRUE(t12.update_message(TlsHandshakeType::ServerHelloDone, {}));
+        std::array<std::uint8_t, 64> got12{};
+        ASSERT_TRUE(t12.snapshot_digest({got12.data(), hlen}));
+        expect_digest({got12.data(), hlen}, want);
+
+        ASSERT_EQ(t12.buffer().size(), wire_header.size() + kBodyLen + empty_header.size());
+        EXPECT_EQ(t12.buffer()[0], static_cast<std::uint8_t>(TlsHandshakeType::Certificate));
+        EXPECT_EQ(t12.buffer()[1], 0x01);
+        EXPECT_EQ(t12.buffer()[2], 0x11);
+        EXPECT_EQ(t12.buffer()[3], 0x70);
+    }
+}
+
+TEST(TlsTranscriptMessage, RejectsBodyExceeding24BitLimit) {
+    TlsTranscript13 t13;
+    ASSERT_TRUE(t13.init(TlsHashAlgorithm::Sha256));
+    const std::uint8_t dummy = 0;
+    EXPECT_FALSE(t13.update_message(TlsHandshakeType::Certificate, {&dummy, 0x1000000U}));
+
+    TlsTranscript12 t12;
+    ASSERT_TRUE(t12.init(TlsHashAlgorithm::Sha256));
+    EXPECT_FALSE(t12.update_message(TlsHandshakeType::Certificate, {&dummy, 0x1000000U}));
+}
+
 } // namespace

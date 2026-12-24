@@ -22,7 +22,7 @@
 |---|---|---|---|---|
 | #1 | 🔴 HIGH | 崩溃/DoS | `Tls13KeySchedule::expand_label` `info[255]` 导致合法 236~255 B `ticket_nonce` 触发 `FIBER_ASSERT` 崩溃 | ✅ 已修复 |
 | #2 | 🔴 HIGH | 死锁 | `TlsHandshakeContext::step()` 在跨记录消息重组后未继续消费 `reassembly_` 剩余消息，导致握手死锁 | ✅ 已修复 |
-| #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ⬜ 待修复 |
+| #3 | 🔴 HIGH | 正确性 | 4 个握手状态机 `feed12()`/`feed13()` 截断 24-bit 长度高字节（`>= 64 KiB` 证书链算错 Transcript Hash）且忽略 `t12_.update` OOM | ✅ 已修复 |
 | #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ⬜ 待修复 |
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ⬜ 待修复 |
 | #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ⬜ 待修复 |
@@ -99,6 +99,8 @@ const std::array<std::uint8_t, 4> header{
 但引擎允许 `Certificate` 消息最大达 `kMaxCertificateMessage = 100 KiB`。任何 `>= 64 KiB` 的证书链（多中间 CA 或带大扩展/PQ 证书）都会静默算错 Transcript Hash，导致 `CertificateVerify`/`Finished` 验签失败。同时 `feed12()` 用 `(void) t12_.update(...)` 丢弃了底层 `realloc` OOM 返回值。
 
 **修复方向**：在 `TlsTranscript13` / `TlsTranscript12` 上统一提供 `update_message(TlsHandshakeType type, std::span<const uint8_t> body)`，正确写入 `body.size() >> 16` 并向上传播 `update()` 错误，同时消除 4 处重复代码。
+
+> ✅ **已修复 2026-12-24**：在 `TlsTranscript13`/`TlsTranscript12` 新增 `update_message()` 正确编码 24-bit 长度并校验上限（同时修复 `TlsTranscript12::update` 空 span 与先验长度检查），4 个握手状态机统一委托 `update_message()`、`feed12()` 返回 `bool` 向上传播失败，并修复 `Tls13ServerHandshake::verify_psk_binder()` 的高字节编码；新增 `TlsTranscriptMessage.Encodes24BitLengthForMessagesOver64KiB` 与 `RejectsBodyExceeding24BitLimit` 回归测试。
 
 ---
 

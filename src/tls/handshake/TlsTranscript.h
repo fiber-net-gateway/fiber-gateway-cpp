@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <span>
 
+#include <fiber/tls/handshake/TlsHandshakeMessage.h>
+
 #include "../crypto/TlsCryptoPrimitives.h"
 
 namespace fiber::tls {
@@ -29,6 +31,7 @@ public:
 
     [[nodiscard]] bool init(TlsHashAlgorithm hash) noexcept;
     [[nodiscard]] bool update(std::span<const std::uint8_t> message) noexcept;
+    [[nodiscard]] bool update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept;
     // out.size() must equal tls_hash_len(hash); writes the running digest.
     [[nodiscard]] bool snapshot_digest(std::span<std::uint8_t> out) const noexcept;
     [[nodiscard]] TlsTranscript13 fork() const noexcept;
@@ -71,6 +74,7 @@ public:
     [[nodiscard]] bool init(TlsHashAlgorithm hash) noexcept;
     // Feeds the hash and appends to the byte buffer (the 1.2 CV signs it).
     [[nodiscard]] bool update(std::span<const std::uint8_t> message) noexcept;
+    [[nodiscard]] bool update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept;
     // out.size() must equal tls_hash_len(hash); writes the running digest.
     [[nodiscard]] bool snapshot_digest(std::span<std::uint8_t> out) const noexcept;
     // The raw concatenated handshake messages so far (CV signature content).

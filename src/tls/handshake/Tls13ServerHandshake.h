@@ -139,11 +139,7 @@ private:
     // Feeds a ctx-borrowed message BODY (no header) into the transcript —
     // the header is reconstructed from (type, body.size()).
     void feed13(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
-        const std::array<std::uint8_t, 4> header{static_cast<std::uint8_t>(type), 0,
-                                                 static_cast<std::uint8_t>(body.size() >> 8),
-                                                 static_cast<std::uint8_t>(body.size())};
-        (void) t13_.update(header);
-        (void) t13_.update(body);
+        (void) t13_.update_message(type, body);
     }
 
     void snapshot13() noexcept { (void) t13_.snapshot_digest({hash_buf_.data(), hash_len()}); }

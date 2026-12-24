@@ -106,7 +106,9 @@ void Tls12ClientHandshake::start(const TlsServerHello &sh, std::span<const std::
         fail(TlsAlertDesc::InternalError);
         return;
     }
-    feed12(TlsHandshakeType::ServerHello, body);
+    if (!feed12(TlsHandshakeType::ServerHello, body)) {
+        return;
+    }
     st_ = St::ExpectServerCert12;
 }
 
@@ -206,7 +208,9 @@ void Tls12ClientHandshake::handle_certificate_12(std::span<const std::uint8_t> b
         return;
     }
     peer_chain_ = std::move(chain).value();
-    feed12(TlsHandshakeType::Certificate, body);
+    if (!feed12(TlsHandshakeType::Certificate, body)) {
+        return;
+    }
 
     if (cfg_.verify_peer) {
         // The check name is check_host when set, else the SNI send name
@@ -293,7 +297,9 @@ void Tls12ClientHandshake::handle_server_key_exchange_12(std::span<const std::ui
     }
     z12_ = z;
 
-    feed12(TlsHandshakeType::ServerKeyExchange, body);
+    if (!feed12(TlsHandshakeType::ServerKeyExchange, body)) {
+        return;
+    }
     st_ = St::ExpectCrShd12;
 }
 
@@ -311,7 +317,9 @@ void Tls12ClientHandshake::handle_certificate_request_12(std::span<const std::ui
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    feed12(TlsHandshakeType::CertificateRequest, body);
+    if (!feed12(TlsHandshakeType::CertificateRequest, body)) {
+        return;
+    }
     cr12_received_ = true;
     cr_sigalgs_present_ = cr.has_signature_algorithms; // absent = no constraint
     cr_sigalgs_n_ = tls_client_keep_cr_sigalgs(cr.signature_algorithms, kTls12SignaturePreference, cr_sigalgs_);
@@ -323,7 +331,9 @@ void Tls12ClientHandshake::handle_server_hello_done_12(std::span<const std::uint
         fail(TlsAlertDesc::DecodeError); // SHD carries no payload
         return;
     }
-    feed12(TlsHandshakeType::ServerHelloDone, body);
+    if (!feed12(TlsHandshakeType::ServerHelloDone, body)) {
+        return;
+    }
     if (!send_client_flight_12()) {
         return; // the flight raised its own alert
     }
@@ -478,7 +488,9 @@ void Tls12ClientHandshake::handle_new_session_ticket_12(std::span<const std::uin
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    feed12(TlsHandshakeType::NewSessionTicket, body);
+    if (!feed12(TlsHandshakeType::NewSessionTicket, body)) {
+        return;
+    }
 }
 
 void Tls12ClientHandshake::handle_finished_12(std::span<const std::uint8_t> body) noexcept {
@@ -499,7 +511,9 @@ void Tls12ClientHandshake::handle_finished_12(std::span<const std::uint8_t> body
         fail(TlsAlertDesc::DecryptError);
         return;
     }
-    feed12(TlsHandshakeType::Finished, body);
+    if (!feed12(TlsHandshakeType::Finished, body)) {
+        return;
+    }
     finish_1_2();
 }
 

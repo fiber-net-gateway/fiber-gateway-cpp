@@ -7,6 +7,18 @@
 
 namespace fiber::tls {
 
+namespace {
+
+constexpr std::size_t kMaxHandshakeBodyLen = 0xFFFFFFU;
+
+[[nodiscard]] std::array<std::uint8_t, kTlsHandshakeHeaderSize> encode_handshake_header(TlsHandshakeType type,
+                                                                                        std::size_t body_len) noexcept {
+    return {static_cast<std::uint8_t>(type), static_cast<std::uint8_t>(body_len >> 16),
+            static_cast<std::uint8_t>(body_len >> 8), static_cast<std::uint8_t>(body_len)};
+}
+
+} // namespace
+
 bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept {
     if (!hash_.init(hash)) {
         return false;
@@ -18,6 +30,14 @@ bool TlsTranscript13::init(TlsHashAlgorithm hash) noexcept {
 
 bool TlsTranscript13::update(std::span<const std::uint8_t> message) noexcept {
     return inited_ && hash_.update(message);
+}
+
+bool TlsTranscript13::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
+    if (body.size() > kMaxHandshakeBodyLen) {
+        return false;
+    }
+    const auto header = encode_handshake_header(type, body.size());
+    return update(header) && (body.empty() || update(body));
 }
 
 bool TlsTranscript13::snapshot_digest(std::span<std::uint8_t> out) const noexcept {
@@ -118,15 +138,29 @@ bool TlsTranscript12::init(TlsHashAlgorithm hash) noexcept {
 }
 
 bool TlsTranscript12::update(std::span<const std::uint8_t> message) noexcept {
-    if (!inited_ || !hash_.update(message)) {
+    if (!inited_) {
         return false;
     }
-    if (!reserve(buf_len_ + message.size())) {
+    if (message.empty()) {
+        return true;
+    }
+    if (message.size() > kMaxBuffer - buf_len_ || !reserve(buf_len_ + message.size())) {
+        return false;
+    }
+    if (!hash_.update(message)) {
         return false;
     }
     std::memcpy(buf_ + buf_len_, message.data(), message.size());
     buf_len_ += message.size();
     return true;
+}
+
+bool TlsTranscript12::update_message(TlsHandshakeType type, std::span<const std::uint8_t> body) noexcept {
+    if (body.size() > kMaxHandshakeBodyLen) {
+        return false;
+    }
+    const auto header = encode_handshake_header(type, body.size());
+    return update(header) && (body.empty() || update(body));
 }
 
 bool TlsTranscript12::snapshot_digest(std::span<std::uint8_t> out) const noexcept {
