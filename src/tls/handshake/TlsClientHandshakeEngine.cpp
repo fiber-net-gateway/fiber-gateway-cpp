@@ -66,9 +66,13 @@ common::IoResult<TlsClientHandshakeEngine::Event> TlsClientHandshakeEngine::pump
                 fail_peer(step.alert);
                 return Event::Failed;
             case TlsInboundStep::Kind::Ccs:
-                // Pre-fork and 1.3: a well-formed peer CCS is middlebox
-                // compat noise the client ignores (the context validated
-                // the 1-byte 0x01 form). Only the 1.2 sub-flow reacts.
+                // RFC 8446 §5 / D.4: a server compat CCS may only appear after
+                // ServerHello (never pre-fork). Only the 1.2 sub-flow reacts;
+                // the 1.3 sub-flow ignores a validated 1-byte 0x01 CCS.
+                if (std::holds_alternative<std::monostate>(flow_)) {
+                    fail_local(TlsAlertDesc::UnexpectedMessage);
+                    return Event::Failed;
+                }
                 if (auto *sub = std::get_if<Tls12ClientHandshake>(&flow_)) {
                     sub->on_ccs();
                 }
@@ -251,7 +255,7 @@ common::IoResult<void> TlsClientHandshakeEngine::write_early_data(std::span<cons
     if (!early_.offered_ext || early_.closed || out_.done || !early_.write || !early_.write->initialized()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (early_.written + data.size() > session_->max_early_data) {
+    if (early_.written > session_->max_early_data || data.size() > session_->max_early_data - early_.written) {
         return std::unexpected(common::IoErr::MessageTooLarge); // nothing written, earlier bytes kept
     }
     const auto emitted = ctx_.emit(TlsContentType::ApplicationData, data, early_.write.get());

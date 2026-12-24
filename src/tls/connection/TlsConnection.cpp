@@ -265,8 +265,12 @@ void TlsConnection::open_and_route(mem::IoBuf &wire, const TlsRecordSpan &record
         // Overflow is only reported after authentication, so naming it is no
         // oracle. AuthFail and pre-decryption Malformed both collapse to
         // bad_record_mac — no decrypt-oracle distinction is surfaced.
-        latch_fatal(result.status == TlsRecordCipher::Status::Overflow ? TlsAlertDesc::RecordOverflow
-                                                                       : TlsAlertDesc::BadRecordMac);
+        const TlsAlertDesc alert =
+                result.status == TlsRecordCipher::Status::Overflow
+                        ? TlsAlertDesc::RecordOverflow
+                        : (result.status == TlsRecordCipher::Status::SeqExhausted ? TlsAlertDesc::InternalError
+                                                                                  : TlsAlertDesc::BadRecordMac);
+        latch_fatal(alert);
         return;
     }
 
@@ -375,8 +379,14 @@ void TlsConnection::feed_handshake_fragment(const std::uint8_t *frag, std::size_
                 latch_fatal(TlsAlertDesc::InternalError);
                 return;
             }
-            if (!dispatch_post_handshake(static_cast<TlsHandshakeType>(header[0]),
-                                         {msg_buf.readable_data() + kTlsHandshakeHeaderSize, body_len})) {
+            const auto type = static_cast<TlsHandshakeType>(header[0]);
+            if (type == TlsHandshakeType::KeyUpdate && reassembly_.readable_bytes() > 0) {
+                // RFC 8446 §5.1: KeyUpdate precedes a read key change and must
+                // align with a record boundary.
+                latch_fatal(TlsAlertDesc::UnexpectedMessage);
+                return;
+            }
+            if (!dispatch_post_handshake(type, {msg_buf.readable_data() + kTlsHandshakeHeaderSize, body_len})) {
                 return;
             }
             continue; // the chain may hold more complete messages
@@ -402,11 +412,18 @@ void TlsConnection::feed_handshake_fragment(const std::uint8_t *frag, std::size_
             return;
         }
         if (off + kTlsHandshakeHeaderSize + body_len <= len) {
-            if (!dispatch_post_handshake(static_cast<TlsHandshakeType>(frag[off]),
-                                         {frag + off + kTlsHandshakeHeaderSize, body_len})) {
+            const auto type = static_cast<TlsHandshakeType>(frag[off]);
+            const std::size_t next_off = off + kTlsHandshakeHeaderSize + body_len;
+            if (type == TlsHandshakeType::KeyUpdate && next_off < len) {
+                // RFC 8446 §5.1: KeyUpdate precedes a read key change and must
+                // align with a record boundary.
+                latch_fatal(TlsAlertDesc::UnexpectedMessage);
                 return;
             }
-            off += kTlsHandshakeHeaderSize + body_len;
+            if (!dispatch_post_handshake(type, {frag + off + kTlsHandshakeHeaderSize, body_len})) {
+                return;
+            }
+            off = next_off;
             continue;
         }
         if (!append_fragment({frag + off, len - off})) {

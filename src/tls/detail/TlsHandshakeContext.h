@@ -267,6 +267,13 @@ public:
     // empty chain.
     [[nodiscard]] mem::IoBufChain take_output() noexcept;
 
+    // Whether the current inbound record or handshake reassembly buffer still
+    // holds unconsumed handshake bytes. In TLS 1.3 (RFC 8446 §5.1), every
+    // message immediately preceding an encryption-key change (ClientHello,
+    // EndOfEarlyData, ServerHello, Finished) MUST align with a record boundary.
+    // Always false in QUIC mode (no TLS records).
+    [[nodiscard]] bool has_unconsumed_record_bytes() const noexcept;
+
     // Bytes buffered awaiting framing (reader + current record + reassembly);
     // for tests and diagnostics.
     [[nodiscard]] std::size_t pending_bytes() const noexcept;

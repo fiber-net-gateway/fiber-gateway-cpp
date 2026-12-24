@@ -33,12 +33,13 @@ inline constexpr std::size_t kMaxClientHelloExtensions = 64;
     return false;
 }
 
-// RFC 6066 §3 ServerNameList: { type(1), len(2), name } entries, exact walk.
+// RFC 6066 §3 ServerNameList: non-empty list of { type(1), len(2), name },
+// exact walk; host_name (0) must be non-empty and appear at most once.
 [[nodiscard]] common::IoResult<void> parse_server_name(std::span<const std::uint8_t> data,
                                                        TlsClientHello &hello) noexcept {
     TlsReadCursor cursor(data.data(), data.size());
     const auto list_len = cursor.read_be16();
-    if (!list_len.has_value() || list_len.value() != data.size() - 2) {
+    if (!list_len.has_value() || list_len.value() == 0 || list_len.value() != data.size() - 2) {
         return std::unexpected(common::IoErr::Invalid);
     }
     while (!cursor.empty()) {
@@ -54,7 +55,10 @@ inline constexpr std::size_t kMaxClientHelloExtensions = 64;
         if (!name.has_value()) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        if (name_type.value() == 0 && !hello.has_server_name) {
+        if (name_type.value() == 0) {
+            if (name_len.value() == 0 || hello.has_server_name) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
             hello.has_server_name = true;
             hello.server_name = {reinterpret_cast<const char *>(name.value().data()), name.value().size()};
         }
@@ -83,12 +87,22 @@ parse_key_share_entries(std::span<const std::uint8_t> data) noexcept {
         return std::unexpected(common::IoErr::Invalid);
     }
     const std::span<const std::uint8_t> entries{data.data() + 2, list_len.value()};
-    // Structural walk: every entry must have a non-empty key_exchange.
+    // Structural walk: every entry must have a non-empty key_exchange and
+    // distinct named_group (RFC 8446 §4.2.8).
+    std::array<std::uint16_t, 64> seen_groups{};
+    std::size_t seen_count = 0;
     TlsReadCursor walk(entries.data(), entries.size());
     while (!walk.empty()) {
-        if (!walk.read_be16().has_value()) { // group
+        const auto group = walk.read_be16();
+        if (!group.has_value() || seen_count == seen_groups.size()) {
             return std::unexpected(common::IoErr::Invalid);
         }
+        for (std::size_t i = 0; i < seen_count; ++i) {
+            if (seen_groups[i] == group.value()) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+        }
+        seen_groups[seen_count++] = group.value();
         const auto key_len = walk.read_be16();
         if (!key_len.has_value() || key_len.value() < 1 || !walk.skip(key_len.value()).has_value()) {
             return std::unexpected(common::IoErr::Invalid);
@@ -101,7 +115,7 @@ parse_key_share_entries(std::span<const std::uint8_t> data) noexcept {
 parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
     TlsReadCursor cursor(data.data(), data.size());
     const auto list_len = cursor.read_be16();
-    if (!list_len.has_value() || list_len.value() != data.size() - 2) {
+    if (!list_len.has_value() || list_len.value() < 2 || list_len.value() != data.size() - 2) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const std::span<const std::uint8_t> list{data.data() + 2, list_len.value()};
@@ -126,7 +140,7 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
                                                           TlsClientHello &hello) noexcept {
     TlsReadCursor cursor(data.data(), data.size());
     const auto identities_len = cursor.read_be16();
-    if (!identities_len.has_value()) {
+    if (!identities_len.has_value() || identities_len.value() < 7) {
         return std::unexpected(common::IoErr::Invalid);
     }
     auto identities = cursor.read_slice(identities_len.value());
@@ -138,7 +152,7 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
     hello.psk_binder_block_offset = static_cast<std::size_t>((data.data() + 2 + identities_len.value()) - body_start);
 
     const auto binders_len = cursor.read_be16();
-    if (!binders_len.has_value()) {
+    if (!binders_len.has_value() || binders_len.value() < 33) {
         return std::unexpected(common::IoErr::Invalid);
     }
     auto binders = cursor.read_slice(binders_len.value());
@@ -150,8 +164,8 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
     TlsReadCursor identity_walk(identities.value().data(), identities.value().size());
     while (!identity_walk.empty()) {
         const auto identity_len = identity_walk.read_be16();
-        if (!identity_len.has_value() || !identity_walk.skip(identity_len.value()).has_value() ||
-            !identity_walk.read_be32().has_value()) {
+        if (!identity_len.has_value() || identity_len.value() < 1 ||
+            !identity_walk.skip(identity_len.value()).has_value() || !identity_walk.read_be32().has_value()) {
             return std::unexpected(common::IoErr::Invalid);
         }
         ++identity_count;
@@ -161,13 +175,13 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
     TlsReadCursor binder_walk(binders.value().data(), binders.value().size());
     while (!binder_walk.empty()) {
         const auto binder_len = binder_walk.read_u8();
-        if (!binder_len.has_value() || !binder_walk.skip(binder_len.value()).has_value()) {
+        if (!binder_len.has_value() || binder_len.value() < 32 || !binder_walk.skip(binder_len.value()).has_value()) {
             return std::unexpected(common::IoErr::Invalid);
         }
         ++binder_count;
     }
 
-    if (identity_count != binder_count) {
+    if (identity_count == 0 || identity_count != binder_count) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -305,7 +319,12 @@ parse_alpn_list(std::span<const std::uint8_t> data) noexcept {
                 hello.has_extended_master_secret = true;
                 break;
             case TlsExtensionType::RenegotiationInfo:
+                // RFC 5746 §3.2: opaque renegotiated_connection<0..255>.
+                if (view.data.empty() || view.data[0] != view.data.size() - 1) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
                 hello.has_renegotiation_info = true;
+                hello.renegotiation_info = view.data;
                 break;
             case TlsExtensionType::PreSharedKey:
                 if (!parse_pre_shared_key(view.data, body_start, hello).has_value()) {
@@ -541,7 +560,7 @@ template<std::size_t kCap>
         return {};
     }
     const auto key_len = cursor.read_be16();
-    if (!key_len.has_value()) {
+    if (!key_len.has_value() || key_len.value() < 1) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const auto key = cursor.read_slice(key_len.value());
@@ -658,8 +677,31 @@ template<typename Certs>
         }
         if (with_entry_extensions) {
             const auto ext_len = cursor.read_be16();
-            if (!ext_len.has_value() || !cursor.skip(ext_len.value()).has_value()) {
+            if (!ext_len.has_value()) {
                 return std::unexpected(common::IoErr::Invalid);
+            }
+            const auto ext_block = cursor.read_slice(ext_len.value());
+            if (!ext_block.has_value()) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            // RFC 8446 §4.4.2: structurally validate each per-entry Extension
+            // and reject duplicate extension types within a CertificateEntry.
+            std::array<std::uint16_t, 16> seen_exts{};
+            std::size_t seen_count = 0;
+            TlsExtensionCursor ext_walk(ext_block.value());
+            TlsExtensionView ext_view;
+            while (true) {
+                const auto has = ext_walk.next(ext_view);
+                if (!has.has_value()) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                if (!has.value()) {
+                    break;
+                }
+                if (ext_seen(seen_exts, seen_count, ext_view.type) || seen_count == seen_exts.size()) {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                seen_exts[seen_count++] = ext_view.type;
             }
         }
         out.certs[out.cert_count++] = cert.value();

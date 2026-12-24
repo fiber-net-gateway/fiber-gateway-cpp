@@ -66,14 +66,15 @@ common::IoResult<TlsServerHandshakeEngine::Event> TlsServerHandshakeEngine::pump
                 fail_peer(step.alert);
                 return Event::Failed;
             case TlsInboundStep::Kind::Ccs:
-                // A well-formed client CCS is middlebox compat noise the
-                // 1.3 sub-flow ignores (the context validated the 1-byte
-                // 0x01 form); the 1.2 sub-flow swaps the read side at its
-                // expected point.
+                // RFC 8446 §5 / D.4: a client compat CCS may only appear after
+                // the first ClientHello (never pre-fork).
                 if (auto *sub = std::get_if<Tls13ServerHandshake>(&flow_)) {
                     sub->on_ccs();
                 } else if (auto *sub = std::get_if<Tls12ServerHandshake>(&flow_)) {
                     sub->on_ccs();
+                } else {
+                    fail_local(TlsAlertDesc::UnexpectedMessage);
+                    return Event::Failed;
                 }
                 break;
             case TlsInboundStep::Kind::Message:
@@ -257,25 +258,6 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
         cfg_ = *selected;
     }
 
-    if (cfg_.quic != nullptr) {
-        // Middlebox compatibility mode is prohibited in QUIC (RFC 9001 §8.4):
-        // a non-empty legacy_session_id can only be a compat-mode client.
-        // BoringSSL answers illegal_parameter (reason
-        // UNEXPECTED_COMPATIBILITY_MODE).
-        if (!ch.session_id.empty()) {
-            fail_local(TlsAlertDesc::IllegalParameter);
-            return;
-        }
-        // 0x39 extraction (10 §5): the CH's transport parameters, handed to
-        // the QUIC layer the moment they decode (the span borrows the
-        // retained copy — the callback copies). Absence is the QUIC layer's
-        // completeness check to raise.
-        std::span<const std::uint8_t> params{};
-        if (tls_find_extension_payload(ch.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
-            cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
-        }
-    }
-
     // Null compression only (RFC 8446 §4.1.2 / RFC 5246 §7.4.1.4); the alert
     // is version-shaped.
     const bool null_compression = ch.compression_methods.size() == 1 && ch.compression_methods[0] == 0;
@@ -298,6 +280,22 @@ void TlsServerHandshakeEngine::handle_first_message(TlsHandshakeType type,
         if (!null_compression) {
             fail_local(TlsAlertDesc::IllegalParameter);
             return;
+        }
+        if (cfg_.quic != nullptr) {
+            // Middlebox compatibility mode is prohibited in QUIC (RFC 9001 §8.4):
+            // a non-empty legacy_session_id can only be a compat-mode client.
+            // BoringSSL answers illegal_parameter (reason
+            // UNEXPECTED_COMPATIBILITY_MODE).
+            if (!ch.session_id.empty()) {
+                fail_local(TlsAlertDesc::IllegalParameter);
+                return;
+            }
+            // 0x39 extraction (10 §5): deliver transport parameters only after
+            // version, compression, and QUIC session-id gates have passed.
+            std::span<const std::uint8_t> params{};
+            if (tls_find_extension_payload(ch.extensions_block, TlsExtensionType::QuicTransportParameters, params)) {
+                cfg_.quic->on_peer_transport_params(cfg_.quic->ctx, params);
+            }
         }
         auto &sub = flow_.emplace<Tls13ServerHandshake>(Tls13ServerHandshake::Mount{.ctx = ctx_,
                                                                                     .cfg = cfg_,

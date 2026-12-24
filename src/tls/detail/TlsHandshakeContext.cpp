@@ -98,6 +98,14 @@ mem::IoBufChain TlsHandshakeContext::take_output() noexcept {
     return mem::IoBufChain{};
 }
 
+bool TlsHandshakeContext::has_unconsumed_record_bytes() const noexcept {
+    const auto *rec = record_if();
+    if (rec == nullptr) {
+        return false;
+    }
+    return (rec->has_current && rec->current_off < rec->plain_len) || reassembly_.readable_bytes() > 0;
+}
+
 std::size_t TlsHandshakeContext::pending_bytes() const noexcept {
     if (const auto *rec = record_if()) {
         return rec->reader.pending_bytes() + reassembly_.readable_bytes() +
@@ -216,8 +224,9 @@ TlsInboundStep TlsHandshakeContext::take_record(TlsRecord &&tls_record) noexcept
         case TlsContentType::ChangeCipherSpec: {
             // RFC 8446 §5: any CCS value other than a single 0x01 aborts the
             // handshake — enforced here for both versions; the semantics (1.3
-            // ignore vs 1.2 read-cipher switch) are the engine's.
-            if (rec.mode == TlsInboundMode::Sealed12 || tls_record.length != 1) {
+            // ignore vs 1.2 read-cipher switch) are the engine's. A handshake
+            // message may never straddle a CCS boundary.
+            if (rec.mode == TlsInboundMode::Sealed12 || tls_record.length != 1 || reassembly_.readable_bytes() > 0) {
                 return step_fatal(TlsAlertDesc::UnexpectedMessage);
             }
             std::array<std::uint8_t, 1> ccs{};
@@ -317,6 +326,9 @@ TlsInboundStep TlsHandshakeContext::open_current(TlsRecord &tls_record) noexcept
         }
         if (result.open.status == TlsRecordCipher::Status::Overflow) {
             return step_fatal(TlsAlertDesc::RecordOverflow); // authenticated: no oracle
+        }
+        if (result.open.status == TlsRecordCipher::Status::SeqExhausted) {
+            return step_fatal(TlsAlertDesc::InternalError);
         }
         // AuthFail and pre-decryption Malformed both collapse to
         // bad_record_mac — no decrypt-oracle distinction is surfaced.

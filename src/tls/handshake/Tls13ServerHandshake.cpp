@@ -586,6 +586,12 @@ void Tls13ServerHandshake::handle_client_hello2(std::span<const std::uint8_t> bo
 void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, TlsNamedGroup kx_group,
                                               std::span<const std::uint8_t> server_share,
                                               std::span<const std::uint8_t> z, bool after_hrr) noexcept {
+    if (ctx_.has_unconsumed_record_bytes()) {
+        // RFC 8446 §5.1: ClientHello immediately precedes the read key change
+        // (client_early_ or client_hs_) and must align with a record boundary.
+        fail(TlsAlertDesc::UnexpectedMessage);
+        return;
+    }
     // ---- ServerHello (plaintext record; session_id echoed) ----
     TlsServerHelloInput sh{};
     sh.random = hello_.server_random;
@@ -991,6 +997,11 @@ void Tls13ServerHandshake::handle_end_of_early_data(std::span<const std::uint8_t
         fail(TlsAlertDesc::DecodeError);
         return;
     }
+    if (ctx_.has_unconsumed_record_bytes()) {
+        // RFC 8446 §5.1: EndOfEarlyData precedes client_hs_ key switch.
+        fail(TlsAlertDesc::UnexpectedMessage);
+        return;
+    }
     feed13(TlsHandshakeType::EndOfEarlyData, body);
     ctx_.disarm_early_data();
     client_early_.wipe();
@@ -1017,6 +1028,11 @@ void Tls13ServerHandshake::handle_client_finished(std::span<const std::uint8_t> 
     }
     if (!tls_constant_time_equal({expected.data(), hash_len()}, fin.verify_data)) {
         fail(TlsAlertDesc::DecryptError);
+        return;
+    }
+    if (ctx_.has_unconsumed_record_bytes()) {
+        // RFC 8446 §5.1: client Finished precedes client_app0_ key switch.
+        fail(TlsAlertDesc::UnexpectedMessage);
         return;
     }
     feed13(TlsHandshakeType::Finished, body);

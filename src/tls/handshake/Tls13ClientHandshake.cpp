@@ -59,6 +59,12 @@ Tls13ClientHandshake::~Tls13ClientHandshake() {
 // =====================================================================
 
 void Tls13ClientHandshake::start(const TlsServerHello &sh, std::span<const std::uint8_t> body) noexcept {
+    if (ctx_.has_unconsumed_record_bytes()) {
+        // RFC 8446 §5.1: ServerHello immediately precedes the handshake read
+        // key change and must align with a record boundary.
+        fail(TlsAlertDesc::UnexpectedMessage);
+        return;
+    }
     if (sh.compression_method != 0 || !sh.has_key_share || sh.key_share.empty() || sh.has_cookie) {
         // A real SH must carry the server's share (the empty selected_group
         // form belongs to HRR); cookie is HRR-only.
@@ -563,12 +569,19 @@ void Tls13ClientHandshake::handle_finished_13(std::span<const std::uint8_t> body
         fail(TlsAlertDesc::DecryptError);
         return;
     }
+    if (ctx_.has_unconsumed_record_bytes()) {
+        // RFC 8446 §5.1: server Finished immediately precedes the application
+        // read key change and must align with a record boundary.
+        fail(TlsAlertDesc::UnexpectedMessage);
+        return;
+    }
     feed13(TlsHandshakeType::Finished, body);
     finish_1_3();
 }
 
 // Client Cert (+ CV when a credential is configured; an empty Cert when not).
-// False = failure the caller raises (handshake_failure / internal_error).
+// Raises its own alert (HandshakeFailure for no common signature scheme,
+// InternalError for OOM/encode/transcript/sign failures) and returns false.
 bool Tls13ClientHandshake::send_client_certificate_13(TlsHandshakeFlightBuffer &flight) noexcept {
     const bool have_credential =
             cfg_.client_chain != nullptr && cfg_.client_key != nullptr && !cfg_.client_chain->empty();
@@ -578,7 +591,11 @@ bool Tls13ClientHandshake::send_client_certificate_13(TlsHandshakeFlightBuffer &
         const auto cert_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
             return tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {}, dst);
         });
-        return cert_msg.has_value() && t13_.update(*cert_msg);
+        if (!cert_msg.has_value() || !t13_.update(*cert_msg)) {
+            fail(TlsAlertDesc::InternalError);
+            return false;
+        }
+        return true;
     }
 
     const TlsCertificateChain &chain = *cfg_.client_chain;
@@ -591,6 +608,7 @@ bool Tls13ClientHandshake::send_client_certificate_13(TlsHandshakeFlightBuffer &
         return tls_encode_certificate_13({cr_context_.data(), cr_ctx_len_}, {ders.data(), chain.size()}, dst);
     });
     if (!cert_msg.has_value() || !t13_.update(*cert_msg)) {
+        fail(TlsAlertDesc::InternalError);
         return false;
     }
 
@@ -617,18 +635,24 @@ bool Tls13ClientHandshake::send_client_certificate_13(TlsHandshakeFlightBuffer &
         }
     }
     if (!chosen.has_value()) {
-        return false; // no common scheme — caller raises handshake_failure
+        fail(TlsAlertDesc::HandshakeFailure); // no common scheme
+        return false;
     }
     std::array<std::uint8_t, kClientMaxSigLen> sig{};
     FIBER_ASSERT(cfg_.client_key->max_signature_len() <= sig.size());
     const auto sig_len = cfg_.client_key->sign(*chosen, TlsProtocolVersion::Tls13, {content.data(), content_len}, sig);
     if (!sig_len.has_value()) {
+        fail(TlsAlertDesc::InternalError);
         return false;
     }
     const auto cv_msg = flight.append([&](std::span<std::uint8_t> dst) noexcept {
         return tls_encode_certificate_verify(static_cast<std::uint16_t>(*chosen), {sig.data(), sig_len.value()}, dst);
     });
-    return cv_msg.has_value() && t13_.update(*cv_msg);
+    if (!cv_msg.has_value() || !t13_.update(*cv_msg)) {
+        fail(TlsAlertDesc::InternalError);
+        return false;
+    }
+    return true;
 }
 
 void Tls13ClientHandshake::finish_1_3() noexcept {
@@ -700,8 +724,7 @@ void Tls13ClientHandshake::finish_1_3() noexcept {
     ccs_sent_ = true;
     TlsHandshakeFlightBuffer flight(ctx_);
     if (cr13_received_ && !send_client_certificate_13(flight)) {
-        fail(TlsAlertDesc::HandshakeFailure);
-        return;
+        return; // send_client_certificate_13 raised its own alert
     }
 
     // client Finished — MAC over the transcript before itself.

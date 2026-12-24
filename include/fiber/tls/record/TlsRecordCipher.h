@@ -72,6 +72,7 @@ public:
         AuthFail, // AEAD authentication failed -> engine sends bad_record_mac
         Malformed, // length out of bounds, wrong outer type, bad inner type, missing content type
         Overflow, // authenticated plaintext over the limit -> record_overflow (RFC 8446 §5.4, RFC 5246 §6.2.1)
+        SeqExhausted, // sequence number reached UINT64_MAX; refuse before wrap/nonce reuse
     };
 
     struct SealResult {
@@ -171,6 +172,7 @@ public:
     [[nodiscard]] bool initialized() const noexcept { return initialized_; }
 
 private:
+    friend struct TlsRecordCipherTestAccess;
     void move_from(TlsRecordCipher &src) noexcept;
 
     EVP_AEAD_CTX aead_ctx_{}; // zeroed == uninitialized; cleanup-safe

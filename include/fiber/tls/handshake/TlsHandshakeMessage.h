@@ -73,11 +73,14 @@ private:
 };
 
 inline bool TlsAlpnProtocolsView::contains(std::string_view protocol) const noexcept {
+    if (protocol.empty()) {
+        return false;
+    }
     std::size_t remaining = size_;
     const std::uint8_t *cur = data_;
     while (remaining > 0) {
         const std::size_t len = cur[0];
-        if (len + 1 > remaining) {
+        if (len == 0 || len + 1 > remaining) {
             return false;
         }
         // char_traits::compare takes an explicit count; no NUL-termination semantics involved.
@@ -155,6 +158,7 @@ struct TlsClientHello {
     bool has_encrypt_then_mac = false;
     bool has_extended_master_secret = false;
     bool has_renegotiation_info = false;
+    std::span<const std::uint8_t> renegotiation_info{};
 
     // pre_shared_key (RFC 8446 §4.2.11). Structurally validated; binder
     // verification is the server FSM's job. psk_binder_block_offset counts

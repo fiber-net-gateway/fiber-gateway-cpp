@@ -3,6 +3,7 @@
 #include <openssl/mem.h>
 
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace fiber::tls {
@@ -178,6 +179,9 @@ std::size_t TlsRecordCipher::max_ciphertext_size() const noexcept {
 TlsRecordCipher::SealResult TlsRecordCipher::seal(TlsContentType inner_type, std::span<const std::uint8_t> plaintext,
                                                   std::span<std::uint8_t> dst) noexcept {
     FIBER_ASSERT(initialized_);
+    if (seq_ == std::numeric_limits<std::uint64_t>::max()) {
+        return {.status = Status::SeqExhausted, .out_len = 0};
+    }
     const std::size_t out_len = seal_output_size(plaintext.size());
     FIBER_ASSERT(dst.size() >= out_len);
 
@@ -265,6 +269,9 @@ TlsRecordCipher::OpenResult TlsRecordCipher::open(TlsContentType outer_type, std
                                                   std::uint16_t length, std::span<const std::uint8_t> ciphertext,
                                                   std::span<std::uint8_t> dst) noexcept {
     FIBER_ASSERT(initialized_);
+    if (seq_ == std::numeric_limits<std::uint64_t>::max()) {
+        return {.status = Status::SeqExhausted, .inner_type = TlsContentType::ApplicationData, .plain_len = 0};
+    }
 
     // Length bounds are checked first — before any buffer contract and any
     // crypto: no decrypt oracle, and out-of-range lengths are protocol data,
@@ -381,6 +388,9 @@ TlsRecordCipher::SealResult TlsRecordCipher::seal_scatter(TlsContentType inner_t
                                                           std::span<std::uint8_t> dst_prefix,
                                                           std::span<std::uint8_t> dst_tag) noexcept {
     FIBER_ASSERT(initialized_);
+    if (seq_ == std::numeric_limits<std::uint64_t>::max()) {
+        return {.status = Status::SeqExhausted, .out_len = 0};
+    }
     const std::size_t out_len = seal_output_size(plaintext.size());
     FIBER_ASSERT(dst_ct.size() >= plaintext.size());
     // The EVP requires the tag output to not alias any other argument.
@@ -460,6 +470,9 @@ TlsRecordCipher::open_scatter(TlsContentType outer_type, std::uint16_t legacy_ve
                               std::span<const std::uint8_t> explicit_nonce, std::span<const std::uint8_t> body,
                               std::span<const std::uint8_t> tag, std::span<std::uint8_t> dst) noexcept {
     FIBER_ASSERT(initialized_);
+    if (seq_ == std::numeric_limits<std::uint64_t>::max()) {
+        return {.status = Status::SeqExhausted, .inner_type = TlsContentType::ApplicationData, .plain_len = 0};
+    }
     // Protocol bounds first — before any buffer contract and any crypto (no
     // decrypt oracle; out-of-range lengths are peer data, not caller bugs).
     if (length < min_ciphertext_size() || length > max_ciphertext_size()) {

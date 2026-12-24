@@ -94,6 +94,7 @@ private:
     TlsSecret master12_{};
     Tls12WriteKeys kb12_{}; // key_block; wiped once both ciphers hold the material
     bool ems_negotiated_ = false;
+    bool ri_negotiated_ = false; // RFC 5746: echo empty RI iff client offered empty RI or 0x00FF SCSV
     // The CH offered 5077 AND a minter is wired AND the session is EMS (08:
     // tickets only ever mint for EMS sessions, so the NST gate inherits it).
     bool ticket_wanted_ = false;

@@ -934,12 +934,13 @@ TEST(TlsConnectionTest, TwoPostHandshakeMessagesInOneRecordDrain) {
         PairStates states = complete_pair(material);
 
         // Two complete post-handshake messages coalesced into ONE sealed
-        // record: the KeyUpdate rekeys the read side, the NST swallows, and
-        // the fragment drains fully (nothing strands in the reassembler
-        // waiting for bytes that never come).
-        std::vector<std::uint8_t> messages{static_cast<std::uint8_t>(TlsHandshakeType::KeyUpdate), 0, 0, 1, 0};
-        const std::uint8_t nst[]{4, 0, 0, 4, 0xAA, 0xBB, 0xCC, 0xDD};
-        messages.insert(messages.end(), nst, nst + sizeof(nst));
+        // record (NST followed by KeyUpdate, so KeyUpdate aligns with the
+        // record boundary per RFC 8446 §5.1): the NST swallows, the KeyUpdate
+        // rekeys the read side, and the fragment drains fully (nothing strands
+        // in the reassembler waiting for bytes that never come).
+        std::vector<std::uint8_t> messages{4, 0, 0, 4, 0xAA, 0xBB, 0xCC, 0xDD};
+        const std::uint8_t key_update[]{static_cast<std::uint8_t>(TlsHandshakeType::KeyUpdate), 0, 0, 1, 0};
+        messages.insert(messages.end(), key_update, key_update + sizeof(key_update));
 
         // Seal the coalesced payload, then rotate the client's write side one
         // generation — the sender's obligation after a KeyUpdate (mirrors

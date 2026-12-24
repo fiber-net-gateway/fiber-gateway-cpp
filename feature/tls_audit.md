@@ -42,7 +42,7 @@
 | #20 | 🟠 MEDIUM | 握手发包/QUIC | 握手 flight 未合帧（明文 2 次 alloc/msg，1.3 加密 4~5 次 seal）；`QuicTlsSession::on_quic_add_data` 每消息独立分配；服务端 transport params 二次解析 | ⬜ 待修复 |
 | #21 | 🟠 MEDIUM | 异常安全/UB | `noexcept` PEM 解析内调用可抛异常 `std::string`/`std::vector`；`sk_X509_push` 未检 OOM；`TlsTranscript12` 整数溢出/空 `memcpy` UB；`TlsAlpnList` 伪 `noexcept` move | ✅ 已修复 |
 | #22 | 🟠 MEDIUM | 密钥卫生 | 多处私钥/共享密钥/主密钥/traffic keys 释放前或错误路径未擦除（`TlsKxShared`/`TlsTrafficKeys`/`TlsConnectedState`/PEM 解码/1.2 回退） | ✅ 已修复 |
-| #23 | 🟡 LOW | 协议边界 | 若干 RFC 解码与状态机边界（ALPN 0 长度 + `memcmp` UB、SNI/PSK/KeyShare/RI 校验、fork 前 CCS、QUIC 回调次序、1.3 密钥边界尾随字节、票据回退契约不一致） | ⬜ 待修复 |
+| #23 | 🟡 LOW | 协议边界 | 若干 RFC 解码与状态机边界（ALPN 0 长度 + `memcmp` UB、SNI/PSK/KeyShare/RI 校验、fork 前 CCS、QUIC 回调次序、1.3 密钥边界尾随字节、票据回退契约不一致） | ✅ 已修复（#23.4 票据暂保持不变） |
 | #24 | 🟡 LOW | 布局/微优化/清理 | 删除死文件 `TlsSessionOps.h`；压缩 `TlsClientHello`/`TlsCertificate`/`TlsReadCursor` 填充与冗余字段；修复 `this->~T()` 移动赋值 UB；清理重复代码与微开销 | ⬜ 待修复 |
 
 ---
@@ -458,6 +458,12 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
    - `TlsRecordCipher` `++seq_` 未做 `UINT64_MAX` 回绕防护；
    - `Tls13ClientHandshake.cpp:544-608,667`：`send_client_certificate_13` 把 OOM/编码错误统一映射为 `HandshakeFailure` 而非 `InternalError`；
 4. **QUIC 票据服务默认回退违背契约**：`QuicTlsSession.cpp:275-288,470-471` 在 `ticket_service == nullptr` 时静默回退到进程级 10 年永不轮换的 `default_ticket_service()`，与 `TlsParams.h:168-174` 文档及 `TlsStreamFd` 行为矛盾，且导致 `Http3Endpoint` 无法配置轮换票据密钥。
+
+> ✅ **已修复 2026-12-24（#23.1–#23.3；#23.4 票据密钥功能按需求暂保持不变）**：
+> - `TlsAlpnCursor::next()` 拒绝 0 长度协议名，`parse_alpn_list()` 拒绝空列表，`TlsAlpnProtocolsView::contains()` 守卫空 `protocol` 与 0 长度条目消除空指针 `memcmp` UB；
+> - `parse_server_name()` 拒绝空列表、空 `host_name` 与重复 `host_name`；`parse_pre_shared_key()` 拒绝 0 identity / 0 binder、空 identity 与 `< 32 B` binder；`parse_key_share_entries()` 拒绝重复 `named_group`；`parse_server_key_share()` 拒绝 4 B 0 长度 `key_share`；`parse_client_hello_extensions()` 校验 `renegotiation_info` 格式并在 `Tls12ServerHandshake` 拒绝非空初始 RI、仅在客户端携带空 RI 或 `0x00FF` SCSV 时回显；`parse_certificate_list()` 对 TLS 1.3 per-entry extensions 执行 TLV 结构与去重校验；
+> - `TlsClientHandshakeEngine`/`TlsServerHandshakeEngine` 拒绝 fork 前 CCS（`UnexpectedMessage`）；`TlsServerHandshakeEngine` 将 QUIC `on_peer_transport_params` 移至版本/压缩/session_id 校验之后；`TlsHandshakeContext` 新增 `has_unconsumed_record_bytes()` 并在 1.3 密钥切换点、1.2 CCS 与 `TlsConnection` `KeyUpdate` 强制执行 RFC 8446 §5.1 记录对齐校验；`TlsClientHandshakeEngine::write_early_data` 改为无溢出减法比较；`TlsRecordCipher` 新增 `Status::SeqExhausted` 防止 `seq_` 在 `UINT64_MAX` 回绕；`Tls13ClientHandshake::send_client_certificate_13` 精确区分 `HandshakeFailure`（无共同签名算法）与 `InternalError`（编码/OOM/签名失败）；
+> - 新增回归单测 `tests/TlsAudit23Test.cpp`（`TlsAudit23Codec.*`、`TlsAudit23Fsm.*`、`TlsAudit23Record.*`）。
 
 ---
 

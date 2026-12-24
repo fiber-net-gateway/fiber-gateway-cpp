@@ -28,7 +28,7 @@ common::IoResult<bool> TlsAlpnCursor::next(std::string_view &out) noexcept {
         return false;
     }
     const auto length = cursor_.read_u8();
-    if (!length.has_value()) {
+    if (!length.has_value() || length.value() == 0) {
         return std::unexpected(common::IoErr::Invalid);
     }
     auto name = cursor_.read_slice(length.value());

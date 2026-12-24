@@ -52,6 +52,17 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
         std::memcpy(hello_.server_random.data() + 24, kDowngradeSentinel.data(), kDowngradeSentinel.size());
     }
 
+    // RFC 5746 §3.6: on an initial handshake, a non-empty renegotiation_info
+    // extension must be aborted with handshake_failure; echo empty RI only if
+    // the client signaled secure renegotiation via empty RI or SCSV (0x00FF).
+    constexpr std::uint16_t kTlsEmptyRenegotiationInfoScsv = 0x00FF;
+    if (ch.has_renegotiation_info && (ch.renegotiation_info.size() != 1 || ch.renegotiation_info[0] != 0)) {
+        fail(TlsAlertDesc::HandshakeFailure);
+        return;
+    }
+    ri_negotiated_ =
+            ch.has_renegotiation_info || tls_server_list_contains(ch.cipher_suites, kTlsEmptyRenegotiationInfoScsv);
+
     // The abbreviated shape first (08): a presented ticket the lookup
     // accepts. Every miss falls through to the full handshake below — a
     // rejected ticket is never a connection failure.
@@ -211,7 +222,7 @@ void Tls12ServerHandshake::send_abbreviated_flight_12(const TlsClientHello &ch,
     sh.cipher_suite = static_cast<std::uint16_t>(suite_);
     sh.tls13 = false;
     sh.extended_master_secret = true; // the minted session's EMS, re-echoed
-    sh.renegotiation_info = true;
+    sh.renegotiation_info = ri_negotiated_;
     if (alpn_len_ > 0) {
         sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
@@ -305,7 +316,7 @@ void Tls12ServerHandshake::send_server_flight_12(const TlsClientHello &ch) noexc
     sh.cipher_suite = static_cast<std::uint16_t>(suite_);
     sh.tls13 = false;
     sh.extended_master_secret = ems_negotiated_;
-    sh.renegotiation_info = true; // empty RI, always (RFC 5746 §3.4 server answer)
+    sh.renegotiation_info = ri_negotiated_; // RFC 5746 §3.6: echo iff offered (RI or 0x00FF SCSV)
     if (alpn_len_ > 0) {
         sh.alpn = std::string_view{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
     }
