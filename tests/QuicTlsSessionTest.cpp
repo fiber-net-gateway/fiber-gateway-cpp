@@ -347,6 +347,27 @@ TEST(QuicTlsSessionTest, PostHandshakeChainRejectsLengthIncludingHeaderAndKeyUpd
     }
 }
 
+// Regression test for #10: a short malformed NewSessionTicket (body fails
+// decode_new_session_ticket) must fail process_post_handshake() with Invalid
+// and close the connection with DecodeError instead of returning success.
+TEST(QuicTlsSessionTest, MalformedShortNewSessionTicketFailsProcessPostHandshake) {
+    with_server_flight([](auto &client, auto &flight, auto &) {
+        using fiber::quic::QuicEncryptionLevel;
+        ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight));
+        ASSERT_TRUE(client.tls().drive_handshake());
+        // HandshakeType::NewSessionTicket (4), body_len = 2 (truncated NST)
+        // followed by a second valid-header byte sequence that must not run.
+        const std::vector<std::uint8_t> malformed_nst{4, 0, 0, 2, 0x00, 0x00, 4, 0, 0, 2, 0x00, 0x00};
+        auto input = crypto_chain(malformed_nst);
+        ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Application, input));
+        const auto res = client.tls().process_post_handshake();
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error(), fiber::common::IoErr::Invalid);
+        EXPECT_TRUE(client.terminal_closing());
+        EXPECT_EQ(client.tls().last_alert(), static_cast<std::uint8_t>(fiber::tls::TlsAlertDesc::DecodeError));
+    });
+}
+
 TEST(QuicTlsSessionTest, SessionFootprintExcludesHandshakeStaging) {
     // Handshake-only staging buffers (transport params, configs, resumption
     // offer) live inside the role-specific handshake allocation, not inline on

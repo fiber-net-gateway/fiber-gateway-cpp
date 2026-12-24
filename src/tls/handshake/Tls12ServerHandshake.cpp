@@ -84,7 +84,7 @@ void Tls12ServerHandshake::start(const TlsClientHello &ch, std::span<const std::
     // EMS rides the gate (08): tickets only ever mint for EMS sessions, so a
     // non-EMS CH gets neither the SH echo nor an NST — no resumption offers
     // across the RFC 7627 boundary can exist.
-    ticket_wanted_ = minter_ != nullptr && ch.has_session_ticket && ems_negotiated_;
+    ticket_wanted_ = minter_ != nullptr && minter_->mint != nullptr && ch.has_session_ticket && ems_negotiated_;
 
     // ALPN: server preference walk; 1.2 carries the selection in the SH (the
     // 1.3 EE role), same outcome triple.
@@ -172,7 +172,7 @@ bool Tls12ServerHandshake::try_resume_12(const TlsClientHello &ch) noexcept {
     suite_ = resumed.suite;
     kb12_ = keys.value();
     ems_negotiated_ = true; // the SH echoes what the minted session used
-    ticket_wanted_ = minter_ != nullptr; // presenting the ticket IS a 5077 offer
+    ticket_wanted_ = minter_ != nullptr && minter_->mint != nullptr; // presenting the ticket IS a 5077 offer
     if (!resumed.alpn.empty()) {
         FIBER_ASSERT(resumed.alpn.size() <= state_.alpn.size());
         std::memcpy(state_.alpn.data(), resumed.alpn.data(), resumed.alpn.size());

@@ -113,7 +113,7 @@ private:
     [[nodiscard]] common::IoResult<void> take_engine_leftover() noexcept;
     [[nodiscard]] common::IoResult<void> append_post_handshake(mem::IoBufChain &data) noexcept;
     [[nodiscard]] common::IoResult<void> pump_post_handshake() noexcept;
-    void handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept;
+    [[nodiscard]] common::IoResult<void> handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept;
 
     [[nodiscard]] HandshakeBase *handshake_base() noexcept;
     [[nodiscard]] ClientHandshake *client_handshake() noexcept;

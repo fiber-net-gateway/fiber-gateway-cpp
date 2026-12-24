@@ -1082,7 +1082,9 @@ common::IoResult<void> QuicTlsSession::pump_post_handshake() noexcept {
                 if (!is_client()) {
                     return fatal(static_cast<std::uint8_t>(tls::TlsAlertDesc::UnexpectedMessage));
                 }
-                handle_new_session_ticket(body);
+                if (auto res = handle_new_session_ticket(body); !res) {
+                    return res;
+                }
                 break;
             case tls::TlsHandshakeType::KeyUpdate:
                 // RFC 9001 §6: key update is packet-layer only (the key_phase
@@ -1096,21 +1098,21 @@ common::IoResult<void> QuicTlsSession::pump_post_handshake() noexcept {
     return {};
 }
 
-void QuicTlsSession::handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept {
+common::IoResult<void> QuicTlsSession::handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept {
     NstDecoded nst{};
     if (!decode_new_session_ticket(body, nst)) {
         record_alert(static_cast<std::uint8_t>(tls::TlsAlertDesc::DecodeError));
         if (auto pending = take_pending_alert(); pending.has_value()) {
             connection_.close_crypto_error(*pending);
         }
-        return;
+        return std::unexpected(common::IoErr::Invalid);
     }
     // The receipt (10 §6.2): PSK = resumption_master + ticket_nonce
     // (tls13_resumption_psk), everything else straight off the wire plus the
     // connection's own handshake facts.
     auto psk = tls13_resumption_psk(resumption_master_, nst.nonce);
     if (!psk) {
-        return; // allocation failure: no receipt this ticket, connection unaffected
+        return {}; // allocation failure: no receipt this ticket, connection unaffected
     }
     tls::TlsSessionState state{};
     state.identity.assign(nst.ticket.begin(), nst.ticket.end());
@@ -1123,6 +1125,7 @@ void QuicTlsSession::handle_new_session_ticket(std::span<const std::uint8_t> bod
     state.alpn_len = alpn_len_;
     state.issued_ms = system_now_unix_ms();
     (void) connection_.on_new_tls_session(std::move(state)); // store-and-return contract
+    return {};
 }
 
 // =====================================================================

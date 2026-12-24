@@ -108,8 +108,8 @@ private:
     TlsCipherSuiteId suite_ = TlsCipherSuiteId::TlsAes128GcmSha256;
     TlsNamedGroup hrr_group_ = TlsNamedGroup::X25519; // the group the HRR requested
     // ---- resumption / 0-RTT (P5; §2.4 cascade outcome) ----
-    std::string_view resumed_alpn_{}; // the ticket's early_alpn (borrowed from the lookup caller)
-    std::uint32_t resumed_age_add_ = 0;
+    std::array<char, 255> resumed_alpn_{}; // copied from lookup so it stays valid across HRR
+    std::uint8_t resumed_alpn_len_ = 0;
     std::uint32_t resumed_max_early_ = 0;
     bool psk_accepted_ = false;
     bool psk_dhe_ke_offered_ = false; // CH offered mode 1 (NST mint precondition)

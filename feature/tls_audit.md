@@ -12,7 +12,7 @@
 > - `TlsTicketService` 采用不可变 Key Ring + `EVP_AEAD_CTX` 无锁只读，支持多 EventLoop 零同步复用；
 > - 整个 `TlsHandshakeCodec` / `TlsExtensionCodec` 零堆分配，解码输出全部为借用 `span` / `string_view`。
 >
-> 状态：全部待修复（初始归档）。后续逐项修复时可在对应条目下追加 `> ✅ 已修复 YYYY-MM-DD ...` 记录，并同步更新下方总览表。
+> 状态：🔴 HIGH（#1–#10）已于 2026-12-24 全部修复并补齐单元测试回归；🟠 MEDIUM（#11–#22）与 🟡 LOW（#23–#24）待排期。
 
 ---
 
@@ -29,7 +29,7 @@
 | #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ✅ 已修复 |
 | #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ✅ 已修复 |
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ✅ 已修复 |
-| #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ⬜ 待修复 |
+| #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ✅ 已修复 |
 | #11 | 🟠 MEDIUM | 热路径写内存 | `TlsConnection::emit_sealed` + `TlsStreamFd::seal_write_batch` 每 record 单独分配且 16,422 B 溢出 16 KiB size class | ⬜ 待修复 |
 | #12 | 🟠 MEDIUM | 并发握手内存 | `scratch_[32 KiB]` + `open_scratch_[18 KiB]` 持久内嵌在引擎，单并发握手占 65~73 KiB | ⬜ 待修复 |
 | #13 | 🟠 MEDIUM | 握手内存/布局 | 握手状态机提前内嵌互斥的 `state_` + `quic_result_`（~3 KiB）；QUIC 模式下 `TlsHandshakeContext` 冗余 20 KiB TCP 成员；`hello_.ch` 与杂项成员滞留 | ⬜ 待修复 |
@@ -198,6 +198,8 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 3. **畸形 NST 错误被吞**：`QuicTlsSession::handle_new_session_ticket` 解码失败后关闭连接但返回 `void`，`pump_post_handshake()` 不中止循环且返回成功 `{}`。
 
 **修复方向**：将 `resumed_alpn_` 拷贝入独立数组或直接去掉 `thread_local` 中转改由调用方提供栈上 `TlsTicketContents`；`Tls12ServerHandshake` 统一检查 `minter_ != nullptr && minter_->mint != nullptr`；`handle_new_session_ticket` 改为返回 `IoResult<void>` 并在 `pump_post_handshake()` 中短路返回错误。
+
+> ✅ **已修复 2026-12-24**：`Tls13ServerHandshake::resumed_alpn_` 改为自有 `std::array<char, 255>` 拷贝（同步移除死字段 `resumed_age_add_`）；`Tls12ServerHandshake` 补充 `minter_->mint != nullptr` 校验；`QuicTlsSession::handle_new_session_ticket` 返回 `IoResult<void>` 并在 `pump_post_handshake()` 中短路传播 `IoErr::Invalid`；新增 `TlsServerHandshake12Full.NonNullMinterWithNullMintFnIsSafelyIgnored`、`TlsServerHandshake13Psk.ResumedAlpnSurvivesLookupStagingOverwrite` 与 `QuicTlsSessionTest.MalformedShortNewSessionTicketFailsProcessPostHandshake` 回归测试。
 
 ---
 

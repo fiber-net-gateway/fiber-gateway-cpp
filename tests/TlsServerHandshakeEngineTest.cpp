@@ -2158,6 +2158,99 @@ TEST(TlsServerHandshake13Psk, OversizedMintedTicketCannotOverlapScratchOnNstEnco
     });
 }
 
+// Regression test for #10: a non-null TlsTicketMinter whose `mint` function
+// pointer is null must be treated as unconfigured by TLS 1.2 instead of
+// dereferencing null.
+TEST(TlsServerHandshake12Full, NonNullMinterWithNullMintFnIsSafelyIgnored) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        auto client = BoringClient::make(ClientOptions{.tls12_only = true});
+        ASSERT_NE(nullptr, client);
+        ServerMaterial material;
+        const TlsTicketMinter empty_minter{.mint = nullptr, .ctx = nullptr};
+        TlsServerHandshakeEngine engine(material.config(), nullptr, &empty_minter);
+        ASSERT_TRUE(drive(*client, engine, false));
+        EXPECT_FALSE(engine.failed());
+        EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, engine.take_state().version);
+    });
+}
+
+// Regression test for #10: Tls13ServerHandshake must copy resumed ALPN instead
+// of retaining a string_view into the lookup hook's transient staging buffer
+// across an HRR or subsequent overwrite.
+TEST(TlsServerHandshake13Psk, ResumedAlpnSurvivesLookupStagingOverwrite) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        DualMaterial material;
+        TlsServerConfig cfg = material.server_material.config();
+        cfg.enable_early_data = true;
+        TestSessionStore store;
+        const TlsTicketMinter minter = store.minter_hook();
+
+        {
+            TlsServerHandshakeEngine server(cfg, nullptr, &minter);
+            TlsClientHandshakeEngine client(material.client_cfg, nullptr);
+            ASSERT_TRUE(pump(client, server));
+            EXPECT_FALSE(server.failed());
+        }
+        const TestSessionStore::Entry *entry = store.first_entry();
+        ASSERT_NE(nullptr, entry);
+
+        // Lookup hook backed by a mutable buffer that gets overwritten on the
+        // next call (simulating TlsTicketService's thread_local staging cell).
+        struct EphemeralLookup {
+            const TestSessionStore::Entry *entry = nullptr;
+            std::string staged_alpn;
+            static bool lookup(void *ctx, std::span<const std::uint8_t>, std::string_view, std::int64_t,
+                               std::span<const std::uint8_t>, TlsResumedSession &out) noexcept {
+                auto *self = static_cast<EphemeralLookup *>(ctx);
+                self->staged_alpn = self->entry->alpn;
+                out.psk = self->entry->psk;
+                out.version = fiber::tls::TlsProtocolVersion::Tls13;
+                out.suite = self->entry->suite;
+                out.alpn = self->staged_alpn;
+                out.ticket_age_add = self->entry->age_add;
+                out.max_early_data = self->entry->max_early_data;
+                out.ticket_issued_ms = self->entry->issued_ms;
+                out.quic = false;
+                return true;
+            }
+        };
+
+        EphemeralLookup eph{.entry = entry};
+        const TlsResumptionLookup lookup{.lookup = &EphemeralLookup::lookup, .ctx = &eph};
+
+        // Use our client for deterministic resumption + clobber after CH1.
+        TlsSessionOffer offer{};
+        const std::vector<std::uint8_t> ticket = store.first_ticket();
+        offer.identity = ticket;
+        offer.obfuscated_ticket_age = entry->age_add;
+        offer.suite = entry->suite;
+        offer.psk = entry->psk;
+        offer.max_early_data = entry->max_early_data;
+
+        TlsServerHandshakeEngine server(cfg, &lookup, &minter);
+        TlsClientHandshakeEngine our_client(material.client_cfg, &offer);
+        const std::string_view early_msg = "early-after-copy";
+        ASSERT_TRUE(our_client
+                            .write_early_data(
+                                    {reinterpret_cast<const std::uint8_t *>(early_msg.data()), early_msg.size()})
+                            .has_value());
+
+        // Overwrite staged_alpn immediately after feeding CH1; early_accepted_
+        // was already decided from the copied resumed_alpn_ and remains sound.
+        const std::vector<std::uint8_t> flight1 = chain_bytes(our_client.take_output());
+        ASSERT_TRUE(feed_server(server, flight1));
+        eph.staged_alpn.assign(eph.staged_alpn.size(), 'X');
+
+        ASSERT_TRUE(feed_client(our_client, chain_bytes(server.take_output())));
+        ASSERT_TRUE(feed_server(server, chain_bytes(our_client.take_output())));
+        ASSERT_TRUE(server.done());
+        EXPECT_FALSE(server.failed());
+        const TlsConnectedState state = server.take_state();
+        EXPECT_TRUE(state.session_resumed);
+        EXPECT_TRUE(state.early_data_accepted);
+    });
+}
+
 // The store's PSK no longer matches the binder the client computed over the
 // original: fatal decrypt_error (a binder mismatch is never a fallback).
 TEST(TlsServerHandshake13Psk, BinderMismatchFatal) {

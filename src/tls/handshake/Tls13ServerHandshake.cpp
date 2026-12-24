@@ -269,15 +269,21 @@ Tls13ServerHandshake::PskOutcome Tls13ServerHandshake::try_accept_psk(const TlsC
         return PskOutcome::Fatal;
     }
 
-    // Accept: retain the resumption material (psk copied — the lookup's
-    // bytes live in the hook's caller; everything else re-borrowed below).
+    // Accept: copy the borrowed material immediately — the lookup's staging
+    // cell may be overwritten by another connection on the same thread before
+    // CH2 arrives after an HRR.
+    if (resumed.alpn.size() > resumed_alpn_.size()) {
+        return PskOutcome::Reject;
+    }
     resumed_psk_ = TlsSecret::from_bytes(resumed.psk);
     if (resumed_psk_.empty()) {
         alert = TlsAlertDesc::InternalError;
         return PskOutcome::Fatal;
     }
-    resumed_alpn_ = resumed.alpn;
-    resumed_age_add_ = resumed.ticket_age_add;
+    if (!resumed.alpn.empty()) {
+        std::memcpy(resumed_alpn_.data(), resumed.alpn.data(), resumed.alpn.size());
+    }
+    resumed_alpn_len_ = static_cast<std::uint8_t>(resumed.alpn.size());
     resumed_max_early_ = resumed.max_early_data;
     suite_ = resumed.suite;
     psk_accepted_ = true;
@@ -601,8 +607,9 @@ void Tls13ServerHandshake::send_server_flight(const TlsClientHello &ch, std::spa
         return;
     }
     const std::string_view negotiated = alpn_result == TlsServerAlpnResult::Matched ? alpn : std::string_view{};
+    const std::string_view resumed_alpn{resumed_alpn_.data(), resumed_alpn_len_};
     early_accepted_ = cfg_.enable_early_data && psk_accepted_ && ch.has_early_data && resumed_max_early_ > 0 &&
-                      !after_hrr && negotiated == resumed_alpn_;
+                      !after_hrr && negotiated == resumed_alpn;
 
     // ---- EncryptedExtensions ----
     TlsEncryptedExtensionsInput ee{};
