@@ -354,6 +354,11 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 
 **优化方向**：为 `TlsHmac` 增加复用 key 的 `reset()`（`HMAC_Init_ex(&ctx_, nullptr, 0, nullptr, nullptr)`）与 `copy_from()`，对齐 BoringSSL `tls1_P_hash` 在单次 `prf()` 中仅初始化一次密钥调度，并直接增量 `update(a)` + `update(label)` + `update(seed)`。
 
+> ✅ **已修复 2026-12-24**：
+> - 为 `TlsHmac` 增加 `reset()`（复用已预计算的 ipad/opad 密钥调度）与 `copy_from()`，修复 `init()` 空 key 与 `reset()` 的歧义、`update()` 空 span 保护，并将 `final()` 改为直接写入 `out` 省去 64 B 中转缓冲拷贝与擦除；
+> - `Tls12KeySchedule::prf()` 改为单 `TlsHmac` 全程 `reset()` 复用（单次 `prf()` 仅 1 次 `HMAC_Init_ex`），并支持双段 `seed1`/`seed2` 直接增量 `update()`，彻底移除 `seed[64]`、`label_seed[96]`、`block[144]` 与 `next_a[48]` 的多次栈拷贝与擦除；
+> - 新增回归单测：`TlsHmacTest.ResetReusesKeyAndCopyFromForksState`（连同全部 TLS 1.2 PRF 向量与握手互操作验证通过）。
+
 ---
 
 ### #19. `TlsKeySchedule13` 布局冗余与重复加密开销

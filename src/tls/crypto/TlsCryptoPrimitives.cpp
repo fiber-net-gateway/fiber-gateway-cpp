@@ -68,7 +68,28 @@ bool tls_digest_empty(std::span<std::uint8_t> out, TlsHashAlgorithm hash) noexce
 TlsHmac::~TlsHmac() { HMAC_CTX_cleanup(&ctx_); }
 
 bool TlsHmac::init(TlsHashAlgorithm hash, std::span<const std::uint8_t> key) noexcept {
-    if (HMAC_Init_ex(&ctx_, key.data(), static_cast<int>(key.size()), evp_md(hash), nullptr) != 1) {
+    // Non-null pointer for empty keys: BoringSSL treats key == nullptr on a
+    // non-initial call as "reuse previous key", whereas non-null with len 0
+    // explicitly keys with the empty byte string.
+    static constexpr std::uint8_t kEmpty = 0;
+    const void *key_ptr = key.empty() ? &kEmpty : key.data();
+    if (HMAC_Init_ex(&ctx_, key_ptr, key.size(), evp_md(hash), nullptr) != 1) {
+        drain_errors();
+        return false;
+    }
+    return true;
+}
+
+bool TlsHmac::reset() noexcept {
+    if (HMAC_Init_ex(&ctx_, nullptr, 0, nullptr, nullptr) != 1) {
+        drain_errors();
+        return false;
+    }
+    return true;
+}
+
+bool TlsHmac::copy_from(const TlsHmac &src) noexcept {
+    if (HMAC_CTX_copy_ex(&ctx_, &src.ctx_) != 1) {
         drain_errors();
         return false;
     }
@@ -76,6 +97,9 @@ bool TlsHmac::init(TlsHashAlgorithm hash, std::span<const std::uint8_t> key) noe
 }
 
 bool TlsHmac::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) {
+        return true;
+    }
     if (HMAC_Update(&ctx_, data.data(), data.size()) != 1) {
         drain_errors();
         return false;
@@ -84,18 +108,14 @@ bool TlsHmac::update(std::span<const std::uint8_t> data) noexcept {
 }
 
 bool TlsHmac::final(std::span<std::uint8_t> out) noexcept {
-    // HMAC_Final documents EVP_MAX_MD_SIZE capacity; write through a scratch
-    // buffer so callers may pass exactly hash_len-sized spans.
-    std::uint8_t buf[64];
+    const std::size_t expected = HMAC_size(&ctx_);
+    FIBER_ASSERT(expected > 0 && out.size() >= expected);
     unsigned out_len = 0;
-    if (HMAC_Final(&ctx_, buf, &out_len) != 1) {
+    if (HMAC_Final(&ctx_, out.data(), &out_len) != 1) {
         drain_errors();
-        tls_secure_wipe(buf, sizeof buf);
         return false;
     }
-    FIBER_ASSERT(out_len <= out.size());
-    std::memcpy(out.data(), buf, out_len);
-    tls_secure_wipe(buf, sizeof buf);
+    FIBER_ASSERT(out_len == expected);
     return true;
 }
 

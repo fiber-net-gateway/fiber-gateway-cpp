@@ -57,8 +57,14 @@ public:
     ~TlsHmac();
 
     [[nodiscard]] bool init(TlsHashAlgorithm hash, std::span<const std::uint8_t> key) noexcept;
+    // Restarts the HMAC with the previously initialized hash & key (reuses
+    // the precomputed ipad/opad key schedule without recomputing it).
+    [[nodiscard]] bool reset() noexcept;
+    // Copies the full HMAC state (including precomputed key schedule and any
+    // bytes already absorbed) from `src`.
+    [[nodiscard]] bool copy_from(const TlsHmac &src) noexcept;
     [[nodiscard]] bool update(std::span<const std::uint8_t> data) noexcept;
-    // Writes hash_len bytes; out must have that capacity.
+    // Writes hash_len bytes directly into `out` (out.size() >= hash_len).
     [[nodiscard]] bool final(std::span<std::uint8_t> out) noexcept;
 
 private:

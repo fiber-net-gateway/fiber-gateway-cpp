@@ -103,4 +103,56 @@ TEST(TlsHash, CopyForksTheStream) {
     expect_digest({b.data(), 32}, ref_digest(TlsHashAlgorithm::Sha256, wb));
 }
 
+// Regression tests for #18: TlsHmac::reset() reuses the precomputed key
+// schedule, copy_from() forks live MAC state, and final() writes directly into
+// exact-sized outputs (also covering empty update & empty key edge cases).
+TEST(TlsHmacTest, ResetReusesKeyAndCopyFromForksState) {
+    for (const TlsHashAlgorithm hash: {TlsHashAlgorithm::Sha256, TlsHashAlgorithm::Sha384}) {
+        const std::size_t hlen = tls_hash_len(hash);
+        const auto key = ramp(48, 0x11);
+        const auto msg1 = ramp(75, 0x22);
+        const auto msg2_a = ramp(40, 0x33);
+        const auto msg2_b = ramp(90, 0x44);
+
+        TlsHmac reused;
+        ASSERT_TRUE(reused.init(hash, key));
+        ASSERT_TRUE(reused.update(msg1));
+        std::vector<std::uint8_t> mac1(hlen);
+        ASSERT_TRUE(reused.final(mac1));
+
+        // Fresh one-shot reference for msg1.
+        TlsHmac ref1;
+        std::vector<std::uint8_t> want1(hlen);
+        ASSERT_TRUE(ref1.init(hash, key) && ref1.update(msg1) && ref1.final(want1));
+        expect_digest(mac1, want1);
+
+        // reset() reuses key schedule without re-init and absorbs empty span cleanly.
+        ASSERT_TRUE(reused.reset());
+        ASSERT_TRUE(reused.update({}));
+        ASSERT_TRUE(reused.update(msg1));
+
+        // copy_from() forks mid-stream so two distinct suffixes diverge independently.
+        TlsHmac forked;
+        ASSERT_TRUE(forked.copy_from(reused));
+        std::vector<std::uint8_t> mac_a(hlen), mac_b(hlen);
+        ASSERT_TRUE(reused.update(msg2_a) && reused.final(mac_a));
+        ASSERT_TRUE(forked.update(msg2_b) && forked.final(mac_b));
+
+        std::vector<std::uint8_t> full_a(msg1), full_b(msg1);
+        full_a.insert(full_a.end(), msg2_a.begin(), msg2_a.end());
+        full_b.insert(full_b.end(), msg2_b.begin(), msg2_b.end());
+        std::vector<std::uint8_t> want_a(hlen), want_b(hlen);
+        TlsHmac ref_a, ref_b;
+        ASSERT_TRUE(ref_a.init(hash, key) && ref_a.update(full_a) && ref_a.final(want_a));
+        ASSERT_TRUE(ref_b.init(hash, key) && ref_b.update(full_b) && ref_b.final(want_b));
+        expect_digest(mac_a, want_a);
+        expect_digest(mac_b, want_b);
+
+        // Explicit empty key after a non-empty key must NOT reuse the old key.
+        std::vector<std::uint8_t> empty_key_mac(hlen);
+        ASSERT_TRUE(reused.init(hash, {}) && reused.update(msg1) && reused.final(empty_key_mac));
+        EXPECT_NE(0, std::memcmp(empty_key_mac.data(), want1.data(), hlen));
+    }
+}
+
 } // namespace
