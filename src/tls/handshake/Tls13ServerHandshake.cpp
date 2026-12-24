@@ -922,8 +922,8 @@ void Tls13ServerHandshake::handle_end_of_early_data(std::span<const std::uint8_t
     }
     feed13(TlsHandshakeType::EndOfEarlyData, body);
     ctx_.disarm_early_data();
-    if (cfg_.quic == nullptr && !swap_cipher(ctx_.read_cipher(), client_hs_)) {
-        fail(TlsAlertDesc::InternalError); // QUIC: client_hs already exported at the SH
+    if (!swap_cipher(ctx_.read_cipher(), client_hs_)) {
+        fail(TlsAlertDesc::InternalError);
         return;
     }
     st_ = St::WaitClientFin;
@@ -990,7 +990,6 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
         request.resumption_master = resumption_master_.bytes();
         request.ticket_nonce = 0;
         request.suite = suite_;
-        request.alpn = std::string_view{reinterpret_cast<const char *>(state_.alpn.data()), state_.alpn_len};
         request.ticket_age_add = age_add_v;
         // QUIC tickets carry the 0xffffffff sentinel, not a byte budget
         // (RFC 9001 §4.6.1 — initial_max_data governs volume there).
@@ -1028,7 +1027,7 @@ void Tls13ServerHandshake::finish_1_3() noexcept {
             nst.ticket_nonce = 0;
             nst.ticket = {scratch_.data() + cap, ticket_len};
             nst.max_early_data = request.max_early_data;
-            const auto nst_len = tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()});
+            const auto nst_len = tls_encode_new_session_ticket_13(nst, {scratch_.data(), cap});
             if (!nst_len.has_value() || !emit_message({scratch_.data(), nst_len.value()})) {
                 fail(TlsAlertDesc::InternalError);
                 return;

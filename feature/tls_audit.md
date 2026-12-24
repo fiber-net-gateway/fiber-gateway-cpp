@@ -26,7 +26,7 @@
 | #4 | 🔴 HIGH | 崩溃/安全 | `TlsPrivateKey::parse_der` 与 `TlsCertificate::parse_raw` 未拒绝 DSA/X25519，后续 `key_kind()` 触发 `FIBER_PANIC` | ✅ 已修复 |
 | #5 | 🔴 HIGH | 协议/互操作 | 客户端 PSK + HRR 的 CH2 Binder 遗漏 `MessageHash(CH1) \|\| HRR`，且换哈希族未撤回 PSK | ✅ 已修复 |
 | #6 | 🔴 HIGH | 安全 | TLS 1.3 服务端 `try_accept_psk()` 未检查 mTLS 配置，允许 PSK 复用绕过 `require_client_cert` | ✅ 已修复 |
-| #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ⬜ 待修复 |
+| #7 | 🔴 HIGH | 内存越界 | `Tls13ServerHandshake` NST 编码传入整个 `scratch_`（而非前半段 `cap`），与后半段 ticket 存在重叠写隐患 | ✅ 已修复 |
 | #8 | 🔴 HIGH | 正确性/接口 | `TlsServerHandshakeConfig::set_protocol_versions` 与 `set_client_certificate_mode(None)` 逻辑错误 | ⬜ 待修复 |
 | #9 | 🔴 HIGH | 编码截断 | `TlsHandshakeCodec` 4 处编码器存在 `uint16_t` 扩展总长静默截断，CH ALPN 存在 `uint8_t` 截断 | ⬜ 待修复 |
 | #10 | 🔴 HIGH | 悬垂/空指针 | `Tls13ServerHandshake::resumed_alpn_` 借用 `thread_local` 跨 HRR 悬垂；`Tls12ServerHandshake` 未判 `minter_->mint != nullptr`；`QuicTlsSession` 吞掉畸形 NST 错误 | ⬜ 待修复 |
@@ -153,6 +153,8 @@ tls_encode_new_session_ticket_13(nst, {scratch_.data(), scratch_.size()})
 传入了完整的 `scratch_.size()`（32 KiB）而非 `cap`（16 KiB）。当自定义 minter 产出较大 ticket 接近 `cap` 时，编码器会覆盖源 `nst.ticket` 所在后半段造成重叠写/数据损坏。
 
 **修复方向**：将 `:1007` 改为 `{scratch_.data(), cap}`；顺带删除 `:971` 被 `:989` 立即覆盖的重复 `request.alpn` 赋值以及 `:908` 冗余的 `cfg_.quic == nullptr` 判断。
+
+> ✅ **已修复 2026-12-24**：将 `tls_encode_new_session_ticket_13` 输出跨度收紧为 `{scratch_.data(), cap}`，并移除重复 `request.alpn` 赋值及 `handle_end_of_early_data` 冗余 `cfg_.quic == nullptr` 判断；新增 `TlsServerHandshake13Psk.OversizedMintedTicketCannotOverlapScratchOnNstEncode` 回归测试。
 
 ---
 

@@ -2105,6 +2105,59 @@ TEST(TlsServerHandshake13Psk, MtlsServerRejectsPskResumption) {
     });
 }
 
+// Regression test for #7: NST encoding writes into the front half [0, cap) of
+// scratch_ while the minted ticket occupies [cap, 2*cap). Passing the full
+// scratch_ allowed an NST whose encoded length exceeds `cap` to overwrite its
+// own source ticket in place; bounding to `cap` rejects oversize tickets cleanly.
+TEST(TlsServerHandshake13Psk, OversizedMintedTicketCannotOverlapScratchOnNstEncode) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct SizedMinter {
+            std::size_t ticket_len = 0;
+            static std::size_t mint(void *ctx, const TlsTicketRequest &, std::span<std::uint8_t> out) noexcept {
+                const auto *self = static_cast<const SizedMinter *>(ctx);
+                const std::size_t n = std::min(self->ticket_len, out.size());
+                for (std::size_t i = 0; i < n; ++i) {
+                    out[i] = static_cast<std::uint8_t>((i * 17U + 3U) & 0xFFU);
+                }
+                return n;
+            }
+        };
+
+        // Case 1: ticket fills the entire back half (`cap = 16384`), so NST
+        // header+fields+ticket > cap -> must fail cleanly with InternalError
+        // instead of overlapping into [cap, 2*cap).
+        {
+            DualMaterial material;
+            TlsServerConfig cfg = material.server_material.config();
+            SizedMinter sized{.ticket_len = 16384};
+            const TlsTicketMinter minter{.mint = &SizedMinter::mint, .ctx = &sized};
+
+            TlsServerHandshakeEngine server(cfg, nullptr, &minter);
+            TlsClientHandshakeEngine client(material.client_cfg, nullptr);
+            EXPECT_TRUE(pump(client, server));
+            EXPECT_TRUE(server.failed());
+            EXPECT_EQ(TlsAlertDesc::InternalError, server.failure_alert());
+        }
+
+        // Case 2: ticket fits comfortably within `cap` (with room for NST
+        // framing) -> handshake succeeds cleanly.
+        {
+            DualMaterial material;
+            TlsServerConfig cfg = material.server_material.config();
+            SizedMinter sized{.ticket_len = 16300};
+            const TlsTicketMinter minter{.mint = &SizedMinter::mint, .ctx = &sized};
+
+            TlsServerHandshakeEngine server(cfg, nullptr, &minter);
+            TlsClientHandshakeEngine client(material.client_cfg, nullptr);
+            std::vector<std::uint8_t> tail;
+            ASSERT_TRUE(pump(client, server, &tail));
+            EXPECT_FALSE(server.failed());
+            EXPECT_FALSE(client.failed());
+            EXPECT_FALSE(tail.empty());
+        }
+    });
+}
+
 // The store's PSK no longer matches the binder the client computed over the
 // original: fatal decrypt_error (a binder mismatch is never a fallback).
 TEST(TlsServerHandshake13Psk, BinderMismatchFatal) {
