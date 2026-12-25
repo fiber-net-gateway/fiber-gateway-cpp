@@ -88,8 +88,9 @@ void with_server_flight(F &&test) {
         client_options.ops.on_new_tls_session = [](void *owner, fiber::quic::QuicConnection &,
                                                    fiber::tls::TlsSessionState &&session) noexcept {
             auto &received = *static_cast<std::vector<std::uint8_t> *>(owner);
-            if (session.identity.size() == 1) {
-                received.push_back(session.identity[0]);
+            const auto id = session.identity();
+            if (id.size() == 1) {
+                received.push_back(id[0]);
             }
             return true;
         };

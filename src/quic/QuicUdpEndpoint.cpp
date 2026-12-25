@@ -103,7 +103,8 @@ inline constexpr QuicEncryptionLevel kSendLevels[] = {
 
 } // namespace
 
-QuicUdpEndpoint::QuicUdpEndpoint(event::EventLoop &loop) noexcept : loop_(loop), send_scheduler_(*this) {}
+QuicUdpEndpoint::QuicUdpEndpoint(event::EventLoop &loop) noexcept :
+    loop_(loop), socket_(loop), send_scheduler_(*this) {}
 
 QuicUdpEndpoint::~QuicUdpEndpoint() {
     close();
@@ -494,6 +495,7 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
         if ((server_options_.retry || server_options_.issue_new_token) && !server_options_.address_validation_key_set) {
             if (RAND_bytes(server_options_.address_validation_key.data(),
                            server_options_.address_validation_key.size()) != 1) {
+                reset_init_state();
                 return std::unexpected(common::IoErr::Invalid);
             }
             server_options_.address_validation_key_set = true;
@@ -502,6 +504,7 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     if (!endpoint_options_.stateless_reset_secret_set) {
         if (RAND_bytes(endpoint_options_.stateless_reset_secret.data(),
                        endpoint_options_.stateless_reset_secret.size()) != 1) {
+            reset_init_state();
             return std::unexpected(common::IoErr::Invalid);
         }
         endpoint_options_.stateless_reset_secret_set = true;
@@ -519,6 +522,9 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     prefer_write_ = false;
     active_connection_count_ = 0;
     dropped_datagram_count_ = 0;
+    version_negotiation_sent_count_ = 0;
+    version_negotiation_received_count_ = 0;
+    compatible_version_switch_count_ = 0;
     rejected_connection_count_ = 0;
     rate_limited_stateless_response_count_ = 0;
     recv_pending_index_ = 0;
@@ -526,12 +532,11 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     stateless_rate_ = {};
     reset_token_buckets_.fill(nullptr);
 
-    socket_ = std::make_unique<net::UdpSocket>(loop_);
-    read_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpRecvBatchSize * kQuicUdpReadBufferSize);
-    send_plaintext_buffer_ = std::make_unique<std::uint8_t[]>(kQuicUdpPlaintextBufferSize);
-    send_buffer_ = std::make_unique<std::uint8_t[]>(kQuicSendBufferSize);
-    if (!socket_ || !read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
-        close();
+    read_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicUdpRecvBatchSize * kQuicUdpReadBufferSize]);
+    send_plaintext_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicUdpPlaintextBufferSize]);
+    send_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicSendBufferSize]);
+    if (!read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
+        reset_init_state();
         return std::unexpected(common::IoErr::NoMem);
     }
     for (std::size_t i = 0; i < kQuicUdpRecvBatchSize; ++i) {
@@ -542,20 +547,60 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     net::UdpBindOptions bind_options = endpoint_options_.udp;
     bind_options.recv_packet_info = true;
     bind_options.recv_ecn = true;
-    auto bound = socket_->bind(endpoint_options_.bind_addr, bind_options);
+    auto bound = socket_.bind(endpoint_options_.bind_addr, bind_options);
     if (!bound) {
-        close();
+        reset_init_state();
         return std::unexpected(bound.error());
     }
 
-    auto send_initialized = send_scheduler_.init(*socket_, endpoint_options_.send);
+    auto send_initialized = send_scheduler_.init(socket_, endpoint_options_.send);
     if (!send_initialized) {
-        close();
+        reset_init_state();
         return std::unexpected(send_initialized.error());
     }
 
     initialized_ = true;
     return {};
+}
+
+void QuicUdpEndpoint::reset_init_state() noexcept {
+    send_scheduler_.close();
+    if (socket_.valid()) {
+        if (loop_.in_loop()) {
+            socket_.close();
+        } else {
+            FIBER_ASSERT(connections_.empty());
+            (void) ::close(socket_.release_fd());
+        }
+    }
+    read_buffer_.reset();
+    recv_slots_ = {};
+    recv_pending_index_ = 0;
+    recv_pending_count_ = 0;
+    send_plaintext_buffer_.reset();
+    send_buffer_.reset();
+    active_connection_count_ = 0;
+    dropped_datagram_count_ = 0;
+    version_negotiation_sent_count_ = 0;
+    version_negotiation_received_count_ = 0;
+    compatible_version_switch_count_ = 0;
+    rejected_connection_count_ = 0;
+    rate_limited_stateless_response_count_ = 0;
+    stateless_rate_ = {};
+    reset_token_buckets_.fill(nullptr);
+    initialized_ = false;
+    server_admission_enabled_ = false;
+    started_ = false;
+    closing_ = false;
+    draining_ = false;
+    read_callback_registered_ = false;
+    write_callback_registered_ = false;
+    read_ready_ = false;
+    write_ready_ = false;
+    write_blocked_ = false;
+    io_pump_running_ = false;
+    io_pump_again_ = false;
+    prefer_write_ = false;
 }
 
 common::IoResult<void> QuicUdpEndpoint::start() noexcept {
@@ -611,7 +656,7 @@ void QuicUdpEndpoint::close() noexcept {
     // destructor.
     FIBER_ASSERT(hosted_.empty());
     FIBER_ASSERT(connections_.empty());
-    if (!initialized_ && (!socket_ || !socket_->valid())) {
+    if (!initialized_ && !socket_.valid()) {
         return;
     }
     stop_io();
@@ -649,7 +694,7 @@ void QuicUdpEndpoint::stop_io() noexcept {
     // start() nothing but this object references the socket, so init()'s own
     // error paths -- and a server whose startup rolls back before the endpoint
     // ever runs -- may close it from the thread that built it.
-    if (started_ && socket_ && socket_->valid()) {
+    if (started_ && socket_.valid()) {
         FIBER_ASSERT(loop_.in_loop());
     }
 
@@ -662,15 +707,15 @@ void QuicUdpEndpoint::stop_io() noexcept {
     }
     clear_socket_callbacks();
     send_scheduler_.close();
-    if (socket_ && socket_->valid()) {
+    if (socket_.valid()) {
         if (loop_.in_loop()) {
-            socket_->close();
+            socket_.close();
         } else {
             // Startup rollback: no readiness callback or connection has ever
             // used this fd. RWFd::close() is loop-affine; release the untouched
             // descriptor before closing it on the constructing thread.
             FIBER_ASSERT(connections_.empty());
-            (void) ::close(socket_->release_fd());
+            (void) ::close(socket_.release_fd());
         }
     }
 }
@@ -684,9 +729,9 @@ void QuicUdpEndpoint::fail_io() noexcept {
     }
 }
 
-bool QuicUdpEndpoint::valid() const noexcept { return socket_ && socket_->valid(); }
+bool QuicUdpEndpoint::valid() const noexcept { return socket_.valid(); }
 
-const net::SocketAddress &QuicUdpEndpoint::local_addr() const noexcept { return socket_->local_addr(); }
+const net::SocketAddress &QuicUdpEndpoint::local_addr() const noexcept { return socket_.local_addr(); }
 
 common::IoResult<void> QuicUdpEndpoint::remove_connection(const QuicConnectionId &dcid) noexcept {
     QuicConnection *connection = find_connection(dcid);
@@ -800,7 +845,7 @@ common::IoResult<void> QuicUdpEndpoint::send_direct_datagram(const std::uint8_t 
     spec.peer = datagram.peer;
     spec.local = datagram.local;
     spec.has_local = !datagram.local.ip().is_unspecified();
-    auto sent = socket_->try_send_packet(spec);
+    auto sent = socket_.try_send_packet(spec);
     if (!sent) {
         return std::unexpected(sent.error());
     }
@@ -826,7 +871,7 @@ async::Task<common::IoResult<QuicUdpReceiveResult>> QuicUdpEndpoint::recv_once()
         co_return std::unexpected(common::IoErr::Busy);
     }
 
-    auto recv = co_await socket_->recv_packet(read_buffer_.get(), kQuicUdpReadBufferSize);
+    auto recv = co_await socket_.recv_packet(read_buffer_.get(), kQuicUdpReadBufferSize);
     if (!recv) {
         co_return std::unexpected(recv.error());
     }
@@ -859,7 +904,7 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
 
     drain_pending();
     while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
-        auto received = socket_->try_recv_packets(recv_slots_.data(), kQuicUdpRecvBatchSize);
+        auto received = socket_.try_recv_packets(recv_slots_.data(), kQuicUdpRecvBatchSize);
         if (!received) {
             if (received.error() == common::IoErr::WouldBlock) {
                 read_ready_ = false;
@@ -882,7 +927,7 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
 }
 
 common::IoErr QuicUdpEndpoint::sync_socket_callbacks() noexcept {
-    if (!socket_ || !socket_->valid()) {
+    if (!socket_.valid()) {
         return common::IoErr::BadFd;
     }
 
@@ -893,35 +938,35 @@ common::IoErr QuicUdpEndpoint::sync_socket_callbacks() noexcept {
     // A direction whose fd still tests Ready must be advanced by pumping, not
     // by subscribing: a Ready direction takes no subscription and produces no
     // Blocked→Ready transition to fire one. Treat it as an immediate wakeup.
-    if (want_read && !read_callback_registered_ && socket_->read_ready()) {
+    if (want_read && !read_callback_registered_ && socket_.read_ready()) {
         read_ready_ = true;
         io_pump_again_ = true;
     } else if (want_read && !read_callback_registered_) {
-        const common::IoErr err = socket_->set_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
+        const common::IoErr err = socket_.set_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
         read_callback_registered_ = true;
     }
-    if (want_write && !write_callback_registered_ && socket_->write_ready()) {
+    if (want_write && !write_callback_registered_ && socket_.write_ready()) {
         write_ready_ = true;
         io_pump_again_ = true;
     } else if (want_write && !write_callback_registered_) {
-        const common::IoErr err = socket_->set_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
+        const common::IoErr err = socket_.set_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
         write_callback_registered_ = true;
     }
     if (!want_read && read_callback_registered_) {
-        const common::IoErr err = socket_->clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
+        const common::IoErr err = socket_.clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
         read_callback_registered_ = false;
     }
     if (!want_write && write_callback_registered_) {
-        const common::IoErr err = socket_->clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
+        const common::IoErr err = socket_.clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
         if (err != common::IoErr::None) {
             return err;
         }
@@ -931,17 +976,17 @@ common::IoErr QuicUdpEndpoint::sync_socket_callbacks() noexcept {
 }
 
 void QuicUdpEndpoint::clear_socket_callbacks() noexcept {
-    if (!socket_ || !socket_->valid()) {
+    if (!socket_.valid()) {
         read_callback_registered_ = false;
         write_callback_registered_ = false;
         return;
     }
     if (read_callback_registered_) {
-        (void) socket_->clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
+        (void) socket_.clear_read_callback(&QuicUdpEndpoint::on_socket_read_ready, this);
         read_callback_registered_ = false;
     }
     if (write_callback_registered_) {
-        (void) socket_->clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
+        (void) socket_.clear_write_callback(&QuicUdpEndpoint::on_socket_write_ready, this);
         write_callback_registered_ = false;
     }
 }

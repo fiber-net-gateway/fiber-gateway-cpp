@@ -170,16 +170,35 @@ void QuicQlogFileSink::destroy_thunk(void *ctx) noexcept { delete static_cast<Qu
 
 QuicQlogAsyncWriter::QuicQlogAsyncWriter() noexcept : QuicQlogAsyncWriter(Options{}) {}
 
-QuicQlogAsyncWriter::QuicQlogAsyncWriter(Options options) noexcept : max_queued_chunks_(options.max_queued_chunks) {
-    worker_ = std::thread(&QuicQlogAsyncWriter::writer_loop, this);
-}
+QuicQlogAsyncWriter::QuicQlogAsyncWriter(Options options) noexcept : max_queued_chunks_(options.max_queued_chunks) {}
 
 QuicQlogAsyncWriter::~QuicQlogAsyncWriter() { stop(); }
+
+bool QuicQlogAsyncWriter::start() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (worker_started_) {
+        return true;
+    }
+    stopping_ = false;
+    worker_exited_ = false;
+    const int rc = ::pthread_create(&worker_, nullptr, &QuicQlogAsyncWriter::worker_entry, this);
+    if (rc != 0) {
+        worker_exited_ = true;
+        return false;
+    }
+    worker_started_ = true;
+    return true;
+}
+
+void *QuicQlogAsyncWriter::worker_entry(void *ctx) noexcept {
+    static_cast<QuicQlogAsyncWriter *>(ctx)->writer_loop();
+    return nullptr;
+}
 
 QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::acquire_chunk() noexcept {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_) {
+        if (stopping_ || worker_exited_) {
             dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
@@ -324,13 +343,20 @@ void QuicQlogAsyncWriter::drain() noexcept {
 }
 
 void QuicQlogAsyncWriter::stop() noexcept {
+    bool should_join = false;
+    pthread_t handle{};
     {
         std::lock_guard<std::mutex> lock(mu_);
         stopping_ = true;
+        if (worker_started_) {
+            should_join = true;
+            handle = worker_;
+            worker_started_ = false;
+        }
     }
     cv_.notify_all();
-    if (worker_.joinable()) {
-        worker_.join();
+    if (should_join) {
+        (void) ::pthread_join(handle, nullptr);
     }
     std::lock_guard<std::mutex> lock(mu_);
     worker_exited_ = true;
@@ -527,9 +553,14 @@ void QuicQlogAsyncFileSink::destroy_thunk(void *ctx) noexcept { delete static_ca
 
 QuicQlogDirectoryFactory::QuicQlogDirectoryFactory(Options options) noexcept : options_(std::move(options)) {
     if (options_.async_writer && !options_.directory.empty() && options_.sample_rate != 0) {
-        async_writer_.reset(new (std::nothrow) QuicQlogAsyncWriter(QuicQlogAsyncWriter::Options{
+        auto *writer = new (std::nothrow) QuicQlogAsyncWriter(QuicQlogAsyncWriter::Options{
                 .max_queued_chunks = options_.async_max_queued_chunks,
-        }));
+        });
+        if (writer != nullptr && writer->start()) {
+            async_writer_.reset(writer);
+        } else {
+            delete writer;
+        }
     }
 }
 

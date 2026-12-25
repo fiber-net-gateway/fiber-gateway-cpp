@@ -9,9 +9,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <new>
 #include <span>
 #include <string_view>
-#include <vector>
 
 #include "TlsTypes.h"
 #include "TlsVersion.h"
@@ -142,7 +144,8 @@ struct TlsSessionOffer {
 // vector/array owning shape is deliberate — this is a cold-path cache value,
 // not a per-request allocation (IoBuf is wrong for long-lived storage).
 struct TlsSessionState {
-    std::vector<std::uint8_t> identity; // the opaque ticket blob
+    std::unique_ptr<std::uint8_t[]> identity_data{}; // the opaque ticket blob (nothrow-allocated)
+    std::size_t identity_len = 0;
     TlsSecret psk; // tls13_resumption_psk(master, nonce) at receipt time
     TlsCipherSuiteId suite = TlsCipherSuiteId::TlsAes128GcmSha256; // the handshake's suite
     std::uint32_t ticket_age_add = 0; // the NST's obfuscation key
@@ -152,7 +155,27 @@ struct TlsSessionState {
     std::uint16_t alpn_len = 0;
     std::int64_t issued_ms = 0; // wall-clock receipt time (age arithmetic base)
 
-    [[nodiscard]] bool empty() const noexcept { return identity.empty() || psk.empty(); }
+    [[nodiscard]] std::span<const std::uint8_t> identity() const noexcept {
+        return {identity_data.get(), identity_len};
+    }
+
+    [[nodiscard]] bool set_identity(std::span<const std::uint8_t> bytes) noexcept {
+        if (bytes.empty()) {
+            identity_data.reset();
+            identity_len = 0;
+            return true;
+        }
+        std::unique_ptr<std::uint8_t[]> copy(new (std::nothrow) std::uint8_t[bytes.size()]);
+        if (!copy) {
+            return false;
+        }
+        std::memcpy(copy.get(), bytes.data(), bytes.size());
+        identity_data = std::move(copy);
+        identity_len = bytes.size();
+        return true;
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return identity_len == 0 || psk.empty(); }
 
     // RFC 8446 §4.6.1 ticket age: (now - issued) + ticket_age_add, mod 2^32.
     // A clock reading before issue time counts as zero elapsed age.

@@ -1063,6 +1063,7 @@ TEST(QuicQlogFileSinkTest, AsyncWriterConcurrentStopAndSubmitCloseDoesNotRaceFdC
         fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
                 .max_queued_chunks = 64,
         });
+        ASSERT_TRUE(writer.start());
         std::atomic<std::size_t> active{1};
 
         std::string expected;
@@ -1112,6 +1113,7 @@ TEST(QuicQlogFileSinkTest, AsyncWriterSubmitAfterStopCleansUpChunksAndRunsInline
     fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
             .max_queued_chunks = 4,
     });
+    ASSERT_TRUE(writer.start());
     auto *dropped_chunk = writer.acquire_chunk();
     auto *close_chunk = writer.acquire_chunk();
     ASSERT_NE(dropped_chunk, nullptr);

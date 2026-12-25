@@ -307,6 +307,7 @@ private:
 
     [[nodiscard]] common::IoResult<void> init_internal(const EndpointOptions &endpoint_options,
                                                        const ServerAdmissionOptions *server_options) noexcept;
+    void reset_init_state() noexcept;
     void detach_connection(QuicConnection &connection) noexcept;
     void force_detach_connection(QuicConnection &connection) noexcept;
     [[nodiscard]] common::IoResult<QuicConnectionId> generate_connection_id() noexcept;
@@ -374,7 +375,7 @@ private:
     EndpointOptions endpoint_options_{};
     ServerAdmissionOptions server_options_{};
     event::EventLoop &loop_;
-    std::unique_ptr<net::UdpSocket> socket_{};
+    net::UdpSocket socket_;
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
     std::array<net::UdpPacketRecvSlot, kQuicUdpRecvBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;

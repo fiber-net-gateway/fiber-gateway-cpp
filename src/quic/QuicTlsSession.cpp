@@ -308,7 +308,8 @@ struct QuicTlsSession::HandshakeBase : common::NonCopyable, common::NonMovable {
 struct QuicTlsSession::ClientHandshake final : HandshakeBase {
     tls::TlsClientConfig cfg{};
     std::array<std::uint8_t, 16> ip_bytes{}; // client verify_ip backing
-    std::vector<std::uint8_t> resumption_identity{}; // offer.identity owning backing
+    std::unique_ptr<std::uint8_t[]> resumption_identity{}; // offer.identity owning backing
+    std::size_t resumption_identity_len = 0;
     tls::TlsSecret resumption_psk{}; // offer.psk owning backing
     tls::TlsSessionOffer offer{}; // staged resumption offer (spans borrow members)
     // Declared last so the engine is destroyed before the staged config/offer
@@ -562,9 +563,15 @@ common::IoResult<void> QuicTlsSession::init_client(const net::TlsClientParam &pa
     // handshake continues long after.
     const bool has_offer = session != nullptr && !session->empty();
     if (has_offer) {
-        hs->resumption_identity = session->identity;
+        const std::span<const std::uint8_t> id = session->identity();
+        hs->resumption_identity.reset(new (std::nothrow) std::uint8_t[id.size()]);
+        if (!hs->resumption_identity) {
+            return std::unexpected(common::IoErr::NoMem);
+        }
+        std::memcpy(hs->resumption_identity.get(), id.data(), id.size());
+        hs->resumption_identity_len = id.size();
         hs->resumption_psk = tls::TlsSecret::from_bytes(session->psk.bytes());
-        hs->offer.identity = hs->resumption_identity;
+        hs->offer.identity = {hs->resumption_identity.get(), hs->resumption_identity_len};
         hs->offer.obfuscated_ticket_age = session->obfuscated_ticket_age(hs->cfg.now_unix_ms);
         hs->offer.suite = session->suite;
         hs->offer.psk = hs->resumption_psk.bytes();
@@ -1142,7 +1149,9 @@ common::IoResult<void> QuicTlsSession::handle_new_session_ticket(std::span<const
         return {}; // allocation failure: no receipt this ticket, connection unaffected
     }
     tls::TlsSessionState state{};
-    state.identity.assign(nst.ticket.begin(), nst.ticket.end());
+    if (!state.set_identity(nst.ticket)) {
+        return {}; // allocation failure: no receipt this ticket, connection unaffected
+    }
     state.psk = std::move(psk).value();
     state.suite = negotiated_suite_;
     state.ticket_age_add = nst.ticket_age_add;

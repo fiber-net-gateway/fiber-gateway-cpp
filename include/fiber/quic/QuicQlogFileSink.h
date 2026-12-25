@@ -8,8 +8,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <string>
-#include <thread>
 
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -80,6 +80,7 @@ public:
     explicit QuicQlogAsyncWriter(Options options) noexcept;
     ~QuicQlogAsyncWriter();
 
+    [[nodiscard]] bool start() noexcept;
     [[nodiscard]] Chunk *acquire_chunk() noexcept;
     void submit_chunk(int fd, Chunk *chunk) noexcept;
     void submit_close(int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept;
@@ -101,6 +102,7 @@ public:
     [[nodiscard]] std::uint64_t write_errors() const noexcept { return write_errors_.load(std::memory_order_relaxed); }
 
 private:
+    static void *worker_entry(void *ctx) noexcept;
     void writer_loop() noexcept;
     void write_all_fd(int fd, const char *data, std::size_t len) noexcept;
 
@@ -115,8 +117,9 @@ private:
     std::size_t pending_count_ = 0;
     bool writing_batch_ = false;
     bool stopping_ = false;
-    bool worker_exited_ = false;
-    std::thread worker_{};
+    bool worker_exited_ = true;
+    bool worker_started_ = false;
+    pthread_t worker_{};
     std::atomic<std::uint64_t> written_chunks_{0};
     std::atomic<std::uint64_t> dropped_chunks_{0};
     std::atomic<std::uint64_t> dropped_records_{0};

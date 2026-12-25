@@ -47,7 +47,7 @@ struct QuicUdpEndpointTestAccess {
     static void socket_error(QuicUdpEndpoint &endpoint, event::IoEvent event) noexcept {
         endpoint.handle_socket_ready(event, common::IoErr::ConnReset);
     }
-    static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_->fd(); }
+    static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_.fd(); }
     static common::IoResult<QuicBuildSendResult> build_send_datagram(QuicUdpEndpoint &endpoint,
                                                                      QuicConnection &connection,
                                                                      QuicSendDatagram &datagram,
@@ -4899,6 +4899,36 @@ TEST(QuicUdpEndpointTest, BuildSendDatagramRollsBackPriorLevelWhenAckGenerationF
 
         lease->close_immediately(fiber::quic::QuicErrorCode::NoError);
         lease.reset();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, InitFailureOnBindRollsBackStateAndAllowsRetry) {
+    fiber::event::EventLoop loop;
+    fiber::net::UdpSocket blocker(loop);
+    fiber::net::UdpBindOptions blocker_opts{};
+    blocker_opts.reuse_addr = false;
+    blocker_opts.reuse_port = false;
+    ASSERT_TRUE(blocker.bind(loopback(0), blocker_opts));
+
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto colliding_opts = make_endpoint_options();
+    colliding_opts.bind_addr = blocker.local_addr();
+    colliding_opts.udp.reuse_addr = false;
+    colliding_opts.udp.reuse_port = false;
+    auto failed = endpoint.init(colliding_opts, make_server_options());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_FALSE(endpoint.valid());
+
+    // After failed init_internal(), buffers and server_admission_enabled_ must
+    // be rolled back cleanly so a subsequent client-only init succeeds.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()).has_value());
+    EXPECT_TRUE(endpoint.valid());
+
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        blocker.close();
         co_await endpoint.shutdown();
         loop.stop();
     });
