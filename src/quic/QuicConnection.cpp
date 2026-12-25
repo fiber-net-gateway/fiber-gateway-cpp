@@ -2424,22 +2424,31 @@ common::IoResult<void> QuicConnection::recv_max_stream_data_frame(const QuicMaxS
     }
     QuicStream *stream = find_stream(frame.id);
     if (stream == nullptr) {
-        if (is_peer_stream(frame.id) && is_bidirectional_stream(frame.id)) {
-            if (peer_stream_exceeds_advertised_limit(frame.id)) {
-                close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::MaxStreamData));
-                return std::unexpected(common::IoErr::Busy);
+        if (is_local_stream(frame.id)) {
+            const std::uint64_t next = stream_type(frame.id) == QuicStreamType::Bidirectional
+                                               ? next_local_bidi_stream_id_
+                                               : next_local_uni_stream_id_;
+            if (stream_sequence(frame.id) < stream_sequence(next)) {
+                return {};
             }
-            auto created = get_or_create_peer_stream(frame.id);
-            if (!created) {
-                return std::unexpected(created.error());
-            }
-            if (*created == nullptr) {
-                return {}; // rejected at attach: a gone stream
-            }
-            stream = *created;
-        } else {
-            return std::unexpected(common::IoErr::Invalid);
+            close(QuicErrorCode::StreamStateError, static_cast<std::uint64_t>(QuicFrameType::MaxStreamData));
+            return std::unexpected(common::IoErr::Busy);
         }
+        if (is_gone_peer_stream(frame.id)) {
+            return {};
+        }
+        if (peer_stream_exceeds_advertised_limit(frame.id)) {
+            close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::MaxStreamData));
+            return std::unexpected(common::IoErr::Busy);
+        }
+        auto created = get_or_create_peer_stream(frame.id);
+        if (!created) {
+            return std::unexpected(created.error());
+        }
+        if (*created == nullptr) {
+            return {}; // rejected at attach: a gone stream
+        }
+        stream = *created;
     }
     stream->on_max_stream_data(frame.limit);
     return {};

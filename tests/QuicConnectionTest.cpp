@@ -2646,6 +2646,78 @@ TEST(QuicConnectionTest, MaxStreamDataBeyondAdvertisedPeerBidirectionalLimitClos
     });
 }
 
+TEST(QuicConnectionTest, MaxStreamDataIgnoresGonePeerBidirectionalStream) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        fiber::quic::QuicStreamFrame frame{};
+        frame.stream_id = 0;
+        ASSERT_TRUE(conn.recv_stream_frame(frame, {}).has_value());
+        auto *stream = conn.find_stream(0);
+        ASSERT_NE(stream, nullptr);
+        stream->close();
+        ASSERT_EQ(conn.find_stream(0), nullptr);
+        ASSERT_EQ(conn.active_stream_count(), 0U);
+        ASSERT_EQ(state.calls, 1U);
+
+        fiber::quic::QuicMaxStreamDataFrame max_stream_data{};
+        max_stream_data.id = 0;
+        max_stream_data.limit = 4096;
+        auto updated = conn.recv_max_stream_data_frame(max_stream_data);
+
+        EXPECT_TRUE(updated.has_value());
+        EXPECT_FALSE(conn.closing());
+        EXPECT_EQ(conn.find_stream(0), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        EXPECT_EQ(state.calls, 1U);
+    });
+}
+
+TEST(QuicConnectionTest, MaxStreamDataIgnoresGoneLocalStreams) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        options.max_local_bidirectional_streams = 4;
+        options.max_local_unidirectional_streams = 4;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.mark_established());
+
+        auto bidi = conn.try_attach_local_stream(make_test_stream(), fiber::quic::QuicStreamType::Bidirectional);
+        ASSERT_TRUE(bidi.has_value());
+        const std::uint64_t bidi_id = (*bidi)->stream_id();
+        (*bidi)->close();
+        ASSERT_EQ(conn.find_stream(bidi_id), nullptr);
+
+        auto uni = conn.try_attach_local_stream(make_test_stream(), fiber::quic::QuicStreamType::Unidirectional);
+        ASSERT_TRUE(uni.has_value());
+        const std::uint64_t uni_id = (*uni)->stream_id();
+        (*uni)->close();
+        ASSERT_EQ(conn.find_stream(uni_id), nullptr);
+
+        EXPECT_TRUE(conn.recv_max_stream_data_frame({.id = bidi_id, .limit = 4096}).has_value());
+        EXPECT_TRUE(conn.recv_max_stream_data_frame({.id = uni_id, .limit = 4096}).has_value());
+        EXPECT_FALSE(conn.closing());
+        EXPECT_EQ(conn.find_stream(bidi_id), nullptr);
+        EXPECT_EQ(conn.find_stream(uni_id), nullptr);
+    });
+}
+
+TEST(QuicConnectionTest, MaxStreamDataOnUnopenedLocalStreamClosesStreamState) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+
+        auto updated = conn.recv_max_stream_data_frame({.id = 1, .limit = 4096});
+
+        ASSERT_FALSE(updated.has_value());
+        EXPECT_EQ(updated.error(), fiber::common::IoErr::Busy);
+        EXPECT_TRUE(conn.terminal_closing());
+        EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::StreamStateError);
+    });
+}
+
 TEST(QuicConnectionTest, StreamWriteShortWritesToStreamCredit) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         StreamCallbackState state{};
