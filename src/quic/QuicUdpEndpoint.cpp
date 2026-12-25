@@ -576,7 +576,8 @@ common::IoResult<void> QuicUdpEndpoint::start() noexcept {
         clear_socket_callbacks();
         return std::unexpected(err);
     }
-    if (send_scheduler_.has_work() && !write_blocked_) {
+    if (io_pump_again_ || (send_scheduler_.has_work() && !write_blocked_)) {
+        io_pump_again_ = false;
         schedule_io_pump();
     }
     return {};

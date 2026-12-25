@@ -4791,3 +4791,43 @@ TEST(QuicUdpEndpointTest, RejectsConnectionConstructedOnAnotherEndpoint) {
             },
             "connection->endpoint\\(\\) == this");
 }
+
+TEST(QuicUdpEndpointTest, StartPumpsWhenSocketAlreadyReadReadyAfterRecvOnce) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
+
+    fiber::net::UdpSocket client(loop);
+    ASSERT_TRUE(client.bind(loopback(0), {}));
+
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        const std::array<std::uint8_t, 32> probe{};
+        auto first = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(first.has_value());
+        auto second = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(second.has_value());
+
+        // recv_once() consumes one packet without draining to EAGAIN, leaving the socket Ready.
+        auto once = co_await endpoint.recv_once();
+        EXPECT_FALSE(once.has_value());
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 1U);
+
+        // start() must schedule the IO pump when sync_socket_callbacks() marks io_pump_again_
+        // for an already-Ready socket, otherwise the endpoint deadlocks without a read callback.
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 2U);
+
+        // After draining to EAGAIN, the read callback must also deliver subsequent packets.
+        auto third = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(third.has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 3U);
+
+        client.close();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
