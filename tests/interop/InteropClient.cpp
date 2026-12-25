@@ -588,12 +588,11 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
                 fiber::async::WaitGroup group;
                 group.add(urls.size());
                 std::string first_error;
-                for (std::size_t index = 0; index < urls.size(); ++index) {
+                for (const auto *url: urls) {
                     fiber::async::spawn(
-                            ctx.loop,
-                            [&group, &first_error, &gate, &urls, &ctx, index]() -> fiber::async::DetachedTask {
+                            ctx.loop, [&group, &first_error, &gate, &ctx, url]() -> fiber::async::DetachedTask {
                                 std::string local_error;
-                                const bool got = co_await hq_get(gate, *urls[index], ctx.config.out_dir, local_error);
+                                const bool got = co_await hq_get(gate, *url, ctx.config.out_dir, local_error);
                                 if (!got && first_error.empty()) {
                                     first_error = local_error;
                                 }
