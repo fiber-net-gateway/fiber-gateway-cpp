@@ -173,3 +173,42 @@ TEST(QuicStreamTableTest, SupportsLargeStreamIds) {
         EXPECT_TRUE(table.empty());
     });
 }
+
+TEST(QuicStreamTableTest, ClearEmptiesTableBeforeDestroyCallbackRuns) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct ObserveState {
+            fiber::quic::QuicStreamTable *table = nullptr;
+            std::size_t callbacks = 0;
+            bool saw_empty = true;
+            std::size_t max_observed_size = 0;
+            std::size_t visited_in_for_each = 0;
+        };
+
+        auto on_destroy = [](void *owner, fiber::quic::QuicStream &stream) noexcept {
+            auto *state = static_cast<ObserveState *>(owner);
+            ++state->callbacks;
+            state->saw_empty =
+                    state->saw_empty && state->table->empty() && state->table->find(stream.stream_id()) == nullptr;
+            state->max_observed_size = std::max(state->max_observed_size, state->table->size());
+            state->table->for_each([&](fiber::quic::QuicStream &) noexcept { ++state->visited_in_for_each; });
+            delete &stream;
+        };
+
+        fiber::quic::QuicStreamTable table;
+        ASSERT_TRUE(table.init(4));
+        ObserveState state{.table = &table};
+
+        for (std::uint64_t id: {0ULL, 4ULL, 8ULL}) {
+            auto *stream = new fiber::quic::QuicStream(&state, on_destroy);
+            stream->stream_id_ = id;
+            ASSERT_TRUE(table.insert(fiber::quic::QuicStream::Lease::adopt(stream)));
+        }
+
+        table.clear();
+        EXPECT_EQ(state.callbacks, 3U);
+        EXPECT_TRUE(state.saw_empty);
+        EXPECT_EQ(state.max_observed_size, 0U);
+        EXPECT_EQ(state.visited_in_for_each, 0U);
+        EXPECT_TRUE(table.empty());
+    });
+}

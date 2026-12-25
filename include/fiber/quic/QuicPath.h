@@ -56,7 +56,12 @@ struct QuicPath {
     std::uint32_t ecn_validation_lost = 0;
     std::uint8_t challenge[2][8]{};
     std::uint64_t seqnum = 0;
-    std::uint64_t mtu_packet_numbers[kQuicPathRetries]{};
+    static_assert(kQuicPathRetries == 3);
+    std::uint64_t mtu_packet_numbers[kQuicPathRetries]{
+            UINT64_MAX,
+            UINT64_MAX,
+            UINT64_MAX,
+    };
     QuicOutputFrameList pending_frames{};
     bool allocated = false;
     bool validated = false;

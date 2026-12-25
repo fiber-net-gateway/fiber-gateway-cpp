@@ -17,8 +17,8 @@ namespace fiber::quic {
 class QuicLocalStreamGate::Waiter : public async::WaitAwaiter {
 public:
     Waiter(QuicLocalStreamGate &gate, QuicStreamType type, std::chrono::steady_clock::time_point deadline) noexcept :
-        WaitAwaiter(deadline, &Waiter::detach_from_gate), gate_(&gate), type_(type) {
-        gate_->link_waiter(*this);
+        WaitAwaiter(deadline, &Waiter::detach_from_gate), gate_(gate), type_(type) {
+        gate_.link_waiter(*this);
         begin_wait({}, event::EventLoop::current());
     }
 
@@ -51,11 +51,11 @@ private:
     static void detach_from_gate(async::WaitAwaiter &base) noexcept {
         auto &self = static_cast<Waiter &>(base);
         if (self.linked_) {
-            self.gate_->detach_waiter(self);
+            self.gate_.detach_waiter(self);
         }
     }
 
-    QuicLocalStreamGate *gate_ = nullptr;
+    QuicLocalStreamGate &gate_;
     QuicStreamType type_ = QuicStreamType::Bidirectional;
     bool signaled_ = false;
 
@@ -65,7 +65,7 @@ public:
     bool linked_ = false;
 };
 
-QuicLocalStreamGate::QuicLocalStreamGate(QuicConnection &connection) noexcept : connection_(&connection) {}
+QuicLocalStreamGate::QuicLocalStreamGate(QuicConnection &connection) noexcept : connection_(connection) {}
 
 QuicLocalStreamGate::~QuicLocalStreamGate() { cancel_all(common::IoErr::Canceled); }
 
@@ -74,10 +74,10 @@ std::size_t QuicLocalStreamGate::waiter_count(QuicStreamType type) const noexcep
 common::IoResult<QuicStream *> QuicLocalStreamGate::try_attach(QuicStream::Lease &&stream, QuicStreamType type,
                                                                QuicStreamEarlyDataMode early_data_mode) noexcept {
     if (queue_for(type).head != nullptr) {
-        const common::IoErr status = connection_->local_stream_attach_status(type, early_data_mode);
+        const common::IoErr status = connection_.local_stream_attach_status(type, early_data_mode);
         return std::unexpected(status == common::IoErr::None ? common::IoErr::Busy : status);
     }
-    return connection_->try_attach_local_stream(std::move(stream), type, early_data_mode);
+    return connection_.try_attach_local_stream(std::move(stream), type, early_data_mode);
 }
 
 async::Task<common::IoResult<QuicStream *>>
@@ -89,7 +89,7 @@ QuicLocalStreamGate::attach(QuicStream::Lease stream, QuicStreamType type, std::
     }
     // A replay-safe caller wants 0-RTT or an answer, never a wait for 1-RTT.
     if (early_data_mode == QuicStreamEarlyDataMode::ReplaySafe &&
-        connection_->state() != QuicConnectionState::Established) {
+        connection_.state() != QuicConnectionState::Established) {
         co_return std::unexpected(common::IoErr::Busy);
     }
     if (timeout <= std::chrono::milliseconds::zero()) {
@@ -98,7 +98,7 @@ QuicLocalStreamGate::attach(QuicStream::Lease stream, QuicStreamType type, std::
 
     auto *loop = event::EventLoop::current_or_null();
     FIBER_ASSERT(loop != nullptr);
-    FIBER_ASSERT(&connection_->loop() == loop);
+    FIBER_ASSERT(&connection_.loop() == loop);
     const std::chrono::steady_clock::time_point deadline = timeout == std::chrono::milliseconds::max()
                                                                    ? std::chrono::steady_clock::time_point::max()
                                                                    : loop->now() + timeout;
@@ -114,7 +114,7 @@ QuicLocalStreamGate::attach(QuicStream::Lease stream, QuicStreamType type, std::
         // in try_attach_local_stream happens before it touches the lease, so
         // the retry re-moves an intact stream.
         // NOLINTNEXTLINE(bugprone-use-after-move)
-        auto attached = connection_->try_attach_local_stream(std::move(stream), type, early_data_mode);
+        auto attached = connection_.try_attach_local_stream(std::move(stream), type, early_data_mode);
         if (attached || attached.error() != common::IoErr::Busy) {
             co_return attached;
         }
@@ -150,7 +150,7 @@ void QuicLocalStreamGate::on_state_change() noexcept {
 void QuicLocalStreamGate::handle_change(QuicStreamType type) noexcept {
     // Every parked waiter is OneRttOnly: a ReplaySafe caller is answered
     // immediately and never reaches the queue.
-    const common::IoErr status = connection_->local_stream_attach_status(type);
+    const common::IoErr status = connection_.local_stream_attach_status(type);
     if (status == common::IoErr::None) {
         wake_waiters(type);
     } else if (status != common::IoErr::Busy) {
@@ -165,7 +165,7 @@ void QuicLocalStreamGate::wake_waiters(QuicStreamType type) noexcept {
     if (queue.head == nullptr) {
         return;
     }
-    std::uint64_t available = connection_->available_local_stream_slots(type);
+    std::uint64_t available = connection_.available_local_stream_slots(type);
     for (Waiter *waiter = queue.head; waiter != nullptr && available != 0; waiter = waiter->next_) {
         // An already woken waiter still owes an attach, so its credit is spoken
         // for: count it, but do not wake anyone twice for the same stream id.
@@ -196,7 +196,7 @@ void QuicLocalStreamGate::detach_waiter(Waiter &waiter) noexcept {
     unlink_waiter(waiter);
     // A single departure may release credit assigned to a signaled waiter.
     // Batch cancellation pre-unlinks instead, so it never schedules successors.
-    if (queue_for(type).head != nullptr && connection_->local_stream_attach_status(type) == common::IoErr::None) {
+    if (queue_for(type).head != nullptr && connection_.local_stream_attach_status(type) == common::IoErr::None) {
         wake_waiters(type);
     }
 }

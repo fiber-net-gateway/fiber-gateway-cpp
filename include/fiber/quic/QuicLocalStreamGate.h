@@ -60,7 +60,7 @@ public:
     void on_capacity_change() noexcept;
     void on_state_change() noexcept;
 
-    [[nodiscard]] QuicConnection &connection() const noexcept { return *connection_; }
+    [[nodiscard]] QuicConnection &connection() const noexcept { return connection_; }
     [[nodiscard]] std::size_t waiter_count() const noexcept { return bidi_.count + uni_.count; }
     [[nodiscard]] std::size_t waiter_count(QuicStreamType type) const noexcept;
     [[nodiscard]] bool has_waiters() const noexcept { return waiter_count() != 0; }
@@ -87,7 +87,7 @@ private:
     void unlink_waiter(Waiter &waiter) noexcept;
     void detach_waiter(Waiter &waiter) noexcept;
 
-    QuicConnection *connection_ = nullptr;
+    QuicConnection &connection_;
     Queue bidi_{};
     Queue uni_{};
 };

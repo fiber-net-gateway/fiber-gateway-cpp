@@ -231,6 +231,7 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
     }
     sync_recv_state_from_queue();
     maybe_extend_recv_flow_control();
+    sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
     const std::size_t result = *taken;
     if (conn_ != nullptr && !conn_->terminal_closing()) {
         conn_->try_release_stream(*this);
@@ -261,6 +262,7 @@ async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_byte
     }
     sync_recv_state_from_queue();
     maybe_extend_recv_flow_control();
+    sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
     const std::size_t result = *taken;
     if (conn_ != nullptr && !conn_->terminal_closing()) {
         conn_->try_release_stream(*this);
@@ -370,9 +372,14 @@ common::IoResult<std::size_t> QuicStream::try_write(mem::IoBufChain &chain) noex
     }
 
     const std::size_t bytes = chain.readable_bytes();
+    if (!send_queue_.can_append()) {
+        if (send_queue_.fin_acked() || bytes > 0 || chain.complete()) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        return 0;
+    }
 
-    mem::IoBufChain *append_chain = &chain;
-    mem::IoBufChain prefix;
+    std::size_t append_bytes = bytes;
     bool report_flow_blocked = false;
     if (bytes > 0) {
         const std::size_t available = write_available();
@@ -380,17 +387,11 @@ common::IoResult<std::size_t> QuicStream::try_write(mem::IoBufChain &chain) noex
             maybe_report_write_flow_blocked();
             return std::unexpected(common::IoErr::WouldBlock);
         }
-        const std::size_t append_bytes = std::min(bytes, available);
+        append_bytes = std::min(bytes, available);
         report_flow_blocked = append_bytes < bytes;
-        if (append_bytes < bytes) {
-            if (!chain.take_prefix(append_bytes, prefix)) {
-                return std::unexpected(common::IoErr::NoMem);
-            }
-            append_chain = &prefix;
-        }
     }
 
-    auto appended = send_queue_.try_append_chain(*append_chain);
+    auto appended = send_queue_.try_append_chain(chain, append_bytes);
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -521,6 +522,7 @@ common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept 
     }
     recv_queue_.stop_receiving(error_code);
     sync_recv_state_from_queue();
+    sync_conn_recv_data_consumed(recv_queue_.received_end_offset());
     return {};
 }
 
@@ -603,6 +605,7 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
 
     recv_queue_.stop_receiving(error_code, terminal);
     sync_recv_state_from_queue();
+    sync_conn_recv_data_consumed(recv_queue_.received_end_offset());
 
     if (send_queue_.reset_sent()) {
         mark_send_aborted();
@@ -736,6 +739,17 @@ void QuicStream::maybe_extend_recv_flow_control() noexcept {
     auto queued = conn_->queue_max_stream_data_frame(stream_id_, limit);
     if (queued) {
         recv_queue_.update_max_stream_data(limit);
+    }
+}
+
+void QuicStream::sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept {
+    if (target_offset <= conn_recv_consumed_offset_) {
+        return;
+    }
+    const std::uint64_t delta = target_offset - conn_recv_consumed_offset_;
+    conn_recv_consumed_offset_ = target_offset;
+    if (conn_ != nullptr) {
+        conn_->consume_recv_data(delta);
     }
 }
 

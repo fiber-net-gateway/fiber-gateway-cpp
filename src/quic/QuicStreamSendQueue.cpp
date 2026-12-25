@@ -98,11 +98,12 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append(const mem::IoBuf &
     return bytes;
 }
 
-common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufChain &chain) noexcept {
-
-    const bool chain_complete = chain.complete();
-    const std::size_t bytes = chain.readable_bytes();
-    auto checked = check_append_preconditions(bytes);
+common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufChain &chain,
+                                                                    std::size_t max_bytes) noexcept {
+    const std::size_t total_bytes = chain.readable_bytes();
+    const std::size_t append_bytes = std::min(total_bytes, max_bytes);
+    const bool append_fin = chain.complete() && append_bytes == total_bytes;
+    auto checked = check_append_preconditions(append_bytes);
     if (!checked) {
         return std::unexpected(checked.error());
     }
@@ -110,23 +111,19 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufCh
     if (fin_acked_) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (fin_appended_ && (bytes > 0 || chain_complete)) {
+    if (fin_appended_ && (append_bytes > 0 || append_fin)) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    std::size_t appended = 0;
-    for (;;) {
-        mem::IoBufNode *extent = chain.pop_front_node();
-        if (extent == nullptr) {
-            break;
+    mem::IoBufNode *split_node = nullptr;
+    if (append_bytes > 0 && append_bytes < total_bytes) {
+        split_node = pool_->alloc();
+        if (split_node == nullptr) {
+            return std::unexpected(common::IoErr::NoMem);
         }
+    }
 
-        const std::size_t readable = extent->buf.readable();
-        if (readable == 0) {
-            pool_->release(extent);
-            continue;
-        }
-
+    auto append_extent = [this](mem::IoBufNode *extent, std::size_t readable) noexcept {
         extent->offset = total_appended_bytes_;
         extent->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
         extent->next = nullptr;
@@ -149,10 +146,46 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufCh
 
         ready_bytes_ += readable;
         total_appended_bytes_ += readable;
-        appended += readable;
+    };
+
+    std::size_t appended = 0;
+    std::size_t remaining = append_bytes;
+    while (remaining > 0) {
+        mem::IoBuf *front = chain.front();
+        if (front == nullptr) {
+            break;
+        }
+        const std::size_t readable = front->readable();
+        if (readable == 0) {
+            mem::IoBufNode *empty_node = chain.pop_front_node();
+            pool_->release(empty_node);
+            continue;
+        }
+        if (readable <= remaining) {
+            mem::IoBufNode *extent = chain.pop_front_node();
+            append_extent(extent, readable);
+            remaining -= readable;
+            appended += readable;
+        } else {
+            FIBER_ASSERT(split_node != nullptr);
+            split_node->buf = front->retain_slice(0, remaining);
+            chain.consume(remaining);
+            append_extent(split_node, remaining);
+            split_node = nullptr;
+            appended += remaining;
+            remaining = 0;
+        }
     }
 
-    if (chain_complete) {
+    if (split_node != nullptr) {
+        pool_->release(split_node);
+    }
+
+    if (append_bytes == total_bytes) {
+        chain.drop_empty_front();
+    }
+
+    if (append_fin) {
         fin_appended_ = true;
         final_size_ = total_appended_bytes_;
         chain.clear_complete();

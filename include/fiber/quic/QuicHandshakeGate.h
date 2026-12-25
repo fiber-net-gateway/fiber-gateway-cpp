@@ -27,7 +27,7 @@ class QuicConnection;
 // Lives on the connection's EventLoop and is not thread safe.
 class QuicHandshakeGate : public common::NonCopyable, public common::NonMovable {
 public:
-    explicit QuicHandshakeGate(QuicConnection &connection) noexcept : connection_(&connection) {}
+    explicit QuicHandshakeGate(QuicConnection &connection) noexcept : connection_(connection) {}
     // The connection asserts the gate is empty before it gets here: a waiter
     // outliving the connection it waits on is a lifetime bug, not a teardown
     // path to paper over.
@@ -60,7 +60,7 @@ private:
     void link(Waiter &waiter) noexcept;
     void unlink(Waiter &waiter) noexcept;
 
-    QuicConnection *connection_ = nullptr;
+    QuicConnection &connection_;
     Waiter *head_ = nullptr;
     Waiter *tail_ = nullptr;
     std::size_t count_ = 0;

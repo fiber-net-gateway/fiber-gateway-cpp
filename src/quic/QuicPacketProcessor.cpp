@@ -539,22 +539,13 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 }
                 break;
             }
-            case QuicFrameType::StreamDataBlocked:
-                // RFC 9000 §4.1: STREAM_DATA_BLOCKED is sent by the stream
-                // sender. On a unidirectional stream the local side initiated,
-                // the peer is the receiver and MUST NOT send it →
-                // STREAM_STATE_ERROR (nginx
-                // ngx_quic_handle_stream_data_blocked_frame).
-                if (conn.is_local_stream(frame.u.stream_data_blocked.id) &&
-                    fiber::quic::QuicConnection::is_unidirectional_stream(frame.u.stream_data_blocked.id)) {
-                    conn.close(QuicErrorCode::StreamStateError,
-                               static_cast<std::uint64_t>(QuicFrameType::StreamDataBlocked));
-                    return std::unexpected(common::IoErr::Busy);
-                }
-                if (conn.find_stream(frame.u.stream_data_blocked.id) == nullptr) {
-                    return std::unexpected(common::IoErr::Invalid);
+            case QuicFrameType::StreamDataBlocked: {
+                auto blocked = conn.recv_stream_data_blocked_frame(frame.u.stream_data_blocked);
+                if (!blocked) {
+                    return std::unexpected(blocked.error());
                 }
                 break;
+            }
             case QuicFrameType::MaxStreamsBidi:
             case QuicFrameType::MaxStreamsUni: {
                 auto updated = conn.recv_max_streams_frame(frame.u.max_streams);
@@ -1091,6 +1082,10 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         const std::size_t received_len = recorded_datagram_bytes ? 0 : datagram.len;
         auto processed = process_decoded_packet(conn, datagram, *decoded, received_len, previous_largest_received);
         if (!processed) {
+            if (has_good_packet && !conn.closing()) {
+                sanitize_result_paths(aggregate);
+                return aggregate;
+            }
             return std::unexpected(processed.error());
         }
         recorded_datagram_bytes = true;

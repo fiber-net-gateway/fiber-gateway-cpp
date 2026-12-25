@@ -4971,3 +4971,94 @@ TEST(QuicUdpEndpointTest, DuplicatePeerStatelessResetWhileDrainingIsNotReflected
     });
     loop.run();
 }
+
+TEST(QuicUdpEndpointTest, ShutdownCompletesWhenStateCallbackRemovesConnection) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    struct ReentrantRemoveState {
+        fiber::quic::QuicUdpEndpoint *endpoint = nullptr;
+        std::size_t state_calls = 0;
+    };
+
+    ReentrantRemoveState cb_state{.endpoint = &endpoint};
+    auto on_state_change = [](void *owner, fiber::quic::QuicConnection &conn) noexcept {
+        auto *state = static_cast<ReentrantRemoveState *>(owner);
+        ++state->state_calls;
+        if (conn.state() == fiber::quic::QuicConnectionState::Closing && conn.attached_to_endpoint()) {
+            (void) state->endpoint->remove_connection(conn.local_connection_id());
+        }
+    };
+
+    std::array<EmbeddedConnectionFactoryState, 2> factory_states{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        constexpr std::array<const char *, 2> cids{"1011121314151617", "2021222324252627"};
+        for (std::size_t i = 0; i < cids.size(); ++i) {
+            fiber::quic::QuicConnection::Options connection_options{};
+            connection_options.role = fiber::quic::QuicConnectionRole::Client;
+            connection_options.local_connection_id = cid_from_hex(cids[i]);
+            connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+            connection_options.remote_addr = loopback(4433);
+            connection_options.owner = &cb_state;
+            connection_options.ops.on_state_change = on_state_change;
+            auto lease = create_embedded_connection(&factory_states[i], endpoint, connection_options);
+            EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, std::move(lease)));
+        }
+        EXPECT_EQ(endpoint.active_connection_count(), 2U);
+
+        co_await endpoint.shutdown();
+        EXPECT_EQ(endpoint.active_connection_count(), 0U);
+        EXPECT_GE(cb_state.state_calls, 2U);
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, FailIoHandlesReentrantStateCallbackRemovingConnection) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    struct ReentrantFailState {
+        fiber::quic::QuicUdpEndpoint *endpoint = nullptr;
+        std::size_t closed_callbacks = 0;
+        fiber::quic::QuicErrorCode observed_error = fiber::quic::QuicErrorCode::NoError;
+    };
+
+    ReentrantFailState cb_state{.endpoint = &endpoint};
+    auto on_state_change = [](void *owner, fiber::quic::QuicConnection &conn) noexcept {
+        auto *state = static_cast<ReentrantFailState *>(owner);
+        if (conn.state() == fiber::quic::QuicConnectionState::Closed) {
+            ++state->closed_callbacks;
+            state->observed_error = conn.close_error();
+        }
+        if (conn.attached_to_endpoint()) {
+            (void) state->endpoint->remove_connection(conn.local_connection_id());
+        }
+    };
+
+    EmbeddedConnectionFactoryState factory_state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("3031323334353637");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = loopback(4433);
+        connection_options.owner = &cb_state;
+        connection_options.ops.on_state_change = on_state_change;
+        auto lease = create_embedded_connection(&factory_state, endpoint, connection_options);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, std::move(lease)));
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        fiber::quic::QuicUdpEndpointTestAccess::socket_error(endpoint, fiber::event::IoEvent::Read);
+
+        EXPECT_EQ(endpoint.active_connection_count(), 0U);
+        EXPECT_EQ(cb_state.closed_callbacks, 1U);
+        EXPECT_EQ(cb_state.observed_error, fiber::quic::QuicErrorCode::InternalError);
+
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}

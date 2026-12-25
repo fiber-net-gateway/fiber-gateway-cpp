@@ -2205,16 +2205,18 @@ TEST(QuicConnectionTest, RecvStreamFrameCountsEndOffsetGrowthForConnectionFlowCo
 
         auto received = conn.recv_stream_frame(frame, slice_of("abc"));
         auto duplicate = conn.recv_stream_frame(frame, slice_of("abc"));
-        frame.offset = 13;
-        frame.length = 1;
-        auto over_limit = conn.recv_stream_frame(frame, slice_of("x"));
 
         ASSERT_TRUE(received.has_value());
         ASSERT_TRUE(duplicate.has_value());
-        EXPECT_EQ(conn.recv_data_consumed(), 13U);
+        EXPECT_EQ(conn.recv_data_received(), 13U);
+        EXPECT_EQ(conn.recv_data_consumed(), 0U);
+
+        frame.offset = 13;
+        frame.length = 1;
+        auto over_limit = conn.recv_stream_frame(frame, slice_of("x"));
         EXPECT_FALSE(over_limit.has_value());
         EXPECT_EQ(over_limit.error(), fiber::common::IoErr::MessageTooLarge);
-        EXPECT_EQ(conn.recv_data_consumed(), 13U);
+        EXPECT_EQ(conn.recv_data_received(), 13U);
     });
 }
 
@@ -2227,19 +2229,29 @@ TEST(QuicConnectionTest, RecvStreamFrameExtendsConnectionFlowControlAtLowWater) 
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
         fiber::quic::QuicStreamFrame frame{};
         frame.stream_id = 0;
-        frame.offset = 15;
-        frame.has_offset = true;
-        frame.length = 1;
+        frame.offset = 0;
+        frame.length = 16;
 
-        auto received = conn.recv_stream_frame(frame, slice_of("x"));
+        auto received = conn.recv_stream_frame(frame, slice_of("0123456789abcdef"));
 
         ASSERT_TRUE(received.has_value());
-        EXPECT_EQ(conn.recv_data_consumed(), 16U);
-        EXPECT_EQ(conn.recv_data_limit(), 40U);
+        EXPECT_EQ(conn.recv_data_received(), 16U);
+        EXPECT_EQ(conn.recv_data_consumed(), 0U);
+        EXPECT_EQ(conn.recv_data_limit(), 20U);
         auto &space = conn.application_space();
+        EXPECT_EQ(space.pending_frames.front(), nullptr);
+
+        auto *stream = conn.find_stream(0);
+        ASSERT_NE(stream, nullptr);
+        fiber::mem::IoBufChain out;
+        auto taken = stream->try_read(16, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 16U);
+        EXPECT_EQ(conn.recv_data_consumed(), 16U);
+        EXPECT_EQ(conn.recv_data_limit(), 36U);
         ASSERT_NE(space.pending_frames.front(), nullptr);
         EXPECT_EQ(space.pending_frames.front()->type, fiber::quic::QuicFrameType::MaxData);
-        EXPECT_EQ(space.pending_frames.front()->u.max_data.max_data, 40U);
+        EXPECT_EQ(space.pending_frames.front()->u.max_data.max_data, 36U);
     });
 }
 
@@ -4376,5 +4388,122 @@ TEST(QuicConnectionTest, PeerKeyUpdateDoesNotCancelPendingLocalRequest) {
         context.last_packet_len = encoded->packet_len;
         EXPECT_EQ(context.client.app_crypto().epoch().generation, 2U);
         EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
+    });
+}
+
+TEST(QuicConnectionTest, StopReadAndLateStreamFramesAdvanceConnectionRecvConsumed) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        options.recv_flow.conn_recv_limit = 20;
+        options.recv_flow.conn_recv_low_water = 5;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+
+        fiber::quic::QuicStreamFrame first{};
+        first.stream_id = 0;
+        first.offset = 0;
+        first.length = 16;
+        ASSERT_TRUE(conn.recv_stream_frame(first, slice_of("0123456789abcdef")).has_value());
+        EXPECT_EQ(conn.recv_data_received(), 16U);
+        EXPECT_EQ(conn.recv_data_consumed(), 0U);
+        EXPECT_EQ(conn.recv_data_limit(), 20U);
+
+        auto *stream = conn.find_stream(0);
+        ASSERT_NE(stream, nullptr);
+        ASSERT_TRUE(stream->stop_read(9).has_value());
+        EXPECT_EQ(conn.recv_data_consumed(), 16U);
+        EXPECT_EQ(conn.recv_data_limit(), 36U);
+
+        fiber::quic::QuicStreamFrame late{};
+        late.stream_id = 0;
+        late.offset = 16;
+        late.has_offset = true;
+        late.length = 4;
+        ASSERT_TRUE(conn.recv_stream_frame(late, slice_of("wxyz")).has_value());
+        EXPECT_EQ(conn.recv_data_received(), 20U);
+        EXPECT_EQ(conn.recv_data_consumed(), 20U);
+    });
+}
+
+TEST(QuicConnectionTest, TryWriteChainAfterFinReturnsInvalidWithoutDroppingCallerData) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.mark_established().has_value());
+
+        fiber::quic::QuicTransportParams peer_params{};
+        peer_params.has_initial_source_connection_id = true;
+        peer_params.initial_source_connection_id = options.remote_connection_id;
+        peer_params.max_udp_payload_size = 1400;
+        peer_params.active_connection_id_limit = 2;
+        peer_params.initial_max_data = 4;
+        peer_params.initial_max_stream_data_bidi_remote = 4;
+        peer_params.initial_max_streams_bidi = 4;
+        ASSERT_TRUE(conn.apply_peer_transport_params(peer_params).has_value());
+
+        auto stream = make_test_stream();
+        auto attached = conn.try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Bidirectional);
+        ASSERT_TRUE(attached.has_value());
+
+        ASSERT_TRUE((*attached)->try_write("ok", 2, true).has_value());
+
+        // Now send window is 2 bytes (< 6 bytes in chain), and FIN was already appended.
+        // try_write(chain) must fail with Invalid and keep all 6 bytes + complete flag intact.
+        fiber::mem::IoBufChain chain;
+        ASSERT_TRUE(chain.append(slice_of("abcdef")));
+        chain.mark_complete();
+        auto written = (*attached)->try_write(chain);
+        ASSERT_FALSE(written.has_value());
+        EXPECT_EQ(written.error(), fiber::common::IoErr::Invalid);
+        EXPECT_EQ(chain.readable_bytes(), 6U);
+        EXPECT_TRUE(chain.complete());
+    });
+}
+
+TEST(QuicConnectionTest, RecvStreamDataBlockedIgnoresRetiredStreamsAndRejectsUnopenedLocalStream) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.mark_established().has_value());
+
+        fiber::quic::QuicTransportParams peer_params{};
+        peer_params.has_initial_source_connection_id = true;
+        peer_params.initial_source_connection_id = options.remote_connection_id;
+        peer_params.max_udp_payload_size = 1400;
+        peer_params.active_connection_id_limit = 2;
+        peer_params.initial_max_data = 1024;
+        peer_params.initial_max_stream_data_bidi_remote = 1024;
+        peer_params.initial_max_streams_bidi = 4;
+        ASSERT_TRUE(conn.apply_peer_transport_params(peer_params).has_value());
+
+        // Open and retire peer unidirectional stream 2 (0-byte FIN retires immediately).
+        fiber::quic::QuicStreamFrame peer_fin{};
+        peer_fin.stream_id = 2;
+        peer_fin.fin = true;
+        ASSERT_TRUE(conn.recv_stream_frame(peer_fin, {}).has_value());
+        ASSERT_EQ(conn.find_stream(2), nullptr);
+
+        EXPECT_TRUE(conn.recv_stream_data_blocked_frame({.id = 2, .limit = 0}).has_value());
+        EXPECT_FALSE(conn.closing());
+
+        // Open and retire local bidi stream 1 (server-initiated bidi).
+        auto local_stream = make_test_stream();
+        auto attached =
+                conn.try_attach_local_stream(std::move(local_stream), fiber::quic::QuicStreamType::Bidirectional);
+        ASSERT_TRUE(attached.has_value());
+        ASSERT_EQ((*attached)->stream_id(), 1U);
+        (*attached)->close();
+        ASSERT_EQ(conn.find_stream(1), nullptr);
+
+        EXPECT_TRUE(conn.recv_stream_data_blocked_frame({.id = 1, .limit = 0}).has_value());
+        EXPECT_FALSE(conn.closing());
+
+        // Unopened local bidi stream 5 -> STREAM_STATE_ERROR.
+        auto bad = conn.recv_stream_data_blocked_frame({.id = 5, .limit = 0});
+        EXPECT_FALSE(bad.has_value());
+        EXPECT_TRUE(conn.closing());
+        EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::StreamStateError);
     });
 }

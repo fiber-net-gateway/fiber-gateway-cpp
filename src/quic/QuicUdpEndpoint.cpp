@@ -645,9 +645,11 @@ async::Task<void> QuicUdpEndpoint::shutdown(QuicErrorCode error) noexcept {
         // detaches, so the walk is stable. The immediate variant skips the
         // 3*PTO linger, and cuts short one already under way: the endpoint is
         // going away and cannot service it.
-        for (QuicConnection *connection = connections_.front(); connection != nullptr;
-             connection = connections_.next_of(*connection)) {
+        QuicConnection *connection = connections_.front();
+        while (connection != nullptr) {
+            QuicConnection *next = connections_.next_of(*connection);
             connection->close_immediately(error);
+            connection = next;
         }
     }
     co_await hosted_.join();
@@ -731,7 +733,14 @@ void QuicUdpEndpoint::fail_io() noexcept {
     FIBER_ASSERT(loop_.in_loop());
     stop_io();
     while (QuicConnection *connection = connections_.front()) {
-        connection->close_immediately(QuicErrorCode::InternalError);
+        if (!connection->terminal_closing()) {
+            connection->close_info_ = QuicCloseInfo{
+                    .source = QuicCloseSource::Local,
+                    .frame_kind = QuicCloseFrameKind::Transport,
+                    .error_code = static_cast<std::uint64_t>(QuicErrorCode::InternalError),
+                    .frame_type = 0,
+            };
+        }
         force_detach_connection(*connection);
     }
 }
@@ -773,7 +782,7 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
     }
 
     hosted_.add();
-    if (connection->on_destroy_ == nullptr) {
+    if (connection->options_.on_destroy == nullptr) {
         ++external_connections_alive_;
     }
     connection->attach_to_endpoint();
@@ -1235,6 +1244,9 @@ const QuicConnection *QuicUdpEndpoint::find_connection(const QuicConnectionId &d
 
 void QuicUdpEndpoint::detach_connection(QuicConnection &connection) noexcept {
     FIBER_ASSERT(&connection.loop() == &loop_);
+    if (!connection.attached_to_endpoint()) {
+        return;
+    }
     connection.cancel_all_timers();
     send_scheduler_.remove(connection);
     if (write_blocked_ && !send_scheduler_.has_work()) {
@@ -1260,8 +1272,11 @@ void QuicUdpEndpoint::detach_connection(QuicConnection &connection) noexcept {
 }
 
 void QuicUdpEndpoint::force_detach_connection(QuicConnection &connection) noexcept {
+    QuicConnection::Lease pin = connection.lease();
     connection.mark_closed();
-    detach_connection(connection);
+    if (connection.attached_to_endpoint()) {
+        detach_connection(connection);
+    }
 }
 
 common::IoResult<QuicConnectionId> QuicUdpEndpoint::generate_connection_id() noexcept {
@@ -1773,7 +1788,7 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
         ++rejected_connection_count_;
         return std::unexpected(common::IoErr::NoMem);
     }
-    FIBER_ASSERT(connection->on_destroy_ != nullptr);
+    FIBER_ASSERT(connection->options_.on_destroy != nullptr);
     FIBER_ASSERT(&connection->endpoint() == this);
 
     auto registered = register_connection_id(*connection, connection->original_dcid_index, packet.dcid);

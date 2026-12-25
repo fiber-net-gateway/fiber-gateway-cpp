@@ -12,6 +12,7 @@
 #include <fiber/quic/QuicPath.h>
 
 #include "QuicTestLoop.h"
+#include "quic/QuicTransportParamsCodec.h"
 
 namespace fiber::quic {
 
@@ -504,5 +505,129 @@ TEST(QuicPathManagerTest, RetiringSharedCidRebindsActivePathAndFreesBackupSharin
         EXPECT_EQ(migrated->remote_connection_id_sequence, 1U);
         EXPECT_TRUE(cid_equals(migrated->remote_connection_id, cid_from({0xaa, 0xbb})));
         EXPECT_TRUE(cid_equals(conn.remote_connection_id(), cid_from({0xaa, 0xbb})));
+    });
+}
+
+TEST(QuicPathManagerTest, DefaultQuicPathInitializesMtuPacketNumbersToUnset) {
+    fiber::quic::QuicPath path{};
+    for (std::uint64_t pn: path.mtu_packet_numbers) {
+        EXPECT_EQ(pn, fiber::quic::kUnsetPacketNumber);
+    }
+}
+
+TEST(QuicPathManagerTest, SetActiveUpdatesCongestionMtu) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5630));
+        QuicPath *backup = conn.create_path(loopback(5631), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                            QuicPathTag::Backup);
+        ASSERT_NE(backup, nullptr);
+        backup->mtu = 1400;
+
+        ASSERT_TRUE(conn.set_active_path(*backup));
+        EXPECT_EQ(conn.congestion().mtu, 1400U);
+    });
+}
+
+TEST(QuicPathManagerTest, ExpireMtuDelayFalseDoesNotCorruptMaxMtu) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5632));
+        QuicPath *active = conn.active_path();
+        ASSERT_NE(active, nullptr);
+        active->validated = false;
+        active->mtu = 1200;
+        active->mtud = 2400;
+        active->max_mtu = 4096;
+        active->state = QuicPathState::WaitingMtuProbe;
+        active->expires = fiber::quic::QuicTime{100};
+
+        auto expired = conn.paths().expire_mtu_delay(*active, fiber::quic::QuicTime{100});
+        ASSERT_TRUE(expired.has_value());
+        EXPECT_FALSE(*expired);
+        EXPECT_EQ(active->state, QuicPathState::Idle);
+        EXPECT_EQ(active->max_mtu, 4096U);
+    });
+}
+
+TEST(QuicPathManagerTest, ExpireMtuDiscoveryAndHandleMtuAckClearPendingPingProbes) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        const auto options = path_options(5633);
+        QuicConnection conn(fiber::test::quic_endpoint(), options);
+        fiber::quic::QuicTransportParams peer_params{};
+        peer_params.has_initial_source_connection_id = true;
+        peer_params.initial_source_connection_id = options.remote_connection_id;
+        peer_params.active_connection_id_limit = 2;
+        peer_params.max_udp_payload_size = 4096;
+        ASSERT_TRUE(conn.apply_peer_transport_params(peer_params).has_value());
+
+        QuicPath *active = conn.active_path();
+        ASSERT_NE(active, nullptr);
+        ASSERT_TRUE(conn.paths().discover_path_mtu(*active, fiber::quic::QuicTime{10}).has_value());
+        ASSERT_TRUE(conn.paths().expire_mtu_delay(*active, fiber::quic::QuicTime{110}).has_value());
+        EXPECT_EQ(count_path_frames(*active, fiber::quic::QuicFrameType::Ping), 1U);
+
+        // Retrying while a previous Ping probe is still pending must replace it, not accumulate.
+        auto retried = conn.paths().expire_mtu_discovery(*active, fiber::quic::QuicTime{2000});
+        ASSERT_TRUE(retried.has_value());
+        EXPECT_TRUE(*retried);
+        EXPECT_EQ(count_path_frames(*active, fiber::quic::QuicFrameType::Ping), 1U);
+
+        // ACKing a probe clears any leftover unsent Ping retry frame.
+        active->mtu_packet_numbers[0] = 55;
+        auto acked = conn.paths().handle_mtu_ack(50, 60, fiber::quic::QuicTime{2100});
+        ASSERT_TRUE(acked.has_value());
+        EXPECT_TRUE(*acked);
+        EXPECT_EQ(count_path_frames(*active, fiber::quic::QuicFrameType::Ping), 0U);
+    });
+}
+
+TEST(QuicPathManagerTest, FreeTimedPathCancelsValidationTimer) {
+    fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5634));
+        QuicPath *probe = conn.create_path(loopback(5635), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                           QuicPathTag::Probe);
+        EXPECT_NE(probe, nullptr);
+        if (probe == nullptr) {
+            co_return;
+        }
+        const fiber::quic::QuicTime now = fiber::quic::quic_time_ms(loop.now());
+        EXPECT_TRUE(conn.paths().start_validation(*probe, now).has_value());
+        EXPECT_TRUE(conn.paths().validation_timer_armed());
+
+        conn.free_path(*probe);
+        EXPECT_FALSE(conn.paths().validation_timer_armed());
+        co_return;
+    });
+}
+
+TEST(QuicPathManagerTest, OnValidationTimerStopsAfterNoViablePathClosesConnection) {
+    fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5636));
+        QuicPath *active = conn.active_path();
+        EXPECT_NE(active, nullptr);
+        QuicPath *probe = conn.create_path(loopback(5637), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                           QuicPathTag::Probe);
+        EXPECT_NE(probe, nullptr);
+        if (active == nullptr || probe == nullptr) {
+            co_return;
+        }
+
+        const fiber::quic::QuicTime now = fiber::quic::quic_time_ms(loop.now());
+        EXPECT_TRUE(conn.paths().start_validation(*active, now).has_value());
+        EXPECT_TRUE(conn.paths().start_validation(*probe, now).has_value());
+
+        // Expire active path on its final retry with no backup -> NoViablePath.
+        // The probe path is also past due, but must not be processed once closing.
+        active->tries = static_cast<std::uint32_t>(fiber::quic::kQuicPathRetries - 1);
+        active->expires = now;
+        probe->tries = 0;
+        probe->expires = now;
+        conn.paths().cancel_validation_timer();
+        conn.paths().arm_validation_timer();
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(10));
+        EXPECT_TRUE(conn.closing());
+        EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::NoViablePath);
+        EXPECT_EQ(probe->tries, 0U);
+        co_return;
     });
 }

@@ -16,13 +16,13 @@ namespace fiber::quic {
 class QuicHandshakeGate::Waiter : public async::WaitAwaiter {
 public:
     Waiter(QuicHandshakeGate &gate, bool confirmed, std::chrono::steady_clock::time_point deadline) noexcept :
-        WaitAwaiter(deadline, &Waiter::detach_from_gate, common::IoErr::WouldBlock), gate_(&gate),
+        WaitAwaiter(deadline, &Waiter::detach_from_gate, common::IoErr::WouldBlock), gate_(gate),
         wait_confirmed_(confirmed) {}
 
     ~Waiter() { detach(); }
 
     bool await_ready() noexcept {
-        set_result(gate_->wait_result(wait_confirmed_));
+        set_result(gate_.wait_result(wait_confirmed_));
         if (result() != common::IoErr::WouldBlock) {
             mark_completed();
             return true;
@@ -36,21 +36,21 @@ public:
     }
 
     bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        set_result(gate_->wait_result(wait_confirmed_));
+        set_result(gate_.wait_result(wait_confirmed_));
         if (result() != common::IoErr::WouldBlock) {
             mark_completed();
             return false;
         }
         event::EventLoop *loop = event::EventLoop::current_or_null();
         FIBER_ASSERT(loop != nullptr);
-        FIBER_ASSERT(&gate_->connection_->loop() == loop);
+        FIBER_ASSERT(&gate_.connection_.loop() == loop);
         if (timed_out(loop->now())) {
             set_result(common::IoErr::TimedOut);
             mark_completed();
             return false;
         }
 
-        gate_->link(*this);
+        gate_.link(*this);
         begin_wait(handle, *loop);
         return true;
     }
@@ -71,11 +71,11 @@ private:
     static void detach_from_gate(async::WaitAwaiter &base) noexcept {
         auto &self = static_cast<Waiter &>(base);
         if (self.linked_) {
-            self.gate_->unlink(self);
+            self.gate_.unlink(self);
         }
     }
 
-    QuicHandshakeGate *gate_ = nullptr;
+    QuicHandshakeGate &gate_;
     bool wait_confirmed_ = false;
 
 public:
@@ -102,7 +102,7 @@ async::Task<common::IoResult<void>> QuicHandshakeGate::wait(bool confirmed,
 }
 
 common::IoErr QuicHandshakeGate::wait_result(bool confirmed) const noexcept {
-    const QuicConnection &connection = *connection_;
+    const QuicConnection &connection = connection_;
     const QuicConnectionState state = connection.state();
     if (state == QuicConnectionState::Established && (!confirmed || connection.handshake_confirmed())) {
         return common::IoErr::None;

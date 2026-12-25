@@ -667,4 +667,40 @@ TEST(QuicStreamSendQueueFrameTest, ResetAfterUnackedFinTransitionsToReset) {
     });
 }
 
+TEST(QuicStreamSendQueueFrameTest, TryAppendChainRespectsMaxBytesAndPreservesChainOnInvalid) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue buffer(pool, {.buffer_limit = static_cast<std::size_t>(128 * 1024)});
+        fiber::mem::IoBufChain chain;
+        ASSERT_TRUE(chain.append(iobuf_of("ab")));
+        ASSERT_TRUE(chain.append(iobuf_of("cdef")));
+        chain.mark_complete();
+
+        auto first = buffer.try_append_chain(chain, 4);
+        ASSERT_TRUE(first.has_value());
+        EXPECT_EQ(*first, 4U);
+        EXPECT_EQ(buffer.ready_bytes(), 4U);
+        EXPECT_FALSE(buffer.has_final_size());
+        EXPECT_EQ(chain.readable_bytes(), 2U);
+        EXPECT_TRUE(chain.complete());
+
+        auto second = buffer.try_append_chain(chain, 10);
+        ASSERT_TRUE(second.has_value());
+        EXPECT_EQ(*second, 2U);
+        EXPECT_EQ(buffer.ready_bytes(), 6U);
+        EXPECT_TRUE(buffer.has_final_size());
+        EXPECT_EQ(buffer.final_size(), 6U);
+        EXPECT_TRUE(chain.empty());
+        EXPECT_FALSE(chain.complete());
+
+        fiber::mem::IoBufChain trailing;
+        ASSERT_TRUE(trailing.append(iobuf_of("late")));
+        trailing.mark_complete();
+        auto rejected = buffer.try_append_chain(trailing, 2);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), fiber::common::IoErr::Invalid);
+        EXPECT_EQ(trailing.readable_bytes(), 4U);
+        EXPECT_TRUE(trailing.complete());
+    });
+}
+
 } // namespace

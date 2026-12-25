@@ -825,6 +825,8 @@ public:
     [[nodiscard]] common::IoResult<void> recv_reset_stream_frame(const QuicResetStreamFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_stop_sending_frame(const QuicStopSendingFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_stream_data_frame(const QuicMaxStreamDataFrame &frame) noexcept;
+    [[nodiscard]] common::IoResult<void>
+    recv_stream_data_blocked_frame(const QuicStreamDataBlockedFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_streams_frame(const QuicMaxStreamsFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_data_frame(const QuicMaxDataFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_streams_blocked_frame(const QuicStreamsBlockedFrame &frame) noexcept;
@@ -842,6 +844,7 @@ public:
     }
     common::IoResult<void> set_app_ops(void *owner, const Ops &ops) noexcept;
     void drop_stream_send_ticket(std::uint64_t stream_id) noexcept;
+    [[nodiscard]] std::uint64_t recv_data_received() const noexcept { return recv_data_received_; }
     [[nodiscard]] std::uint64_t recv_data_consumed() const noexcept { return recv_data_consumed_; }
     [[nodiscard]] std::uint64_t recv_data_limit() const noexcept { return recv_data_limit_; }
     [[nodiscard]] std::uint64_t peer_max_data() const noexcept { return peer_max_data_; }
@@ -1223,6 +1226,7 @@ private:
     [[nodiscard]] bool can_queue_frame() const noexcept;
     [[nodiscard]] common::IoResult<void> check_recv_data_delta(std::uint64_t delta) const noexcept;
     void commit_recv_data_delta(std::uint64_t delta) noexcept;
+    void consume_recv_data(std::uint64_t delta) noexcept;
     void maybe_extend_recv_data_flow_control() noexcept;
     static void on_loss_detection_timer(QuicConnection *connection) noexcept;
     static void on_key_update_discard_timer(QuicConnection *connection) noexcept;
@@ -1279,6 +1283,7 @@ private:
     // smaller than Retire Prior To MUST be RETIRE-acknowledged).
     std::uint64_t largest_seen_remote_seq_ = 0;
     std::uint64_t preferred_path_seqnum_ = kQuicNoPathSeqnum;
+    std::uint64_t recv_data_received_ = 0;
     std::uint64_t recv_data_consumed_ = 0;
     std::uint64_t recv_data_limit_ = 0;
     std::uint64_t peer_max_data_ = 0;
@@ -1314,8 +1319,6 @@ private:
     bool capacity_dispatch_again_ = false;
     EndpointAttachment endpoint_attachment_ = EndpointAttachment::Unattached;
     std::uint32_t ref_count_ = 1;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
     // close_info_ is interpreted by state_: in GracefulClosing it is the staged
     // final close, in Closing it is the sent CONNECTION_CLOSE, and in Draining it
     // is the peer/stateless-reset reason. last_cc_msec_ rate-limits close-frame

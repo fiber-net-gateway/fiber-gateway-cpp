@@ -190,6 +190,7 @@ private:
     [[nodiscard]] common::IoResult<void> mark_send_acked(std::size_t offset, std::size_t length, bool fin) noexcept;
     [[nodiscard]] common::IoResult<void> mark_send_failed(std::size_t offset, std::size_t length, bool fin) noexcept;
     void maybe_extend_recv_flow_control() noexcept;
+    void sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept;
     void retain() noexcept;
     void release() noexcept;
     void sync_recv_state_from_queue() noexcept;
@@ -215,6 +216,7 @@ private:
     std::uint8_t qlog_send_state_ = 0;
 #endif
     std::uint64_t max_stream_data_ = 0;
+    std::uint64_t conn_recv_consumed_offset_ = 0;
     WriteAwaiter *write_waiter_ = nullptr;
     std::uint64_t last_stream_data_blocked_limit_ = 0;
     std::uint32_t ref_count_ = 1;

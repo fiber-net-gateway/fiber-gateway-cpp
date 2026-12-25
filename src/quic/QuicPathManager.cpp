@@ -143,6 +143,7 @@ QuicPath *QuicPathManager::create(const net::SocketAddress &remote, const net::S
 }
 
 void QuicPathManager::free(QuicPath &path) noexcept {
+    const bool was_timed = path.allocated && path.state != QuicPathState::Idle;
     clear_frames(path);
     if (&path == active_) {
         active_ = nullptr;
@@ -177,6 +178,9 @@ void QuicPathManager::free(QuicPath &path) noexcept {
     }
     std::destroy_at(&path);
     std::construct_at(&path);
+    if (was_timed) {
+        arm_validation_timer();
+    }
 }
 
 QuicPath *QuicPathManager::find_path_by_remote_cid_sequence(std::uint64_t sequence) noexcept {
@@ -220,6 +224,7 @@ bool QuicPathManager::set_active(QuicPath &path) noexcept {
     connection_.options_.remote_addr = path.remote;
     connection_.options_.local_addr = path.local;
     connection_.options_.remote_connection_id = path.remote_connection_id;
+    connection_.congestion().mtu = path.mtu;
 #if FIBER_ENABLE_QLOG
     if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
         (void) qlog->emit_path_assigned(connection_.loop().now(), path.seqnum, path.local, path.remote, path.validated,
@@ -399,6 +404,7 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
             if (reset_congestion) {
                 connection_.reset_congestion_for_path(now);
             }
+            connection_.congestion().mtu = path.mtu;
         }
 
         path.validated = true;
@@ -588,26 +594,19 @@ common::IoResult<bool> QuicPathManager::expire_mtu_delay(QuicPath &path, QuicTim
         packet_number = kUnsetPacketNumber;
     }
 
-    for (;;) {
-        auto queued = queue_mtu_probe_frame(path);
-        if (!queued) {
-            return std::unexpected(queued.error());
-        }
-        if (*queued) {
-            path.expires = now + validation_delay();
-            path.state = QuicPathState::MtuDiscovery;
-            return true;
-        }
-
-        path.max_mtu = path.mtud;
-        if (path.max_mtu <= path.mtu || path.max_mtu - path.mtu <= kQuicPathMtuPrecision) {
-            path.state = QuicPathState::Idle;
-            path.expires = QuicTime{0};
-            return false;
-        }
-
-        path.mtud = (path.mtu + path.max_mtu) / 2;
+    auto queued = queue_mtu_probe_frame(path);
+    if (!queued) {
+        return std::unexpected(queued.error());
     }
+    if (*queued) {
+        path.expires = now + validation_delay();
+        path.state = QuicPathState::MtuDiscovery;
+        return true;
+    }
+
+    path.state = QuicPathState::Idle;
+    path.expires = QuicTime{0};
+    return false;
 }
 
 common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, QuicTime now) noexcept {
@@ -615,6 +614,7 @@ common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, Qui
         return false;
     }
 
+    clear_frames(path, QuicFrameType::Ping);
     if (++path.tries < kQuicPathRetries) {
         auto queued = queue_mtu_probe_frame(path);
         if (!queued) {
@@ -624,6 +624,9 @@ common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, Qui
             path.expires = now + validation_delay(path.tries);
             return true;
         }
+        path.state = QuicPathState::Idle;
+        path.expires = QuicTime{0};
+        return false;
     }
 
     path.max_mtu = path.mtud;
@@ -648,6 +651,7 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
                 continue;
             }
 
+            clear_frames(path, QuicFrameType::Ping);
 #if FIBER_ENABLE_QLOG
             const std::size_t prev_mtu = path.mtu;
 #endif
@@ -799,6 +803,7 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
     }
 
     FIBER_ASSERT(manager->connection_.loop_.in_loop());
+    manager->armed_expires_ = QuicTime{0};
     if (!manager->connection_.loop_.in_loop() || manager->connection_.closing()) {
         return;
     }
@@ -829,6 +834,9 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
         // bottomed out and the path went Idle — the connection carries on.
         if (!expired.has_value()) {
             manager->connection_.close(QuicErrorCode::InternalError);
+            return;
+        }
+        if (manager->connection_.closing()) {
             return;
         }
         if (*expired) {

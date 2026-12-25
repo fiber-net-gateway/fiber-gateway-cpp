@@ -348,8 +348,6 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     options_(options), endpoint_(endpoint), loop_(endpoint.loop_),
     next_local_bidi_stream_id_(initial_stream_id(options.role, QuicStreamType::Bidirectional)),
     next_local_uni_stream_id_(initial_stream_id(options.role, QuicStreamType::Unidirectional)) {
-    destroy_owner_ = options_.destroy_owner;
-    on_destroy_ = options_.on_destroy;
     // The wire version is fixed for this connection's lifetime (feature/
     // quic_v2.md §5.1); rejecting an unknown one here pins the invariant at
     // the construction boundary instead of at the first version_spec() call.
@@ -513,7 +511,7 @@ QuicConnection::~QuicConnection() {
     if (endpoint_attachment_ == EndpointAttachment::Unattached) {
         return;
     }
-    if (on_destroy_ == nullptr) {
+    if (options_.on_destroy == nullptr) {
         // Caller-owned storage: every lease but the owner's implicit one has
         // been dropped, and the endpoint stopped counting this connection at
         // detach. It only asserts, in its own destructor, that the storage
@@ -1123,8 +1121,9 @@ void QuicConnection::enter_closed() noexcept {
     if (state_ == QuicConnectionState::Closed) {
         return;
     }
+    Lease pin = lease();
     mark_closed();
-    // Detaching can release the last lease: no connection access after this.
+    // Detaching can release the last lease once pin drops.
     if (attached_to_endpoint()) {
         endpoint_.detach_connection(*this);
     }
@@ -2194,7 +2193,9 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
         return std::unexpected(received.error());
     }
     commit_recv_data_delta(*received);
-    maybe_extend_recv_data_flow_control();
+    if ((*stream)->recv_queue_.stop_sending() || (*stream)->recv_queue_.reset_received()) {
+        (*stream)->sync_conn_recv_data_consumed((*stream)->recv_queue_.received_end_offset());
+    }
     try_release_stream(**stream);
     return {};
 }
@@ -2254,7 +2255,7 @@ common::IoResult<void> QuicConnection::recv_reset_stream_frame(const QuicResetSt
         return std::unexpected(reset.error());
     }
     commit_recv_data_delta(*reset);
-    maybe_extend_recv_data_flow_control();
+    (*stream)->sync_conn_recv_data_consumed((*stream)->recv_queue_.received_end_offset());
     try_release_stream(**stream);
     return {};
 }
@@ -2343,6 +2344,40 @@ common::IoResult<void> QuicConnection::recv_max_stream_data_frame(const QuicMaxS
         stream = *created;
     }
     stream->on_max_stream_data(frame.limit);
+    return {};
+}
+
+common::IoResult<void>
+QuicConnection::recv_stream_data_blocked_frame(const QuicStreamDataBlockedFrame &frame) noexcept {
+    // RFC 9000 §4.1: STREAM_DATA_BLOCKED is sent by the stream sender. On a
+    // unidirectional stream the local side initiated, the peer is the receiver
+    // and MUST NOT send it -> STREAM_STATE_ERROR (nginx
+    // ngx_quic_handle_stream_data_blocked_frame).
+    if (is_local_stream(frame.id) && is_unidirectional_stream(frame.id)) {
+        close(QuicErrorCode::StreamStateError, static_cast<std::uint64_t>(QuicFrameType::StreamDataBlocked));
+        return std::unexpected(common::IoErr::Busy);
+    }
+    if (find_stream(frame.id) != nullptr) {
+        return {};
+    }
+    if (is_local_stream(frame.id)) {
+        if (stream_sequence(frame.id) < stream_sequence(next_local_bidi_stream_id_)) {
+            return {};
+        }
+        close(QuicErrorCode::StreamStateError, static_cast<std::uint64_t>(QuicFrameType::StreamDataBlocked));
+        return std::unexpected(common::IoErr::Busy);
+    }
+    if (is_gone_peer_stream(frame.id)) {
+        return {};
+    }
+    if (peer_stream_exceeds_advertised_limit(frame.id)) {
+        close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::StreamDataBlocked));
+        return std::unexpected(common::IoErr::Busy);
+    }
+    auto created = get_or_create_peer_stream(frame.id);
+    if (!created) {
+        return std::unexpected(created.error());
+    }
     return {};
 }
 
@@ -3666,7 +3701,7 @@ void QuicConnection::detach_from_endpoint() noexcept {
     endpoint_attachment_ = EndpointAttachment::Detached;
     // Caller-owned storage is hosted only while attached: the endpoint's
     // shutdown() waits for this, not for the destructor.
-    if (on_destroy_ == nullptr) {
+    if (options_.on_destroy == nullptr) {
         endpoint_.hosted_.done();
     }
     closed_.done();
@@ -3678,8 +3713,8 @@ void QuicConnection::release() noexcept {
     FIBER_ASSERT(ref_count_ > 0);
     --ref_count_;
     if (ready_for_destruction()) {
-        FIBER_ASSERT(on_destroy_ != nullptr);
-        on_destroy_(destroy_owner_, *this);
+        FIBER_ASSERT(options_.on_destroy != nullptr);
+        options_.on_destroy(options_.destroy_owner, *this);
     }
 }
 
@@ -3987,7 +4022,7 @@ common::IoResult<void> QuicConnection::queue_max_streams_frame(QuicStreamType ty
 }
 
 common::IoResult<void> QuicConnection::queue_max_data_frame(std::uint64_t limit) noexcept {
-    if (!can_queue_frame()) {
+    if (!can_queue_frame() || closing()) {
         return {};
     }
     auto &space = application_space_;
@@ -4120,15 +4155,27 @@ std::uint64_t QuicConnection::initial_stream_send_limit(std::uint64_t stream_id)
 }
 
 common::IoResult<void> QuicConnection::check_recv_data_delta(std::uint64_t delta) const noexcept {
-    if (delta > recv_data_limit_ || recv_data_consumed_ > recv_data_limit_ - delta) {
+    if (delta > recv_data_limit_ || recv_data_received_ > recv_data_limit_ - delta) {
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
     return {};
 }
 
-void QuicConnection::commit_recv_data_delta(std::uint64_t delta) noexcept { recv_data_consumed_ += delta; }
+void QuicConnection::commit_recv_data_delta(std::uint64_t delta) noexcept { recv_data_received_ += delta; }
+
+void QuicConnection::consume_recv_data(std::uint64_t delta) noexcept {
+    if (delta == 0) {
+        return;
+    }
+    FIBER_ASSERT(delta <= recv_data_received_ - recv_data_consumed_);
+    recv_data_consumed_ += delta;
+    maybe_extend_recv_data_flow_control();
+}
 
 void QuicConnection::maybe_extend_recv_data_flow_control() noexcept {
+    if (terminal_closing()) {
+        return;
+    }
     const std::uint64_t window = options_.recv_flow.conn_recv_limit;
     if (window == 0) {
         return;
@@ -4140,8 +4187,8 @@ void QuicConnection::maybe_extend_recv_data_flow_control() noexcept {
     }
 
     std::uint64_t limit = kMaxVarint;
-    if (recv_data_limit_ <= kMaxVarint && window <= kMaxVarint - recv_data_limit_) {
-        limit = recv_data_limit_ + window;
+    if (recv_data_consumed_ <= kMaxVarint && window <= kMaxVarint - recv_data_consumed_) {
+        limit = recv_data_consumed_ + window;
     }
     if (limit <= recv_data_limit_) {
         return;

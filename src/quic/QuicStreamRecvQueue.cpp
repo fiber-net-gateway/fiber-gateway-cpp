@@ -246,7 +246,7 @@ std::uint64_t QuicStreamRecvQueue::next_max_stream_data_limit() const noexcept {
 }
 
 bool QuicStreamRecvQueue::should_extend_max_stream_data() const noexcept {
-    if (reset_received_ || stop_sending_ || finished()) {
+    if (reset_received_ || stop_sending_ || has_final_size_) {
         return false;
     }
     return max_stream_data_ <= next_read_offset() || max_stream_data_ - next_read_offset() < low_water_;

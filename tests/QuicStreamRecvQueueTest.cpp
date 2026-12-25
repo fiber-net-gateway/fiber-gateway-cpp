@@ -478,3 +478,27 @@ TEST(QuicStreamRecvQueueTest, FirstFrameCanStartInSecondRecvBlock) {
         EXPECT_EQ(queue.active_extent_count(), 0U);
     });
 }
+
+TEST(QuicStreamRecvQueueTest, DoesNotExtendMaxStreamDataOnceFinalSizeIsKnown) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamRecvQueue queue(pool, {
+                                                             .buffer_limit = 16,
+                                                             .low_water = 8,
+                                                             .max_stream_data = 16,
+                                                     });
+
+        ASSERT_TRUE(fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(queue, 0, slice_of("0123456789abcdef"),
+                                                                                 true)
+                            .has_value());
+        EXPECT_TRUE(queue.has_final_size());
+
+        fiber::mem::IoBufChain out;
+        auto taken = queue.try_take(12, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 12U);
+        EXPECT_FALSE(queue.finished());
+        // Remaining window (16 - 12 = 4) is below low_water (8), but final size is
+        // already known so no redundant MAX_STREAM_DATA should be sent.
+        EXPECT_FALSE(queue.should_extend_max_stream_data());
+    });
+}

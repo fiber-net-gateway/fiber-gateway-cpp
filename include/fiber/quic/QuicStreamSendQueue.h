@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
@@ -47,7 +48,8 @@ public:
     void init(mem::IoBufNodePool &pool, Options options) noexcept;
 
     [[nodiscard]] common::IoResult<std::size_t> try_append(const mem::IoBuf &buf, bool fin = false) noexcept;
-    [[nodiscard]] common::IoResult<std::size_t> try_append_chain(mem::IoBufChain &chain) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t>
+    try_append_chain(mem::IoBufChain &chain, std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 
     [[nodiscard]] common::IoResult<std::uint64_t> reset(std::uint64_t error_code = 0) noexcept;
 

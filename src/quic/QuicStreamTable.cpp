@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <new>
+#include <utility>
 
 #include <fiber/common/Assert.h>
 
@@ -25,18 +26,20 @@ bool QuicStreamTable::init(std::size_t initial_stream_capacity) noexcept {
 }
 
 void QuicStreamTable::clear() noexcept {
-    if (buckets_) {
-        for (std::size_t i = 0; i < bucket_count_; ++i) {
-            if (buckets_[i].stream) {
-                buckets_[i].stream->detach_from_connection();
-                QuicStream::Lease::adopt(buckets_[i].stream).reset();
-                buckets_[i] = Bucket{};
-            }
+    std::unique_ptr<Bucket[]> buckets = std::move(buckets_);
+    const std::size_t bucket_count = std::exchange(bucket_count_, 0);
+    size_ = 0;
+    if (!buckets) {
+        return;
+    }
+    for (std::size_t i = 0; i < bucket_count; ++i) {
+        QuicStream *stream = buckets[i].stream;
+        if (stream != nullptr) {
+            buckets[i] = Bucket{};
+            stream->detach_from_connection();
+            QuicStream::Lease::adopt(stream).reset();
         }
     }
-    buckets_.reset();
-    bucket_count_ = 0;
-    size_ = 0;
 }
 
 bool QuicStreamTable::reserve_for_insert() noexcept { return ensure_capacity_for_insert(); }
