@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/quic/`（26 个头文件）与 `src/quic/`（34 个源文件），共 25,956 行代码，及直接交互的 `src/net/detail/DatagramFd.cpp`、`src/common/mem/IoBuf*.cpp`、`src/common/json/JsonEncode.cpp`
 - **审查方式**：基于当前代码库从零进行的一阶源码审查与编译期结构体布局实测（未参考历史审计报告）
 - **审查维度**：正确性与安全、成员变量生命周期与所有权、CPU 热路径性能、内存占用与布局
-- **状态更新**：2026-12-25（P0 1.1–1.12f 已全部修复；P1/P2 部分重构与优化已落地，下文逐项标注 commit）
+- **状态更新**：2026-12-25（P0 1.1–1.12f 与 2.2 全部 7 项已修复；P1/P2 部分重构与优化已落地，下文逐项标注 commit）
 
 ---
 
@@ -252,28 +252,21 @@
 7. **1-RTT 前向安全与密钥擦除漏洞** —— **[已落地，commit `cac88222`]**
    - `QuicApplicationCrypto`（原 `QuicCryptoState`）已将 `read_secret_` 与 `next_read_secret_` 合并为单一槽位原地更新（-49 B/连接），移动构造/赋值已改用 `OPENSSL_cleanse`。
 
-### 2.2 回调重入、流控与边缘生命周期缺陷
-1. **`QuicUdpEndpoint::shutdown()` / `fail_io()` 同步回调重入导致迭代器失效或 UAF**（`src/quic/QuicUdpEndpoint.cpp:595-598, 680-683`）
-   - `shutdown()` 在调用 `connection->close_immediately()`（触发同步 `on_state_change`）**之后**才取 `connections_.next_of(*connection)`；若回调调用 `remove_connection()`，循环提前终止并令 `co_await hosted_.join()` 永久挂起。
-   - `fail_io()` 先调 `close_immediately()` 再调 `force_detach_connection(*connection)`；若 `on_state_change(Closing)` 已 detach 并释放最后一个 lease，第二次调用即 UAF。
-   - **建议**：`shutdown()` 提前缓存 `next`；`fail_io()` 持有局部 `QuicConnection::Lease`（或直通 `Closed`，跳过在已关闭调度器上入队 CC 帧和武装定时器）。
-2. **`QuicStreamTable::clear()` 析构回调窗口暴露悬空 `Bucket::stream`**（`src/quic/QuicStreamTable.cpp:27-40`）
-   - `clear()` 先 `Lease::reset()`（调用 `on_destroy_`）后才清零 `buckets_[i]` 和 `size_`/`bucket_count_`。
-   - **建议**：先 `std::exchange`/`std::move` 接管 `buckets_` 并清零成员，再逐个 detach 和 release。
-3. **`QuicStream::try_write(mem::IoBufChain &)` 在 `Invalid` 时静默丢弃调用方前缀数据**（`src/quic/QuicStream.cpp:339-383`）
-   - 第 364 行先执行 `chain.take_prefix(append_bytes, prefix)` 截走数据，随后第 371 行若因 `fin_appended_` 返回 `Invalid`，局部 `prefix` 析构导致调用方数据丢失（同时整个流程遍历了 3 次链表）。
-   - **建议**：为 `QuicStreamSendQueue::try_append_chain` 增加 `max_bytes` 参数并前置检查 `can_append()`，一次遍历完成截取与入队。
-4. **连接级接收流控 `MAX_DATA` 按收包推进而非应用消费推进**（`src/quic/QuicConnection.cpp:2305-2306, 4060-4085`；`src/quic/QuicStreamRecvQueue.cpp:248-253`）
-   - `recv_stream_frame()` 在数据刚入接收队列后立即 `commit_recv_data_delta()` 并调 `maybe_extend_recv_data_flow_control()`，导致即使应用层停止读取，`MAX_DATA` 也会不断自动推高至 `kMaxVarint`（完全丧失连接级背压，只能依赖 `recv_storage_budget_` 硬拒绝丢包）。
-   - 同时 `QuicStreamRecvQueue::should_extend_max_stream_data()` 未检查 `has_final_size_`，在已收到 FIN 后仍可能发出多余的 `MAX_STREAM_DATA`（RFC 9000 §4.1 建议禁止）。
-   - **建议**：仅在应用通过 `try_read`/`read`/`stop_read` 实际消费字节（或 `recv_reset` 跳过剩余字节）时累加 `recv_data_consumed_` 并触发 `maybe_extend_recv_data_flow_control()`；在 `should_extend_max_stream_data()` 增加 `if (has_final_size_) return false;`。
-5. **非致命帧错误波及整包/合包状态**（`src/quic/QuicPacketProcessor.cpp:518-520, 1036-1038`）
-   - 已退役流上收到乱序 `STREAM_DATA_BLOCKED` 直接返回 `Invalid`，中止包内剩余帧解析并丢弃该包 ACK；合包中第 2 包在 `process_decoded_packet` 失败时，未像前序所有错误分支那样检查 `if (has_good_packet) return aggregate;`，导致第 1 包的 `handle_receive_result()` 被跳过（新建连接时甚至直接 `force_detach_connection` 误杀连接）。
-   - **建议**：忽略已关闭流的 `STREAM_DATA_BLOCKED`；在 `quic_process_datagram` 中若 `has_good_packet && !conn.closing()` 则返回 `aggregate`。
-6. **PMTUD 与路径状态清理漏洞**（`src/quic/QuicPathManager.cpp:145-180, 208-230, 480-487, 581-689, 799-828`）
-   - `expire_mtu_discovery()` / `handle_mtu_ack()` 未清理残留的未发 `Ping` 探测帧；`expire_mtu_delay()` 中的 `for (;;)` 循环在 `queue_mtu_probe_frame` 返回 `false` 时会空转二分破坏 `path.max_mtu`；`set_active()` 未更新 `congestion().mtu = path.mtu`；`free()` 释放非 Idle 路径后未重设验证定时器；`on_validation_timer()` 在 `NoViablePath` 关闭连接后仍继续遍历剩余路径；`QuicPath::mtu_packet_numbers` 默认初始化为 `0`（合法包号）而非 `kUnsetPacketNumber`。
-7. **构造期不变量与冗余可空指针** —— **[部分落地，commit `1984080c`]**
-   - `QuicUdpEndpoint::socket_` 已改为内联成员（`net::UdpSocket socket_;`）；其余 `QuicHandshakeGate`/`QuicLocalStreamGate` 的 `connection_`/`gate_`（可空裸指针）以及 `QuicConnection::destroy_owner_`/`on_destroy_`（与 `options_` 内同名字段完全重复）待在构造期确立非空引用或消除重复。
+### 2.2 回调重入、流控与边缘生命周期缺陷 —— **[已全部修复，commit `acd884c5`]**
+1. **`QuicUdpEndpoint::shutdown()` / `fail_io()` 同步回调重入导致迭代器失效或 UAF** —— **[已修复，commit `acd884c5`]**
+   - `shutdown()` 已提前缓存 `next`；`fail_io()` 已改为在非 `terminal_closing()` 时记录 `InternalError` 后直通 `force_detach_connection()`；`detach_connection()` 增加 `!attached_to_endpoint()` 幂等守卫，`force_detach_connection()` 与 `enter_closed()` 在 `mark_closed()` 前持有局部 `QuicConnection::Lease` 防止 `on_state_change(Closed)` 重入引发 UAF。
+2. **`QuicStreamTable::clear()` 析构回调窗口暴露悬空 `Bucket::stream`** —— **[已修复，commit `acd884c5`]**
+   - 已改为先 `std::move(buckets_)`、`std::exchange(bucket_count_, 0)` 并清零 `size_`，再逐槽置空并执行 `detach_from_connection()` 与 `Lease::reset()`。
+3. **`QuicStream::try_write(mem::IoBufChain &)` 在 `Invalid` 时静默丢弃调用方前缀数据** —— **[已修复，commit `acd884c5`]**
+   - 已为 `QuicStreamSendQueue::try_append_chain` 增加 `max_bytes` 参数并前置完成校验与单遍转移切分，`QuicStream::try_write(mem::IoBufChain &)` 前置检查 `can_append()` 且移除 `take_prefix`，任意错误均不丢失调用方数据。
+4. **连接级接收流控 `MAX_DATA` 按收包推进而非应用消费推进** —— **[已修复，commit `acd884c5`]**
+   - 已拆分 `QuicConnection::recv_data_received_`（校验 `FLOW_CONTROL_ERROR`）与 `recv_data_consumed_`（由 `try_read`/`read`/`stop_read`/`close`/`recv_reset_stream_frame` 及已停收流迟到帧同步推进并按 `recv_data_consumed_ + conn_recv_limit` 触发 `MAX_DATA`）；`QuicStreamRecvQueue::should_extend_max_stream_data()` 已增加 `has_final_size_` 短路。
+5. **非致命帧错误波及整包/合包状态** —— **[已修复，commit `acd884c5`]**
+   - 已新增 `QuicConnection::recv_stream_data_blocked_frame()` 静默忽略已退役的本地/对端流并校验非法方向与未打开/越界流；`quic_process_datagram()` 中后续包非致命失败且 `has_good_packet && !conn.closing()` 时返回前序有效包的 `aggregate`。
+6. **PMTUD 与路径状态清理漏洞** —— **[已修复，commit `acd884c5`]**
+   - `QuicPath::mtu_packet_numbers` 已默认初始化为 `UINT64_MAX`（`kUnsetPacketNumber`）；`expire_mtu_discovery()` / `handle_mtu_ack()` 已清理残留未发 `Ping` 探测帧；`expire_mtu_delay()` 移除无效二分循环；`set_active()` 与同 IP 迁移校验同步更新 `congestion().mtu`；`free()` 释放非 `Idle` 路径后重设验证定时器；`on_validation_timer()` 在 `connection_.closing()` 后立即退出。
+7. **构造期不变量与冗余可空指针** —— **[已修复，commits `1984080c`, `acd884c5`]**
+   - `QuicUdpEndpoint::socket_` 已内联（`1984080c`）；`QuicHandshakeGate` / `QuicLocalStreamGate` 及其 `Waiter` 的 `connection_`/`gate_` 已改为非空引用成员，并已删除与 `options_` 重复的 `QuicConnection::destroy_owner_`/`on_destroy_`（`acd884c5`）。
 
 ---
 
@@ -413,7 +406,7 @@
 | --- | ---: | --- | ---: |
 | Initial + Handshake `QuicPacketNumberSpace` + 握手期字段 | ~2,800 B | **[已落地，commit `cac88222`]** 与 `QuicHandshakeCrypto` 合并迁入非池化的 `std::unique_ptr<QuicHandshakeState>`，握手确认且瞬态密钥清空后直接 `delete`（`QuicConnection` 已降至 **7,704 B**） | **~2,856 B（已实测兑现）** |
 | `QuicApplicationCrypto` 预派生 `next_read_key` + 冗余 `read_secret` | 641 B | 合并 `read_secret`/`next_read_secret`（-49 B）**[已落地，commit `cac88222`]**；`next_read_key`（592 B）视安全策略可评估按需/独立冷块（99.99% 短连接从不触发 Key Update） | **49 B 已兑现，余 584 B 待评估** |
-| `QuicConnection::options_` 重复与剩余握手字段 | ~480 B | 移除与 `QuicConnection` 重复的 `destroy_owner_`/`on_destroy_`/`local_addr`/`remote_addr` 及 `options_` 中的握手期 CIDs（`remembered_peer_transport_`/`initial_token_`/`early_*`/握手期动态 CID 已迁入 `QuicHandshakeState`） | **~160–220 B（剩余）** |
+| `QuicConnection::options_` 重复与剩余握手字段 | ~480 B | 移除与 `QuicConnection` 重复的 `local_addr`/`remote_addr` 及 `options_` 中的握手期 CIDs（`destroy_owner_`/`on_destroy_` 已于 `acd884c5` 删除；`remembered_peer_transport_`/`initial_token_`/`early_*`/握手期动态 CID 已迁入 `QuicHandshakeState`） | **~144–204 B（剩余）** |
 | `QuicPathManager` 内联 3 路径 + `QuicPath` 内部膨胀 | 824 B | `QuicPath` 窄化 `mtu`/`mtud`/`max_mtu` 为 `uint16_t`、`tries` 为 `uint8_t`、合并 `challenge[2][8]`→`[8]`、删除死字段 `mtu_unvalidated`/`used`、重排对齐（248 B→200 B，-144 B）；若仅内联 1 条主路径、额外路径按需池化可再省 400 B | **144–544 B** |
 | `QuicConnectionIdIndex`(4×) + `QuicStatelessResetTokenIndex`(8×) | 608 B | RBTreeHook (32 B) → `IntrusiveListHook` (16 B)（-64 B）；ResetToken 用 `IntrusiveListHook` + `container_of` 省掉 `token*` 与 `linked` padding（-64 B）；`QuicConnectionId` 非本地索引无需携带 8 B `hash_` | **128–200 B** |
 | 8 个 `EventLoop::TimerEntry`（含 `QuicPathManager`） | 448 B | 将低频互斥连接级定时器（`idle` / `close` / `keepalive` / `key_update_discard`）复用 1–2 个统一调度入口 | **112–168 B** |
