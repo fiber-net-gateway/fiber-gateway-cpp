@@ -45,6 +45,7 @@ void QuicPacketNumberSpace::reset(QuicEncryptionLevel space_level) noexcept {
     crypto_sent = 0;
     crypto_recv.clear();
     next_packet_number = 0;
+    reset_packet_number = 0;
     largest_acked_packet_number = kUnsetPacketNumber;
     largest_received_packet_number = kUnsetPacketNumber;
     ack_frame.reset();
@@ -56,6 +57,8 @@ void QuicPacketNumberSpace::reset(QuicEncryptionLevel space_level) noexcept {
     ack_delay_start = QuicTime{0};
     ack_range_count = 0;
     ack_ranges = {};
+    sent_acks = {};
+    sent_ack_next = 0;
     ecn_counters = {};
     ecn_sent_counters = {};
     peer_ecn_counters = {};
@@ -485,6 +488,47 @@ void QuicPacketNumberSpace::drop_ack_ranges(std::uint64_t largest_acknowledged) 
             return;
         }
     }
+}
+
+void QuicPacketNumberSpace::record_sent_ack(std::uint64_t sent_packet_number, std::uint64_t ack_largest) noexcept {
+    if (ack_largest == kUnsetPacketNumber) {
+        return;
+    }
+    sent_acks[sent_ack_next] = QuicSentAckRecord{
+            .packet_number = sent_packet_number,
+            .ack_largest = ack_largest,
+    };
+    sent_ack_next = static_cast<std::uint8_t>((sent_ack_next + 1U) % kQuicTrackedAckPackets);
+}
+
+void QuicPacketNumberSpace::on_sent_packet_range_acked(std::uint64_t min_packet_number,
+                                                       std::uint64_t max_packet_number) noexcept {
+    std::uint64_t max_acked_largest = kUnsetPacketNumber;
+    for (QuicSentAckRecord &record: sent_acks) {
+        if (record.packet_number == kUnsetPacketNumber) {
+            continue;
+        }
+        if (record.packet_number >= min_packet_number && record.packet_number <= max_packet_number) {
+            if (max_acked_largest == kUnsetPacketNumber || record.ack_largest > max_acked_largest) {
+                max_acked_largest = record.ack_largest;
+            }
+            record = QuicSentAckRecord{};
+        }
+    }
+    if (max_acked_largest != kUnsetPacketNumber) {
+        drop_ack_ranges(max_acked_largest);
+    }
+}
+
+bool QuicPacketNumberSpace::on_sent_packet_lost(std::uint64_t packet_number) noexcept {
+    bool lost_ack = false;
+    for (QuicSentAckRecord &record: sent_acks) {
+        if (record.packet_number == packet_number) {
+            record = QuicSentAckRecord{};
+            lost_ack = true;
+        }
+    }
+    return lost_ack;
 }
 
 // ---------------------------------------------------------------------------

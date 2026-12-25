@@ -14,6 +14,12 @@ namespace fiber::quic {
 
 inline constexpr std::size_t kQuicPacketNumberSpaceCount = 3;
 inline constexpr std::size_t kQuicMaxAckRanges = 32;
+inline constexpr std::size_t kQuicTrackedAckPackets = 16;
+
+struct QuicSentAckRecord {
+    std::uint64_t packet_number = UINT64_MAX;
+    std::uint64_t ack_largest = UINT64_MAX;
+};
 
 struct QuicAckRange {
     std::uint64_t gap = 0;
@@ -61,6 +67,9 @@ struct QuicPacketNumberSpace {
     // Drop ACK ranges up to and including largest_acknowledged (nginx's ngx_quic_drop_ack_ranges).
     // Called when an ACK frame we previously sent is itself acknowledged.
     void drop_ack_ranges(std::uint64_t largest_acknowledged) noexcept;
+    void record_sent_ack(std::uint64_t sent_packet_number, std::uint64_t ack_largest) noexcept;
+    void on_sent_packet_range_acked(std::uint64_t min_packet_number, std::uint64_t max_packet_number) noexcept;
+    [[nodiscard]] bool on_sent_packet_lost(std::uint64_t packet_number) noexcept;
 
     [[nodiscard]] QuicOutputFrame *alloc_frame() const noexcept;
     void release_frame(QuicOutputFrame &frame) noexcept;
@@ -71,6 +80,7 @@ struct QuicPacketNumberSpace {
     QuicDataReassembler crypto_recv{};
 
     std::uint64_t next_packet_number = 0;
+    std::uint64_t reset_packet_number = 0;
     std::uint64_t largest_acked_packet_number = 0;
     std::uint64_t largest_received_packet_number = 0;
 
@@ -95,6 +105,8 @@ struct QuicPacketNumberSpace {
     QuicTime ack_delay_start{0};
     std::uint32_t ack_range_count = 0;
     std::array<QuicAckRange, kQuicMaxAckRanges> ack_ranges{};
+    std::array<QuicSentAckRecord, kQuicTrackedAckPackets> sent_acks{};
+    std::uint8_t sent_ack_next = 0;
     QuicEcnCounters ecn_counters{};
     QuicEcnCounters ecn_sent_counters{};
     QuicEcnCounters peer_ecn_counters{};

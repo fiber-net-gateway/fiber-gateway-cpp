@@ -520,12 +520,11 @@ TEST(QuicAckHandlerTest, AckedSentFrameUpdatesCongestionAndRtt) {
     EXPECT_EQ(connection.rtt().latest_rtt, fiber::quic::QuicTime{80});
 }
 
-// A path reset (migration) during the handshake zeroes bytes in flight but
-// sets reset_packet_number from the Application space only. Handshake
-// packets still in flight whose numbers clear that threshold are subtracted
-// when acked: the reset must keep them counted, or the ACK underflows the
-// counter (a peer could abort the process by rebinding mid-handshake). Found
-// by fuzz/quic_network_fuzzer.
+// A path reset (migration) during the handshake sets an independent
+// reset_packet_number per packet number space. Pre-reset Handshake packets
+// below Handshake's threshold are ignored on ACK (no underflow), while
+// post-reset Handshake packets sent with smaller packet numbers than
+// Application.next_packet_number are properly subtracted on ACK (no in_flight leak).
 TEST(QuicAckHandlerTest, PathResetKeepsOtherSpacesInFlightForTheirAcks) {
     fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
     options.role = fiber::quic::QuicConnectionRole::Server;
@@ -543,23 +542,66 @@ TEST(QuicAckHandlerTest, PathResetKeepsOtherSpacesInFlightForTheirAcks) {
         fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 100, true, false);
     }
     handshake.next_packet_number = 6;
-    connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).next_packet_number = 4;
+    connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).next_packet_number = 50;
 
     connection.reset_congestion_for_path(fiber::quic::QuicTime{20});
-    ASSERT_EQ(connection.reset_packet_number(), 4U);
-    // Handshake 4 and 5 clear the threshold and stay counted; 0..3 do not.
-    EXPECT_EQ(connection.congestion().in_flight, 200U);
+    ASSERT_EQ(connection.reset_packet_number(fiber::quic::QuicEncryptionLevel::Application), 50U);
+    ASSERT_EQ(connection.reset_packet_number(fiber::quic::QuicEncryptionLevel::Handshake), 6U);
+    EXPECT_EQ(connection.congestion().in_flight, 0U);
 
+    // Send a new Handshake packet (PN=6 < Application.reset_packet_number=50) after reset.
+    fiber::quic::QuicOutputFrame *post_reset = handshake.alloc_frame();
+    ASSERT_NE(post_reset, nullptr);
+    post_reset->type = fiber::quic::QuicFrameType::Ping;
+    post_reset->packet_number = 6;
+    post_reset->packet_len = 150;
+    post_reset->send_time = fiber::quic::QuicTime{25};
+    post_reset->packet_ack_eliciting = true;
+    handshake.sent_frames.push_back(*post_reset);
+    handshake.next_packet_number = 7;
+    fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 150, true, false);
+    EXPECT_EQ(connection.congestion().in_flight, 150U);
+
+    // ACKing 0..6 must not underflow on 0..5 and must deduct post-reset packet 6 back to 0.
     fiber::quic::QuicInputFrame ack{};
     ack.type = fiber::quic::QuicFrameType::Ack;
     ack.level = fiber::quic::QuicEncryptionLevel::Handshake;
-    ack.u.ack.largest = 5;
-    ack.u.ack.first_range = 5;
+    ack.u.ack.largest = 6;
+    ack.u.ack.first_range = 6;
     auto result = fiber::quic::quic_handle_ack_frame(connection, fiber::quic::QuicEncryptionLevel::Handshake, ack,
                                                      fiber::quic::QuicTime{30});
     ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
     EXPECT_TRUE(handshake.sent_frames.empty());
     EXPECT_EQ(connection.congestion().in_flight, 0U);
+}
+
+TEST(QuicAckHandlerTest, AckOfTrackedSentAckDropsRangesWithoutAckFrameInSentFrames) {
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+
+    space.on_packet_received(10, fiber::quic::QuicTime{1}, true);
+    space.on_packet_received(2, fiber::quic::QuicTime{2}, true);
+    ASSERT_EQ(space.ack_range_count, 1U);
+
+    // Simulate commit_send_datagram recording the sent ACK and releasing the frame.
+    space.record_sent_ack(50, 10);
+    space.next_packet_number = 51;
+
+    space.on_packet_received(12, fiber::quic::QuicTime{3}, true);
+    ASSERT_EQ(space.ack_range_count, 2U);
+
+    fiber::quic::QuicInputFrame ack{};
+    ack.type = fiber::quic::QuicFrameType::Ack;
+    ack.level = fiber::quic::QuicEncryptionLevel::Application;
+    ack.u.ack.largest = 50;
+    ack.u.ack.first_range = 0;
+
+    auto result = fiber::quic::quic_handle_ack_frame(connection, fiber::quic::QuicEncryptionLevel::Application, ack,
+                                                     fiber::quic::QuicTime{20});
+    ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+    EXPECT_EQ(space.largest_range, 12U);
+    EXPECT_EQ(space.first_range, 0U);
+    EXPECT_EQ(space.ack_range_count, 0U);
 }
 
 TEST(QuicAckHandlerTest, AckOfAckDropsRangesThroughSentAckLargest) {
@@ -1250,8 +1292,9 @@ TEST(QuicLossRecoveryTest, ClientHandshakePtoBacksOffUpToCap) {
     ping->packet_ack_eliciting = true;
     app.next_packet_number = 1;
     app.sent_frames.push_back(*ping);
+    const std::int64_t expected_app_pto = 997LL + app_client.peer_transport().params.max_ack_delay.count();
     EXPECT_EQ(fiber::quic::quic_loss_detection_timer(app_client, fiber::quic::QuicTime{0}, 2).delay,
-              fiber::quic::QuicTime{997LL << 2});
+              fiber::quic::QuicTime{expected_app_pto << 2});
 }
 
 TEST(QuicLossRecoveryTest, AntiDeadlockPtoRespectsMinimumFloorAtLowRtt) {

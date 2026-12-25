@@ -1376,8 +1376,8 @@ void QuicConnection::arm_close_timer() noexcept {
     cancel_pacing_timer();
     path_manager_.cancel_validation_timer();
 
-    QuicTime pto = quic_pto(rtt_, peer_transport_.params.max_ack_delay, state_ == QuicConnectionState::Established,
-                            state_ == QuicConnectionState::Established);
+    QuicTime pto = quic_pto(rtt_, peer_transport_.params.max_ack_delay, crypto_.application_write_ready(),
+                            handshake_confirmed());
     if (pto <= QuicTime{0}) {
         pto = QuicTime{1};
     }
@@ -3496,18 +3496,16 @@ common::IoResult<bool> QuicConnection::recv_new_connection_id_frame(const QuicNe
 }
 
 void QuicConnection::recount_in_flight_after_reset() noexcept {
-    // A congestion reset zeroes bytes in flight, but the packets still
-    // tracked in sent_frames are subtracted again when acked or declared
-    // lost -- unless older than reset_packet_number_, a single threshold
-    // compared against every space's numbers. Count exactly what those
-    // paths will subtract, or a later ACK underflows the counter: e.g. a
-    // migration during the handshake leaves Handshake packets in flight
-    // whose numbers clear the Application-space threshold.
+    // A congestion reset zeroes bytes in flight, while each packet number
+    // space maintains its own reset_packet_number threshold. Count only
+    // in-flight packets at or above each space's threshold so subsequent ACKs
+    // or losses neither underflow nor leak in_flight across spaces.
     for (const QuicEncryptionLevel level:
          {QuicEncryptionLevel::Initial, QuicEncryptionLevel::Handshake, QuicEncryptionLevel::Application}) {
-        const QuicOutputFrameList &sent = packet_number_space(level).sent_frames;
+        const QuicPacketNumberSpace &space = packet_number_space(level);
+        const QuicOutputFrameList &sent = space.sent_frames;
         for (const QuicOutputFrame *frame = sent.front(); frame != nullptr; frame = sent.next_of(*frame)) {
-            if (frame->packet_len != 0 && frame->packet_number >= reset_packet_number_) {
+            if (frame->packet_len != 0 && frame->packet_number >= space.reset_packet_number) {
                 congestion_.in_flight += frame->packet_len;
             }
         }
@@ -3515,8 +3513,11 @@ void QuicConnection::recount_in_flight_after_reset() noexcept {
 }
 
 void QuicConnection::reset_congestion_for_path(QuicTime now) noexcept {
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
-    reset_packet_number_ = space.next_packet_number;
+    for (const QuicEncryptionLevel level:
+         {QuicEncryptionLevel::Initial, QuicEncryptionLevel::Handshake, QuicEncryptionLevel::Application}) {
+        QuicPacketNumberSpace &space = packet_number_space(level);
+        space.reset_packet_number = space.next_packet_number;
+    }
     quic_congestion_reset_for_path(congestion_, rtt_, now);
     recount_in_flight_after_reset();
     quic_pacer_reset(pacer_);

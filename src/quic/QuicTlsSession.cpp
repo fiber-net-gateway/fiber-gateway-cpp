@@ -863,7 +863,6 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
     // The single handoff point (10 §8): terminal result, engine tail, peer
     // transport parameters, then the client's early-data verdict — all before
     // the caller marks the connection Established.
-    result_taken_ = true;
     ClientHandshake *client_hs = client_handshake();
     ServerHandshake *server_hs = server_handshake();
     FIBER_ASSERT(client_hs != nullptr || server_hs != nullptr);
@@ -890,24 +889,32 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
     // ~64-72 KiB for the connection's lifetime. This runs on the connection's
     // loop, as the engine's node-pool affinity requires.
     engine_.emplace<std::monostate>();
+
+    auto fail_finish = [&](common::IoErr err) noexcept -> common::IoResult<void> {
+        resumption_master_.wipe();
+        post_buf_.clear();
+        handshake_failed_ = true;
+        return std::unexpected(err);
+    };
+
     if (!leftover) {
-        return leftover;
+        return fail_finish(leftover.error());
     }
     if (!applied && applied.error() != common::IoErr::WouldBlock) {
-        return std::unexpected(applied.error());
+        return fail_finish(applied.error());
     }
     if (!connection_.peer_transport_params_received()) {
         // RFC 9001 §8.2: the handshake cannot complete without the peer's
         // transport parameters.
         connection_.close(QuicErrorCode::TransportParameterError);
-        return std::unexpected(common::IoErr::Invalid);
+        return fail_finish(common::IoErr::Invalid);
     }
     if (client_role && connection_.early_data_attempted()) {
         if (early_data_accepted_) {
             auto accepted = connection_.on_early_data_accepted();
             if (!accepted) {
                 connection_.close(QuicErrorCode::TransportParameterError);
-                return std::unexpected(accepted.error());
+                return fail_finish(accepted.error());
             }
         } else {
             // 0-RTT was refused (PSK rejected, or accepted without early
@@ -917,6 +924,7 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
             connection_.on_early_data_rejected();
         }
     }
+    result_taken_ = true;
     return {};
 }
 

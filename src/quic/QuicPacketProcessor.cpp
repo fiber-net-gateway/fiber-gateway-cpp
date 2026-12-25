@@ -156,7 +156,7 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     // every congestion-controlled send for the rest of the connection's life.
     while (QuicOutputFrame *frame = space.sent_frames.pop_front()) {
         quic_congestion_on_packet_discarded(conn.congestion(), frame->packet_number, frame->packet_len,
-                                            conn.reset_packet_number());
+                                            space.reset_packet_number);
         space.release_frame(*frame);
     }
     if (space.ack_frame.hook.linked()) {

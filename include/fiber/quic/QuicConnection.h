@@ -941,7 +941,10 @@ public:
     [[nodiscard]] QuicQlogTrace *qlog() noexcept { return nullptr; }
     [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return nullptr; }
 #endif
-    [[nodiscard]] std::uint64_t reset_packet_number() const noexcept { return reset_packet_number_; }
+    [[nodiscard]] std::uint64_t
+    reset_packet_number(QuicEncryptionLevel level = QuicEncryptionLevel::Application) const noexcept {
+        return packet_number_space(level).reset_packet_number;
+    }
     [[nodiscard]] std::uint32_t pto_count() const noexcept { return pto_count_; }
     [[nodiscard]] QuicLossTimerMode loss_timer_mode() const noexcept { return loss_timer_mode_; }
     [[nodiscard]] bool loss_timer_armed() const noexcept { return loss_timer_entry_.is_in_heap(); }
@@ -1226,7 +1229,6 @@ private:
     std::array<QuicPacketNumberSpace, kQuicPacketNumberSpaceCount> packet_number_spaces_{};
     QuicCongestionState congestion_{};
     QuicRttState rtt_{};
-    std::uint64_t reset_packet_number_ = 0;
     std::uint32_t pto_count_ = 0;
     QuicLossTimerMode loss_timer_mode_ = QuicLossTimerMode::None;
     event::EventLoop::TimerEntry loss_timer_entry_{};

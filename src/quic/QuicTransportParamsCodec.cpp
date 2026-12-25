@@ -403,14 +403,14 @@ common::IoResult<void> quic_parse_transport_params(QuicTransportParamOwner owner
                 info.available_count = static_cast<std::uint8_t>(count);
                 // RFC 9368 §3: a client's Available Versions MUST contain the
                 // Chosen Version; a server receiving otherwise fails parsing.
-                if (owner == QuicTransportParamOwner::Server && count == 0) {
+                if (owner == QuicTransportParamOwner::Client && count == 0) {
                     return std::unexpected(common::IoErr::Invalid);
                 }
                 bool chosen_offered = false;
                 for (std::size_t i = 0; i < count; ++i) {
                     chosen_offered = chosen_offered || info.available[i] == info.chosen;
                 }
-                if (owner == QuicTransportParamOwner::Server && !chosen_offered) {
+                if (owner == QuicTransportParamOwner::Client && !chosen_offered) {
                     return std::unexpected(common::IoErr::Invalid);
                 }
                 out.version_information = info;

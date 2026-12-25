@@ -27,7 +27,7 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 
 [[nodiscard]] QuicTime pto_duration(const QuicConnection &connection, QuicEncryptionLevel level) noexcept {
     return quic_pto(connection.rtt(), connection.peer_transport().params.max_ack_delay,
-                    level == QuicEncryptionLevel::Application, connection.state() == QuicConnectionState::Established);
+                    level == QuicEncryptionLevel::Application, connection.handshake_confirmed());
 }
 
 [[nodiscard]] QuicTime pto_backoff(QuicTime base, std::uint32_t count) noexcept {
@@ -248,7 +248,7 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
                                                                .packet_number = front->packet_number,
                                                                .send_time = front->send_time,
                                                                .ignore_loss = front->ignore_loss},
-                                                connection.reset_packet_number(), now, connection.congestion().mtu);
+                                                space.reset_packet_number, now, connection.congestion().mtu);
                 result.unblocked = result.unblocked || unblocked;
 #if FIBER_ENABLE_QLOG
                 if (connection.congestion().recovery_start != prev_recovery_start) {
@@ -262,8 +262,9 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
 
             (void) space.sent_frames.pop_front();
 
-            if ((front->type == QuicFrameType::Ack || front->type == QuicFrameType::AckEcn) &&
-                level == QuicEncryptionLevel::Application) {
+            const bool lost_ack = front->type == QuicFrameType::Ack || front->type == QuicFrameType::AckEcn ||
+                                  space.on_sent_packet_lost(front->packet_number);
+            if (lost_ack && level == QuicEncryptionLevel::Application && space.largest_range != kUnsetPacketNumber) {
                 space.send_ack_count = kQuicMaxAckGap;
                 space.send_ack = true;
                 result.force_send = true;
@@ -475,7 +476,7 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
                         // released here, before the fields are zeroed; the
                         // retransmission is charged again on commit.
                         quic_congestion_on_packet_discarded(connection.congestion(), frame->packet_number,
-                                                            frame->packet_len, connection.reset_packet_number());
+                                                            frame->packet_len, space.reset_packet_number);
                         frame->packet_number = 0;
                         frame->packet_len = 0;
                         frame->send_time = QuicTime{0};

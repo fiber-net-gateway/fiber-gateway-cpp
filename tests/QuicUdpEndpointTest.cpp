@@ -4934,3 +4934,62 @@ TEST(QuicUdpEndpointTest, InitFailureOnBindRollsBackStateAndAllowsRetry) {
     });
     loop.run();
 }
+
+TEST(QuicUdpEndpointTest, DuplicatePeerStatelessResetWhileDrainingIsNotReflected) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto opts = make_endpoint_options();
+    opts.stateless_reset_secret_set = true;
+    opts.stateless_reset_secret.fill(0x77U);
+    ASSERT_TRUE(endpoint.init(opts));
+
+    fiber::net::UdpSocket peer(loop);
+    ASSERT_TRUE(peer.bind(loopback(0), {}));
+
+    EmbeddedConnectionFactoryState state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("1122334455667788");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = peer.local_addr();
+        auto lease = create_embedded_connection(&state, endpoint, connection_options);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, lease->lease()));
+
+        std::array<std::uint8_t, fiber::quic::kStatelessResetTokenLength> token{};
+        token.fill(0xabU);
+        fiber::quic::QuicNewConnectionIdFrame ncid{};
+        ncid.sequence_number = 1;
+        ncid.retire_prior_to = 0;
+        ncid.cid_len = 8;
+        std::memset(ncid.cid, 0x55, 8);
+        std::memcpy(ncid.stateless_reset_token, token.data(), token.size());
+        EXPECT_TRUE(lease->recv_new_connection_id_frame(ncid).has_value());
+
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        // Send a valid peer Stateless Reset twice; the first transitions the
+        // connection to Draining and the duplicate must NOT trigger a reflected
+        // Stateless Reset back to the peer.
+        std::array<std::uint8_t, 64> reset_pkt{};
+        reset_pkt[0] = 0x40U;
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - token.size(), token.data(), token.size());
+
+        EXPECT_TRUE((co_await peer.send_to(reset_pkt.data(), reset_pkt.size(), endpoint.local_addr())).has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(lease->state(), fiber::quic::QuicConnectionState::Draining);
+
+        EXPECT_TRUE((co_await peer.send_to(reset_pkt.data(), reset_pkt.size(), endpoint.local_addr())).has_value());
+        std::array<std::uint8_t, 128> reply{};
+        auto reflected = co_await peer.recv_from(reply.data(), reply.size(), std::chrono::milliseconds(30));
+        EXPECT_FALSE(reflected.has_value());
+        EXPECT_EQ(reflected.error(), fiber::common::IoErr::TimedOut);
+
+        peer.close();
+        lease->close_immediately(fiber::quic::QuicErrorCode::NoError);
+        lease.reset();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}

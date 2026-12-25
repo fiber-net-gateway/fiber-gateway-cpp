@@ -1353,15 +1353,16 @@ bool QuicUdpEndpoint::handle_peer_stateless_reset(const std::uint8_t *packet_dat
                 diff |= static_cast<std::uint8_t>(token[i] ^ index->token[i]);
             }
             QuicConnection *connection = index->connection;
-            if (diff == 0 && connection != nullptr && connection->attached_to_endpoint() &&
-                !connection->terminal_closing()) {
+            if (diff == 0 && connection != nullptr && connection->attached_to_endpoint()) {
                 matched = true;
-                connection->begin_draining(QuicCloseInfo{
-                        .source = QuicCloseSource::StatelessReset,
-                        .frame_kind = QuicCloseFrameKind::Transport,
-                        .error_code = static_cast<std::uint64_t>(QuicErrorCode::NoError),
-                        .frame_type = 0,
-                });
+                if (!connection->terminal_closing()) {
+                    connection->begin_draining(QuicCloseInfo{
+                            .source = QuicCloseSource::StatelessReset,
+                            .frame_kind = QuicCloseFrameKind::Transport,
+                            .error_code = static_cast<std::uint64_t>(QuicErrorCode::NoError),
+                            .frame_type = 0,
+                    });
+                }
             }
         }
         index = next;
@@ -2670,6 +2671,9 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
             }
 
             if (ack_frame_type(frame->type)) {
+                if (!connection.closing()) {
+                    space.record_sent_ack(frame->packet_number, frame->u.ack.largest);
+                }
                 space.release_frame(*frame);
                 continue;
             }

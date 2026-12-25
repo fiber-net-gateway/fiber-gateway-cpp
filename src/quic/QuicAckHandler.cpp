@@ -218,7 +218,7 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
                                            QuicAckSample{.packet_len = frame->packet_len,
                                                          .packet_number = frame->packet_number,
                                                          .send_time = frame->send_time},
-                                           connection.reset_packet_number(), now, quic_oldest_sent_time(connection));
+                                           space.reset_packet_number, now, quic_oldest_sent_time(connection));
             result.unblocked = result.unblocked || unblocked;
 #if FIBER_ENABLE_QLOG
             if (QuicQlogTrace *qlog = connection.qlog()) {
@@ -271,6 +271,7 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
     if (!found && max_packet_number >= space.next_packet_number) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    space.on_sent_packet_range_acked(min_packet_number, max_packet_number);
     if (found) {
         if (space.level == QuicEncryptionLevel::Application) {
             auto mtu = connection.paths().handle_mtu_ack(min_packet_number, max_packet_number, now);
