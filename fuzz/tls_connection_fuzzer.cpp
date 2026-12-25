@@ -77,8 +77,8 @@ bool make_setup(bool tls12, bool server, Setup &out) {
         out.state.version = TlsProtocolVersion::Tls13;
         out.state.suite = out.suite;
         // TlsSecret is move-only: copies go through the bytes.
-        out.state.client_app_secret = TlsSecret::from_bytes(client_app.bytes());
-        out.state.server_app_secret = TlsSecret::from_bytes(server_app.bytes());
+        out.state.write_secret = TlsSecret::from_bytes((server ? server_app : client_app).bytes());
+        out.state.read_secret = TlsSecret::from_bytes((server ? client_app : server_app).bytes());
         out.peer_secret = TlsSecret::from_bytes((server ? client_app : server_app).bytes());
         return init_cipher(out.state.write_cipher, out.suite, TlsRecordProtectionKind::Tls13, ours) &&
                init_cipher(out.state.read_cipher, out.suite, TlsRecordProtectionKind::Tls13, peers) &&
@@ -204,7 +204,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
         if (!make_setup((config & 0x01) != 0, server, setup)) {
             return;
         }
-        TlsConnection conn(server ? TlsConnectionRole::Server : TlsConnectionRole::Client, std::move(setup.state));
+        TlsConnection conn(std::move(setup.state));
         fiber::mem::IoBuf inbound;
         std::size_t off = 1;
         while (off + 3 <= size && !conn.failed() && !conn.peer_closed()) {

@@ -871,9 +871,7 @@ common::IoResult<void> QuicTlsSession::finish_handshake() noexcept {
         // Server never consumes post-handshake NSTs: wipe sensitive master immediately.
         result.resumption_master.wipe();
     }
-    const std::string_view alpn{reinterpret_cast<const char *>(result.alpn.data()), result.alpn_len};
-    const std::string_view sni{result.sni.data(), result.sni_len};
-    (void) metadata_.set(alpn, sni);
+    metadata_ = std::move(result.metadata);
     session_resumed_ = result.session_resumed;
     early_data_accepted_ = result.early_data_accepted;
     auto leftover = take_engine_leftover();

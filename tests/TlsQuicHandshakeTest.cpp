@@ -921,11 +921,9 @@ TEST(TlsQuicHandshake, OurClientDrivesBoringServer) {
         // HandshakeDone tail delivery.
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_EQ(32U, result.resumption_master.len());
-        ASSERT_EQ(2U, result.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", result.alpn.data(), 2));
+        EXPECT_EQ("h2", result.metadata.alpn());
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_EQ(2U, result.peer_chain.size());
 
         // The BoringSSL server emitted its post-handshake NST (1-RTT CRYPTO);
         // consuming it is slice 2's post-handshake consumer, not the engine's.
@@ -957,7 +955,8 @@ TEST(TlsQuicHandshake, OurClientBoringServerHrr) {
         }
         EXPECT_EQ(2U, initial_messages);
         const TlsQuicHandshakeResult result = engine.take_quic_result();
-        EXPECT_EQ(2U, result.peer_chain.size());
+        EXPECT_EQ("h2", result.metadata.alpn());
+        EXPECT_FALSE(result.session_resumed);
     });
 }
 
@@ -1051,11 +1050,9 @@ TEST(TlsQuicHandshake, OurServerDrivesBoringClient) {
 
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_EQ(32U, result.resumption_master.len());
-        ASSERT_EQ(2U, result.alpn_len); // record_alpn fills the QUIC result in this mode
-        EXPECT_EQ(0, std::memcmp("h2", result.alpn.data(), 2));
+        EXPECT_EQ("h2", result.metadata.alpn());
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_TRUE(result.peer_chain.empty()); // no client certificate
 
         // The minted ticket carries the QUIC sentinel, not a byte budget.
         const TestSessionStore::Entry *entry = store.first_entry();
@@ -1348,7 +1345,6 @@ TEST(TlsQuicHandshake, EarlyDataOfferRejectedByBoringServer) {
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_EQ(2U, result.peer_chain.size());
     });
 }
 
@@ -1434,8 +1430,6 @@ TEST(TlsQuicHandshake, SelfInteropEarlyDataAccepted) {
         EXPECT_TRUE(server_result.session_resumed);
         EXPECT_TRUE(client_result.early_data_accepted);
         EXPECT_TRUE(server_result.early_data_accepted);
-        EXPECT_TRUE(client_result.peer_chain.empty()); // PSK resume: no certificate flight
-        EXPECT_TRUE(server_result.peer_chain.empty());
         EXPECT_EQ(32U, client_result.resumption_master.len());
         EXPECT_TRUE(secrets_equal(
                 {client_result.resumption_master.bytes().begin(), client_result.resumption_master.bytes().end()},

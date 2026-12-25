@@ -102,7 +102,7 @@ private:
     bool peer_sent_cert12_ = false; // the client's Certificate was non-empty
     std::array<std::uint8_t, 255> alpn_{};
     std::uint8_t alpn_len_ = 0;
-    TlsCertificateChain peer_chain_; // the mTLS client chain (empty otherwise)
+    TlsCertificate peer_leaf_; // mTLS client leaf, kept only until CertificateVerify
 
     // ---- helpers ----
 

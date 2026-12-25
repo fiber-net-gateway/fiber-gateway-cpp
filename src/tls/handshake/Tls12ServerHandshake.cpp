@@ -459,7 +459,6 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    peer_chain_ = std::move(chain).value();
     peer_sent_cert12_ = true;
     if (!feed12(TlsHandshakeType::Certificate, body)) {
         return;
@@ -468,7 +467,7 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
     // Path validation with no name (a client chain has no SNI to match);
     // purpose SslClient, the config's clock and trust anchors.
     const auto verification =
-            tls_verify_chain(peer_chain_, *cfg_.client_trust, TlsCertPurpose::SslClient, "", {}, cfg_.now_unix_ms);
+            tls_verify_chain(*chain, *cfg_.client_trust, TlsCertPurpose::SslClient, "", {}, cfg_.now_unix_ms);
     if (!verification.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -477,6 +476,7 @@ void Tls12ServerHandshake::handle_client_certificate_12(std::span<const std::uin
         fail(verification->alert);
         return;
     }
+    peer_leaf_ = chain->take_leaf();
     st_ = St::ExpectCke12;
 }
 
@@ -558,13 +558,14 @@ void Tls12ServerHandshake::handle_client_certificate_verify_12(std::span<const s
     // A 1.2 CV signs the RAW handshake_messages themselves (no pre-digested
     // form exists): the same t12_.buffer() bytes the client signed — the
     // transcript through its CKE, snapshotted BEFORE this message is fed.
-    const auto public_key = peer_chain_.leaf().public_key();
+    const auto public_key = peer_leaf_.public_key();
     if (!public_key.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
     const auto valid = tls_verify(static_cast<TlsSignatureScheme>(cv.algorithm), TlsProtocolVersion::Tls12, *public_key,
                                   t12_.buffer(), cv.signature);
+    peer_leaf_ = TlsCertificate{};
     t12_.release_buffer(); // raw transcript is never read past CertificateVerify
     if (!valid.has_value()) {
         fail(TlsAlertDesc::IllegalParameter); // scheme does not match the peer's key
@@ -700,6 +701,7 @@ bool Tls12ServerHandshake::send_final_flight_12() noexcept {
 
 void Tls12ServerHandshake::finish_1_2() noexcept {
     wipe_kb12(); // both ciphers hold the key_block material now
+    master12_.wipe();
     out_.done = true;
     st_ = St::Done;
     // Reader bytes after the server Fin stay buffered — post-handshake
@@ -712,18 +714,10 @@ TlsConnectedState Tls12ServerHandshake::take_state() noexcept {
     state.suite = suite_;
     state.read_cipher = std::move(ctx_.read_cipher());
     state.write_cipher = std::move(ctx_.write_cipher());
-    state.tls12_master = std::move(master12_);
-    if (alpn_len_ > 0) {
-        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
-        state.alpn_len = alpn_len_;
-    }
-    if (hello_.sni_len > 0) {
-        std::memcpy(state.sni.data(), hello_.sni.data(), hello_.sni_len);
-        state.sni_len = hello_.sni_len;
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    (void) state.metadata.set(alpn, hello_.sni_view());
     state.session_resumed = resumed12_;
     state.early_data_accepted = false;
-    state.peer_chain = std::move(peer_chain_);
     return state;
 }
 

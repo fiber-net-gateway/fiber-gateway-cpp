@@ -202,8 +202,7 @@ private:
     fiber::common::IoErr feed_handshake_records(Engine &engine) noexcept;
     // HandshakeDone: builds the connection from the engine's state, prepends
     // any server 0-RTT early data, and opens the records already in inbound_.
-    void install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state,
-                            mem::IoBufChain &&early_data) noexcept;
+    void install_connection(tls::TlsConnectedState &&state, mem::IoBufChain &&early_data) noexcept;
     fiber::common::IoErr shutdown_once(fiber::event::IoEvent &event) noexcept;
     // Seals one write batch off the head of `buf` directly into contiguous
     // `wire_dst`: groups back to back until kWriteBatchBytes of plaintext or

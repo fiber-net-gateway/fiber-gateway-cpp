@@ -394,9 +394,9 @@ TEST(TlsAudit23Fsm, TrailingBytesInKeyBoundaryRecordRejected) {
         ASSERT_TRUE(state.write_cipher.init(kSuite, TlsRecordProtectionKind::Tls13, raw_key, raw_iv).has_value());
         std::array<std::uint8_t, 32> app_secret{};
         app_secret.fill(0x33);
-        state.client_app_secret = TlsSecret::from_bytes(app_secret);
-        state.server_app_secret = TlsSecret::from_bytes(app_secret);
-        TlsConnection conn(TlsConnectionRole::Client, std::move(state));
+        state.read_secret = TlsSecret::from_bytes(app_secret);
+        state.write_secret = TlsSecret::from_bytes(app_secret);
+        TlsConnection conn(std::move(state));
 
         TlsRecordCipher peer_write;
         ASSERT_TRUE(peer_write.init(kSuite, TlsRecordProtectionKind::Tls13, raw_key, raw_iv).has_value());

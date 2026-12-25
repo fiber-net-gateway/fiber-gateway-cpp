@@ -430,11 +430,9 @@ TEST(TlsServerHandshake13Full, HandshakeAndAppRoundTrip) {
         const SSL_CIPHER *negotiated = SSL_get_current_cipher(client->ssl());
         ASSERT_NE(nullptr, negotiated);
         EXPECT_EQ(SSL_CIPHER_get_protocol_id(negotiated), static_cast<std::uint16_t>(state.suite));
-        ASSERT_EQ(2, state.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", state.alpn.data(), 2));
+        EXPECT_EQ("h2", state.metadata.alpn());
         EXPECT_FALSE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_TRUE(state.peer_chain.empty()); // no client certificate requested
         EXPECT_TRUE(chain_bytes(engine.take_early_data()).empty());
         // The 0-RTT read surface yields nothing when early data was never offered.
         EXPECT_TRUE(chain_bytes(engine.take_early_data()).empty());
@@ -493,7 +491,7 @@ TEST(TlsServerHandshake13Full, HandshakeSlicedFeed) {
 
         TlsConnectedState state = engine.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
-        ASSERT_EQ(2, state.alpn_len);
+        EXPECT_EQ("h2", state.metadata.alpn());
     });
 }
 
@@ -569,15 +567,12 @@ TEST(TlsServerHandshake13Full, OurClientDrivesOurServer) {
         TlsConnectedState client_state = client.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, server_state.version);
         EXPECT_EQ(client_state.suite, server_state.suite);
-        ASSERT_EQ(2, server_state.alpn_len);
-        EXPECT_EQ(0, std::memcmp(server_state.alpn.data(), client_state.alpn.data(), client_state.alpn_len));
+        EXPECT_EQ("h2", server_state.metadata.alpn());
+        EXPECT_EQ(server_state.metadata.alpn(), client_state.metadata.alpn());
         // The two engines derived the same application secrets (the handshake
         // itself already proved the traffic keys agree — this pins the DTO).
-        EXPECT_TRUE(secrets_equal(client_state.client_app_secret, server_state.client_app_secret));
-        EXPECT_TRUE(secrets_equal(client_state.server_app_secret, server_state.server_app_secret));
-        // The server saw the full server chain; the client saw none.
-        EXPECT_EQ(2U, client_state.peer_chain.size());
-        EXPECT_TRUE(server_state.peer_chain.empty());
+        EXPECT_TRUE(secrets_equal(client_state.write_secret, server_state.read_secret));
+        EXPECT_TRUE(secrets_equal(client_state.read_secret, server_state.write_secret));
     });
 }
 
@@ -999,7 +994,7 @@ TEST(TlsServerHandshake13Mtls, ClientCertificateVerified) {
         ASSERT_TRUE(drive(*client, engine, false));
 
         TlsConnectedState state = engine.take_state();
-        ASSERT_EQ(2U, state.peer_chain.size()); // kClientRsaPem leaf + RSA intermediate
+        EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
         EXPECT_FALSE(state.session_resumed);
     });
 }
@@ -1037,7 +1032,8 @@ TEST(TlsServerHandshake13Mtls, OptionalCertificateAbsent) {
         TlsServerHandshakeEngine engine(cfg, nullptr, nullptr);
         ASSERT_TRUE(drive(*client, engine, false));
         TlsConnectedState state = engine.take_state();
-        EXPECT_TRUE(state.peer_chain.empty());
+        EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
+        EXPECT_FALSE(state.session_resumed);
     });
 }
 
@@ -1089,11 +1085,9 @@ TEST(TlsServerHandshake12Full, HandshakeAndAppRoundTrip) {
         EXPECT_EQ(SSL_CIPHER_get_protocol_id(negotiated), static_cast<std::uint16_t>(state.suite));
         // The client offered EMS and the SH echoed it.
         EXPECT_EQ(1, SSL_get_extms_support(client->ssl()));
-        ASSERT_EQ(2, state.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", state.alpn.data(), 2));
+        EXPECT_EQ("h2", state.metadata.alpn());
         EXPECT_FALSE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_TRUE(state.peer_chain.empty());
         // The RFC 8446 §4.1.3 downgrade sentinel rides the 1.2 SH random.
         const std::array<std::uint8_t, 8> kDowngrade{0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01};
         EXPECT_TRUE(wire_contains(log.server_to_client, kDowngrade));
@@ -1151,7 +1145,7 @@ TEST(TlsServerHandshake12Full, HandshakeSlicedFeed) {
 
         TlsConnectedState state = engine.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
-        ASSERT_EQ(2, state.alpn_len);
+        EXPECT_EQ("h2", state.metadata.alpn());
     });
 }
 
@@ -1218,7 +1212,7 @@ TEST(TlsServerHandshake12Full, ClientCertificateVerified) {
 
         TlsConnectedState state = engine.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
-        ASSERT_EQ(2U, state.peer_chain.size()); // kClientRsaPem leaf + RSA intermediate
+        EXPECT_FALSE(state.session_resumed);
     });
 }
 
@@ -1274,7 +1268,10 @@ TEST(TlsServerHandshake12Full, TicketMintedAfterClientFinished) {
         ASSERT_EQ(2U, minter.alpn.size());
         EXPECT_EQ(0, std::memcmp("h2", minter.alpn.data(), 2));
         ASSERT_EQ(48U, minter.resumption_master.size());
-        EXPECT_EQ(0, std::memcmp(state.tls12_master.bytes().data(), minter.resumption_master.data(), 48));
+        std::array<std::uint8_t, 48> peer_master{};
+        ASSERT_EQ(48U,
+                  SSL_SESSION_get_master_key(SSL_get_session(client->ssl()), peer_master.data(), peer_master.size()));
+        EXPECT_EQ(0, std::memcmp(peer_master.data(), minter.resumption_master.data(), 48));
         // The NST is plaintext on the wire — the ticket blob is verbatim.
         EXPECT_TRUE(wire_contains(log.server_to_client, CapturingMinter::kTicket));
     });
@@ -1579,7 +1576,6 @@ TEST(TlsServerHandshake13Psk, BoringClientResumesWithTicket) {
         TlsConnectedState state = engine.take_state();
         EXPECT_TRUE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_TRUE(state.peer_chain.empty()); // PSK resume: no certificate flight either
         EXPECT_EQ(SSL_CIPHER_get_protocol_id(SSL_get_current_cipher(client->ssl())),
                   static_cast<std::uint16_t>(state.suite));
         EXPECT_EQ(1, SSL_session_reused(client->ssl()));
@@ -1810,8 +1806,8 @@ TEST(TlsServerHandshake13Psk, OurClientResumesOurServer) {
         EXPECT_FALSE(server_state.early_data_accepted);
         EXPECT_TRUE(chain_bytes(server.take_early_data()).empty());
         EXPECT_EQ(2U, store.size()); // the resumed connection minted its own NST
-        EXPECT_TRUE(secrets_equal(client_state.client_app_secret, server_state.client_app_secret));
-        EXPECT_TRUE(secrets_equal(client_state.server_app_secret, server_state.server_app_secret));
+        EXPECT_TRUE(secrets_equal(client_state.write_secret, server_state.read_secret));
+        EXPECT_TRUE(secrets_equal(client_state.read_secret, server_state.write_secret));
 
         // Post-handshake app data through the moved ciphers, both directions.
         const char kPing[] = "ping ours-psk";
@@ -1887,8 +1883,8 @@ TEST(TlsServerHandshake13Psk, OurClientEarlyDataAccepted) {
         ASSERT_EQ(early_request.size(), early.size());
         EXPECT_EQ(0, std::memcmp(early_request.data(), early.data(), early.size()));
         EXPECT_EQ(2U, store.size());
-        EXPECT_TRUE(secrets_equal(client_state.client_app_secret, server_state.client_app_secret));
-        EXPECT_TRUE(secrets_equal(client_state.server_app_secret, server_state.server_app_secret));
+        EXPECT_TRUE(secrets_equal(client_state.write_secret, server_state.read_secret));
+        EXPECT_TRUE(secrets_equal(client_state.read_secret, server_state.write_secret));
 
         // Post-handshake app data through the moved ciphers, both directions.
         const char kPing[] = "ping ours-0rtt";
@@ -2086,7 +2082,7 @@ TEST(TlsServerHandshake13Psk, MtlsServerRejectsPskResumption) {
 
         // Hop 2b: client offers the valid ticket WITH a valid client
         // certificate -> falls back to full handshake, verifies client cert,
-        // and completes with session_resumed == false and populated peer_chain.
+        // and completes with session_resumed == false.
         {
             auto client = BoringClient::make(ClientOptions{.client_cert = true, .collect_tickets = false});
             ASSERT_NE(nullptr, client);
@@ -2098,7 +2094,6 @@ TEST(TlsServerHandshake13Psk, MtlsServerRejectsPskResumption) {
             TlsConnectedState state = engine.take_state();
             EXPECT_FALSE(state.session_resumed);
             EXPECT_EQ(0, SSL_session_reused(client->ssl()));
-            ASSERT_EQ(2U, state.peer_chain.size());
         }
     });
 }
@@ -2414,7 +2409,10 @@ TEST(TlsServerTicketService, Mint12ThroughEngineCarriesMaster) {
         EXPECT_EQ(state.suite, contents.suite);
         EXPECT_EQ("h2", contents.alpn_view());
         ASSERT_EQ(48U, contents.secret.len());
-        EXPECT_TRUE(secrets_equal(state.tls12_master, contents.secret));
+        std::array<std::uint8_t, 48> peer_master{};
+        ASSERT_EQ(48U,
+                  SSL_SESSION_get_master_key(SSL_get_session(client->ssl()), peer_master.data(), peer_master.size()));
+        EXPECT_EQ(0, std::memcmp(peer_master.data(), contents.secret.bytes().data(), 48));
         // SNI was sent, so the empty name is not this ticket's name.
         TlsTicketContents wrong;
         EXPECT_EQ(TlsTicketService::OpenStatus::Rejected, service.open(capture.ticket, "", certfix::kRefNowMs, wrong));
@@ -2494,7 +2492,6 @@ TEST(TlsServerTicketService, StatelessResume13WithBoringClient) {
         TlsConnectedState state = engine.take_state();
         EXPECT_TRUE(state.session_resumed);
         EXPECT_EQ(1, SSL_session_reused(client->ssl()));
-        EXPECT_TRUE(state.peer_chain.empty()); // PSK resume: no certificate flight
         EXPECT_FALSE(state.early_data_accepted);
         // The engine handed the lookup the CH's SNI and its clock snapshot (the
         // same one the age gate uses).
@@ -2617,8 +2614,8 @@ TEST(TlsServerTicketService, StatelessResumeOurPair) {
         EXPECT_TRUE(server_state.session_resumed);
         EXPECT_TRUE(client_state.session_resumed);
         EXPECT_FALSE(server_state.early_data_accepted);
-        EXPECT_TRUE(secrets_equal(client_state.client_app_secret, server_state.client_app_secret));
-        EXPECT_TRUE(secrets_equal(client_state.server_app_secret, server_state.server_app_secret));
+        EXPECT_TRUE(secrets_equal(client_state.write_secret, server_state.read_secret));
+        EXPECT_TRUE(secrets_equal(client_state.read_secret, server_state.write_secret));
 
         // The resumed connection minted another (distinct-nonce) ticket.
         EXPECT_TRUE(capture.called);
@@ -2687,7 +2684,6 @@ TEST(TlsServerTicketService, StatelessResume12WithBoringClient) {
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
         EXPECT_TRUE(state.session_resumed);
         EXPECT_EQ(1, SSL_session_reused(client->ssl()));
-        EXPECT_TRUE(state.peer_chain.empty()); // abbreviated: no certificate flight
         EXPECT_TRUE(recorder.called);
         EXPECT_EQ("example.com", recorder.seen_name);
         EXPECT_EQ(certfix::kRefNowMs, recorder.seen_now_ms);

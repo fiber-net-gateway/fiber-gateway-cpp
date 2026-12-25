@@ -58,8 +58,6 @@
 
 namespace fiber::tls {
 
-enum class TlsConnectionRole : std::uint8_t { Client, Server };
-
 class TlsConnection final : public common::NonCopyable, public common::NonMovable {
 public:
     // read()/take() outcome. Ok always delivered > 0 bytes; NeedMore means
@@ -68,11 +66,10 @@ public:
     // node-split allocation failed with the plaintext untouched.
     enum class ReadStatus : std::uint8_t { Ok, NeedMore, PeerClosed, Fatal, NoMem };
 
-    // Moves the ciphers and KeyUpdate secrets out of `state` (which is left
-    // emptied, including wiping unused resumption/1.2 master secrets). The
-    // version picks the dispatch table; the role picks which app secret is
-    // ours (write-side rekey base) vs the peer's.
-    TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) noexcept;
+    // Moves the endpoint-oriented ciphers, KeyUpdate secrets, and metadata out
+    // of `state` (which is left emptied, including wiping unused resumption
+    // master). The version picks the dispatch table.
+    explicit TlsConnection(TlsConnectedState &&state) noexcept;
     ~TlsConnection() noexcept;
 
     // ---- inbound ----

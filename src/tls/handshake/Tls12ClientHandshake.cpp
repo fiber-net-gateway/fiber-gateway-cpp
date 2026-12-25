@@ -214,7 +214,6 @@ void Tls12ClientHandshake::handle_certificate_12(std::span<const std::uint8_t> b
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    peer_chain_ = std::move(chain).value();
     if (!feed12(TlsHandshakeType::Certificate, body)) {
         return;
     }
@@ -223,7 +222,7 @@ void Tls12ClientHandshake::handle_certificate_12(std::span<const std::uint8_t> b
         // The check name is check_host when set, else the SNI send name
         // (09 §4.3: the net layer's server_name/verify_name split).
         const std::string_view check_host = cfg_.check_host.empty() ? cfg_.sni_host : cfg_.check_host;
-        const auto verification = tls_verify_chain(peer_chain_, *cfg_.trust, TlsCertPurpose::SslServer, check_host,
+        const auto verification = tls_verify_chain(*chain, *cfg_.trust, TlsCertPurpose::SslServer, check_host,
                                                    cfg_.verify_ip, cfg_.now_unix_ms);
         if (!verification.has_value()) {
             fail(TlsAlertDesc::InternalError);
@@ -234,6 +233,7 @@ void Tls12ClientHandshake::handle_certificate_12(std::span<const std::uint8_t> b
             return;
         }
     }
+    peer_leaf_ = chain->take_leaf();
     st_ = St::ExpectSke12;
 }
 
@@ -264,13 +264,14 @@ void Tls12ClientHandshake::handle_server_key_exchange_12(std::span<const std::ui
     std::memcpy(content.data() + off, ske.public_key.data(), ske.public_key.size());
     off += ske.public_key.size();
 
-    const auto public_key = peer_chain_.leaf().public_key();
+    const auto public_key = peer_leaf_.public_key();
     if (!public_key.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
     }
     const auto valid = tls_verify(static_cast<TlsSignatureScheme>(ske.algorithm), TlsProtocolVersion::Tls12,
                                   *public_key, {content.data(), off}, ske.signature);
+    peer_leaf_ = TlsCertificate{};
     if (!valid.has_value()) {
         fail(TlsAlertDesc::IllegalParameter); // scheme does not match the peer's key
         return;
@@ -537,6 +538,7 @@ void Tls12ClientHandshake::handle_finished_12(std::span<const std::uint8_t> body
 
 void Tls12ClientHandshake::finish_1_2() noexcept {
     wipe_kb12(); // both ciphers hold the key_block material now
+    master12_.wipe();
     out_.done = true;
     st_ = St::Done;
     // Reader bytes after the server Fin stay buffered — post-handshake
@@ -549,19 +551,11 @@ TlsConnectedState Tls12ClientHandshake::take_state() noexcept {
     state.suite = suite_;
     state.read_cipher = std::move(ctx_.read_cipher());
     state.write_cipher = std::move(ctx_.write_cipher());
-    state.tls12_master = std::move(master12_);
-    if (alpn_len_ > 0) {
-        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
-        state.alpn_len = alpn_len_;
-    }
-    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
-    if (sni_len > 0) {
-        std::memcpy(state.sni.data(), cfg_.sni_host.data(), sni_len);
-        state.sni_len = static_cast<std::uint16_t>(sni_len);
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    const std::string_view sni = cfg_.sni_host.substr(0, std::min(cfg_.sni_host.size(), kTlsMaxSniLen));
+    (void) state.metadata.set(alpn, sni);
     state.session_resumed = false;
     state.early_data_accepted = false;
-    state.peer_chain = std::move(peer_chain_);
     return state;
 }
 

@@ -74,7 +74,6 @@ using fiber::tls::TlsClientConfig;
 using fiber::tls::TlsClientHandshakeEngine;
 using fiber::tls::TlsConnectedState;
 using fiber::tls::TlsConnection;
-using fiber::tls::TlsConnectionRole;
 using fiber::tls::TlsContentType;
 using fiber::tls::TlsFrameResult;
 using fiber::tls::TlsHandshakeType;
@@ -421,7 +420,7 @@ std::vector<std::uint8_t> craft_12_record(TlsRecordCipher &client_write, TlsCont
 // after a KeyUpdate (RFC 8446 §4.6.1: the message flies under the current
 // keys, the next records under the rotated ones).
 void rotate_client_write(TlsConnectedState &client_state) {
-    auto next = fiber::tls::tls13_key_update(client_state.client_app_secret);
+    auto next = fiber::tls::tls13_key_update(client_state.write_secret);
     EXPECT_TRUE(next.has_value());
     auto keys = fiber::tls::tls13_traffic_keys(*next, client_state.suite);
     EXPECT_TRUE(keys.has_value());
@@ -429,7 +428,7 @@ void rotate_client_write(TlsConnectedState &client_state) {
     EXPECT_TRUE(fresh.init(client_state.suite, TlsRecordProtectionKind::Tls13, {keys->key.data(), keys->key_len},
                            {keys->iv.data(), keys->iv_len})
                         .has_value());
-    client_state.client_app_secret = std::move(*next);
+    client_state.write_secret = std::move(*next);
     client_state.write_cipher = std::move(fresh);
 }
 
@@ -582,8 +581,8 @@ TEST(TlsConnectionTest, AppRoundTripAndAlpn13) {
         PairStates states = complete_pair(material);
         ASSERT_EQ(TlsProtocolVersion::Tls13, states.server.version);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         ASSERT_FALSE(client.failed());
         ASSERT_FALSE(server.failed());
         EXPECT_EQ("h2", std::string_view(reinterpret_cast<const char *>(client.alpn().data()), client.alpn().size()));
@@ -610,8 +609,8 @@ TEST(TlsConnectionTest, LargePayloadSplitsIntoRecords13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
 
         std::vector<std::uint8_t> big(40000);
         for (std::size_t i = 0; i < big.size(); ++i) {
@@ -631,8 +630,8 @@ TEST(TlsConnectionTest, TakeMovesPlaintextZeroCopy13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
 
         std::vector<std::uint8_t> big(40000);
         for (std::size_t i = 0; i < big.size(); ++i) {
@@ -675,8 +674,8 @@ TEST(TlsConnectionTest, CloseNotifyBothDirections13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
 
         // Plaintext delivered in the SAME feed as the close_notify still reads
         // first; only then does PeerClosed surface.
@@ -711,8 +710,8 @@ TEST(TlsConnectionTest, EmptyWriteEmitsOneZeroLengthRecord13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
 
         WireFeeder server_feeds;
         const std::vector<std::uint8_t> wire = connection_wire(client, std::span<const std::uint8_t>{});
@@ -736,8 +735,8 @@ TEST(TlsConnectionTest, KeyUpdateRequestedRoundTrip13) {
         // The client sends KeyUpdate(update_requested) and rotates its write
         // side; the server connection must rekey its READ side on receipt.
         const std::vector<std::uint8_t> ku = craft_key_update(states.client, true);
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         WireFeeder client_feeds;
         ASSERT_TRUE(server_feeds.feed(server, ku));
@@ -780,8 +779,8 @@ TEST(TlsConnectionTest, HandshakeHeaderSplitAcrossRecordsStillProcesses13) {
         append_bytes(wire, craft_hs_record(states.client, {key_update + 3, 2}));
         rotate_client_write(states.client);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         WireFeeder client_feeds;
 
@@ -815,8 +814,8 @@ TEST(TlsConnectionTest, KeyUpdateNotRequestedKeepsPeerWriteKeys13) {
         PairStates states = complete_pair(material);
 
         const std::vector<std::uint8_t> ku = craft_key_update(states.client, false);
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         WireFeeder client_feeds;
         ASSERT_TRUE(server_feeds.feed(server, ku));
@@ -845,8 +844,8 @@ TEST(TlsConnectionTest, NewSessionTicketIsSwallowed13) {
         message.resize(4 + 40, 0xAB);
         const std::vector<std::uint8_t> nst = craft_hs_record(states.client, message);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, nst));
         EXPECT_FALSE(server.failed());
@@ -871,8 +870,8 @@ TEST(TlsConnectionTest, PeerFatalAlertLatches13) {
         const std::vector<std::uint8_t> wire = seal_record(wc, TlsContentType::Alert, alert, kTypeApplicationData);
         states.client.write_cipher = std::move(wc);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_TRUE(server.failed());
@@ -899,8 +898,8 @@ TEST(TlsConnectionTest, CorruptedRecordLatchesBadRecordMac13) {
         states.client.write_cipher = std::move(wc);
         wire[wire.size() / 2] ^= 0x40; // flip one ciphertext byte
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_TRUE(server.failed());
@@ -919,8 +918,8 @@ TEST(TlsConnectionTest, CcsAfterHandshakeIsFatal13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         const std::uint8_t ccs[] = {kTypeChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
         ASSERT_TRUE(server_feeds.feed(server, ccs));
@@ -948,7 +947,7 @@ TEST(TlsConnectionTest, TwoPostHandshakeMessagesInOneRecordDrain) {
         TlsRecordCipher wc = std::move(states.client.write_cipher);
         std::vector<std::uint8_t> wire = seal_record(wc, TlsContentType::Handshake, messages, kTypeApplicationData);
         states.client.write_cipher = std::move(wc);
-        auto next = fiber::tls::tls13_key_update(states.client.client_app_secret);
+        auto next = fiber::tls::tls13_key_update(states.client.write_secret);
         ASSERT_TRUE(next.has_value());
         auto keys = fiber::tls::tls13_traffic_keys(*next, states.client.suite);
         ASSERT_TRUE(keys.has_value());
@@ -956,11 +955,11 @@ TEST(TlsConnectionTest, TwoPostHandshakeMessagesInOneRecordDrain) {
         ASSERT_TRUE(fresh.init(states.client.suite, TlsRecordProtectionKind::Tls13, {keys->key.data(), keys->key_len},
                                {keys->iv.data(), keys->iv_len})
                             .has_value());
-        states.client.client_app_secret = std::move(*next);
+        states.client.write_secret = std::move(*next);
         states.client.write_cipher = std::move(fresh);
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_FALSE(server.failed());
@@ -1012,7 +1011,7 @@ TEST(TlsConnectionTest, EngineLeftoverFeedsConnection) {
                 seal_record(wc, TlsContentType::ApplicationData, ping, kTypeApplicationData);
         client_state.write_cipher = std::move(wc);
 
-        TlsConnection server_conn(TlsConnectionRole::Server, std::move(server_state));
+        TlsConnection server_conn(std::move(server_state));
         WireFeeder server_feeds;
         // The leftover partial header and the follow-up feed reassemble into
         // one record inside the glue's reader — the connection only ever
@@ -1042,7 +1041,7 @@ TEST(TlsConnectionTest, KeyUpdateAndTheRecordsAroundItInOneBatch13) {
         append_bytes(wire, craft_key_update(states.client, false));
         append_bytes(wire, craft_13_record(states.client, TlsContentType::ApplicationData, after));
 
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire)); // one buffer, one batch
         EXPECT_FALSE(server.failed());
@@ -1064,7 +1063,7 @@ TEST(TlsConnectionTest, CloseNotifyMidBatchDropsTheRest13) {
         append_bytes(wire, craft_13_record(states.client, TlsContentType::Alert, close_notify));
         append_bytes(wire, craft_13_record(states.client, TlsContentType::ApplicationData, late));
 
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_TRUE(server.peer_closed());
@@ -1088,7 +1087,7 @@ TEST(TlsConnectionTest, PeerFatalAlertMidBatchDropsTheRest13) {
         append_bytes(wire, craft_13_record(states.client, TlsContentType::Alert, fatal));
         append_bytes(wire, craft_13_record(states.client, TlsContentType::ApplicationData, late));
 
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_TRUE(server.failed());
@@ -1108,7 +1107,7 @@ TEST(TlsConnectionTest, FramingViolationAfterGoodRecordsDeliversThemFirst13) {
         std::vector<std::uint8_t> wire = craft_13_record(states.client, TlsContentType::ApplicationData, hello);
         append_bytes(wire, {0x18, 0x03, 0x03, 0x00, 0x01, 0x00}); // heartbeat: unknown content type
 
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_TRUE(server.failed());
@@ -1130,7 +1129,7 @@ TEST(TlsConnectionTest, RecordsBeyondOneBatchAllDeliver13) {
             append_bytes(expected, piece);
         }
 
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server, wire));
         EXPECT_FALSE(server.failed());
@@ -1151,7 +1150,7 @@ TEST(TlsConnectionTest, DeliveredPlaintextIsAViewOfTheWireBuffer13) {
             payload[i] = static_cast<std::uint8_t>((i * 13) + 1);
         }
         const std::vector<std::uint8_t> wire = craft_13_record(states.client, TlsContentType::ApplicationData, payload);
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
 
         IoBuf buf = IoBuf::allocate(wire.size());
         ASSERT_TRUE(buf.valid());
@@ -1188,7 +1187,7 @@ TEST(TlsConnectionTest, WarningUserCanceledToleratedUpToConsecutiveLimit13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
         TlsRecordCipher wc = std::move(states.client.write_cipher);
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         const std::uint8_t user_canceled[2] = {1, static_cast<std::uint8_t>(TlsAlertDesc::UserCanceled)};
         const auto send_warnings = [&](int count) {
@@ -1220,7 +1219,7 @@ TEST(TlsConnectionTest, OtherWarningAlertIsTerminal13) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
         TlsRecordCipher wc = std::move(states.client.write_cipher);
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
         const std::uint8_t warning[2] = {1, 112}; // warning, unrecognized_name
         ASSERT_TRUE(server_feeds.feed(server, seal_record(wc, TlsContentType::Alert, warning, kTypeApplicationData)));
@@ -1240,7 +1239,7 @@ TEST(TlsConnectionTest, HandshakeRecordAfter12HandshakeIsFatal) {
         const std::vector<std::uint8_t> wire =
                 craft_12_record(pair.client.write_cipher, TlsContentType::Handshake, hello_request);
 
-        TlsConnection server_conn(TlsConnectionRole::Server, std::move(pair.server));
+        TlsConnection server_conn(std::move(pair.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server_conn, wire));
         EXPECT_TRUE(server_conn.failed());
@@ -1255,7 +1254,7 @@ TEST(TlsConnectionTest, WarningAlertsToleratedUpToConsecutiveLimit12) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         ServerMaterial material; // pool only
         Synthetic12Pair pair = make_synthetic_12_pair();
-        TlsConnection server_conn(TlsConnectionRole::Server, std::move(pair.server));
+        TlsConnection server_conn(std::move(pair.server));
         WireFeeder server_feeds;
         const std::uint8_t warning[2] = {1, 100}; // warning, no_renegotiation
         const auto send_warnings = [&](int count) {
@@ -1294,7 +1293,7 @@ TEST(TlsConnectionTest, DegenerateShortSealedRecordLatchesBadRecordMac12) {
         // unauthentic record.
         const std::uint8_t short_record[] = {kTypeHandshake, 0x03, 0x03, 0x00, 0x01, 0x00};
 
-        TlsConnection server_conn(TlsConnectionRole::Server, std::move(pair.server));
+        TlsConnection server_conn(std::move(pair.server));
         WireFeeder server_feeds;
         ASSERT_TRUE(server_feeds.feed(server_conn, short_record));
         EXPECT_TRUE(server_conn.failed());
@@ -1307,8 +1306,8 @@ TEST(TlsConnectionTest, Synthetic12AppAndCloseNotifyBothWays) {
         ServerMaterial material; // pool only
         Synthetic12Pair pair = make_synthetic_12_pair();
 
-        TlsConnection client(TlsConnectionRole::Client, std::move(pair.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(pair.server));
+        TlsConnection client(std::move(pair.client));
+        TlsConnection server(std::move(pair.server));
 
         WireFeeder server_feeds;
         WireFeeder client_feeds;
@@ -1348,7 +1347,7 @@ TEST(TlsConnectionTest, WireCutAnywhereReassembles12) {
              {TlsCipherSuiteId::EcdheRsaAes128GcmSha256, TlsCipherSuiteId::EcdheRsaChacha20Poly1305}) {
             SCOPED_TRACE(static_cast<int>(suite));
             Synthetic12Pair sender = make_synthetic_12_pair(suite);
-            TlsConnection client(TlsConnectionRole::Client, std::move(sender.client));
+            TlsConnection client(std::move(sender.client));
             std::vector<std::uint8_t> payload(700);
             for (std::size_t i = 0; i < payload.size(); ++i) {
                 payload[i] = static_cast<std::uint8_t>((i * 7) + 5);
@@ -1364,7 +1363,7 @@ TEST(TlsConnectionTest, WireCutAnywhereReassembles12) {
 
             for (std::size_t cut = 0; cut <= wire.size(); ++cut) {
                 Synthetic12Pair fresh = make_synthetic_12_pair(suite);
-                TlsConnection server(TlsConnectionRole::Server, std::move(fresh.server));
+                TlsConnection server(std::move(fresh.server));
                 WireFeeder server_feeds;
                 ASSERT_TRUE(server_feeds.feed(server, {wire.data(), cut}));
                 ASSERT_TRUE(server_feeds.feed(server, {wire.data() + cut, wire.size() - cut}));
@@ -1389,7 +1388,7 @@ TEST(TlsConnectionTest, BoringSsl13AppCloseNotifyAndKeyUpdate) {
         ASSERT_TRUE(drive(*client, engine));
         TlsConnectedState state = engine.take_state();
         ASSERT_EQ(TlsProtocolVersion::Tls13, state.version);
-        TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+        TlsConnection conn(std::move(state));
         ASSERT_FALSE(conn.failed());
         WireFeeder conn_feeds;
 
@@ -1443,7 +1442,7 @@ TEST(TlsConnectionTest, BoringSsl12AppAndSealedCloseNotify) {
         ASSERT_TRUE(drive(*client, engine));
         TlsConnectedState state = engine.take_state();
         ASSERT_EQ(TlsProtocolVersion::Tls12, state.version);
-        TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+        TlsConnection conn(std::move(state));
         ASSERT_FALSE(conn.failed());
         WireFeeder conn_feeds;
 
@@ -1518,7 +1517,7 @@ TEST(TlsConnectionTest, MetadataViewAndNginxStyleNames) {
             ASSERT_TRUE(drive(*client, engine));
 
             TlsConnectedState state = engine.take_state();
-            TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+            TlsConnection conn(std::move(state));
             const fiber::tls::TlsInfoView info = conn.info();
             EXPECT_EQ(info.version, TlsProtocolVersion::Tls13);
             EXPECT_EQ(info.version_name(), "TLSv1.3");
@@ -1546,7 +1545,7 @@ TEST(TlsConnectionTest, MetadataViewAndNginxStyleNames) {
             ASSERT_TRUE(drive(*client, engine));
 
             TlsConnectedState state = engine.take_state();
-            TlsConnection conn(TlsConnectionRole::Server, std::move(state));
+            TlsConnection conn(std::move(state));
             const fiber::tls::TlsInfoView info = conn.info();
             EXPECT_EQ(info.version, TlsProtocolVersion::Tls12);
             EXPECT_EQ(info.version_name(), "TLSv1.2");
@@ -1566,8 +1565,8 @@ TEST(TlsConnectionWriteBatch, MultiRecordWritePacksIntoSingleIoBuf) {
     ::fiber::test::run_in_loop([&](IoBufNodePool &) {
         ServerMaterial material;
         PairStates states = complete_pair(material);
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         std::vector<std::uint8_t> payload(50000);
         for (std::size_t i = 0; i < payload.size(); ++i) {
             payload[i] = static_cast<std::uint8_t>((i * 29U + 7U) & 0xFFU);
@@ -1592,8 +1591,8 @@ TEST(TlsConnectionWriteBatch, WriteIntoSealsDirectlyAndOrdersPendingKeyUpdateFir
     ::fiber::test::run_in_loop([&](IoBufNodePool &) {
         ServerMaterial pair_material;
         PairStates states = complete_pair(pair_material);
-        TlsConnection client(TlsConnectionRole::Client, std::move(states.client));
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection client(std::move(states.client));
+        TlsConnection server(std::move(states.server));
         WireFeeder server_feeds;
 
         // Undersized dst fails without mutating connection state.
@@ -1627,7 +1626,7 @@ TEST(TlsConnectionWriteBatch, WriteIntoSealsDirectlyAndOrdersPendingKeyUpdateFir
         ServerMaterial material;
         TlsServerHandshakeEngine engine(material.config(), nullptr, nullptr);
         ASSERT_TRUE(drive(*boring_client, engine));
-        TlsConnection srv(TlsConnectionRole::Server, engine.take_state());
+        TlsConnection srv(engine.take_state());
 
         ASSERT_EQ(1, SSL_key_update(boring_client->ssl(), SSL_KEY_UPDATE_REQUESTED));
         const char kTrigger[] = "rekey-now";
@@ -1699,10 +1698,39 @@ TEST(TlsConnectionSteadyState, MetadataStorageUsesInlineSboAndSpillsCleanly) {
     EXPECT_EQ(meta.alpn(), "http/1.1");
     EXPECT_EQ(meta.sni(), long_sni);
 
+    // Move semantics preserve inline and heap-backed storage and empty the source.
+    {
+        TlsMetadataStorage moved_heap(std::move(meta));
+        EXPECT_TRUE(moved_heap.on_heap());
+        EXPECT_EQ(moved_heap.alpn(), "http/1.1");
+        EXPECT_EQ(moved_heap.sni(), long_sni);
+        // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move) verifying moved-from invariant
+        EXPECT_FALSE(meta.on_heap());
+        EXPECT_TRUE(meta.alpn().empty());
+        EXPECT_TRUE(meta.sni().empty());
+        // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+
+        TlsMetadataStorage inline_src;
+        ASSERT_TRUE(inline_src.set("h2", "api.example.com"));
+        moved_heap = std::move(inline_src);
+        EXPECT_FALSE(moved_heap.on_heap());
+        EXPECT_EQ(moved_heap.alpn(), "h2");
+        EXPECT_EQ(moved_heap.sni(), "api.example.com");
+        // NOLINTBEGIN(bugprone-use-after-move,clang-analyzer-cplusplus.Move) verifying moved-from invariant
+        EXPECT_TRUE(inline_src.alpn().empty());
+        EXPECT_TRUE(inline_src.sni().empty());
+        // NOLINTEND(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
+
+        meta = std::move(moved_heap);
+    }
+
     meta.clear();
     EXPECT_FALSE(meta.on_heap());
     EXPECT_TRUE(meta.alpn().empty());
     EXPECT_TRUE(meta.sni().empty());
+
+    EXPECT_LE(sizeof(TlsConnectedState), 1536U);
+    EXPECT_LE(sizeof(fiber::tls::TlsQuicHandshakeResult), 128U);
 }
 
 TEST(TlsConnectionSteadyState, FootprintShortPlaintextAndPrependEarlyData) {
@@ -1717,7 +1745,7 @@ TEST(TlsConnectionSteadyState, FootprintShortPlaintextAndPrependEarlyData) {
         const std::vector<std::uint8_t> short_payload(64, 0x3CU);
         const std::vector<std::uint8_t> wire =
                 craft_13_record(states.client, TlsContentType::ApplicationData, short_payload);
-        TlsConnection server(TlsConnectionRole::Server, std::move(states.server));
+        TlsConnection server(std::move(states.server));
 
         // Prepend early data before any 1-RTT record arrives.
         const std::string_view early_str = "early-0rtt-prefix";

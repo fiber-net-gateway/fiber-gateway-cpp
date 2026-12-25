@@ -915,13 +915,12 @@ void Tls13ServerHandshake::handle_client_certificate_13(std::span<const std::uin
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    peer_chain_ = std::move(chain).value();
     feed13(TlsHandshakeType::Certificate, body);
 
     // Path validation with no name (a client chain has no SNI to match);
     // purpose SslClient, the config's clock and trust anchors.
     const auto verification =
-            tls_verify_chain(peer_chain_, *cfg_.client_trust, TlsCertPurpose::SslClient, "", {}, cfg_.now_unix_ms);
+            tls_verify_chain(*chain, *cfg_.client_trust, TlsCertPurpose::SslClient, "", {}, cfg_.now_unix_ms);
     if (!verification.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -930,6 +929,7 @@ void Tls13ServerHandshake::handle_client_certificate_13(std::span<const std::uin
         fail(verification->alert);
         return;
     }
+    peer_leaf_ = chain->take_leaf();
     st_ = St::WaitClientCv;
 }
 
@@ -951,7 +951,7 @@ void Tls13ServerHandshake::handle_client_certificate_verify_13(std::span<const s
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
-    const auto public_key = peer_chain_.leaf().public_key();
+    const auto public_key = peer_leaf_.public_key();
     if (!public_key.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -965,6 +965,7 @@ void Tls13ServerHandshake::handle_client_certificate_verify_13(std::span<const s
                               {hash_buf_.data(), hash_len()});
     const auto valid = tls_verify(static_cast<TlsSignatureScheme>(cv.algorithm), TlsProtocolVersion::Tls13, *public_key,
                                   {content.data(), content_len}, cv.signature);
+    peer_leaf_ = TlsCertificate{};
     if (!valid.has_value()) {
         fail(TlsAlertDesc::IllegalParameter); // scheme does not match the client's key
         return;
@@ -1133,20 +1134,13 @@ TlsConnectedState Tls13ServerHandshake::take_state() noexcept {
     state.suite = suite_;
     state.read_cipher = std::move(ctx_.read_cipher());
     state.write_cipher = std::move(ctx_.write_cipher());
-    state.client_app_secret = std::move(client_app0_);
-    state.server_app_secret = std::move(server_app0_);
+    state.read_secret = std::move(client_app0_);
+    state.write_secret = std::move(server_app0_);
     state.resumption_master = std::move(resumption_master_);
-    if (alpn_len_ > 0) {
-        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
-        state.alpn_len = alpn_len_;
-    }
-    if (hello_.sni_len > 0) {
-        std::memcpy(state.sni.data(), hello_.sni.data(), hello_.sni_len);
-        state.sni_len = hello_.sni_len;
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    (void) state.metadata.set(alpn, hello_.sni_view());
     state.session_resumed = psk_accepted_;
     state.early_data_accepted = early_accepted_;
-    state.peer_chain = std::move(peer_chain_);
     return state;
 }
 
@@ -1156,17 +1150,10 @@ TlsQuicHandshakeResult Tls13ServerHandshake::take_quic_result() noexcept {
     result.resumption_master = std::move(resumption_master_);
     client_app0_.wipe();
     server_app0_.wipe();
-    if (alpn_len_ > 0) {
-        std::memcpy(result.alpn.data(), alpn_.data(), alpn_len_);
-        result.alpn_len = alpn_len_;
-    }
-    if (hello_.sni_len > 0) {
-        std::memcpy(result.sni.data(), hello_.sni.data(), hello_.sni_len);
-        result.sni_len = hello_.sni_len;
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    (void) result.metadata.set(alpn, hello_.sni_view());
     result.session_resumed = psk_accepted_;
     result.early_data_accepted = early_accepted_;
-    result.peer_chain = std::move(peer_chain_);
     return result;
 }
 

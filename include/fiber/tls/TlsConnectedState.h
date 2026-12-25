@@ -2,22 +2,16 @@
 #define FIBER_TLS_TLS_CONNECTED_STATE_H
 
 // Handshake output DTO (06 §5.3). Movable, not copyable. The two record
-// ciphers arrive by MOVE from the engine with sequence numbers already past
-// the handshake flight — record-protection continuity across the
-// handshake→connection boundary is structural (05 move semantics: the client
-// Finished rode the hs-traffic cipher to seq=N; 1.3 app records start from a
-// fresh instance at seq=0, 1.2 keeps counting on the same key_block
-// instances). Key material (app secrets / 1.2 master) stays here for
-// KeyUpdate (09) and session cache / resumption (08); the cipher itself only
-// ever receives key material and never hands it back.
-
-#include <array>
-#include <cstddef>
-#include <cstdint>
+// ciphers and TLS 1.3 KeyUpdate secrets arrive endpoint-oriented by MOVE from
+// the engine (read_* = peer's write direction, write_* = our write direction),
+// with sequence numbers already past the handshake flight — record-protection
+// continuity across the handshake→connection boundary is structural (05 move
+// semantics: 1.3 app records start from a fresh instance at seq=0, 1.2 keeps
+// counting on the same key_block instances). The destructor wipes any secret
+// still present (moved-out secrets are empty and skipped).
 
 #include "TlsInfo.h"
 #include "TlsVersion.h"
-#include "crypto/TlsCertificate.h"
 #include "crypto/TlsSecret.h"
 #include "handshake/TlsCipherSuites.h"
 #include "record/TlsRecordCipher.h"
@@ -25,21 +19,33 @@
 namespace fiber::tls {
 
 struct TlsConnectedState {
+    TlsRecordCipher read_cipher; // 1.3: peer app0 / 1.2: peer key_block write keys
+    TlsRecordCipher write_cipher; // 1.3: own app0 / 1.2: own key_block write keys
+    TlsMetadataStorage metadata{}; // negotiated ALPN + SNI (inline up to 56 B)
     TlsProtocolVersion version = TlsProtocolVersion::Tls13;
     TlsCipherSuiteId suite = TlsCipherSuiteId::TlsAes128GcmSha256;
-    TlsRecordCipher read_cipher; // 1.3: server_app0 / 1.2: key_block server-write keys
-    TlsRecordCipher write_cipher; // 1.3: client_app0 / 1.2: key_block client-write keys
-    TlsSecret client_app_secret{}; // 1.3 KeyUpdate write-side base; empty on 1.2
-    TlsSecret server_app_secret{}; // 1.3 KeyUpdate read-side base; empty on 1.2
-    TlsSecret resumption_master{}; // 1.3 NST→PSK derivation base (08); empty on 1.2
-    TlsSecret tls12_master{}; // 1.2 session cache / verify source (08); empty on 1.3
-    std::array<std::uint8_t, 256> alpn{}; // selected protocol bytes; empty table when alpn_len == 0
-    std::uint16_t alpn_len = 0;
-    std::array<char, kTlsMaxSniLen> sni{}; // SNI host_name; empty when sni_len == 0
-    std::uint16_t sni_len = 0;
-    TlsCertificateChain peer_chain; // empty when the session resumed via PSK (moved in, owns its DER)
     bool session_resumed = false;
     bool early_data_accepted = false;
+    TlsSecret read_secret{}; // 1.3 KeyUpdate read-side base (peer app0); empty on 1.2
+    TlsSecret write_secret{}; // 1.3 KeyUpdate write-side base (own app0); empty on 1.2
+    TlsSecret resumption_master{}; // 1.3 NST→PSK derivation base (08); empty on 1.2
+
+    TlsConnectedState() noexcept = default;
+    TlsConnectedState(const TlsConnectedState &) = delete;
+    TlsConnectedState &operator=(const TlsConnectedState &) = delete;
+    TlsConnectedState(TlsConnectedState &&) noexcept = default;
+    TlsConnectedState &operator=(TlsConnectedState &&) noexcept = default;
+    ~TlsConnectedState() noexcept {
+        if (!read_secret.empty()) {
+            read_secret.wipe();
+        }
+        if (!write_secret.empty()) {
+            write_secret.wipe();
+        }
+        if (!resumption_master.empty()) {
+            resumption_master.wipe();
+        }
+    }
 };
 
 // QUIC-mode handshake output (feature/tls/10 §8): the single handoff at the
@@ -50,15 +56,22 @@ struct TlsConnectedState {
 // here because QUIC tickets are consumed by the QUIC layer's session cache
 // (the engine hands it over and keeps nothing).
 struct TlsQuicHandshakeResult {
+    TlsMetadataStorage metadata{}; // negotiated ALPN + SNI (inline up to 56 B)
     TlsCipherSuiteId suite = TlsCipherSuiteId::TlsAes128GcmSha256;
-    TlsSecret resumption_master{}; // NST→PSK derivation base (08 schedule); wiped empty after take
-    std::array<std::uint8_t, 256> alpn{}; // selected protocol bytes; empty table when alpn_len == 0
-    std::uint16_t alpn_len = 0;
-    std::array<char, kTlsMaxSniLen> sni{}; // SNI host_name; empty when sni_len == 0
-    std::uint16_t sni_len = 0;
-    TlsCertificateChain peer_chain; // client side; empty when resumed via PSK
     bool session_resumed = false;
     bool early_data_accepted = false;
+    TlsSecret resumption_master{}; // NST→PSK derivation base (08 schedule); wiped on destruction
+
+    TlsQuicHandshakeResult() noexcept = default;
+    TlsQuicHandshakeResult(const TlsQuicHandshakeResult &) = delete;
+    TlsQuicHandshakeResult &operator=(const TlsQuicHandshakeResult &) = delete;
+    TlsQuicHandshakeResult(TlsQuicHandshakeResult &&) noexcept = default;
+    TlsQuicHandshakeResult &operator=(TlsQuicHandshakeResult &&) noexcept = default;
+    ~TlsQuicHandshakeResult() noexcept {
+        if (!resumption_master.empty()) {
+            resumption_master.wipe();
+        }
+    }
 };
 
 } // namespace fiber::tls

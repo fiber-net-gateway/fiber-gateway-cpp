@@ -500,11 +500,9 @@ TEST(TlsClientHandshake13Full, HandshakeAndAppRoundTrip) {
         const SSL_CIPHER *negotiated = SSL_get_current_cipher(server->ssl());
         ASSERT_NE(nullptr, negotiated);
         EXPECT_EQ(SSL_CIPHER_get_protocol_id(negotiated), static_cast<std::uint16_t>(state.suite));
-        ASSERT_EQ(2, state.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", state.alpn.data(), 2));
+        EXPECT_EQ("h2", state.metadata.alpn());
         EXPECT_FALSE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_GE(state.peer_chain.size(), 2U); // leaf + intermediate
 
         // ---- post-handshake app data in both directions over the live session ----
         EXPECT_EQ(1, server->handshake_step());
@@ -568,7 +566,7 @@ TEST(TlsClientHandshake13ByteFeed, OneByteAtATimeCompletes) {
         // assertion is agreement with what the server actually negotiated.
         EXPECT_EQ(static_cast<std::uint16_t>(state.suite),
                   SSL_CIPHER_get_protocol_id(SSL_get_current_cipher(server->ssl())));
-        EXPECT_EQ(2, state.alpn_len);
+        EXPECT_EQ("h2", state.metadata.alpn());
         EXPECT_FALSE(state.session_resumed);
     });
 }
@@ -603,7 +601,6 @@ TEST(TlsClientHandshake13Hrr, SecondFlightAfterRetryCompletes) {
         TlsConnectedState state = engine.take_state();
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
         EXPECT_FALSE(state.session_resumed);
-        EXPECT_GE(state.peer_chain.size(), 1U);
     });
 }
 
@@ -856,7 +853,8 @@ TEST(TlsClientHandshake13Full, LongServerChainAccepted) {
         DriveLog log;
         ASSERT_TRUE(drive(*server, engine, false, log));
         TlsConnectedState state = engine.take_state();
-        EXPECT_EQ(6U, state.peer_chain.size());
+        EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
+        EXPECT_FALSE(state.session_resumed);
     });
 }
 
@@ -918,13 +916,11 @@ TEST(TlsClientHandshake12Full, HandshakeAndAppRoundTrip) {
         const SSL_CIPHER *negotiated = SSL_get_current_cipher(server->ssl());
         ASSERT_NE(nullptr, negotiated);
         EXPECT_EQ(SSL_CIPHER_get_protocol_id(negotiated), static_cast<std::uint16_t>(state.suite));
-        ASSERT_EQ(2, state.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", state.alpn.data(), 2));
+        EXPECT_EQ("h2", state.metadata.alpn());
         EXPECT_FALSE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_GE(state.peer_chain.size(), 2U); // leaf + intermediate
-        EXPECT_TRUE(state.tls12_master.len() == 48); // AES128 suite PRF is SHA-256
-        EXPECT_TRUE(state.client_app_secret.empty() && state.resumption_master.empty()); // 1.3-only fields
+        EXPECT_TRUE(state.read_secret.empty() && state.write_secret.empty() &&
+                    state.resumption_master.empty()); // 1.3-only fields
 
         // ---- post-handshake app data both ways over the moved key_block ciphers ----
         EXPECT_EQ(1, server->handshake_step());
@@ -981,7 +977,7 @@ TEST(TlsClientHandshake12Full, Aes256Sha384SuiteAgrees) {
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
         EXPECT_EQ(static_cast<std::uint16_t>(TlsCipherSuiteId::EcdheRsaAes256GcmSha384),
                   static_cast<std::uint16_t>(state.suite));
-        EXPECT_TRUE(state.tls12_master.len() == 48); // SHA-384 suite PRF is SHA-384
+        EXPECT_TRUE(state.read_cipher.initialized() && state.write_cipher.initialized());
     });
 }
 
@@ -1006,7 +1002,7 @@ TEST(TlsClientHandshake12Full, EcdsaSuiteAgrees) {
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls12, state.version);
         EXPECT_EQ(static_cast<std::uint16_t>(TlsCipherSuiteId::EcdheEcdsaAes128GcmSha256),
                   static_cast<std::uint16_t>(state.suite));
-        EXPECT_GE(state.peer_chain.size(), 1U);
+        EXPECT_TRUE(state.read_cipher.initialized() && state.write_cipher.initialized());
     });
 }
 
@@ -1399,7 +1395,6 @@ TEST(TlsClientHandshake13Psk, ResumesWithoutCertificates) {
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
         EXPECT_TRUE(state.session_resumed); // SH selected_identity == 0
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_TRUE(state.peer_chain.empty()); // PSK flow: no Cert/CV flight
         EXPECT_FALSE(state.resumption_master.empty()); // hop 3's base
 
         // The server resumed: no certificate flight on its side either, and the
@@ -1571,7 +1566,6 @@ TEST(TlsClientHandshake13Psk, HrrSameHashResumesWithValidCh2Binder) {
         EXPECT_EQ(fiber::tls::TlsProtocolVersion::Tls13, state.version);
         EXPECT_TRUE(state.session_resumed);
         EXPECT_FALSE(state.early_data_accepted);
-        EXPECT_TRUE(state.peer_chain.empty());
         EXPECT_EQ(1, SSL_session_reused(server2->ssl()));
         EXPECT_EQ(SSL_GROUP_SECP256R1, SSL_get_group_id(server2->ssl()));
     });
