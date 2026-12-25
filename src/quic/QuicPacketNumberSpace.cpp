@@ -369,17 +369,16 @@ void QuicPacketNumberSpace::on_packet_received(std::uint64_t pn, QuicTime receiv
 
                 r.gap = pn - gs - 1;
 
-                // Insert a zero-range entry for the newly filled slot.
-                const std::uint32_t insert_pos = i + 1;
+                // Insert a zero-range entry at i for the newly filled slot,
+                // shifting the modified lower range (and older ranges) right.
                 if (ack_range_count < kQuicMaxAckRanges) {
                     ++ack_range_count;
                 }
-                if (ack_range_count > insert_pos) {
-                    std::memmove(&ack_ranges[insert_pos + 1], &ack_ranges[insert_pos],
-                                 sizeof(QuicAckRange) * (ack_range_count - insert_pos - 1));
+                if (ack_range_count > i + 1) {
+                    std::memmove(&ack_ranges[i + 1], &ack_ranges[i], sizeof(QuicAckRange) * (ack_range_count - i - 1));
                 }
-                ack_ranges[insert_pos].gap = new_gap;
-                ack_ranges[insert_pos].range = 0;
+                ack_ranges[i].gap = new_gap;
+                ack_ranges[i].range = 0;
             }
 
             // pn < base: out-of-order, force immediate ACK (mirrors nginx
