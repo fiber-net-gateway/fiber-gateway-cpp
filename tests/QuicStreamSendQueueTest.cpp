@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 #include <fiber/quic/QuicStreamSendQueue.h>
 #include "LoopTestSupport.h"
@@ -162,5 +163,81 @@ TEST(QuicStreamSendQueueTest, ResetClearsBufferedDataAndRejectsFurtherAppend) {
         auto append_after_reset = queue.try_append(iobuf_of("x"));
         ASSERT_FALSE(append_after_reset.has_value());
         EXPECT_EQ(append_after_reset.error(), fiber::common::IoErr::BrokenPipe);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, MarkFailedContinuesPastMergedNextExtent) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+
+        ASSERT_TRUE(queue.try_append(iobuf_of("abcdef")).has_value());
+
+        // Split one backing IoBuf into three inflight extents: [0..2], [2..4], [4..6].
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 4);
+        ASSERT_TRUE(f1.has_value());
+        ASSERT_TRUE(f1->encoded);
+        ASSERT_EQ(f1->offset, 0U);
+        ASSERT_EQ(f1->data_len, 2U);
+
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        ASSERT_TRUE(f2.has_value());
+        ASSERT_TRUE(f2->encoded);
+        ASSERT_EQ(f2->offset, 2U);
+        ASSERT_EQ(f2->data_len, 2U);
+
+        auto f3 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        ASSERT_TRUE(f3.has_value());
+        ASSERT_TRUE(f3->encoded);
+        ASSERT_EQ(f3->offset, 4U);
+        ASSERT_EQ(f3->data_len, 2U);
+
+        // Return middle extent to Ready: Inflight[0..2] -> Ready[2..4] -> Inflight[4..6].
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 2, 2, false).has_value());
+        ASSERT_EQ(queue.inflight_bytes(), 4U);
+        ASSERT_EQ(queue.ready_bytes(), 2U);
+        ASSERT_EQ(queue.active_extent_count(), 3U);
+
+        // Failing [0..6] merges [0..2] with Ready [2..4] (releasing node 2), and must still
+        // visit and fail Inflight [4..6] rather than following released node 2 into pool free-list.
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 0, 6, false).has_value());
+        EXPECT_EQ(queue.inflight_bytes(), 0U);
+        EXPECT_EQ(queue.ready_bytes(), 6U);
+        EXPECT_LE(queue.active_extent_count(), 2U);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, MarkFailedAfterMergeWithFullPoolDoesNotUseAfterFree) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+
+        ASSERT_TRUE(queue.try_append(iobuf_of("abcdefgh")).has_value());
+
+        // Split into Inflight[0..4] -> Ready[4..8] sharing the same backing IoBuf.
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 6);
+        ASSERT_TRUE(f1.has_value());
+        ASSERT_TRUE(f1->encoded);
+        ASSERT_EQ(f1->offset, 0U);
+        ASSERT_EQ(f1->data_len, 4U);
+        ASSERT_EQ(queue.active_extent_count(), 2U);
+
+        // Fill the node pool cache so pool.release(next) deletes the merged node immediately.
+        std::vector<fiber::mem::IoBufNode *> fillers;
+        fillers.reserve(fiber::mem::kIoBufNodePoolMaxCached);
+        while (fillers.size() < fiber::mem::kIoBufNodePoolMaxCached) {
+            auto *node = pool.alloc();
+            ASSERT_NE(node, nullptr);
+            fillers.push_back(node);
+        }
+        for (auto *node: fillers) {
+            pool.release(node);
+        }
+        ASSERT_EQ(pool.cached_count(), fiber::mem::kIoBufNodePoolMaxCached);
+
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 0, 4, false).has_value());
+        EXPECT_EQ(queue.inflight_bytes(), 0U);
+        EXPECT_EQ(queue.ready_bytes(), 8U);
+        EXPECT_EQ(queue.active_extent_count(), 1U);
     });
 }

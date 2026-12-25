@@ -408,7 +408,9 @@ common::IoResult<void> QuicStreamSendQueue::mark_failed(std::size_t offset, std:
     mem::IoBufNode *cur = head_;
 
     while (cur != nullptr) {
-        mem::IoBufNode *next = cur->next;
+        if (static_cast<std::size_t>(cur->offset) >= end) {
+            break;
+        }
         const std::size_t extent_end = static_cast<std::size_t>(cur->offset) + cur->buf.readable();
 
         if (cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight) &&
@@ -422,7 +424,7 @@ common::IoResult<void> QuicStreamSendQueue::mark_failed(std::size_t offset, std:
             try_merge_with_next(cur);
         }
 
-        cur = next;
+        cur = cur->next;
     }
 
     ready_head_ = head_;
