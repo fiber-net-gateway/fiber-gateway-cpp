@@ -112,19 +112,15 @@ struct Harness {
         fixed_secret(0x21, peer_write);
         fixed_secret(0x93, our_write);
         const std::size_t len = 32;
-        return quic_set_encryption_secret(conn.crypto(), QuicEncryptionLevel::Application, false, suite,
-                                          peer_write.data(), len, fiber::quic::kQuicV1Spec)
+        return conn.install_encryption_secret(QuicEncryptionLevel::Application, false, suite, peer_write.data(), len)
                        .has_value() &&
-               quic_set_encryption_secret(conn.crypto(), QuicEncryptionLevel::Application, true, suite,
-                                          our_write.data(), len, fiber::quic::kQuicV1Spec)
+               conn.install_encryption_secret(QuicEncryptionLevel::Application, true, suite, our_write.data(), len)
                        .has_value() &&
-               quic_set_encryption_secret(peer, QuicEncryptionLevel::Application, true, suite, peer_write.data(), len,
-                                          fiber::quic::kQuicV1Spec)
+               quic_set_application_secret(peer, true, suite, peer_write.data(), len, fiber::quic::kQuicV1Spec)
                        .has_value() &&
-               quic_set_encryption_secret(peer, QuicEncryptionLevel::Application, false, suite, our_write.data(), len,
-                                          fiber::quic::kQuicV1Spec)
+               quic_set_application_secret(peer, false, suite, our_write.data(), len, fiber::quic::kQuicV1Spec)
                        .has_value() &&
-               quic_derive_next_read_key(conn.crypto(), fiber::quic::kQuicV1Spec).has_value() &&
+               quic_derive_next_read_key(conn.app_crypto(), fiber::quic::kQuicV1Spec).has_value() &&
                quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec).has_value();
     }
 
@@ -172,10 +168,10 @@ struct Harness {
     // RFC 9001 6: the peer rotates to its next keys and flips the phase; the
     // following generation is derived right away so it can update again.
     void peer_key_update() {
-        if (!peer.next_application_keys_ready() && !quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec)) {
+        if (!peer.next_keys_ready() && !quic_derive_next_read_key(peer, fiber::quic::kQuicV1Spec)) {
             return;
         }
-        if (!peer.promote_application_keys(fiber::quic::kQuicV1Spec)) {
+        if (!peer.promote_keys(fiber::quic::kQuicV1Spec)) {
             return;
         }
         peer_phase = !peer_phase;
@@ -218,7 +214,7 @@ struct Harness {
         packet.dcid = local_cid;
         packet.pn_len = (ctl & 0x40) != 0 ? 1 : 4;
         packet.packet_number = pick_packet_number((ctl >> 2) & 0x03);
-        return fiber::fuzz::seal_packet(packet, peer.application_write(), payload, datagram.data(), datagram.size());
+        return fiber::fuzz::seal_packet(packet, peer.write(), payload, datagram.data(), datagram.size());
     }
 
     void deliver(std::size_t len, std::uint8_t address_mode) {
@@ -253,7 +249,7 @@ struct Harness {
     // ACK every packet our side has sent so far, as a real peer eventually
     // would; random ACK ranges rarely line up with what is in flight.
     void ack_all_sent() {
-        const QuicPacketNumberSpace &space = conn.packet_number_space(QuicEncryptionLevel::Application);
+        const QuicPacketNumberSpace &space = conn.application_space();
         if (space.next_packet_number == 0) {
             return;
         }
@@ -274,7 +270,7 @@ struct Harness {
     QuicConnectionId local_cid;
     QuicConnectionId remote_cid;
     QuicConnection conn;
-    QuicCryptoState peer{};
+    QuicApplicationCrypto peer{};
     bool peer_phase = false;
     bool ok = false;
     std::uint64_t next_pn = 0;
@@ -307,10 +303,8 @@ void run_actions(Harness &h, std::span<const std::uint8_t> script) {
         switch (action & 0x0f) {
             case 0: {
                 const std::size_t sent = Access::flush(fiber::fuzz::quic_host(), h.conn, 1 + arg);
-                FIBER_FUZZ_TRACE(
-                        "  flush -> %zu datagrams, next_pn=%llu\n", sent,
-                        static_cast<unsigned long long>(
-                                h.conn.packet_number_space(QuicEncryptionLevel::Application).next_packet_number));
+                FIBER_FUZZ_TRACE("  flush -> %zu datagrams, next_pn=%llu\n", sent,
+                                 static_cast<unsigned long long>(h.conn.application_space().next_packet_number));
                 break;
             }
             case 1:

@@ -271,7 +271,7 @@ std::size_t QuicPathManager::send_limit(const QuicPath &path, std::size_t size) 
 }
 
 void QuicPathManager::clear_frames(QuicPath &path) noexcept {
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     while (QuicOutputFrame *frame = path.pending_frames.pop_front()) {
         frame->path = nullptr;
         space.release_frame(*frame);
@@ -279,7 +279,7 @@ void QuicPathManager::clear_frames(QuicPath &path) noexcept {
 }
 
 void QuicPathManager::clear_frames(QuicPath &path, QuicFrameType type) noexcept {
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = path.pending_frames.front();
     while (frame != nullptr) {
         QuicOutputFrame *next = path.pending_frames.next_of(*frame);
@@ -298,7 +298,7 @@ common::IoResult<void> QuicPathManager::queue_path_challenge_frame(QuicPath &pat
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -326,7 +326,7 @@ common::IoResult<void> QuicPathManager::queue_path_response_frame(QuicPath &path
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -561,7 +561,7 @@ common::IoResult<bool> QuicPathManager::queue_mtu_probe_frame(QuicPath &path) no
         return false;
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);

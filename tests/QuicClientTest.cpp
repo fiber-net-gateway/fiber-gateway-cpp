@@ -226,10 +226,10 @@ fiber::async::DetachedTask start_client_attempt(fiber::quic::QuicUdpEndpoint *en
     summary.state = connection.state();
     summary.endpoint_connections = endpoint->active_connection_count();
     summary.tls_initialized = connection.tls().initialized();
-    summary.initial_keys_ready = connection.crypto().initial_ready();
+    summary.initial_keys_ready = connection.initial_keys_ready();
     summary.cid_registered = endpoint->find_connection(connection.local_connection_id()) == &connection;
-    summary.initial_output_queued =
-            !connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).pending_frames.empty();
+    const auto *initial_space = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    summary.initial_output_queued = initial_space != nullptr && !initial_space->pending_frames.empty();
 
     co_await close_and_wait(connection);
     summary.endpoint_connections_after_close = endpoint->active_connection_count();
@@ -552,7 +552,8 @@ fiber::async::DetachedTask connect_twice_with_cache(
             if (!connected) {
                 summary.error = connected.error();
             } else {
-                summary.early_write_ready = second.crypto().early_write().ready();
+                summary.early_write_ready = second.early_write_ready();
+                summary.token_reused = second.initial_token().readable() == cache->token.size();
                 auto stream = fiber::quic::QuicStream::Lease::adopt(
                         new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
                 auto attached =
@@ -573,12 +574,11 @@ fiber::async::DetachedTask connect_twice_with_cache(
                     summary.error = established.error();
                 } else {
                     summary.session_reused = second.tls().session_reused();
-                    summary.token_reused = second.initial_token().readable() == cache->token.size();
                     summary.early_data_attempted = second.early_data_attempted();
                     summary.early_data_accepted = second.early_data_accepted();
                     summary.negotiated_version = second.version();
                     summary.version_transitioned = second.version_transitioned();
-                    summary.legacy_initial_live = second.crypto().has_legacy_initial();
+                    summary.legacy_initial_live = second.has_legacy_initial();
                 }
             }
             co_await close_and_wait(second);
@@ -606,7 +606,7 @@ void fill_connected(ConnectSummary &summary, const fiber::quic::QuicConnection &
     summary.negotiated_version = connection.version();
     summary.original_version = connection.original_version();
     summary.version_transitioned = connection.version_transitioned();
-    summary.legacy_initial_live = connection.crypto().has_legacy_initial();
+    summary.legacy_initial_live = connection.has_legacy_initial();
 }
 
 // Connects, waits for Established (or, with `confirmed`, for the handshake to
@@ -1637,7 +1637,7 @@ fiber::async::DetachedTask connect_twice_across_servers(fiber::quic::QuicUdpEndp
             if (!connected) {
                 summary.error = connected.error();
             } else {
-                summary.early_write_ready = second.crypto().early_write().ready();
+                summary.early_write_ready = second.early_write_ready();
                 auto attached = second.try_attach_local_stream(
                         fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
                                                                       fiber::quic::QuicStream(nullptr, destroy_stream)),
@@ -1661,7 +1661,7 @@ fiber::async::DetachedTask connect_twice_across_servers(fiber::quic::QuicUdpEndp
                     summary.early_data_accepted = second.early_data_accepted();
                     summary.negotiated_version = second.version();
                     summary.version_transitioned = second.version_transitioned();
-                    summary.legacy_initial_live = second.crypto().has_legacy_initial();
+                    summary.legacy_initial_live = second.has_legacy_initial();
                 }
             }
             co_await close_and_wait(second);

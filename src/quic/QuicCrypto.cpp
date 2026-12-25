@@ -243,17 +243,17 @@ common::IoResult<QuicInitialSecrets> quic_derive_initial_secrets(const QuicVersi
     return secrets;
 }
 
-common::IoResult<void> quic_init_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
+common::IoResult<void> quic_init_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
                                                 const QuicConnectionId &original_dcid,
                                                 const QuicVersionSpec &version) noexcept {
-    if (state.initial_discarded()) {
+    if (crypto.initial_discarded) {
         return std::unexpected(common::IoErr::NotFound);
     }
-    state.reset();
-    return quic_reinit_initial_crypto(state, role, original_dcid, version);
+    crypto.reset();
+    return quic_reinit_initial_crypto(crypto, role, original_dcid, version);
 }
 
-common::IoResult<void> quic_reinit_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
+common::IoResult<void> quic_reinit_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
                                                   const QuicConnectionId &destination_cid,
                                                   const QuicVersionSpec &version) noexcept {
     if (destination_cid.empty()) {
@@ -264,20 +264,19 @@ common::IoResult<void> quic_reinit_initial_crypto(QuicCryptoState &state, QuicCo
         return std::unexpected(secrets.error());
     }
 
-    auto allocated = state.reset_initial_keys();
-    if (!allocated) {
-        return std::unexpected(allocated.error());
-    }
-    auto derived = derive_packet_protection_keys(
-            state.initial_read(), role == QuicConnectionRole::Server ? secrets->client : secrets->server, version);
+    crypto.reset_initial_keys();
+    auto derived = derive_packet_protection_keys(crypto.initial_read_keys(),
+                                                 role == QuicConnectionRole::Server ? secrets->client : secrets->server,
+                                                 version);
     if (!derived) {
-        (void) state.reset_initial_keys();
+        crypto.reset_initial_keys();
         return std::unexpected(derived.error());
     }
-    derived = derive_packet_protection_keys(
-            state.initial_write(), role == QuicConnectionRole::Server ? secrets->server : secrets->client, version);
+    derived = derive_packet_protection_keys(crypto.initial_write_keys(),
+                                            role == QuicConnectionRole::Server ? secrets->server : secrets->client,
+                                            version);
     if (!derived) {
-        (void) state.reset_initial_keys();
+        crypto.reset_initial_keys();
         return std::unexpected(derived.error());
     }
     return {};
@@ -346,19 +345,31 @@ common::IoResult<void> quic_set_packet_protection_secret(QuicPacketProtectionKey
     return derive_packet_protection_keys_from_secret(keys, suite, secret, secret_len, version);
 }
 
-common::IoResult<void> quic_set_encryption_secret(QuicCryptoState &state, QuicEncryptionLevel level, bool write_secret,
-                                                  QuicCryptoSuite suite, const std::uint8_t *secret,
-                                                  std::size_t secret_len, const QuicVersionSpec &version) noexcept {
-    if (level == QuicEncryptionLevel::Initial) {
+common::IoResult<void> quic_set_handshake_secret(QuicHandshakeCrypto &crypto, QuicEncryptionLevel level,
+                                                 bool write_secret, QuicCryptoSuite suite, const std::uint8_t *secret,
+                                                 std::size_t secret_len, const QuicVersionSpec &version) noexcept {
+    QuicPacketProtectionKeyView keys{};
+    switch (level) {
+        case QuicEncryptionLevel::EarlyData:
+            keys = crypto.install_early_slot(write_secret);
+            break;
+        case QuicEncryptionLevel::Handshake:
+            keys = write_secret ? crypto.handshake_write_keys() : crypto.handshake_read_keys();
+            break;
+        case QuicEncryptionLevel::Initial:
+        case QuicEncryptionLevel::Application:
+            return std::unexpected(common::IoErr::Invalid);
+    }
+    if (!keys) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (level != QuicEncryptionLevel::Application) {
-        auto allocated = state.ensure_transient();
-        if (!allocated) {
-            return std::unexpected(allocated.error());
-        }
-    }
-    auto keys = quic_packet_keys(state, level, write_secret);
+    return quic_set_packet_protection_secret(keys, suite, secret, secret_len, version);
+}
+
+common::IoResult<void> quic_set_application_secret(QuicApplicationCrypto &crypto, bool write_secret,
+                                                   QuicCryptoSuite suite, const std::uint8_t *secret,
+                                                   std::size_t secret_len, const QuicVersionSpec &version) noexcept {
+    auto keys = write_secret ? crypto.write() : crypto.read();
     if (!keys) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -366,12 +377,10 @@ common::IoResult<void> quic_set_encryption_secret(QuicCryptoState &state, QuicEn
     if (!installed) {
         return std::unexpected(installed.error());
     }
-    if (level == QuicEncryptionLevel::Application) {
-        if (write_secret) {
-            state.set_application_write_secret(secret, secret_len);
-        } else {
-            state.set_application_read_secret(secret, secret_len);
-        }
+    if (write_secret) {
+        crypto.set_write_secret(secret, secret_len);
+    } else {
+        crypto.set_read_secret(secret, secret_len);
     }
     return {};
 }
@@ -432,10 +441,11 @@ derive_next_aead_key(QuicCryptoSuite suite, std::span<const std::uint8_t> curren
 
 } // namespace
 
-common::IoResult<void> quic_derive_next_read_key(QuicCryptoState &state, const QuicVersionSpec &version) noexcept {
-    auto current_read = state.application_read();
-    auto next_read = state.next_application_read();
-    const auto read_secret = state.application_read_secret();
+common::IoResult<void> quic_derive_next_read_key(QuicApplicationCrypto &crypto,
+                                                 const QuicVersionSpec &version) noexcept {
+    auto current_read = crypto.read();
+    auto next_read = crypto.next_read();
+    const auto read_secret = crypto.read_secret();
     if (!current_read.ready() || !next_read || read_secret.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -447,16 +457,17 @@ common::IoResult<void> quic_derive_next_read_key(QuicCryptoState &state, const Q
         next_read.packet->reset();
         return std::unexpected(derived.error());
     }
-    state.set_next_application_read_secret(next_secret.data(), next_secret_len);
+    crypto.set_read_secret(next_secret.data(), next_secret_len);
     OPENSSL_cleanse(next_secret.data(), next_secret.size());
     return {};
 }
 
-common::IoResult<void> quic_promote_application_keys(QuicCryptoState &state, const QuicVersionSpec &version) noexcept {
-    auto current_read = state.application_read();
-    auto current_write = state.application_write();
-    auto next_read = state.next_application_read();
-    const auto write_secret = state.application_write_secret();
+common::IoResult<void> quic_promote_application_keys(QuicApplicationCrypto &crypto,
+                                                     const QuicVersionSpec &version) noexcept {
+    auto current_read = crypto.read();
+    auto current_write = crypto.write();
+    auto next_read = crypto.next_read();
+    const auto write_secret = crypto.write_secret();
     if (!current_read.ready() || !current_write.ready() || !next_read.ready() || write_secret.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -469,23 +480,22 @@ common::IoResult<void> quic_promote_application_keys(QuicCryptoState &state, con
     if (!derived) {
         return std::unexpected(derived.error());
     }
-    auto committed = state.commit_application_key_promotion(std::move(new_write_key), new_write_secret.data(),
-                                                            new_write_secret_len);
+    auto committed = crypto.commit_promotion(std::move(new_write_key), new_write_secret.data(), new_write_secret_len);
     OPENSSL_cleanse(new_write_secret.data(), new_write_secret.size());
     return committed;
 }
 
-QuicPacketProtectionKeyView quic_packet_keys(QuicCryptoState &state, QuicEncryptionLevel level,
-                                             bool write_keys) noexcept {
+QuicPacketProtectionKeyView quic_handshake_packet_keys(QuicHandshakeCrypto &crypto, QuicEncryptionLevel level,
+                                                       bool write_keys) noexcept {
     switch (level) {
         case QuicEncryptionLevel::Initial:
-            return write_keys ? state.initial_write() : state.initial_read();
+            return write_keys ? crypto.initial_write_keys() : crypto.initial_read_keys();
         case QuicEncryptionLevel::EarlyData:
-            return write_keys ? state.early_write() : state.early_read();
+            return write_keys ? crypto.early_write_keys() : crypto.early_read_keys();
         case QuicEncryptionLevel::Handshake:
-            return write_keys ? state.handshake_write() : state.handshake_read();
+            return write_keys ? crypto.handshake_write_keys() : crypto.handshake_read_keys();
         case QuicEncryptionLevel::Application:
-            return write_keys ? state.application_write() : state.application_read();
+            return {};
     }
     return {};
 }
@@ -681,12 +691,15 @@ common::IoResult<QuicSlice> quic_decrypt_packet_payload(QuicPacketHeader &packet
 common::IoResult<QuicSlice> quic_decrypt_initial_packet(QuicConnection &connection, QuicPacketHeader &packet,
                                                         std::uint8_t *datagram, std::size_t datagram_len,
                                                         std::uint8_t *plaintext, std::size_t plaintext_cap) noexcept {
-    if (packet.level != QuicEncryptionLevel::Initial || !connection.crypto().initial_ready()) {
+    if (packet.level != QuicEncryptionLevel::Initial || !connection.initial_keys_ready()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    QuicPacketNumberSpace &space = connection.packet_number_space(packet.level);
-    return quic_decrypt_packet_payload(packet, space, connection.crypto().initial_read(), datagram, datagram_len,
-                                       plaintext, plaintext_cap);
+    QuicPacketNumberSpace *space = connection.find_packet_number_space(packet.level);
+    if (space == nullptr) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    return quic_decrypt_packet_payload(packet, *space, connection.packet_keys(QuicEncryptionLevel::Initial, false),
+                                       datagram, datagram_len, plaintext, plaintext_cap);
 }
 
 } // namespace fiber::quic

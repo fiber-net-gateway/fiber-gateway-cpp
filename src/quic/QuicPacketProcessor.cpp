@@ -145,34 +145,41 @@ void discard_frame_queue(QuicConnection &conn, QuicPacketNumberSpace &space, Qui
 }
 
 void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level) noexcept {
-    QuicPacketNumberSpace &space = conn.packet_number_space(level);
-    conn.reset_pto_count();
-    discard_frame_queue(conn, space, space.pending_frames);
-    discard_frame_queue(conn, space, space.sending_frames);
-    // The peer drops this space's keys with the discard, so the frames still
-    // in sent_frames can never be acknowledged or declared lost. Release
-    // their in-flight bytes here: leaving them counted pins in_flight at the
-    // pre-discard value while the window only shrinks, eventually blocking
-    // every congestion-controlled send for the rest of the connection's life.
-    while (QuicOutputFrame *frame = space.sent_frames.pop_front()) {
-        quic_congestion_on_packet_discarded(conn.congestion(), frame->packet_number, frame->packet_len,
-                                            space.reset_packet_number);
-        space.release_frame(*frame);
+    if (QuicPacketNumberSpace *space = conn.find_packet_number_space(level); space != nullptr) {
+        conn.reset_pto_count();
+        discard_frame_queue(conn, *space, space->pending_frames);
+        discard_frame_queue(conn, *space, space->sending_frames);
+        // The peer drops this space's keys with the discard, so the frames still
+        // in sent_frames can never be acknowledged or declared lost. Release
+        // their in-flight bytes here: leaving them counted pins in_flight at the
+        // pre-discard value while the window only shrinks, eventually blocking
+        // every congestion-controlled send for the rest of the connection's life.
+        while (QuicOutputFrame *frame = space->sent_frames.pop_front()) {
+            quic_congestion_on_packet_discarded(conn.congestion(), frame->packet_number, frame->packet_len,
+                                                space->reset_packet_number);
+            space->release_frame(*frame);
+        }
+        if (space->ack_frame.hook.linked()) {
+            space->pending_frames.erase(space->ack_frame);
+        }
+        space->ack_frame.reset();
+        space->send_ack = false;
+        space->send_ack_count = 0;
+        space->pending_ack = kUnsetPacketNumber;
+        space->largest_acked_packet_number = kUnsetPacketNumber;
+        space->largest_range = kUnsetPacketNumber;
+        space->ack_range_count = 0;
+        space->pto_probe_time = QuicTime{0};
+        space->crypto_recv.clear();
     }
-    if (space.ack_frame.hook.linked()) {
-        space.pending_frames.erase(space.ack_frame);
-    }
-    space.send_ack = false;
-    space.send_ack_count = 0;
-    space.pending_ack = kUnsetPacketNumber;
-    space.crypto_recv.clear();
 
 #if FIBER_ENABLE_QLOG
-    const bool had_keys = (level == QuicEncryptionLevel::Initial && !conn.crypto().initial_discarded()) ||
-                          (level == QuicEncryptionLevel::Handshake &&
-                           (conn.crypto().handshake_read().ready() || conn.crypto().handshake_write().ready()));
+    const bool had_keys =
+            (level == QuicEncryptionLevel::Initial && !conn.initial_discarded()) ||
+            (level == QuicEncryptionLevel::Handshake && (conn.handshake_read_ready() || conn.handshake_write_ready()));
 #endif
-    conn.crypto().discard_level(level);
+    conn.mark_packet_number_space_discarded(level);
+    conn.discard_encryption_level(level);
 #if FIBER_ENABLE_QLOG
     if (had_keys) {
         if (QuicQlogTrace *qlog = conn.qlog()) {
@@ -196,7 +203,7 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
         return {};
     }
 
-    QuicPacketNumberSpace &space = conn.packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &space = conn.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -212,8 +219,11 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
         return {};
     }
 
-    QuicPacketNumberSpace &space = conn.packet_number_space(level);
-    auto inserted = space.crypto_recv.insert(offset, std::move(data));
+    QuicPacketNumberSpace *space = conn.find_packet_number_space(level);
+    if (space == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto inserted = space->crypto_recv.insert(offset, std::move(data));
     if (!inserted) {
         if (inserted.error() == common::IoErr::MessageTooLarge) {
             conn.close(QuicErrorCode::CryptoBufferExceeded);
@@ -222,7 +232,7 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     }
 
     mem::IoBufChain contiguous;
-    auto taken = space.crypto_recv.take_contiguous(contiguous);
+    auto taken = space->crypto_recv.take_contiguous(contiguous);
     if (!taken) {
         return std::unexpected(taken.error());
     }
@@ -270,8 +280,8 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
         // authenticate a peer-initiated key update without deriving on the fly
         // (which would also leak a timing side channel). Write keys rotate on
         // demand during promotion.
-        if (conn.crypto().application_read().ready() && conn.crypto().application_write().ready()) {
-            auto derived = quic_derive_next_read_key(conn.crypto(), conn.version_spec());
+        if (conn.app_crypto().read_ready() && conn.app_crypto().write_ready()) {
+            auto derived = quic_derive_next_read_key(conn.app_crypto(), conn.version_spec());
             if (!derived) {
                 return std::unexpected(derived.error());
             }
@@ -283,9 +293,12 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
         return true;
     }
 
-    return !conn.packet_number_space(level).pending_frames.empty() ||
-           !conn.packet_number_space(QuicEncryptionLevel::Handshake).pending_frames.empty() ||
-           !conn.packet_number_space(QuicEncryptionLevel::Application).pending_frames.empty();
+    auto has_pending = [&conn](QuicEncryptionLevel check_level) noexcept {
+        const QuicPacketNumberSpace *space = conn.find_packet_number_space(check_level);
+        return space != nullptr && !space->pending_frames.empty();
+    };
+    return has_pending(level) || has_pending(QuicEncryptionLevel::Handshake) ||
+           !conn.application_space().pending_frames.empty();
 }
 
 [[nodiscard]] common::IoResult<void> handle_ack_eliciting_packet(QuicPacketNumberSpace &space,
@@ -323,7 +336,11 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                        const QuicPacketDecodeResult &decoded, std::size_t received_len,
                        std::uint64_t previous_largest_received) noexcept {
     const QuicPacketHeader &packet = decoded.header;
-    QuicPacketNumberSpace &space = conn.packet_number_space(packet.level);
+    QuicPacketNumberSpace *space_ptr = conn.find_packet_number_space(packet.level);
+    if (space_ptr == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    QuicPacketNumberSpace &space = *space_ptr;
 
     auto bound_path = bind_datagram_path(conn, datagram, packet, received_len);
     if (!bound_path) {
@@ -637,13 +654,17 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                                           std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count));
     }
 #endif
-    space.on_packet_received(packet.packet_number, now, result.ack_eliciting, datagram.ecn);
+    const bool space_active = conn.find_packet_number_space(packet.level) != nullptr;
+    if (space_active) {
+        space.on_packet_received(packet.packet_number, now, result.ack_eliciting, datagram.ecn);
 
-    auto acked = handle_ack_eliciting_packet(space, packet, datagram, previous_largest_received, result.ack_eliciting);
-    if (!acked) {
-        return std::unexpected(acked.error());
+        auto acked =
+                handle_ack_eliciting_packet(space, packet, datagram, previous_largest_received, result.ack_eliciting);
+        if (!acked) {
+            return std::unexpected(acked.error());
+        }
+        result.send_ack = space.send_ack;
     }
-    result.send_ack = space.send_ack;
 
     if (conn.state() == QuicConnectionState::Init && packet.level == QuicEncryptionLevel::Initial) {
         auto started = conn.start_handshake();
@@ -666,7 +687,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // those packets land on the migrated client's Backup path. Following them
     // would revert the migration and ping-pong between the two addresses.
     if (bound_path_alive() && result.path != conn.active_path() && result.path->tag != QuicPathTag::Backup &&
-        result.non_probing && packet.packet_number == space.largest_received_packet_number) {
+        result.non_probing && space_active && packet.packet_number == space.largest_received_packet_number) {
         if (packet.level == QuicEncryptionLevel::Application) {
             auto migrated = conn.handle_migration(*result.path, result.rebound, now);
             if (!migrated) {
@@ -714,9 +735,9 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     }
     if (packet.level == QuicEncryptionLevel::Application && conn.role() == QuicConnectionRole::Server) {
 #if FIBER_ENABLE_QLOG
-        const bool had_early = conn.crypto().early_read().ready();
+        const bool had_early = conn.early_read_ready();
 #endif
-        conn.crypto().discard_level(QuicEncryptionLevel::EarlyData);
+        conn.discard_encryption_level(QuicEncryptionLevel::EarlyData);
 #if FIBER_ENABLE_QLOG
         if (had_early && qlog != nullptr) {
             (void) qlog->emit_key_discarded(datagram.received_at, QuicQlogKeyType::Client0RttSecret, 0,
@@ -725,6 +746,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 #endif
     }
 
+    conn.maybe_release_handshake_state();
     sanitize_result_paths(result);
     return result;
 }
@@ -766,14 +788,18 @@ common::IoResult<QuicPacketProcessResult> quic_process_initial_datagram(QuicConn
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    if (!conn.crypto().initial_ready()) {
+    if (!conn.initial_keys_ready()) {
         auto initialized = conn.init_initial_crypto(packet->dcid);
         if (!initialized) {
             return std::unexpected(initialized.error());
         }
     }
 
-    auto &space = conn.packet_number_space(packet->level);
+    QuicPacketNumberSpace *space_ptr = conn.find_packet_number_space(packet->level);
+    if (space_ptr == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto &space = *space_ptr;
     const std::uint64_t previous_largest_received = space.largest_received_packet_number;
 
     if (packet->ciphertext_len == 0) [[unlikely]] {
@@ -958,8 +984,8 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
             return std::unexpected(common::IoErr::Invalid);
         }
 
-        if (packet->level == QuicEncryptionLevel::Initial && !conn.crypto().initial_ready()) {
-            if (conn.crypto().initial_discarded()) {
+        if (packet->level == QuicEncryptionLevel::Initial && !conn.initial_keys_ready()) {
+            if (conn.initial_discarded()) {
 #if FIBER_ENABLE_QLOG
                 if (QuicQlogTrace *qlog = conn.qlog()) {
                     (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
@@ -978,8 +1004,18 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
             }
         }
 
-        QuicPacketNumberSpace &space = conn.packet_number_space(packet->level);
-        const std::uint64_t previous_largest_received = space.largest_received_packet_number;
+        const QuicPacketNumberSpace *space = conn.find_packet_number_space(packet->level);
+        if (space == nullptr) {
+#if FIBER_ENABLE_QLOG
+            if (QuicQlogTrace *qlog = conn.qlog()) {
+                (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
+                                                 QuicQlogPacketDropTrigger::KeyUnavailable);
+            }
+#endif
+            offset += packet->packet_len;
+            continue;
+        }
+        const std::uint64_t previous_largest_received = space->largest_received_packet_number;
         auto decoded = quic_decode_packet(conn, packet_data, *packet);
         if (!decoded) {
             if (decoded.error() == common::IoErr::NotFound) {

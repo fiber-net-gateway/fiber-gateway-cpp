@@ -297,7 +297,11 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    QuicPacketNumberSpace &space = connection.packet_number_space(level);
+    QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+    if (space_ptr == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    QuicPacketNumberSpace &space = *space_ptr;
     QuicAckProcessResult result{};
     QuicLossAckStat stat{};
 

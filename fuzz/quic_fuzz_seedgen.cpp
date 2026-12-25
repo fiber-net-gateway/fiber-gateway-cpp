@@ -364,10 +364,10 @@ void codec_seeds() {
     for (std::uint8_t kind = 0; kind < 2; ++kind) {
         const std::uint16_t port = 4433;
         const auto odcid = fiber::fuzz::make_cid(0x70, 8);
-        auto minted = quic_create_address_token(
-                fiber::fuzz::kTokenKey, fiber::fuzz::loopback(port), 1'800'000'000 + 600,
-                kind == 1 ? QuicAddressTokenKind::Retry : QuicAddressTokenKind::NewToken, fiber::quic::kQuicVersion1,
-                kind == 1 ? &odcid : nullptr);
+        auto minted =
+                quic_create_address_token(fiber::fuzz::kTokenKey, fiber::fuzz::loopback(port), 1'800'000'000 + 600,
+                                          kind == 1 ? QuicAddressTokenKind::Retry : QuicAddressTokenKind::NewToken,
+                                          fiber::quic::kQuicVersion1, kind == 1 ? &odcid : nullptr);
         FIBER_ASSERT(minted.has_value());
         Bytes b;
         put_u8(b, 3);
@@ -605,10 +605,12 @@ fiber::async::Task<Bytes> capture_client_hello() {
     auto connected = connection.connect(params);
     FIBER_ASSERT(connected.has_value());
     // CRYPTO frames queued at the Initial level, in offset order.
-    auto &space = connection.packet_number_space(QuicEncryptionLevel::Initial);
-    for (const QuicOutputFrame *f = space.pending_frames.front(); f != nullptr; f = space.pending_frames.next_of(*f)) {
-        if (f->type == QuicFrameType::Crypto && f->data && f->u.crypto.offset == hello.size()) {
-            put(hello, f->data.readable_data(), f->data.readable());
+    if (const auto *space = connection.find_packet_number_space(QuicEncryptionLevel::Initial); space != nullptr) {
+        for (const QuicOutputFrame *f = space->pending_frames.front(); f != nullptr;
+             f = space->pending_frames.next_of(*f)) {
+            if (f->type == QuicFrameType::Crypto && f->data && f->u.crypto.offset == hello.size()) {
+                put(hello, f->data.readable_data(), f->data.readable());
+            }
         }
     }
     connection.close_immediately();
@@ -638,8 +640,12 @@ QuicConnection::Lease create_server_connection(void * /*unused*/, QuicUdpEndpoin
 
 Bytes crypto_bytes_at(QuicConnection &connection, QuicEncryptionLevel level) {
     Bytes out;
-    auto &space = connection.packet_number_space(level);
-    for (const QuicOutputFrame *f = space.pending_frames.front(); f != nullptr; f = space.pending_frames.next_of(*f)) {
+    const auto *space = connection.find_packet_number_space(level);
+    if (space == nullptr) {
+        return out;
+    }
+    for (const QuicOutputFrame *f = space->pending_frames.front(); f != nullptr;
+         f = space->pending_frames.next_of(*f)) {
         if (f->type == QuicFrameType::Crypto && f->data && f->u.crypto.offset == out.size()) {
             put(out, f->data.readable_data(), f->data.readable());
         }
@@ -680,13 +686,13 @@ fiber::async::Task<ServerFlight> capture_server_flight(const Bytes &hello) {
     }();
 
     const QuicConnectionId dcid = fiber::fuzz::make_cid(0xA0, 8);
-    QuicCryptoState keys{};
+    QuicHandshakeCrypto keys{};
     FIBER_ASSERT(
             quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid, fiber::quic::kQuicV1Spec).has_value());
     static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> datagram{};
     const Bytes frame = crypto_frame(0, hello.data(), hello.size());
     const std::size_t len = fiber::fuzz::seal_long_packet(
-            QuicPacketType::Initial, kQuicVersion1, dcid, fiber::fuzz::client_scid(), {}, keys.initial_write(), 0,
+            QuicPacketType::Initial, kQuicVersion1, dcid, fiber::fuzz::client_scid(), {}, keys.initial_write_keys(), 0,
             frame, kMinInitialDatagramSize, datagram.data(), 0, datagram.size());
     FIBER_ASSERT(len != 0);
     auto received = QuicUdpEndpointTestAccess::receive(*server, datagram.data(), len, fiber::fuzz::loopback(4433),

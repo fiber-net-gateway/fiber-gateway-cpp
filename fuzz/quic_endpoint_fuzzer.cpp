@@ -236,17 +236,20 @@ QuicSlice initial_token(std::uint8_t kind, const fiber::net::SocketAddress &peer
     fiber::common::IoResult<QuicAddressToken> minted = std::unexpected(fiber::common::IoErr::Invalid);
     switch ((kind >> 5) & 0x07) {
         case 1:
-            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, kQuicVersion1,
+                                               &odcid);
             break;
         case 2:
-            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken, kQuicVersion1);
+            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken,
+                                               kQuicVersion1);
             break;
         case 3:
             minted = quic_create_address_token(kTokenKey, {peer.ip(), static_cast<std::uint16_t>(peer.port() + 7)},
                                                now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
             break;
         case 4:
-            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, kQuicVersion1,
+                                               &odcid);
             break;
         case 5:
             return {.data = kGarbage, .len = sizeof(kGarbage)};
@@ -284,7 +287,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             case 5:
             case 7: {
                 const QuicConnectionId dcid = initial_dcid(srv, kind);
-                QuicCryptoState keys{};
+                QuicHandshakeCrypto keys{};
                 if (!quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid, fiber::quic::kQuicV1Spec)) {
                     break;
                 }
@@ -299,7 +302,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 }
                 const bool coalesced = !second.empty() || (kind & 0x07) == 3 || (kind & 0x07) == 7;
                 len = fiber::fuzz::seal_long_packet(QuicPacketType::Initial, version, dcid, client.scid, token,
-                                                    keys.initial_write(),
+                                                    keys.initial_write_keys(),
                                                     client.pick_pn(QuicEncryptionLevel::Initial, repeat), first,
                                                     coalesced ? 0 : pad_to, datagram.data(), 0, datagram.size());
                 if (len == 0 || !coalesced) {
@@ -307,15 +310,16 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 }
                 QuicConnection *conn = target(srv, flags);
                 if ((kind & 0x07) == 3 && conn != nullptr) {
-                    len += fiber::fuzz::seal_long_packet(
-                            QuicPacketType::Handshake, kQuicVersion1, conn->local_connection_id(), client.scid, {},
-                            conn->crypto().handshake_read(), client.pick_pn(QuicEncryptionLevel::Handshake, repeat),
-                            second, pad_to, datagram.data(), len, datagram.size());
+                    len += fiber::fuzz::seal_long_packet(QuicPacketType::Handshake, kQuicVersion1,
+                                                         conn->local_connection_id(), client.scid, {},
+                                                         conn->packet_keys(QuicEncryptionLevel::Handshake, false),
+                                                         client.pick_pn(QuicEncryptionLevel::Handshake, repeat), second,
+                                                         pad_to, datagram.data(), len, datagram.size());
                 } else if ((kind & 0x07) == 7) {
                     // 0-RTT keys only exist on a resumed session; sealing
                     // with Initial keys exercises the early-key-absent path.
                     len += fiber::fuzz::seal_long_packet(QuicPacketType::ZeroRtt, kQuicVersion1, dcid, client.scid, {},
-                                                         keys.initial_write(),
+                                                         keys.initial_write_keys(),
                                                          client.pick_pn(QuicEncryptionLevel::EarlyData, repeat), second,
                                                          pad_to, datagram.data(), len, datagram.size());
                 }
@@ -323,10 +327,11 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             }
             case 1:
                 if (QuicConnection *conn = target(srv, flags)) {
-                    len = fiber::fuzz::seal_long_packet(
-                            QuicPacketType::Handshake, kQuicVersion1, conn->local_connection_id(), client.scid, {},
-                            conn->crypto().handshake_read(), client.pick_pn(QuicEncryptionLevel::Handshake, repeat),
-                            payload, 0, datagram.data(), 0, datagram.size());
+                    len = fiber::fuzz::seal_long_packet(QuicPacketType::Handshake, kQuicVersion1,
+                                                        conn->local_connection_id(), client.scid, {},
+                                                        conn->packet_keys(QuicEncryptionLevel::Handshake, false),
+                                                        client.pick_pn(QuicEncryptionLevel::Handshake, repeat), payload,
+                                                        0, datagram.data(), 0, datagram.size());
                 }
                 break;
             case 2:
@@ -339,7 +344,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                     packet.dcid = conn->local_connection_id();
                     packet.pn_len = 4;
                     packet.packet_number = client.pick_pn(QuicEncryptionLevel::Application, repeat);
-                    const auto keys = conn->crypto().application_read();
+                    const auto keys = conn->app_crypto().read();
                     if (keys.ready()) {
                         len = fiber::fuzz::seal_packet(packet, keys, payload, datagram.data(), datagram.size());
                     }

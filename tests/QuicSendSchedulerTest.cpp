@@ -56,9 +56,8 @@ void install_handshake_write_keys(QuicConnection &connection) {
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x70U + i);
     }
-    auto installed =
-            fiber::quic::quic_set_encryption_secret(connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
-                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto installed = connection.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                          secret.data(), 32);
     ASSERT_TRUE(installed.has_value()) << static_cast<int>(installed.error());
 }
 
@@ -66,7 +65,9 @@ void install_handshake_write_keys(QuicConnection &connection) {
 // the packet after each pto_probe frame, so every ping becomes its own
 // datagram — deterministic per-connection send work for the scheduler.
 void queue_probe_pings(QuicConnection &connection, std::size_t count) {
-    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto space_result = connection.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    ASSERT_TRUE(space_result.has_value());
+    auto &space = **space_result;
     for (std::size_t i = 0; i < count; ++i) {
         fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
         ASSERT_NE(frame, nullptr);
@@ -77,10 +78,13 @@ void queue_probe_pings(QuicConnection &connection, std::size_t count) {
 }
 
 std::size_t sent_handshake_frame_count(const QuicConnection &connection) {
-    const auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    const auto *space = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    if (space == nullptr) {
+        return 0;
+    }
     std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
+    for (const fiber::quic::QuicOutputFrame *frame = space->sent_frames.front(); frame != nullptr;
+         frame = space->sent_frames.next_of(*frame)) {
         ++count;
     }
     return count;

@@ -98,18 +98,18 @@ std::size_t seal_server_long(QuicConnection &conn, Server &server, QuicPacketTyp
                              std::size_t offset, std::size_t cap) {
     const QuicConnectionId scid = take_scid(payload);
     if (type == QuicPacketType::Initial) {
-        QuicCryptoState keys{};
+        QuicHandshakeCrypto keys{};
         if (!quic_init_initial_crypto(keys, QuicConnectionRole::Server,
                                       conn.current_initial_destination_connection_id(), fiber::quic::kQuicV1Spec)) {
             return 0;
         }
         return fiber::fuzz::seal_long_packet(type, kQuicVersion1, conn.local_connection_id(), scid, {},
-                                             keys.initial_write(), server.pn(QuicEncryptionLevel::Initial), payload,
-                                             pad_to, out, offset, cap);
+                                             keys.initial_write_keys(), server.pn(QuicEncryptionLevel::Initial),
+                                             payload, pad_to, out, offset, cap);
     }
     return fiber::fuzz::seal_long_packet(type, kQuicVersion1, conn.local_connection_id(), scid, {},
-                                         conn.crypto().handshake_read(), server.pn(QuicEncryptionLevel::Handshake),
-                                         payload, pad_to, out, offset, cap);
+                                         conn.packet_keys(QuicEncryptionLevel::Handshake, false),
+                                         server.pn(QuicEncryptionLevel::Handshake), payload, pad_to, out, offset, cap);
 }
 
 fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
@@ -180,7 +180,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                     packet.dcid = conn->local_connection_id();
                     packet.pn_len = 4;
                     packet.packet_number = server.pn(QuicEncryptionLevel::Application);
-                    const auto keys = conn->crypto().application_read();
+                    const auto keys = conn->app_crypto().read();
                     if (keys.ready()) {
                         len = fiber::fuzz::seal_packet(packet, keys, payload, datagram.data(), datagram.size());
                     }

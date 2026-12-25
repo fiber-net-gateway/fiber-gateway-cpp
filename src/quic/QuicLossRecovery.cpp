@@ -50,9 +50,12 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 // while the endpoint has no ack-eliciting packets in flight. Non-ack-eliciting
 // frames (an ACK we owe nothing for) do not count — they are neither lost nor
 // probed.
-[[nodiscard]] bool space_has_ack_eliciting_in_flight(const QuicPacketNumberSpace &space) noexcept {
-    for (const QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
+[[nodiscard]] bool space_has_ack_eliciting_in_flight(const QuicPacketNumberSpace *space) noexcept {
+    if (space == nullptr) {
+        return false;
+    }
+    for (const QuicOutputFrame *frame = space->sent_frames.front(); frame != nullptr;
+         frame = space->sent_frames.next_of(*frame)) {
         if (frame->packet_ack_eliciting) {
             return true;
         }
@@ -65,8 +68,8 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 // with nothing in flight.
 [[nodiscard]] bool client_handshake_quiescent(const QuicConnection &connection) noexcept {
     return connection.role() == QuicConnectionRole::Client && !connection.handshake_confirmed() &&
-           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Initial)) &&
-           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Handshake));
+           !space_has_ack_eliciting_in_flight(connection.find_packet_number_space(QuicEncryptionLevel::Initial)) &&
+           !space_has_ack_eliciting_in_flight(connection.find_packet_number_space(QuicEncryptionLevel::Handshake));
 }
 
 // The space the anti-deadlock probe goes out in: the Handshake space once its
@@ -74,8 +77,7 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 // server), else the Initial space — the only other one with keys, whose padded
 // datagrams also feed a blocked server's anti-amplification budget.
 [[nodiscard]] QuicEncryptionLevel anti_deadlock_probe_level(const QuicConnection &connection) noexcept {
-    return connection.crypto().handshake_write().ready() ? QuicEncryptionLevel::Handshake
-                                                         : QuicEncryptionLevel::Initial;
+    return connection.handshake_write_ready() ? QuicEncryptionLevel::Handshake : QuicEncryptionLevel::Initial;
 }
 
 // RFC 9002 §6.2.1 doubles the PTO backoff on every expiry, and that is kept
@@ -174,7 +176,11 @@ void record_ecn_probe_lost(QuicConnection &connection, const QuicOutputFrame &fr
 QuicTime quic_oldest_sent_time(QuicConnection &connection) noexcept {
     QuicTime oldest = QuicTime::max();
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicOutputFrame *frame = connection.packet_number_space(level).sent_frames.front();
+        QuicPacketNumberSpace *space = connection.find_packet_number_space(level);
+        if (space == nullptr) {
+            continue;
+        }
+        QuicOutputFrame *frame = space->sent_frames.front();
         if (frame != nullptr && frame->send_time < oldest) {
             oldest = frame->send_time;
         }
@@ -191,7 +197,11 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
     QuicTime newest_lost{0};
 
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicPacketNumberSpace &space = connection.packet_number_space(level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr) {
+            continue;
+        }
+        QuicPacketNumberSpace &space = *space_ptr;
         if (space.largest_acked_packet_number == kUnsetPacketNumber) {
             continue;
         }
@@ -358,10 +368,11 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
     }
 
     for (QuicEncryptionLevel level: kLossLevels) {
-        const QuicPacketNumberSpace &space = connection.packet_number_space(level);
-        if (space.sent_frames.empty()) {
+        const QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr || space_ptr->sent_frames.empty()) {
             continue;
         }
+        const QuicPacketNumberSpace &space = *space_ptr;
 
         if (space.largest_acked_packet_number != kUnsetPacketNumber) {
             const QuicOutputFrame *front = space.sent_frames.front();
@@ -423,7 +434,11 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
     bool queued = false;
 
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicPacketNumberSpace &space = connection.packet_number_space(level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr) {
+            continue;
+        }
+        QuicPacketNumberSpace &space = *space_ptr;
 
         QuicTime pto_wait;
         if (space.sent_frames.empty()) {

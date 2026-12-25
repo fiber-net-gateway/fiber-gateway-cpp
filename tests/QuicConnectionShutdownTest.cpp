@@ -52,10 +52,13 @@ fiber::quic::QuicConnection::Options established_server_options(ShutdownCallback
 
 std::size_t count_pending_frame_type(const fiber::quic::QuicConnection &conn, fiber::quic::QuicEncryptionLevel level,
                                      fiber::quic::QuicFrameType type) {
-    const auto &space = conn.packet_number_space(level);
+    const auto *space = conn.find_packet_number_space(level);
+    if (space == nullptr) {
+        return 0;
+    }
     std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
-         frame = space.pending_frames.next_of(*frame)) {
+    for (const fiber::quic::QuicOutputFrame *frame = space->pending_frames.front(); frame != nullptr;
+         frame = space->pending_frames.next_of(*frame)) {
         if (frame->type == type) {
             ++count;
         }
@@ -66,9 +69,12 @@ std::size_t count_pending_frame_type(const fiber::quic::QuicConnection &conn, fi
 const fiber::quic::QuicOutputFrame *find_pending_frame_of_type(const fiber::quic::QuicConnection &conn,
                                                                fiber::quic::QuicEncryptionLevel level,
                                                                fiber::quic::QuicFrameType type) {
-    const auto &space = conn.packet_number_space(level);
-    for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
-         frame = space.pending_frames.next_of(*frame)) {
+    const auto *space = conn.find_packet_number_space(level);
+    if (space == nullptr) {
+        return nullptr;
+    }
+    for (const fiber::quic::QuicOutputFrame *frame = space->pending_frames.front(); frame != nullptr;
+         frame = space->pending_frames.next_of(*frame)) {
         if (frame->type == type) {
             return frame;
         }
@@ -80,8 +86,8 @@ const fiber::quic::QuicOutputFrame *find_pending_frame_of_type(const fiber::quic
 // actually queue a CC frame at the Application level.
 void mark_established_with_app_keys(fiber::quic::QuicConnection &conn) {
     ASSERT_TRUE(conn.mark_established().has_value());
-    conn.crypto().application_write().packet->ready = true;
-    conn.crypto().application_write().header->ready = true;
+    conn.app_crypto().write().packet->ready = true;
+    conn.app_crypto().write().header->ready = true;
 }
 
 // Open a peer-initiated stream by feeding a STREAM frame with FIN. The data is
@@ -910,9 +916,8 @@ void install_application_read_keys(fiber::quic::QuicConnection &conn) {
     for (std::size_t i = 0; i < app_secret.size(); ++i) {
         app_secret[i] = static_cast<std::uint8_t>(0x5aU ^ static_cast<std::uint8_t>(i));
     }
-    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(conn.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        /*write_secret=*/false, suite, app_secret.data(), 32,
-                                                        fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(conn.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, /*write_secret=*/false,
+                                               suite, app_secret.data(), 32));
 }
 
 // Record a peer-issued NEW_CONNECTION_ID (carrying a stateless_reset_token) at

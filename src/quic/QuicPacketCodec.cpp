@@ -86,7 +86,7 @@ inline constexpr std::uint8_t kShortReservedBitsMask = 0x18;
 
 [[nodiscard]] QuicPacketProtectionKeyView keys_for_packet(QuicConnection &connection, QuicEncryptionLevel level,
                                                           bool write_keys) noexcept {
-    return quic_packet_keys(connection.crypto(), level, write_keys);
+    return connection.packet_keys(level, write_keys);
 }
 
 } // namespace
@@ -245,7 +245,11 @@ common::IoResult<QuicPacketEncodeResult> quic_encode_packet(QuicConnection &conn
     }
 
     const std::size_t target_len = spec.max_packet_len == 0 ? out_cap : std::min(spec.max_packet_len, out_cap);
-    auto &space = connection.packet_number_space(spec.level);
+    QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(spec.level);
+    if (space_ptr == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto &space = *space_ptr;
     const auto pn_snapshot = quic_preserve_packet_number(space);
 
     QuicPacketHeader packet{};
@@ -442,7 +446,7 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
     // Compatible version negotiation: Initial long headers route to the
     // legacy read epoch by their Version field (feature/quic_v2.md §11.2).
     const auto keys = packet.long_header && packet.level == QuicEncryptionLevel::Initial
-                              ? connection.crypto().select_initial_read(packet.version)
+                              ? connection.select_initial_read_keys(packet.version)
                               : keys_for_packet(connection, packet.level, false);
     if (!keys.ready()) {
         return std::unexpected(common::IoErr::NotFound);
@@ -451,12 +455,16 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
     if (packet.ciphertext_len == 0) [[unlikely]] {
         return std::unexpected(common::IoErr::Invalid);
     }
+    QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(packet.level);
+    if (space_ptr == nullptr) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
     mem::IoBuf plaintext = mem::IoBuf::allocate_trackable(packet.ciphertext_len);
     if (!plaintext) [[unlikely]] {
         return std::unexpected(common::IoErr::NoMem);
     }
 
-    auto &space = connection.packet_number_space(packet.level);
+    auto &space = *space_ptr;
     const std::uint64_t saved_largest_received = space.largest_received_packet_number;
 
     auto restore_space = [&]() noexcept { space.largest_received_packet_number = saved_largest_received; };
@@ -478,8 +486,8 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
         }
 
         const bool wire_key_phase = (packet.flags & kPacketFlagKeyPhase) != 0;
-        read_epoch = connection.crypto().select_application_read_epoch(wire_key_phase, packet.packet_number);
-        const auto aead_keys = connection.crypto().application_read(read_epoch);
+        read_epoch = connection.app_crypto().select_read_epoch(wire_key_phase, packet.packet_number);
+        const auto aead_keys = connection.app_crypto().read(read_epoch);
         if (!aead_keys.ready()) {
             restore_space();
             return std::unexpected(common::IoErr::Invalid);

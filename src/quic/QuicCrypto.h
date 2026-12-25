@@ -20,11 +20,11 @@ struct QuicInitialSecrets {
 [[nodiscard]] common::IoResult<QuicInitialSecrets>
 quic_derive_initial_secrets(const QuicVersionSpec &version, const QuicConnectionId &original_dcid) noexcept;
 
-[[nodiscard]] common::IoResult<void> quic_init_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
+[[nodiscard]] common::IoResult<void> quic_init_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
                                                               const QuicConnectionId &original_dcid,
                                                               const QuicVersionSpec &version) noexcept;
 
-[[nodiscard]] common::IoResult<void> quic_reinit_initial_crypto(QuicCryptoState &state, QuicConnectionRole role,
+[[nodiscard]] common::IoResult<void> quic_reinit_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
                                                                 const QuicConnectionId &destination_cid,
                                                                 const QuicVersionSpec &version) noexcept;
 
@@ -42,26 +42,31 @@ quic_create_retry_integrity_tag(const QuicVersionSpec &version, const QuicConnec
 quic_set_packet_protection_secret(QuicPacketProtectionKeyView keys, QuicCryptoSuite suite, const std::uint8_t *secret,
                                   std::size_t secret_len, const QuicVersionSpec &version) noexcept;
 
-[[nodiscard]] common::IoResult<void> quic_set_encryption_secret(QuicCryptoState &state, QuicEncryptionLevel level,
-                                                                bool write_secret, QuicCryptoSuite suite,
-                                                                const std::uint8_t *secret, std::size_t secret_len,
-                                                                const QuicVersionSpec &version) noexcept;
+[[nodiscard]] common::IoResult<void> quic_set_handshake_secret(QuicHandshakeCrypto &crypto, QuicEncryptionLevel level,
+                                                               bool write_secret, QuicCryptoSuite suite,
+                                                               const std::uint8_t *secret, std::size_t secret_len,
+                                                               const QuicVersionSpec &version) noexcept;
+
+[[nodiscard]] common::IoResult<void> quic_set_application_secret(QuicApplicationCrypto &crypto, bool write_secret,
+                                                                 QuicCryptoSuite suite, const std::uint8_t *secret,
+                                                                 std::size_t secret_len,
+                                                                 const QuicVersionSpec &version) noexcept;
 
 // Pre-derive the next-generation Application read key from the current read
 // secret per RFC 9001 §6.1 / §9.5. Application header-protection state is
 // shared across every epoch because RFC 9001 §5.4.3 does not rotate HP keys.
-[[nodiscard]] common::IoResult<void> quic_derive_next_read_key(QuicCryptoState &state,
+[[nodiscard]] common::IoResult<void> quic_derive_next_read_key(QuicApplicationCrypto &crypto,
                                                                const QuicVersionSpec &version) noexcept;
 
 // Promote Application read/write keys to the next generation: derives the next
 // write key on the fly from the current write secret, moves the old read key
 // into on-demand previous_read storage, and installs the pre-derived next read
 // key as current.
-[[nodiscard]] common::IoResult<void> quic_promote_application_keys(QuicCryptoState &state,
+[[nodiscard]] common::IoResult<void> quic_promote_application_keys(QuicApplicationCrypto &crypto,
                                                                    const QuicVersionSpec &version) noexcept;
 
-[[nodiscard]] QuicPacketProtectionKeyView quic_packet_keys(QuicCryptoState &state, QuicEncryptionLevel level,
-                                                           bool write_keys) noexcept;
+[[nodiscard]] QuicPacketProtectionKeyView
+quic_handshake_packet_keys(QuicHandshakeCrypto &crypto, QuicEncryptionLevel level, bool write_keys) noexcept;
 
 [[nodiscard]] common::IoResult<void>
 quic_header_protection_mask(QuicPacketProtectionKeyView keys, const std::uint8_t *sample, std::size_t sample_len,

@@ -322,36 +322,37 @@ struct Net {
     void inject(QuicConnection &receiver, std::uint8_t arg, std::span<const std::uint8_t> frames, bool to_server) {
         static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> datagram{};
         const auto level = static_cast<QuicEncryptionLevel>(arg & 0x03);
-        const QuicPacketNumberSpace &space = receiver.packet_number_space(level);
-        const std::uint64_t pn = space.largest_received_packet_number == kUnsetPacketNumber
+        const QuicPacketNumberSpace *space = receiver.find_packet_number_space(level);
+        const std::uint64_t pn = (space == nullptr || space->largest_received_packet_number == kUnsetPacketNumber)
                                          ? 0
-                                         : space.largest_received_packet_number + 1;
+                                         : space->largest_received_packet_number + 1;
         const QuicConnectionId &dcid = receiver.local_connection_id();
         const QuicConnectionId &scid = receiver.remote_connection_id();
         std::size_t len = 0;
         switch (level) {
             case QuicEncryptionLevel::Initial: {
-                QuicCryptoState keys{};
+                QuicHandshakeCrypto keys{};
                 const QuicConnectionId &initial = to_server ? receiver.initial_destination_connection_id()
                                                             : receiver.current_initial_destination_connection_id();
                 if (quic_init_initial_crypto(keys, to_server ? QuicConnectionRole::Client : QuicConnectionRole::Server,
                                              initial, fiber::quic::kQuicV1Spec)) {
                     len = fiber::fuzz::seal_long_packet(QuicPacketType::Initial, kQuicVersion1,
-                                                        to_server ? initial : dcid, scid, {}, keys.initial_write(), pn,
-                                                        frames, to_server ? kMinInitialDatagramSize : 0,
+                                                        to_server ? initial : dcid, scid, {}, keys.initial_write_keys(),
+                                                        pn, frames, to_server ? kMinInitialDatagramSize : 0,
                                                         datagram.data(), 0, datagram.size());
                 }
                 break;
             }
             case QuicEncryptionLevel::EarlyData:
-                len = fiber::fuzz::seal_long_packet(
-                        QuicPacketType::ZeroRtt, kQuicVersion1, receiver.initial_destination_connection_id(), scid, {},
-                        receiver.crypto().early_read(), pn, frames, 0, datagram.data(), 0, datagram.size());
+                len = fiber::fuzz::seal_long_packet(QuicPacketType::ZeroRtt, kQuicVersion1,
+                                                    receiver.initial_destination_connection_id(), scid, {},
+                                                    receiver.packet_keys(QuicEncryptionLevel::EarlyData, false), pn,
+                                                    frames, 0, datagram.data(), 0, datagram.size());
                 break;
             case QuicEncryptionLevel::Handshake:
                 len = fiber::fuzz::seal_long_packet(QuicPacketType::Handshake, kQuicVersion1, dcid, scid, {},
-                                                    receiver.crypto().handshake_read(), pn, frames, 0, datagram.data(),
-                                                    0, datagram.size());
+                                                    receiver.packet_keys(QuicEncryptionLevel::Handshake, false), pn,
+                                                    frames, 0, datagram.data(), 0, datagram.size());
                 break;
             case QuicEncryptionLevel::Application: {
                 const bool next = (arg & 0x04) != 0;
@@ -363,8 +364,7 @@ struct Net {
                 packet.dcid = dcid;
                 packet.pn_len = 4;
                 packet.packet_number = pn;
-                const auto keys =
-                        next ? receiver.crypto().next_application_read() : receiver.crypto().application_read();
+                const auto keys = next ? receiver.app_crypto().next_read() : receiver.app_crypto().read();
                 if (keys.ready()) {
                     len = fiber::fuzz::seal_packet(packet, keys, frames, datagram.data(), datagram.size());
                 }
@@ -496,8 +496,8 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             }
             case 6:
                 if (QuicConnection *c = net.newest_client(); c != nullptr && !c->closed()) {
-                    const auto mode = c->crypto().early_write_ready() ? QuicStreamEarlyDataMode::ReplaySafe
-                                                                      : QuicStreamEarlyDataMode::OneRttOnly;
+                    const auto mode = c->early_write_ready() ? QuicStreamEarlyDataMode::ReplaySafe
+                                                             : QuicStreamEarlyDataMode::OneRttOnly;
                     Net::open_and_write(*c, (arg & 1) != 0, static_cast<std::size_t>(arg >> 1) * 700, mode);
                 }
                 break;

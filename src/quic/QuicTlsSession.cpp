@@ -606,8 +606,8 @@ bool QuicTlsSession::on_quic_set_secret(tls::TlsQuicLevel level, bool write_secr
     negotiated_suite_ = suite; // the hs/app exports carry the negotiated suite
     suite_negotiated_ = true;
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
-    auto installed = quic_set_encryption_secret(connection_.crypto(), quic_level, write_secret, *quic_suite,
-                                                secret.data(), secret.size(), connection_.version_spec());
+    auto installed =
+            connection_.install_encryption_secret(quic_level, write_secret, *quic_suite, secret.data(), secret.size());
 #if FIBER_ENABLE_QLOG
     if (installed) {
         if (QuicQlogTrace *qlog = connection_.qlog()) {
@@ -626,12 +626,12 @@ bool QuicTlsSession::on_quic_set_secret(tls::TlsQuicLevel level, bool write_secr
     }
 #endif
     if (installed && quic_level == QuicEncryptionLevel::Application &&
-        connection_.role() == QuicConnectionRole::Client && connection_.crypto().application_read().ready() &&
-        connection_.crypto().application_write().ready()) {
+        connection_.role() == QuicConnectionRole::Client && connection_.app_crypto().read_ready() &&
+        connection_.app_crypto().write_ready()) {
 #if FIBER_ENABLE_QLOG
-        const bool had_early = connection_.crypto().early_write_ready();
+        const bool had_early = connection_.early_write_ready();
 #endif
-        connection_.crypto().discard_level(QuicEncryptionLevel::EarlyData);
+        connection_.discard_encryption_level(QuicEncryptionLevel::EarlyData);
 #if FIBER_ENABLE_QLOG
         if (had_early) {
             if (QuicQlogTrace *qlog = connection_.qlog()) {
@@ -652,7 +652,11 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
         return true;
     }
     const QuicEncryptionLevel quic_level = encryption_level_from_tls(level);
-    QuicPacketNumberSpace &space = connection_.packet_number_space(quic_level);
+    auto space_result = connection_.ensure_packet_number_space(quic_level);
+    if (!space_result) {
+        return false;
+    }
+    QuicPacketNumberSpace &space = **space_result;
     // Coalesce consecutive unsent CRYPTO chunks at the tail of this level's
     // pending queue so multi-emit flights/NSTs share one QuicOutputFrame and
     // wire CRYPTO frame header (oversized frames are split transparently at

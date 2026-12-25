@@ -121,17 +121,20 @@ namespace {
 }
 
 [[nodiscard]] std::size_t padding_level_index(const QuicConnection &connection) noexcept {
-    const QuicPacketNumberSpace &initial = connection.packet_number_space(QuicEncryptionLevel::Initial);
+    const QuicPacketNumberSpace *initial = connection.find_packet_number_space(QuicEncryptionLevel::Initial);
+    if (initial == nullptr) {
+        return kQuicSendLevelCount;
+    }
     // RFC 9000 §14.1: a client MUST expand every UDP datagram carrying an Initial
     // packet to 1200 bytes, ACK-only Initials included. A server is only held to
     // that floor when its Initial packet is ack-eliciting, but §14.1 also lets a
     // server discard any smaller Initial datagram — an unpadded client ACK never
     // reaches the peer's loss recovery, and its retransmission PTO never resets
     // (the nginx handshakeloss wedge).
-    bool pad_datagram = connection.role() == QuicConnectionRole::Client && has_packet_space_work(initial);
+    bool pad_datagram = connection.role() == QuicConnectionRole::Client && has_packet_space_work(*initial);
     if (!pad_datagram) {
-        for (const QuicOutputFrame *frame = initial.pending_frames.front(); frame != nullptr;
-             frame = initial.pending_frames.next_of(*frame)) {
+        for (const QuicOutputFrame *frame = initial->pending_frames.front(); frame != nullptr;
+             frame = initial->pending_frames.next_of(*frame)) {
             if (quic_output_frame_ack_eliciting(frame->type)) {
                 pad_datagram = true;
                 break;
@@ -143,17 +146,18 @@ namespace {
     }
 
     std::size_t index = 0;
-    const QuicPacketNumberSpace &application = connection.packet_number_space(QuicEncryptionLevel::Application);
-    if (connection.crypto().early_write_ready()) {
+    const QuicPacketNumberSpace &application = connection.application_space();
+    if (connection.early_write_ready()) {
         const QuicOutputFrame *frame = application.pending_frames.front();
         if (frame != nullptr && frame->zero_rtt) {
             index = 1;
         }
     }
-    if (!connection.packet_number_space(QuicEncryptionLevel::Handshake).pending_frames.empty()) {
+    if (const QuicPacketNumberSpace *handshake = connection.find_packet_number_space(QuicEncryptionLevel::Handshake);
+        handshake != nullptr && !handshake->pending_frames.empty()) {
         index = 2;
     }
-    if (connection.crypto().application_write_ready() && !application.pending_frames.empty()) {
+    if (connection.application_write_ready() && !application.pending_frames.empty()) {
         index = 3;
     }
     return index;
@@ -163,9 +167,9 @@ namespace {
                                        const QuicPacketNumberSpace &space) noexcept {
     if (level == QuicEncryptionLevel::EarlyData) {
         const QuicOutputFrame *frame = space.pending_frames.front();
-        return connection.crypto().early_write_ready() && frame != nullptr && frame->zero_rtt;
+        return connection.early_write_ready() && frame != nullptr && frame->zero_rtt;
     }
-    if (level == QuicEncryptionLevel::Application && !connection.crypto().application_write_ready()) {
+    if (level == QuicEncryptionLevel::Application && !connection.application_write_ready()) {
         return false;
     }
     return has_packet_space_work(space);
@@ -368,16 +372,19 @@ void record_sent_ecn_counters(QuicConnection &connection, QuicSendDatagram const
             continue;
         }
 
-        QuicPacketNumberSpace &space = connection.packet_number_space(packet.level);
+        QuicPacketNumberSpace *space = connection.find_packet_number_space(packet.level);
+        if (space == nullptr) {
+            continue;
+        }
         switch (datagram.spec.ecn) {
             case net::UdpEcn::Ect0:
-                ++space.ecn_sent_counters.ect0;
+                ++space->ecn_sent_counters.ect0;
                 break;
             case net::UdpEcn::Ect1:
-                ++space.ecn_sent_counters.ect1;
+                ++space->ecn_sent_counters.ect1;
                 break;
             case net::UdpEcn::Ce:
-                ++space.ecn_sent_counters.ce;
+                ++space->ecn_sent_counters.ce;
                 break;
             case net::UdpEcn::NonEct:
             case net::UdpEcn::Unspecified:
@@ -1691,7 +1698,7 @@ common::IoResult<void> QuicUdpEndpoint::queue_new_token(QuicConnection &connecti
         return std::unexpected(token.error());
     }
 
-    QuicPacketNumberSpace &space = connection.packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &space = connection.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -2079,12 +2086,13 @@ void QuicUdpEndpoint::handle_receive_result(QuicConnection &connection,
     }
 
     if (result.send_ack && !should_send) {
-        QuicPacketNumberSpace &space = connection.packet_number_space(result.level);
-        if (should_delay_ack(connection, space, now)) {
-            const QuicTime remaining = connection.local_transport().max_ack_delay - (now - space.ack_delay_start);
-            connection.arm_ack_timer(loop_.now() + remaining);
-        } else {
-            should_send = true;
+        if (const QuicPacketNumberSpace *space = connection.find_packet_number_space(result.level); space != nullptr) {
+            if (should_delay_ack(connection, *space, now)) {
+                const QuicTime remaining = connection.local_transport().max_ack_delay - (now - space->ack_delay_start);
+                connection.arm_ack_timer(loop_.now() + remaining);
+            } else {
+                should_send = true;
+            }
         }
     }
 
@@ -2138,8 +2146,8 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         return QuicBuildSendResult{QuicBuildSendStatus::Closed};
     }
 
-    QuicPacketNumberSpace &space = connection.packet_number_space(QuicEncryptionLevel::Application);
-    const auto keys = quic_packet_keys(connection.crypto(), QuicEncryptionLevel::Application, true);
+    QuicPacketNumberSpace &space = connection.application_space();
+    const auto keys = connection.packet_keys(QuicEncryptionLevel::Application, true);
     if (!keys.ready()) {
         return QuicBuildSendResult{QuicBuildSendStatus::NoWork};
     }
@@ -2340,13 +2348,15 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
     const std::size_t pad_level = padding_level_index(connection);
     QuicOutputFrame *sending_tails[kQuicSendLevelCount]{};
     for (std::size_t i = 0; i < kQuicSendLevelCount; ++i) {
-        sending_tails[i] = connection.packet_number_space(kSendLevels[i]).sending_frames.back();
+        QuicPacketNumberSpace *space = connection.find_packet_number_space(kSendLevels[i]);
+        sending_tails[i] = space != nullptr ? space->sending_frames.back() : nullptr;
     }
 
     auto rollback_encoded = [&]() noexcept {
         for (std::size_t i = 0; i < kQuicSendLevelCount; ++i) {
-            QuicPacketNumberSpace &space = connection.packet_number_space(kSendLevels[i]);
-            restore_sending_frames_after(connection, space, sending_tails[i]);
+            if (QuicPacketNumberSpace *space = connection.find_packet_number_space(kSendLevels[i]); space != nullptr) {
+                restore_sending_frames_after(connection, *space, sending_tails[i]);
+            }
         }
         datagram.length = 0;
         datagram.packet_count = 0;
@@ -2354,7 +2364,11 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
     for (std::size_t level_index = 0; level_index < kQuicSendLevelCount; ++level_index) {
         QuicEncryptionLevel level = kSendLevels[level_index];
-        QuicPacketNumberSpace &space = connection.packet_number_space(level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr) {
+            continue;
+        }
+        QuicPacketNumberSpace &space = *space_ptr;
         if (!has_level_send_work(connection, level, space)) {
             continue;
         }
@@ -2367,7 +2381,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
         }
 
         const std::size_t max_packet_len = datagram.capacity - datagram.length;
-        const auto keys = quic_packet_keys(connection.crypto(), level, true);
+        const auto keys = connection.packet_keys(level, true);
         if (!keys.ready()) {
             if (level == QuicEncryptionLevel::Application) {
                 continue;
@@ -2641,7 +2655,9 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
 
     for (std::size_t packet_index = 0; packet_index < datagram.packet_count; ++packet_index) {
         const QuicSendPacketRecord &packet = datagram.packets[packet_index];
-        QuicPacketNumberSpace &space = connection.packet_number_space(packet.level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(packet.level);
+        FIBER_ASSERT(space_ptr != nullptr);
+        QuicPacketNumberSpace &space = *space_ptr;
 #if FIBER_ENABLE_QLOG
         QuicQlogTrace *qlog = connection.qlog();
         std::array<QuicQlogFrameSummary, 64> qlog_frames{};
@@ -2740,7 +2756,9 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
 void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept {
     for (std::size_t packet_index = datagram.packet_count; packet_index != 0; --packet_index) {
         const QuicSendPacketRecord &packet = datagram.packets[packet_index - 1];
-        QuicPacketNumberSpace &space = connection.packet_number_space(packet.level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(packet.level);
+        FIBER_ASSERT(space_ptr != nullptr);
+        QuicPacketNumberSpace &space = *space_ptr;
         for (std::size_t frame_index = 0; frame_index < packet.frame_count; ++frame_index) {
             QuicOutputFrame *frame = space.sending_frames.pop_back();
             FIBER_ASSERT(frame != nullptr);
@@ -2756,10 +2774,15 @@ void QuicUdpEndpoint::finish_send_batch(QuicConnection &connection) noexcept {
 }
 
 bool QuicUdpEndpoint::connection_has_send_work(const QuicConnection &connection) const noexcept {
-    return connection.has_path_send_work() ||
-           has_packet_space_work(connection.packet_number_space(QuicEncryptionLevel::Initial)) ||
-           has_packet_space_work(connection.packet_number_space(QuicEncryptionLevel::Handshake)) ||
-           has_packet_space_work(connection.packet_number_space(QuicEncryptionLevel::Application));
+    if (connection.has_path_send_work() || has_packet_space_work(connection.application_space())) {
+        return true;
+    }
+    const QuicPacketNumberSpace *initial = connection.find_packet_number_space(QuicEncryptionLevel::Initial);
+    if (initial != nullptr && has_packet_space_work(*initial)) {
+        return true;
+    }
+    const QuicPacketNumberSpace *handshake = connection.find_packet_number_space(QuicEncryptionLevel::Handshake);
+    return handshake != nullptr && has_packet_space_work(*handshake);
 }
 
 } // namespace fiber::quic

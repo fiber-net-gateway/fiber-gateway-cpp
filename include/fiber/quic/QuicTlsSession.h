@@ -35,7 +35,7 @@ struct QuicTransportParams;
 // The QUIC-side TLS driver (10 §8): one in-tree handshake engine per role,
 // run in its QUIC mode (TlsQuicCallbacks on the config). Records stay
 // plaintext forever — every traffic secret is exported to the QUIC layer via
-// quic_set_encryption_secret, outbound handshake messages land directly in
+// connection.install_encryption_secret, outbound handshake messages land directly in
 // CRYPTO frames, and the handshake tail is handed over through
 // take_quic_result() instead of a TlsConnectedState — at which point the
 // engine is released. After the handshake, app-level CRYPTO bytes feed the

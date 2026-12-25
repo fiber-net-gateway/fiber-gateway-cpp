@@ -80,7 +80,7 @@ QuicPacketProtectionKeys::QuicPacketProtectionKeys() noexcept { EVP_AEAD_CTX_zer
 QuicPacketProtectionKeys::QuicPacketProtectionKeys(QuicPacketProtectionKeys &&other) noexcept {
     if (other.aead_initialized) {
         std::memcpy(static_cast<void *>(&aead), &other.aead, sizeof(aead));
-        EVP_AEAD_CTX_zero(&other.aead);
+        OPENSSL_cleanse(&other.aead, sizeof(other.aead));
     } else {
         EVP_AEAD_CTX_zero(&aead);
     }
@@ -101,7 +101,7 @@ QuicPacketProtectionKeys &QuicPacketProtectionKeys::operator=(QuicPacketProtecti
     reset();
     if (other.aead_initialized) {
         std::memcpy(static_cast<void *>(&aead), &other.aead, sizeof(aead));
-        EVP_AEAD_CTX_zero(&other.aead);
+        OPENSSL_cleanse(&other.aead, sizeof(other.aead));
     }
     iv = other.iv;
     suite = other.suite;
@@ -135,363 +135,194 @@ void QuicHeaderProtectionKeys::reset() noexcept {
     ready = false;
 }
 
-void QuicTransientCryptoBlock::reset() noexcept {
+void QuicHandshakeCrypto::reset() noexcept {
     initial_read.reset();
     initial_write.reset();
     legacy_initial_read.reset();
     legacy_initial_version = 0;
-    early_read.reset();
-    early_write.reset();
+    early_key.reset();
+    early_is_write = false;
     handshake_read.reset();
     handshake_write.reset();
-    pool_next = nullptr;
+    initial_discarded = false;
 }
 
-bool QuicTransientCryptoBlock::empty() const noexcept {
-    return !initial_read.packet.ready && !initial_write.packet.ready && !legacy_initial_read.packet.ready &&
-           !early_read.packet.ready && !early_write.packet.ready && !handshake_read.packet.ready &&
-           !handshake_write.packet.ready;
+void QuicHandshakeCrypto::reset_initial_keys() noexcept {
+    initial_read.reset();
+    initial_write.reset();
+    initial_discarded = false;
 }
 
-QuicApplicationCrypto::~QuicApplicationCrypto() { reset(); }
-
-void QuicApplicationCrypto::reset() noexcept {
-    read_key.reset();
-    next_read_key.reset();
-    write_key.reset();
-    read_header.reset();
-    write_header.reset();
-    discard_previous_read();
-    OPENSSL_cleanse(read_secret.data(), read_secret.size());
-    OPENSSL_cleanse(next_read_secret.data(), next_read_secret.size());
-    OPENSSL_cleanse(write_secret.data(), write_secret.size());
-    read_secret_len = 0;
-    next_read_secret_len = 0;
-    write_secret_len = 0;
-}
-
-void QuicApplicationCrypto::discard_previous_read() noexcept {
-    delete previous_read_key;
-    previous_read_key = nullptr;
-}
-
-QuicPacketProtectionKeyView QuicApplicationCrypto::current_read() noexcept {
-    return {.packet = &read_key, .header = &read_header};
-}
-
-QuicPacketProtectionKeyView QuicApplicationCrypto::next_read() noexcept {
-    return {.packet = &next_read_key, .header = &read_header};
-}
-
-QuicPacketProtectionKeyView QuicApplicationCrypto::previous_read() noexcept {
-    return previous_read_key != nullptr
-                   ? QuicPacketProtectionKeyView{.packet = previous_read_key, .header = &read_header}
-                   : QuicPacketProtectionKeyView{};
-}
-
-QuicPacketProtectionKeyView QuicApplicationCrypto::current_write() noexcept {
-    return {.packet = &write_key, .header = &write_header};
-}
-
-QuicCryptoBlockPool::~QuicCryptoBlockPool() {
-    while (transient_free_ != nullptr) {
-        QuicTransientCryptoBlock *next = transient_free_->pool_next;
-        delete transient_free_;
-        transient_free_ = next;
-    }
-}
-
-QuicTransientCryptoBlock *QuicCryptoBlockPool::alloc_transient() noexcept {
-    QuicTransientCryptoBlock *block = transient_free_;
-    if (block != nullptr) {
-        transient_free_ = block->pool_next;
-        block->pool_next = nullptr;
-        --cached_blocks_;
-    } else {
-        block = new (std::nothrow) QuicTransientCryptoBlock();
-        if (block == nullptr) {
-            return nullptr;
-        }
-        ++allocation_misses_;
-    }
-    ++active_blocks_;
-    return block;
-}
-
-void QuicCryptoBlockPool::release(QuicTransientCryptoBlock *block) noexcept {
-    if (block == nullptr) {
-        return;
-    }
-    block->reset();
-    FIBER_ASSERT(active_blocks_ != 0);
-    --active_blocks_;
-    if (cached_blocks_ >= kQuicCryptoBlockPoolMaxCached) {
-        delete block;
-        return;
-    }
-    block->pool_next = transient_free_;
-    transient_free_ = block;
-    ++cached_blocks_;
-}
-
-QuicCryptoState::~QuicCryptoState() { reset(); }
-
-void QuicCryptoState::set_block_pool(QuicCryptoBlockPool *pool) noexcept {
-    FIBER_ASSERT(transient_ == nullptr);
-    pool_ = pool;
-}
-
-common::IoResult<void> QuicCryptoState::ensure_transient() noexcept {
-    if (transient_ != nullptr) {
-        return {};
-    }
-    transient_ = pool_ != nullptr ? pool_->alloc_transient() : new (std::nothrow) QuicTransientCryptoBlock();
-    if (transient_ == nullptr) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    return {};
-}
-
-void QuicCryptoState::release_transient() noexcept {
-    if (transient_ == nullptr) {
-        return;
-    }
-    if (pool_ != nullptr) {
-        pool_->release(transient_);
-    } else {
-        delete transient_;
-    }
-    transient_ = nullptr;
-}
-
-void QuicCryptoState::release_transient_if_empty() noexcept {
-    if (transient_ != nullptr && transient_->empty()) {
-        release_transient();
-    }
-}
-
-void QuicCryptoState::reset() noexcept {
-    release_transient();
-    application_.reset();
-    epoch_ = {};
-    initial_discarded_ = false;
-}
-
-common::IoResult<void> QuicCryptoState::reset_initial_keys() noexcept {
-    auto allocated = ensure_transient();
-    if (!allocated) {
-        return std::unexpected(allocated.error());
-    }
-    transient_->initial_read.reset();
-    transient_->initial_write.reset();
-    initial_discarded_ = false;
-    return {};
-}
-
-void QuicCryptoState::discard_level(QuicEncryptionLevel level) noexcept {
-    if (level == QuicEncryptionLevel::Application) {
-        application_.reset();
-        epoch_ = {};
-        return;
-    }
-    if (level == QuicEncryptionLevel::Initial) {
-        initial_discarded_ = true;
-        discard_legacy_initial();
-    }
-    if (transient_ == nullptr) {
-        return;
-    }
+void QuicHandshakeCrypto::discard_level(QuicEncryptionLevel level) noexcept {
     switch (level) {
         case QuicEncryptionLevel::Initial:
-            transient_->initial_read.reset();
-            transient_->initial_write.reset();
+            initial_discarded = true;
+            discard_legacy_initial();
+            initial_read.reset();
+            initial_write.reset();
             break;
         case QuicEncryptionLevel::EarlyData:
-            transient_->early_read.reset();
-            transient_->early_write.reset();
+            early_key.reset();
+            early_is_write = false;
             break;
         case QuicEncryptionLevel::Handshake:
-            transient_->handshake_read.reset();
-            transient_->handshake_write.reset();
+            handshake_read.reset();
+            handshake_write.reset();
             break;
         case QuicEncryptionLevel::Application:
             break;
     }
-    release_transient_if_empty();
 }
 
-void QuicCryptoState::discard_previous_application_read() noexcept {
-    application_.discard_previous_read();
-    epoch_.previous_discard_deadline = {};
-}
-
-common::IoResult<void> QuicCryptoState::promote_application_keys(const QuicVersionSpec &version) noexcept {
-    return quic_promote_application_keys(*this, version);
-}
-
-common::IoResult<void> QuicCryptoState::commit_application_key_promotion(QuicPacketProtectionKeys &&new_write_key,
-                                                                         const std::uint8_t *new_write_secret,
-                                                                         std::size_t new_write_secret_len) noexcept {
-    if (!application_.read_key.ready || !application_.next_read_key.ready || !new_write_key.ready ||
-        new_write_secret == nullptr || new_write_secret_len == 0 || new_write_secret_len > kQuicMaxSecretLength) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    if (application_.previous_read_key == nullptr) {
-        application_.previous_read_key = new (std::nothrow) QuicPacketProtectionKeys();
-        if (application_.previous_read_key == nullptr) {
-            return std::unexpected(common::IoErr::NoMem);
-        }
-    }
-    *application_.previous_read_key = std::move(application_.read_key);
-    application_.read_key = std::move(application_.next_read_key);
-    OPENSSL_cleanse(application_.read_secret.data(), application_.read_secret.size());
-    if (application_.next_read_secret_len != 0) {
-        std::memcpy(application_.read_secret.data(), application_.next_read_secret.data(),
-                    application_.next_read_secret_len);
-    }
-    application_.read_secret_len = application_.next_read_secret_len;
-    OPENSSL_cleanse(application_.next_read_secret.data(), application_.next_read_secret.size());
-    application_.next_read_secret_len = 0;
-
-    application_.write_key = std::move(new_write_key);
-    OPENSSL_cleanse(application_.write_secret.data(), application_.write_secret.size());
-    std::memcpy(application_.write_secret.data(), new_write_secret, new_write_secret_len);
-    application_.write_secret_len = static_cast<std::uint8_t>(new_write_secret_len);
-    return {};
-}
-
-void QuicCryptoState::set_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
-    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
-    OPENSSL_cleanse(application_.read_secret.data(), application_.read_secret.size());
-    if (secret_len != 0) {
-        std::memcpy(application_.read_secret.data(), secret, secret_len);
-    }
-    application_.read_secret_len = static_cast<std::uint8_t>(secret_len);
-}
-
-void QuicCryptoState::set_application_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
-    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
-    OPENSSL_cleanse(application_.write_secret.data(), application_.write_secret.size());
-    if (secret_len != 0) {
-        std::memcpy(application_.write_secret.data(), secret, secret_len);
-    }
-    application_.write_secret_len = static_cast<std::uint8_t>(secret_len);
-}
-
-void QuicCryptoState::set_next_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
-    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
-    OPENSSL_cleanse(application_.next_read_secret.data(), application_.next_read_secret.size());
-    if (secret_len != 0) {
-        std::memcpy(application_.next_read_secret.data(), secret, secret_len);
-    }
-    application_.next_read_secret_len = static_cast<std::uint8_t>(secret_len);
-}
-
-QuicPacketProtectionKeyView QuicCryptoState::initial_read() noexcept {
-    return transient_ != nullptr ? transient_->initial_read.view() : QuicPacketProtectionKeyView{};
-}
-
-QuicPacketProtectionKeyView QuicCryptoState::initial_write() noexcept {
-    return transient_ != nullptr ? transient_->initial_write.view() : QuicPacketProtectionKeyView{};
-}
-
-common::IoResult<void> QuicCryptoState::install_legacy_initial(QuicConnectionRole role,
-                                                               const QuicConnectionId &derivation_cid,
-                                                               const QuicVersionSpec &spec) noexcept {
+common::IoResult<void> QuicHandshakeCrypto::install_legacy_initial(QuicConnectionRole role,
+                                                                   const QuicConnectionId &derivation_cid,
+                                                                   const QuicVersionSpec &spec) noexcept {
     if (has_legacy_initial() || derivation_cid.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    auto allocated = ensure_transient();
-    if (!allocated) {
-        return std::unexpected(allocated.error());
-    }
     auto secrets = quic_derive_initial_secrets(spec, derivation_cid);
     if (!secrets) {
-        release_transient_if_empty();
         return std::unexpected(secrets.error());
     }
     // Read direction = the peer's writing secret.
     const std::array<std::uint8_t, kQuicInitialSecretLength> &peer_secret =
             role == QuicConnectionRole::Server ? secrets->client : secrets->server;
-    auto installed = quic_set_packet_protection_secret(transient_->legacy_initial_read.view(),
-                                                       QuicCryptoSuite::InitialAes128GcmSha256, peer_secret.data(),
-                                                       peer_secret.size(), spec);
+    auto installed =
+            quic_set_packet_protection_secret(legacy_initial_read.view(), QuicCryptoSuite::InitialAes128GcmSha256,
+                                              peer_secret.data(), peer_secret.size(), spec);
     if (!installed) {
-        release_transient_if_empty();
         return std::unexpected(installed.error());
     }
-    transient_->legacy_initial_version = spec.version;
+    legacy_initial_version = spec.version;
     return {};
 }
 
-void QuicCryptoState::discard_legacy_initial() noexcept {
-    if (transient_ == nullptr) {
-        return;
+void QuicHandshakeCrypto::discard_legacy_initial() noexcept {
+    legacy_initial_read.reset();
+    legacy_initial_version = 0;
+}
+
+bool QuicHandshakeCrypto::empty() const noexcept {
+    return !initial_read.packet.ready && !initial_write.packet.ready && !legacy_initial_read.packet.ready &&
+           !early_key.packet.ready && !handshake_read.packet.ready && !handshake_write.packet.ready;
+}
+
+QuicPacketProtectionKeyView QuicHandshakeCrypto::select_initial_read(std::uint32_t packet_version) noexcept {
+    if (has_legacy_initial() && packet_version == legacy_initial_version) {
+        return legacy_initial_read.view();
     }
-    transient_->legacy_initial_read.reset();
-    transient_->legacy_initial_version = 0;
-    release_transient_if_empty();
+    return initial_read.view();
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::legacy_initial_read() noexcept {
-    return has_legacy_initial() ? transient_->legacy_initial_read.view() : QuicPacketProtectionKeyView{};
-}
-
-QuicPacketProtectionKeyView QuicCryptoState::select_initial_read(std::uint32_t packet_version) noexcept {
-    if (has_legacy_initial() && packet_version == transient_->legacy_initial_version) {
-        return transient_->legacy_initial_read.view();
+QuicPacketProtectionKeyView QuicHandshakeCrypto::install_early_slot(bool write_secret) noexcept {
+    if (early_key.packet.ready && early_is_write != write_secret) {
+        return {};
     }
-    return initial_read();
+    early_is_write = write_secret;
+    return early_key.view();
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::early_read() noexcept {
-    return transient_ != nullptr ? transient_->early_read.view() : QuicPacketProtectionKeyView{};
+QuicApplicationCrypto::~QuicApplicationCrypto() { reset(); }
+
+void QuicApplicationCrypto::reset() noexcept {
+    read_key_.reset();
+    next_read_key_.reset();
+    write_key_.reset();
+    read_header_.reset();
+    write_header_.reset();
+    discard_previous_read();
+    OPENSSL_cleanse(read_secret_.data(), read_secret_.size());
+    OPENSSL_cleanse(write_secret_.data(), write_secret_.size());
+    read_secret_len_ = 0;
+    write_secret_len_ = 0;
+    epoch_ = {};
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::early_write() noexcept {
-    return transient_ != nullptr ? transient_->early_write.view() : QuicPacketProtectionKeyView{};
+void QuicApplicationCrypto::discard_previous_read() noexcept {
+    previous_read_key_.reset();
+    epoch_.previous_discard_deadline = {};
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::handshake_read() noexcept {
-    return transient_ != nullptr ? transient_->handshake_read.view() : QuicPacketProtectionKeyView{};
+common::IoResult<void> QuicApplicationCrypto::promote_keys(const QuicVersionSpec &version) noexcept {
+    return quic_promote_application_keys(*this, version);
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::handshake_write() noexcept {
-    return transient_ != nullptr ? transient_->handshake_write.view() : QuicPacketProtectionKeyView{};
+common::IoResult<void> QuicApplicationCrypto::commit_promotion(QuicPacketProtectionKeys &&new_write_key,
+                                                               const std::uint8_t *new_write_secret,
+                                                               std::size_t new_write_secret_len) noexcept {
+    if (!read_key_.ready || !next_read_key_.ready || !new_write_key.ready || new_write_secret == nullptr ||
+        new_write_secret_len == 0 || new_write_secret_len > kQuicMaxSecretLength) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (!previous_read_key_) {
+        previous_read_key_.reset(new (std::nothrow) QuicPacketProtectionKeys());
+        if (!previous_read_key_) {
+            return std::unexpected(common::IoErr::NoMem);
+        }
+    }
+    *previous_read_key_ = std::move(read_key_);
+    read_key_ = std::move(next_read_key_);
+
+    write_key_ = std::move(new_write_key);
+    OPENSSL_cleanse(write_secret_.data(), write_secret_.size());
+    std::memcpy(write_secret_.data(), new_write_secret, new_write_secret_len);
+    write_secret_len_ = static_cast<std::uint8_t>(new_write_secret_len);
+    return {};
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::handshake_write() const noexcept {
-    return transient_ != nullptr ? transient_->handshake_write.view() : QuicPacketProtectionKeyView{};
+void QuicApplicationCrypto::set_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
+    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
+    OPENSSL_cleanse(read_secret_.data(), read_secret_.size());
+    if (secret_len != 0) {
+        std::memcpy(read_secret_.data(), secret, secret_len);
+    }
+    read_secret_len_ = static_cast<std::uint8_t>(secret_len);
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::application_read() noexcept { return application_.current_read(); }
-
-QuicPacketProtectionKeyView QuicCryptoState::application_write() noexcept { return application_.current_write(); }
-
-QuicPacketProtectionKeyView QuicCryptoState::next_application_read() noexcept { return application_.next_read(); }
-
-QuicPacketProtectionKeyView QuicCryptoState::previous_application_read() noexcept {
-    return application_.previous_read();
+void QuicApplicationCrypto::set_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
+    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
+    OPENSSL_cleanse(write_secret_.data(), write_secret_.size());
+    if (secret_len != 0) {
+        std::memcpy(write_secret_.data(), secret, secret_len);
+    }
+    write_secret_len_ = static_cast<std::uint8_t>(secret_len);
 }
 
-QuicPacketProtectionKeyView QuicCryptoState::application_read(QuicReadKeyEpoch epoch) noexcept {
+QuicPacketProtectionKeyView QuicApplicationCrypto::read() noexcept {
+    return {.packet = &read_key_, .header = &read_header_};
+}
+
+QuicPacketProtectionKeyView QuicApplicationCrypto::write() noexcept {
+    return {.packet = &write_key_, .header = &write_header_};
+}
+
+QuicPacketProtectionKeyView QuicApplicationCrypto::next_read() noexcept {
+    return {.packet = &next_read_key_, .header = &read_header_};
+}
+
+QuicPacketProtectionKeyView QuicApplicationCrypto::previous_read() noexcept {
+    return previous_read_key_ != nullptr
+                   ? QuicPacketProtectionKeyView{.packet = previous_read_key_.get(), .header = &read_header_}
+                   : QuicPacketProtectionKeyView{};
+}
+
+QuicPacketProtectionKeyView QuicApplicationCrypto::read(QuicReadKeyEpoch epoch) noexcept {
     switch (epoch) {
         case QuicReadKeyEpoch::Previous:
-            return previous_application_read();
+            return previous_read();
         case QuicReadKeyEpoch::Current:
-            return application_read();
+            return read();
         case QuicReadKeyEpoch::Next:
-            return next_application_read();
+            return next_read();
     }
     return {};
 }
 
-QuicReadKeyEpoch QuicCryptoState::select_application_read_epoch(bool wire_phase,
-                                                                std::uint64_t packet_number) const noexcept {
+QuicReadKeyEpoch QuicApplicationCrypto::select_read_epoch(bool wire_phase, std::uint64_t packet_number) const noexcept {
     if (wire_phase == epoch_.phase) {
         return QuicReadKeyEpoch::Current;
     }
-    if (application_.previous_read_key != nullptr && application_.previous_read_key->ready &&
+    if (previous_read_key_ != nullptr && previous_read_key_->ready &&
         (epoch_.current_read_lowest_pn == kUnsetPacketNumber || packet_number < epoch_.current_read_lowest_pn)) {
         return QuicReadKeyEpoch::Previous;
     }
@@ -517,7 +348,6 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     options_(options), endpoint_(endpoint), loop_(endpoint.loop_),
     next_local_bidi_stream_id_(initial_stream_id(options.role, QuicStreamType::Bidirectional)),
     next_local_uni_stream_id_(initial_stream_id(options.role, QuicStreamType::Unidirectional)) {
-    crypto_.set_block_pool(&endpoint_.crypto_block_pool_);
     destroy_owner_ = options_.destroy_owner;
     on_destroy_ = options_.on_destroy;
     // The wire version is fixed for this connection's lifetime (feature/
@@ -559,7 +389,6 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     if (options_.initial_destination_connection_id.empty()) {
         options_.initial_destination_connection_id = options_.original_destination_connection_id;
     }
-    current_initial_destination_connection_id_ = options_.initial_destination_connection_id;
     local_cids_[0].endpoint_index.cid_key = options_.local_connection_id;
     local_cids_[0].sequence_number = 0;
     local_cids_[0].used = true;
@@ -586,15 +415,9 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     recv_data_limit_ = options_.recv_flow.conn_recv_limit;
     FIBER_ASSERT(options_.role == QuicConnectionRole::Server || options_.server_tls == nullptr);
     QuicOutputFramePool &frame_pool = endpoint_.output_frame_pool_;
-    packet_number_spaces_[0].reset(QuicEncryptionLevel::Initial);
-    packet_number_spaces_[0].set_frame_pool(frame_pool);
-    packet_number_spaces_[0].crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
-    packet_number_spaces_[1].reset(QuicEncryptionLevel::Handshake);
-    packet_number_spaces_[1].set_frame_pool(frame_pool);
-    packet_number_spaces_[1].crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
-    packet_number_spaces_[2].reset(QuicEncryptionLevel::Application);
-    packet_number_spaces_[2].set_frame_pool(frame_pool);
-    packet_number_spaces_[2].crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
+    application_space_.reset(QuicEncryptionLevel::Application);
+    application_space_.set_frame_pool(frame_pool);
+    application_space_.crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
     quic_congestion_init(congestion_, QuicTime{0});
     quic_rtt_init(rtt_);
 
@@ -711,19 +534,77 @@ bool QuicConnection::early_data_enabled() const noexcept {
     return options_.server_tls != nullptr && options_.server_tls->enable_early_data;
 }
 
+common::IoResult<QuicHandshakeState *> QuicConnection::ensure_handshake_state() noexcept {
+    if (handshake_ != nullptr) {
+        return handshake_.get();
+    }
+    std::unique_ptr<QuicHandshakeState> state(new (std::nothrow) QuicHandshakeState());
+    if (!state) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    QuicOutputFramePool &frame_pool = endpoint_.output_frame_pool_;
+    state->initial_space.reset(QuicEncryptionLevel::Initial);
+    state->initial_space.set_frame_pool(frame_pool);
+    state->initial_space.crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
+    state->handshake_space.reset(QuicEncryptionLevel::Handshake);
+    state->handshake_space.set_frame_pool(frame_pool);
+    state->handshake_space.crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
+    state->current_initial_destination_connection_id = options_.initial_destination_connection_id;
+    state->crypto.initial_discarded = initial_discarded_;
+    state->handshake_discarded = handshake_discarded_;
+    handshake_ = std::move(state);
+    return handshake_.get();
+}
+
+void QuicConnection::release_handshake_state_immediately() noexcept {
+    if (handshake_ == nullptr) {
+        return;
+    }
+    clear_packet_space_frames_for_detach(handshake_->initial_space);
+    clear_packet_space_frames_for_detach(handshake_->handshake_space);
+    handshake_.reset();
+}
+
+const QuicConnectionId &QuicConnection::current_initial_destination_connection_id() const noexcept {
+    if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
+        return handshake->current_initial_destination_connection_id;
+    }
+    return options_.initial_destination_connection_id;
+}
+
+const QuicConnectionId &QuicConnection::server_initial_source_connection_id() const noexcept {
+    static const QuicConnectionId kEmptyCid{};
+    if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
+        return handshake->server_initial_source_connection_id;
+    }
+    return has_server_initial_source_connection_id_ ? options_.remote_connection_id : kEmptyCid;
+}
+
+const mem::IoBuf &QuicConnection::initial_token() const noexcept {
+    static const mem::IoBuf kEmptyToken{};
+    if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
+        return handshake->initial_token;
+    }
+    return kEmptyToken;
+}
+
 common::IoResult<void> QuicConnection::remember_peer_transport(const QuicTransportSettings &remembered) noexcept {
     if (role() != QuicConnectionRole::Client || state_ != QuicConnectionState::Init || early_data_attempted_) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    remembered_peer_transport_ = remembered;
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    (*hs)->remembered_peer_transport = remembered;
     peer_transport_.params = remembered;
     peer_max_data_ = remembered.initial_max_data;
     options_.max_local_bidirectional_streams = std::min(remembered.initial_max_streams_bidi, kQuicMaxStreamLimit);
     options_.max_local_unidirectional_streams = std::min(remembered.initial_max_streams_uni, kQuicMaxStreamLimit);
     early_data_attempted_ = true;
-    early_next_local_bidi_stream_id_ = next_local_bidi_stream_id_;
-    early_next_local_uni_stream_id_ = next_local_uni_stream_id_;
-    early_peer_data_reserved_ = peer_data_reserved_;
+    (*hs)->early_next_local_bidi_stream_id = next_local_bidi_stream_id_;
+    (*hs)->early_next_local_uni_stream_id = next_local_uni_stream_id_;
+    (*hs)->early_peer_data_reserved = peer_data_reserved_;
     return {};
 }
 
@@ -858,10 +739,10 @@ common::IoResult<void> QuicConnection::mark_established() noexcept {
 }
 
 void QuicConnection::confirm_handshake() noexcept {
-    if (crypto_.epoch().handshake_confirmed) {
+    if (app_crypto_.epoch().handshake_confirmed) {
         return;
     }
-    crypto_.epoch().handshake_confirmed = true;
+    app_crypto_.epoch().handshake_confirmed = true;
     handshake_gate_.notify();
     auto preferred = start_preferred_path_validation();
     if (!preferred) {
@@ -892,13 +773,16 @@ bool QuicConnection::queue_close_frame_for_level(QuicEncryptionLevel level) noex
     if (!can_queue_frame()) {
         return false;
     }
-    QuicPacketNumberSpace &space = packet_number_space(level);
-    const auto keys = quic_packet_keys(crypto_, level, /*write_keys=*/true);
+    QuicPacketNumberSpace *space = find_packet_number_space(level);
+    if (space == nullptr) {
+        return false;
+    }
+    const auto keys = packet_keys(level, /*write_keys=*/true);
     if (!keys.ready()) {
         return false;
     }
 
-    QuicOutputFrame *frame = space.alloc_frame();
+    QuicOutputFrame *frame = space->alloc_frame();
     if (frame == nullptr) {
         return false;
     }
@@ -921,7 +805,7 @@ bool QuicConnection::queue_close_frame_for_level(QuicEncryptionLevel level) noex
     frame->ignore_congestion = true;
     frame->ignore_loss = true;
 
-    space.pending_frames.push_back(*frame);
+    space->pending_frames.push_back(*frame);
     return true;
 }
 
@@ -946,13 +830,16 @@ void QuicConnection::enqueue_close_frames_all_levels() noexcept {
 
 void QuicConnection::clear_pending_frames_all_levels() noexcept {
     for (QuicEncryptionLevel level: kCloseLevels) {
-        QuicPacketNumberSpace &space = packet_number_space(level);
-        while (QuicOutputFrame *frame = space.pending_frames.pop_front()) {
-            space.release_frame(*frame);
+        QuicPacketNumberSpace *space = find_packet_number_space(level);
+        if (space == nullptr) {
+            continue;
         }
-        space.send_ack = false;
-        space.send_ack_count = 0;
-        space.pending_ack = kUnsetPacketNumber;
+        while (QuicOutputFrame *frame = space->pending_frames.pop_front()) {
+            space->release_frame(*frame);
+        }
+        space->send_ack = false;
+        space->send_ack_count = 0;
+        space->pending_ack = kUnsetPacketNumber;
     }
 
     for (QuicPath &path: path_manager_.paths()) {
@@ -997,9 +884,8 @@ void QuicConnection::clear_frames_for_detach() noexcept {
         }
     }
 
-    for (QuicPacketNumberSpace &space: packet_number_spaces_) {
-        clear_packet_space_frames_for_detach(space);
-    }
+    release_handshake_state_immediately();
+    clear_packet_space_frames_for_detach(application_space_);
 }
 
 void QuicConnection::close(QuicErrorCode error, std::uint64_t frame_type) noexcept {
@@ -1221,6 +1107,8 @@ void QuicConnection::enter_draining(QuicCloseInfo info) noexcept {
     }
 #endif
     clear_pending_frames_all_levels();
+    release_handshake_state_immediately();
+    app_crypto_.discard_previous_read();
     close_all_streams();
 
     if (active_timer_loop() != nullptr) {
@@ -1289,13 +1177,16 @@ void QuicConnection::requeue_close_frame(QuicEncryptionLevel level) noexcept {
     }
 
     // Clear any existing CC frame on this level first (N + 1 duplicates)
-    QuicPacketNumberSpace &space = packet_number_space(level);
-    QuicOutputFrame *existing = space.pending_frames.front();
+    QuicPacketNumberSpace *space = find_packet_number_space(level);
+    if (space == nullptr) {
+        return;
+    }
+    QuicOutputFrame *existing = space->pending_frames.front();
     while (existing != nullptr) {
-        QuicOutputFrame *next = space.pending_frames.next_of(*existing);
+        QuicOutputFrame *next = space->pending_frames.next_of(*existing);
         if (existing->type == QuicFrameType::ConnectionClose || existing->type == QuicFrameType::ConnectionCloseApp) {
-            space.pending_frames.erase(*existing);
-            space.release_frame(*existing);
+            space->pending_frames.erase(*existing);
+            space->release_frame(*existing);
         }
         existing = next;
     }
@@ -1376,8 +1267,8 @@ void QuicConnection::arm_close_timer() noexcept {
     cancel_pacing_timer();
     path_manager_.cancel_validation_timer();
 
-    QuicTime pto = quic_pto(rtt_, peer_transport_.params.max_ack_delay, crypto_.application_write_ready(),
-                            handshake_confirmed());
+    QuicTime pto =
+            quic_pto(rtt_, peer_transport_.params.max_ack_delay, app_crypto_.write_ready(), handshake_confirmed());
     if (pto <= QuicTime{0}) {
         pto = QuicTime{1};
     }
@@ -1412,12 +1303,12 @@ void QuicConnection::arm_close_timer_immediate() noexcept {
 }
 
 common::IoResult<void> QuicConnection::prepare_application_packet_encryption() noexcept {
-    auto keys = crypto_.application_write();
+    auto keys = app_crypto_.write();
     if (!keys.ready()) {
         return std::unexpected(common::IoErr::NotFound);
     }
 
-    QuicKeyEpochState &epoch = crypto_.epoch();
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
     const std::uint64_t limit = quic_confidentiality_limit(keys.packet->suite);
     constexpr std::uint64_t kUpdateMargin = 1024;
     const std::uint64_t update_at = limit > kUpdateMargin ? limit - kUpdateMargin : limit;
@@ -1426,10 +1317,10 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
     }
 
     const auto now = loop_.now();
-    if (epoch.handshake_confirmed && epoch.current_write_acked && crypto_.next_application_keys_ready() &&
+    if (epoch.handshake_confirmed && epoch.current_write_acked && app_crypto_.next_keys_ready() &&
         (epoch.next_update_not_before == std::chrono::steady_clock::time_point{} ||
          now >= epoch.next_update_not_before)) {
-        auto promoted = crypto_.promote_application_keys(version_spec());
+        auto promoted = app_crypto_.promote_keys(version_spec());
         if (!promoted) {
             close(QuicErrorCode::InternalError);
             return std::unexpected(promoted.error());
@@ -1444,7 +1335,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
         epoch.next_update_not_before = {};
         epoch.current_write_acked = false;
         epoch.pending_key_update = false;
-        auto derived = quic_derive_next_read_key(crypto_, version_spec());
+        auto derived = quic_derive_next_read_key(app_crypto_, version_spec());
         if (!derived) {
             close(QuicErrorCode::InternalError);
             return std::unexpected(derived.error());
@@ -1469,7 +1360,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
 
 common::IoResult<void> QuicConnection::request_key_update() noexcept {
     assert_loop_affinity();
-    QuicKeyEpochState &epoch = crypto_.epoch();
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
     if (!epoch.handshake_confirmed || terminal_closing()) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -1482,7 +1373,7 @@ common::IoResult<void> QuicConnection::request_key_update() noexcept {
 }
 
 void QuicConnection::on_application_packet_encrypted(std::uint64_t packet_number) noexcept {
-    QuicKeyEpochState &epoch = crypto_.epoch();
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
     if (epoch.current_write_first_pn == kUnsetPacketNumber) {
         epoch.current_write_first_pn = packet_number;
     }
@@ -1493,7 +1384,7 @@ void QuicConnection::on_application_packet_encrypted(std::uint64_t packet_number
 
 void QuicConnection::on_application_packet_acked(std::uint64_t largest_acked,
                                                  std::chrono::steady_clock::time_point now) noexcept {
-    QuicKeyEpochState &epoch = crypto_.epoch();
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
     if (epoch.current_write_acked || epoch.current_write_first_pn == kUnsetPacketNumber ||
         largest_acked < epoch.current_write_first_pn) {
         return;
@@ -1505,13 +1396,13 @@ void QuicConnection::on_application_packet_acked(std::uint64_t largest_acked,
 }
 
 common::IoResult<void> QuicConnection::apply_peer_key_update(std::uint64_t packet_number) noexcept {
-    QuicKeyEpochState &epoch = crypto_.epoch();
-    if (!epoch.handshake_confirmed || !crypto_.next_application_keys_ready()) {
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
+    if (!epoch.handshake_confirmed || !app_crypto_.next_keys_ready()) {
         close(QuicErrorCode::KeyUpdateError);
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto promoted = crypto_.promote_application_keys(version_spec());
+    auto promoted = app_crypto_.promote_keys(version_spec());
     if (!promoted) {
         close(QuicErrorCode::InternalError);
         return std::unexpected(promoted.error());
@@ -1525,7 +1416,7 @@ common::IoResult<void> QuicConnection::apply_peer_key_update(std::uint64_t packe
     epoch.previous_discard_deadline = {};
     epoch.next_update_not_before = {};
     epoch.current_write_acked = false;
-    auto derived = quic_derive_next_read_key(crypto_, version_spec());
+    auto derived = quic_derive_next_read_key(app_crypto_, version_spec());
     if (!derived) {
         close(QuicErrorCode::InternalError);
         return std::unexpected(derived.error());
@@ -1547,22 +1438,22 @@ void QuicConnection::on_application_packet_authenticated(QuicReadKeyEpoch epoch,
     if (epoch != QuicReadKeyEpoch::Current) {
         return;
     }
-    QuicKeyEpochState &state = crypto_.epoch();
+    QuicKeyEpochState &state = app_crypto_.epoch();
     state.current_read_lowest_pn = state.current_read_lowest_pn == kUnsetPacketNumber
                                            ? packet_number
                                            : std::min(state.current_read_lowest_pn, packet_number);
-    if (crypto_.previous_application_keys_ready() &&
+    if (app_crypto_.previous_keys_ready() &&
         state.previous_discard_deadline == std::chrono::steady_clock::time_point{}) {
         arm_key_update_discard_timer();
     }
 }
 
 bool QuicConnection::record_application_authentication_failure() noexcept {
-    QuicKeyEpochState &epoch = crypto_.epoch();
+    QuicKeyEpochState &epoch = app_crypto_.epoch();
     if (epoch.authentication_failures != UINT64_MAX) {
         ++epoch.authentication_failures;
     }
-    const auto keys = crypto_.application_read();
+    const auto keys = app_crypto_.read();
     if (keys.packet != nullptr && epoch.authentication_failures >= quic_integrity_limit(keys.packet->suite)) {
         close(QuicErrorCode::AeadLimitReached);
         return false;
@@ -1611,7 +1502,7 @@ void QuicConnection::arm_keepalive_timer() noexcept {
     if (keepalive_timer_entry_.is_in_heap()) {
         loop_.cancel<QuicConnection, &QuicConnection::keepalive_timer_entry_>(*this);
     }
-    if (state_ != QuicConnectionState::Established || !crypto_.application_write().ready()) {
+    if (state_ != QuicConnectionState::Established || !app_crypto_.write_ready()) {
         return;
     }
 
@@ -1760,7 +1651,7 @@ void QuicConnection::arm_key_update_discard_timer() noexcept {
     if (key_update_discard_timer_entry_.is_in_heap()) {
         loop_.cancel<QuicConnection, &QuicConnection::key_update_discard_timer_entry_>(*this);
     }
-    if (closing() || !crypto_.previous_application_keys_ready()) {
+    if (closing() || !app_crypto_.previous_keys_ready()) {
         return;
     }
     // RFC 9001 §6.5: retain old keys for at least three times the PTO so that
@@ -1768,9 +1659,9 @@ void QuicConnection::arm_key_update_discard_timer() noexcept {
     const QuicTime pto = quic_pto(rtt_, std::chrono::duration_cast<QuicTime>(peer_transport_.params.max_ack_delay),
                                   true, state_ == QuicConnectionState::Established);
     const QuicTime delay = pto * 3;
-    crypto_.epoch().previous_discard_deadline = loop_.now() + delay;
+    app_crypto_.epoch().previous_discard_deadline = loop_.now() + delay;
     loop_.post_at<QuicConnection, &QuicConnection::key_update_discard_timer_entry_,
-                  &QuicConnection::on_key_update_discard_timer>(crypto_.epoch().previous_discard_deadline, *this);
+                  &QuicConnection::on_key_update_discard_timer>(app_crypto_.epoch().previous_discard_deadline, *this);
 }
 
 void QuicConnection::cancel_key_update_discard_timer() noexcept {
@@ -1780,7 +1671,7 @@ void QuicConnection::cancel_key_update_discard_timer() noexcept {
     if (key_update_discard_timer_entry_.is_in_heap()) {
         loop_.cancel<QuicConnection, &QuicConnection::key_update_discard_timer_entry_>(*this);
     }
-    crypto_.epoch().previous_discard_deadline = {};
+    app_crypto_.epoch().previous_discard_deadline = {};
 }
 
 void QuicConnection::cancel_all_timers() noexcept {
@@ -1820,16 +1711,16 @@ void QuicConnection::on_key_update_discard_timer(QuicConnection *connection) noe
         return;
     }
 #if FIBER_ENABLE_QLOG
-    const bool had_previous = connection->crypto_.previous_application_keys_ready();
+    const bool had_previous = connection->app_crypto_.previous_keys_ready();
 #endif
-    connection->crypto_.discard_previous_application_read();
+    connection->app_crypto_.discard_previous_read();
 #if FIBER_ENABLE_QLOG
     if (had_previous && connection->qlog_ != nullptr) {
         const QuicQlogKeyType peer_key = connection->options_.role == QuicConnectionRole::Server
                                                  ? QuicQlogKeyType::Client1RttSecret
                                                  : QuicQlogKeyType::Server1RttSecret;
         const std::uint64_t discarded_gen =
-                connection->crypto_.epoch().generation > 0 ? connection->crypto_.epoch().generation - 1 : 0;
+                connection->app_crypto_.epoch().generation > 0 ? connection->app_crypto_.epoch().generation - 1 : 0;
         (void) connection->qlog_->emit_key_discarded(connection->loop_.now(), peer_key, discarded_gen,
                                                      QuicQlogKeyTrigger::RemoteUpdate);
     }
@@ -1845,7 +1736,7 @@ void QuicConnection::on_ack_timer(QuicConnection *connection) noexcept {
         return;
     }
 
-    const QuicPacketNumberSpace &space = connection->packet_number_space(QuicEncryptionLevel::Application);
+    const QuicPacketNumberSpace &space = connection->application_space_;
     if (space.send_ack && space.pending_ack != kUnsetPacketNumber) {
         connection->schedule_send();
     }
@@ -1914,7 +1805,7 @@ void QuicConnection::on_close_timer(QuicConnection *connection) noexcept {
 
 void QuicConnection::on_keepalive_timer(QuicConnection *connection) noexcept {
     if (connection == nullptr || connection->state_ != QuicConnectionState::Established ||
-        !connection->crypto_.application_write().ready()) {
+        !connection->app_crypto_.write_ready()) {
         return;
     }
     FIBER_ASSERT(connection->loop_.in_loop());
@@ -2515,12 +2406,118 @@ QuicStreamType QuicConnection::stream_type(std::uint64_t stream_id) noexcept {
     return is_bidirectional_stream(stream_id) ? QuicStreamType::Bidirectional : QuicStreamType::Unidirectional;
 }
 
-QuicPacketNumberSpace &QuicConnection::packet_number_space(QuicEncryptionLevel level) noexcept {
-    return packet_number_spaces_[packet_number_space_index(level)];
+QuicPacketNumberSpace *QuicConnection::find_packet_number_space(QuicEncryptionLevel level) noexcept {
+    switch (level) {
+        case QuicEncryptionLevel::Initial:
+            return (handshake_ != nullptr && !initial_discarded_) ? &handshake_->initial_space : nullptr;
+        case QuicEncryptionLevel::Handshake:
+            return (handshake_ != nullptr && !handshake_discarded_) ? &handshake_->handshake_space : nullptr;
+        case QuicEncryptionLevel::EarlyData:
+        case QuicEncryptionLevel::Application:
+            return &application_space_;
+    }
+    return &application_space_;
 }
 
-const QuicPacketNumberSpace &QuicConnection::packet_number_space(QuicEncryptionLevel level) const noexcept {
-    return packet_number_spaces_[packet_number_space_index(level)];
+const QuicPacketNumberSpace *QuicConnection::find_packet_number_space(QuicEncryptionLevel level) const noexcept {
+    switch (level) {
+        case QuicEncryptionLevel::Initial:
+            return (handshake_ != nullptr && !initial_discarded_) ? &handshake_->initial_space : nullptr;
+        case QuicEncryptionLevel::Handshake:
+            return (handshake_ != nullptr && !handshake_discarded_) ? &handshake_->handshake_space : nullptr;
+        case QuicEncryptionLevel::EarlyData:
+        case QuicEncryptionLevel::Application:
+            return &application_space_;
+    }
+    return &application_space_;
+}
+
+common::IoResult<QuicPacketNumberSpace *>
+QuicConnection::ensure_packet_number_space(QuicEncryptionLevel level) noexcept {
+    if (level == QuicEncryptionLevel::Application || level == QuicEncryptionLevel::EarlyData) {
+        return &application_space_;
+    }
+    if (level == QuicEncryptionLevel::Initial && initial_discarded_) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    if (level == QuicEncryptionLevel::Handshake && handshake_discarded_) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    return level == QuicEncryptionLevel::Initial ? &(*hs)->initial_space : &(*hs)->handshake_space;
+}
+
+QuicPacketProtectionKeyView QuicConnection::packet_keys(QuicEncryptionLevel level, bool write_keys) noexcept {
+    if (level == QuicEncryptionLevel::Application) {
+        return write_keys ? app_crypto_.write() : app_crypto_.read();
+    }
+    if (handshake_ == nullptr) {
+        return {};
+    }
+    return quic_handshake_packet_keys(handshake_->crypto, level, write_keys);
+}
+
+QuicPacketProtectionKeyView QuicConnection::select_initial_read_keys(std::uint32_t packet_version) noexcept {
+    if (handshake_ == nullptr) {
+        return {};
+    }
+    return handshake_->crypto.select_initial_read(packet_version);
+}
+
+common::IoResult<void> QuicConnection::install_encryption_secret(QuicEncryptionLevel level, bool write_secret,
+                                                                 QuicCryptoSuite suite, const std::uint8_t *secret,
+                                                                 std::size_t secret_len) noexcept {
+    if (level == QuicEncryptionLevel::Initial) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (level == QuicEncryptionLevel::Application) {
+        return quic_set_application_secret(app_crypto_, write_secret, suite, secret, secret_len, version_spec());
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    return quic_set_handshake_secret((*hs)->crypto, level, write_secret, suite, secret, secret_len, version_spec());
+}
+
+void QuicConnection::discard_encryption_level(QuicEncryptionLevel level) noexcept {
+    if (level == QuicEncryptionLevel::Application) {
+        app_crypto_.reset();
+        return;
+    }
+    if (level == QuicEncryptionLevel::Initial) {
+        initial_discarded_ = true;
+    }
+    if (handshake_ == nullptr) {
+        return;
+    }
+    if (level == QuicEncryptionLevel::Initial) {
+        handshake_->initial_token = {};
+    }
+    handshake_->crypto.discard_level(level);
+}
+
+void QuicConnection::mark_packet_number_space_discarded(QuicEncryptionLevel level) noexcept {
+    if (level == QuicEncryptionLevel::Initial) {
+        initial_discarded_ = true;
+        if (handshake_ != nullptr) {
+            handshake_->initial_token = {};
+        }
+    } else if (level == QuicEncryptionLevel::Handshake) {
+        handshake_discarded_ = true;
+        if (handshake_ != nullptr) {
+            handshake_->handshake_discarded = true;
+        }
+    }
+}
+
+void QuicConnection::maybe_release_handshake_state() noexcept {
+    if (handshake_ != nullptr && initial_discarded_ && handshake_discarded_ && handshake_->crypto.empty()) {
+        release_handshake_state_immediately();
+    }
 }
 
 const QuicVersionSpec &QuicConnection::version_spec() const noexcept {
@@ -2547,10 +2544,14 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
     // first flight arrives (Handshaking is published later in its flow); a
     // client is Handshaking from start_handshake on.
     FIBER_ASSERT(state_ == QuicConnectionState::Init || state_ == QuicConnectionState::Handshaking);
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
     // RFC 9001 §5.2: Initial secrets derive from the client's ORIGINAL DCID
     // and are Retry-invariant — both roles, both epochs, the same CID.
     const QuicConnectionId &derivation_cid = options_.original_destination_connection_id;
-    auto stashed = crypto_.install_legacy_initial(options_.role, derivation_cid, version_spec());
+    auto stashed = (*hs)->crypto.install_legacy_initial(options_.role, derivation_cid, version_spec());
     if (!stashed) {
         return std::unexpected(stashed.error());
     }
@@ -2568,9 +2569,9 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
         // frames are discarded there); the server's 0-RTT rejection makes
         // the application retransmit at 1-RTT.
 #if FIBER_ENABLE_QLOG
-        const bool had_early = crypto_.early_write_ready();
+        const bool had_early = early_write_ready();
 #endif
-        crypto_.discard_level(QuicEncryptionLevel::EarlyData);
+        discard_encryption_level(QuicEncryptionLevel::EarlyData);
 #if FIBER_ENABLE_QLOG
         if (had_early && qlog_ != nullptr) {
             (void) qlog_->emit_key_discarded(loop_.now(), QuicQlogKeyType::Client0RttSecret, 0,
@@ -2599,7 +2600,14 @@ std::span<const std::uint32_t> QuicConnection::version_preference() const noexce
 }
 
 common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionId &original_dcid) noexcept {
-    auto res = quic_init_initial_crypto(crypto_, options_.role, original_dcid, version_spec());
+    if (initial_discarded_) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    auto res = quic_init_initial_crypto((*hs)->crypto, options_.role, original_dcid, version_spec());
 #if FIBER_ENABLE_QLOG
     if (res && qlog_ != nullptr) {
         const auto now = loop_.now();
@@ -2611,7 +2619,14 @@ common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionI
 }
 
 common::IoResult<void> QuicConnection::reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept {
-    auto res = quic_reinit_initial_crypto(crypto_, options_.role, destination_cid, version_spec());
+    if (initial_discarded_) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    auto res = quic_reinit_initial_crypto((*hs)->crypto, options_.role, destination_cid, version_spec());
 #if FIBER_ENABLE_QLOG
     if (res && qlog_ != nullptr) {
         const auto now = loop_.now();
@@ -2628,8 +2643,14 @@ common::IoResult<void> QuicConnection::set_initial_token(const std::uint8_t *tok
         return std::unexpected(common::IoErr::Invalid);
     }
     if (token_len == 0) {
-        initial_token_ = {};
+        if (handshake_ != nullptr) {
+            handshake_->initial_token = {};
+        }
         return {};
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
     }
     mem::IoBuf owned = mem::IoBuf::allocate(token_len);
     if (!owned) {
@@ -2637,7 +2658,7 @@ common::IoResult<void> QuicConnection::set_initial_token(const std::uint8_t *tok
     }
     std::memcpy(owned.writable_data(), token, token_len);
     owned.commit(token_len);
-    initial_token_.swap(owned);
+    (*hs)->initial_token.swap(owned);
     return {};
 }
 
@@ -2663,40 +2684,41 @@ void QuicConnection::reset_after_retry() noexcept {
     pto_count_ = 0;
     loss_timer_mode_ = QuicLossTimerMode::None;
 
-    QuicPacketNumberSpace &space = packet_number_space(QuicEncryptionLevel::Initial);
-    QuicOutputFrameList retransmit{};
-    auto recover = [&](QuicOutputFrameList &queue) noexcept {
-        while (QuicOutputFrame *frame = queue.pop_front()) {
-            frame->packet_number = 0;
-            frame->packet_len = 0;
-            frame->send_time = QuicTime{0};
-            frame->packet_ack_eliciting = false;
-            frame->packet_ecn = net::UdpEcn::Unspecified;
-            frame->packet_path_seqnum = kQuicNoPathSeqnum;
-            frame->packet_ecn_validation_probe = false;
-            if (quic_output_frame_retransmittable_on_loss(frame->type)) {
-                frame->path = nullptr;
-                retransmit.push_back(*frame);
-            } else {
-                space.release_frame(*frame);
+    if (QuicPacketNumberSpace *space = find_packet_number_space(QuicEncryptionLevel::Initial); space != nullptr) {
+        QuicOutputFrameList retransmit{};
+        auto recover = [&](QuicOutputFrameList &queue) noexcept {
+            while (QuicOutputFrame *frame = queue.pop_front()) {
+                frame->packet_number = 0;
+                frame->packet_len = 0;
+                frame->send_time = QuicTime{0};
+                frame->packet_ack_eliciting = false;
+                frame->packet_ecn = net::UdpEcn::Unspecified;
+                frame->packet_path_seqnum = kQuicNoPathSeqnum;
+                frame->packet_ecn_validation_probe = false;
+                if (quic_output_frame_retransmittable_on_loss(frame->type)) {
+                    frame->path = nullptr;
+                    retransmit.push_back(*frame);
+                } else {
+                    space->release_frame(*frame);
+                }
             }
-        }
-    };
-    recover(space.sent_frames);
-    recover(space.sending_frames);
-    space.pending_frames.splice_front(retransmit);
+        };
+        recover(space->sent_frames);
+        recover(space->sending_frames);
+        space->pending_frames.splice_front(retransmit);
 
-    space.largest_acked_packet_number = kUnsetPacketNumber;
-    space.send_ack = false;
-    space.send_ack_count = 0;
-    space.pending_ack = kUnsetPacketNumber;
-    space.ecn_sent_counters = {};
-    space.peer_ecn_counters = {};
-    if (!space.ack_frame.hook.linked()) {
-        space.ack_frame.reset();
+        space->largest_acked_packet_number = kUnsetPacketNumber;
+        space->send_ack = false;
+        space->send_ack_count = 0;
+        space->pending_ack = kUnsetPacketNumber;
+        space->ecn_sent_counters = {};
+        space->peer_ecn_counters = {};
+        if (!space->ack_frame.hook.linked()) {
+            space->ack_frame.reset();
+        }
     }
 
-    QuicPacketNumberSpace &application = packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &application = application_space_;
     QuicOutputFrameList early_retransmit{};
     auto recover_early = [&](QuicOutputFrameList &queue) noexcept {
         QuicOutputFrame *frame = queue.front();
@@ -2771,7 +2793,8 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
     options_.retry_source_connection_id = packet.scid;
     options_.has_retry_source_connection_id = true;
     options_.remote_connection_id = packet.scid;
-    current_initial_destination_connection_id_ = packet.scid;
+    FIBER_ASSERT(handshake_ != nullptr);
+    handshake_->current_initial_destination_connection_id = packet.scid;
     remote_cids_[0].cid = packet.scid;
     remote_cids_[0].sequence_number = 0;
     remote_cids_[0].in_use = true;
@@ -2785,7 +2808,7 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
         (void) qlog_->emit_connection_id_updated(loop_.now(), false, &prev_remote_cid, &packet.scid, 0);
     }
 #endif
-    initial_token_.swap(token);
+    handshake_->initial_token.swap(token);
     retry_processed_ = true;
     reset_after_retry();
     schedule_send();
@@ -2855,15 +2878,21 @@ common::IoResult<void> QuicConnection::adopt_server_initial_source_connection_id
     if (options_.role != QuicConnectionRole::Client || cid.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (has_server_initial_source_connection_id_) {
-        return connection_id_equal(server_initial_source_connection_id_, cid) ? common::IoResult<void>{}
-                                                                              : std::unexpected(common::IoErr::Already);
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    if ((*hs)->has_server_initial_source_connection_id) {
+        return connection_id_equal((*hs)->server_initial_source_connection_id, cid)
+                       ? common::IoResult<void>{}
+                       : std::unexpected(common::IoErr::Already);
     }
 
 #if FIBER_ENABLE_QLOG
     const QuicConnectionId prev_remote_cid = options_.remote_connection_id;
 #endif
-    server_initial_source_connection_id_ = cid;
+    (*hs)->server_initial_source_connection_id = cid;
+    (*hs)->has_server_initial_source_connection_id = true;
     has_server_initial_source_connection_id_ = true;
     options_.remote_connection_id = cid;
     remote_cids_[0].cid = cid;
@@ -2900,9 +2929,9 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
         return std::unexpected(common::IoErr::Invalid);
     }
     const QuicConnectionId &expected_initial_source = options_.role == QuicConnectionRole::Client
-                                                              ? server_initial_source_connection_id_
+                                                              ? server_initial_source_connection_id()
                                                               : options_.remote_connection_id;
-    if ((options_.role == QuicConnectionRole::Client && !has_server_initial_source_connection_id_) ||
+    if ((options_.role == QuicConnectionRole::Client && !has_server_initial_source_connection_id()) ||
         params.initial_source_connection_id.size() != expected_initial_source.size() ||
         (!params.initial_source_connection_id.empty() &&
          std::memcmp(params.initial_source_connection_id.data(), expected_initial_source.data(),
@@ -3052,10 +3081,10 @@ common::IoResult<void> QuicConnection::on_early_data_accepted() noexcept {
     if (!early_data_attempted_) {
         return {};
     }
-    if (!peer_transport_.received) {
+    if (!peer_transport_.received || handshake_ == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    const QuicTransportSettings &remembered = remembered_peer_transport_;
+    const QuicTransportSettings &remembered = handshake_->remembered_peer_transport;
     const QuicTransportSettings &current = peer_transport_.params;
     if (current.active_connection_id_limit < remembered.active_connection_id_limit ||
         current.initial_max_data < remembered.initial_max_data ||
@@ -3075,7 +3104,7 @@ void QuicConnection::on_early_data_rejected() noexcept {
         return;
     }
 
-    QuicPacketNumberSpace &space = packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &space = application_space_;
     auto discard = [this, &space](QuicOutputFrameList &queue) noexcept {
         QuicOutputFrame *frame = queue.front();
         while (frame != nullptr) {
@@ -3109,10 +3138,12 @@ void QuicConnection::on_early_data_rejected() noexcept {
         retire_stream(*early_stream);
     }
 
-    next_local_bidi_stream_id_ = early_next_local_bidi_stream_id_;
-    next_local_uni_stream_id_ = early_next_local_uni_stream_id_;
-    peer_data_reserved_ = early_peer_data_reserved_;
-    crypto_.discard_level(QuicEncryptionLevel::EarlyData);
+    if (handshake_ != nullptr) {
+        next_local_bidi_stream_id_ = handshake_->early_next_local_bidi_stream_id;
+        next_local_uni_stream_id_ = handshake_->early_next_local_uni_stream_id;
+        peer_data_reserved_ = handshake_->early_peer_data_reserved;
+    }
+    discard_encryption_level(QuicEncryptionLevel::EarlyData);
     const QuicTime now = active_timer_loop() != nullptr ? quic_time_ms(loop_.now()) : QuicTime{0};
     quic_congestion_reset_for_path(congestion_, rtt_, now);
     recount_in_flight_after_reset();
@@ -3245,7 +3276,7 @@ QuicConnection::queue_new_connection_id_frame(const QuicLocalConnectionIdSlot &s
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    QuicPacketNumberSpace &space = packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3265,7 +3296,7 @@ common::IoResult<void> QuicConnection::queue_retire_connection_id_frame(std::uin
     if (!can_queue_frame()) {
         return {};
     }
-    QuicPacketNumberSpace &space = packet_number_space(QuicEncryptionLevel::Application);
+    QuicPacketNumberSpace &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3502,10 +3533,13 @@ void QuicConnection::recount_in_flight_after_reset() noexcept {
     // or losses neither underflow nor leak in_flight across spaces.
     for (const QuicEncryptionLevel level:
          {QuicEncryptionLevel::Initial, QuicEncryptionLevel::Handshake, QuicEncryptionLevel::Application}) {
-        const QuicPacketNumberSpace &space = packet_number_space(level);
-        const QuicOutputFrameList &sent = space.sent_frames;
+        const QuicPacketNumberSpace *space = find_packet_number_space(level);
+        if (space == nullptr) {
+            continue;
+        }
+        const QuicOutputFrameList &sent = space->sent_frames;
         for (const QuicOutputFrame *frame = sent.front(); frame != nullptr; frame = sent.next_of(*frame)) {
-            if (frame->packet_len != 0 && frame->packet_number >= space.reset_packet_number) {
+            if (frame->packet_len != 0 && frame->packet_number >= space->reset_packet_number) {
                 congestion_.in_flight += frame->packet_len;
             }
         }
@@ -3515,8 +3549,10 @@ void QuicConnection::recount_in_flight_after_reset() noexcept {
 void QuicConnection::reset_congestion_for_path(QuicTime now) noexcept {
     for (const QuicEncryptionLevel level:
          {QuicEncryptionLevel::Initial, QuicEncryptionLevel::Handshake, QuicEncryptionLevel::Application}) {
-        QuicPacketNumberSpace &space = packet_number_space(level);
-        space.reset_packet_number = space.next_packet_number;
+        QuicPacketNumberSpace *space = find_packet_number_space(level);
+        if (space != nullptr) {
+            space->reset_packet_number = space->next_packet_number;
+        }
     }
     quic_congestion_reset_for_path(congestion_, rtt_, now);
     recount_in_flight_after_reset();
@@ -3588,7 +3624,7 @@ std::uint64_t QuicConnection::available_local_stream_slots(QuicStreamType type) 
 
 bool QuicConnection::early_attach_ready(QuicStreamEarlyDataMode early_data_mode) const noexcept {
     return state_ == QuicConnectionState::Handshaking && early_data_mode == QuicStreamEarlyDataMode::ReplaySafe &&
-           early_data_attempted_ && crypto_.early_write_ready();
+           early_data_attempted_ && early_write_ready();
 }
 
 common::IoErr QuicConnection::local_stream_attach_status(QuicStreamType type,
@@ -3624,6 +3660,7 @@ void QuicConnection::detach_from_endpoint() noexcept {
     notify_peer_data_waiters(quic_close_source_io_error(close_info_.source));
     close_all_streams();
     clear_frames_for_detach();
+    app_crypto_.reset();
     streams_.clear();
 
     endpoint_attachment_ = EndpointAttachment::Detached;
@@ -3756,7 +3793,7 @@ common::IoResult<void> QuicConnection::queue_stream_frame(QuicStream &stream) no
         return {};
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3785,7 +3822,7 @@ common::IoResult<void> QuicConnection::queue_ping_frame() noexcept {
         return {};
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3804,8 +3841,15 @@ bool QuicConnection::has_pending_send_work() const noexcept {
     if (has_path_send_work()) {
         return true;
     }
-    for (const QuicPacketNumberSpace &space: packet_number_spaces_) {
-        if ((space.send_ack && space.pending_ack != kUnsetPacketNumber) || !space.pending_frames.empty()) {
+    auto space_pending = [](const QuicPacketNumberSpace &space) noexcept {
+        return (space.send_ack && space.pending_ack != kUnsetPacketNumber) || !space.pending_frames.empty();
+    };
+    if (space_pending(application_space_)) {
+        return true;
+    }
+    if (handshake_ != nullptr) {
+        if ((!initial_discarded_ && space_pending(handshake_->initial_space)) ||
+            (!handshake_discarded_ && space_pending(handshake_->handshake_space))) {
             return true;
         }
     }
@@ -3816,8 +3860,15 @@ bool QuicConnection::has_pacing_exempt_send_work() const noexcept {
     if (state_ == QuicConnectionState::Closing) {
         return has_pending_send_work();
     }
-    for (const QuicPacketNumberSpace &space: packet_number_spaces_) {
-        if (space.ack_frame.hook.linked() || (space.send_ack && space.pending_ack != kUnsetPacketNumber)) {
+    auto space_exempt = [](const QuicPacketNumberSpace &space) noexcept {
+        return space.ack_frame.hook.linked() || (space.send_ack && space.pending_ack != kUnsetPacketNumber);
+    };
+    if (space_exempt(application_space_)) {
+        return true;
+    }
+    if (handshake_ != nullptr) {
+        if ((!initial_discarded_ && space_exempt(handshake_->initial_space)) ||
+            (!handshake_discarded_ && space_exempt(handshake_->handshake_space))) {
             return true;
         }
     }
@@ -3865,7 +3916,7 @@ common::IoResult<void> QuicConnection::queue_reset_stream_frame(std::uint64_t st
     if (!can_queue_frame() || terminal_closing()) {
         return {};
     }
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3884,7 +3935,7 @@ common::IoResult<void> QuicConnection::queue_stop_sending_frame(std::uint64_t st
     if (!can_queue_frame() || terminal_closing()) {
         return {};
     }
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3902,7 +3953,7 @@ common::IoResult<void> QuicConnection::queue_max_stream_data_frame(std::uint64_t
     if (!can_queue_frame()) {
         return {};
     }
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3923,7 +3974,7 @@ common::IoResult<void> QuicConnection::queue_max_streams_frame(QuicStreamType ty
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3939,7 +3990,7 @@ common::IoResult<void> QuicConnection::queue_max_data_frame(std::uint64_t limit)
     if (!can_queue_frame()) {
         return {};
     }
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3964,7 +4015,7 @@ common::IoResult<void> QuicConnection::queue_streams_blocked_frame(QuicStreamTyp
         return {};
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -3984,7 +4035,7 @@ common::IoResult<void> QuicConnection::queue_data_blocked_frame(std::uint64_t li
         return {};
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -4005,7 +4056,7 @@ common::IoResult<void> QuicConnection::queue_stream_data_blocked_frame(QuicStrea
         return {};
     }
 
-    auto &space = packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = application_space_;
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);

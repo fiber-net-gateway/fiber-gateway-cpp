@@ -276,10 +276,12 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         std::array<QuicSendDatagram, net::kUdpMaxBatchSize> datagrams{};
         std::array<net::UdpPacketSendSpec, net::kUdpMaxBatchSize> specs{};
         QuicSendBuildState build_state = make_build_state(connection);
+        const auto *initial_space = connection.find_packet_number_space(QuicEncryptionLevel::Initial);
+        const auto *handshake_space = connection.find_packet_number_space(QuicEncryptionLevel::Handshake);
         const bool allow_gso = gso_enabled_ && connection.state() == QuicConnectionState::Established &&
                                !connection.has_path_send_work() &&
-                               !packet_space_has_work(connection.packet_number_space(QuicEncryptionLevel::Initial)) &&
-                               !packet_space_has_work(connection.packet_number_space(QuicEncryptionLevel::Handshake));
+                               (initial_space == nullptr || !packet_space_has_work(*initial_space)) &&
+                               (handshake_space == nullptr || !packet_space_has_work(*handshake_space));
 
         const QuicPath *initial_path = connection.active_path();
         const std::size_t initial_mtu = initial_path != nullptr ? initial_path->mtu : kQuicCongestionMinInitialSize;

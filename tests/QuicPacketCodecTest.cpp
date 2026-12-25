@@ -124,7 +124,9 @@ TEST(QuicPacketCodecTest, EncodesAndDecodesProtectedInitialPacket) {
     ASSERT_TRUE(decoded_summary.has_value()) << static_cast<int>(decoded_summary.error());
     EXPECT_EQ(decoded_summary->frame_count, 2U);
     EXPECT_TRUE(decoded_summary->ack_eliciting);
-    EXPECT_EQ(client.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).largest_received_packet_number, 0U);
+    const auto *client_initial = client.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    ASSERT_NE(client_initial, nullptr);
+    EXPECT_EQ(client_initial->largest_received_packet_number, 0U);
 }
 
 TEST(QuicPacketCodecTest, EncodesInitialPacketAboveFourKilobytes) {
@@ -233,20 +235,16 @@ TEST_P(QuicPacketCodecSuiteTest, EncodesAndDecodesApplicationPacket) {
     fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
     server_options.role = fiber::quic::QuicConnectionRole::Server;
     fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        true, suite, secret.data(), secret_len,
-                                                        fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                 secret.data(), secret_len));
 
     fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        false, suite, secret.data(), secret_len,
-                                                        fiber::quic::kQuicV1Spec));
-    const auto server_keys =
-            fiber::quic::quic_packet_keys(server.crypto(), fiber::quic::QuicEncryptionLevel::Application, true);
-    const auto client_keys =
-            fiber::quic::quic_packet_keys(client.crypto(), fiber::quic::QuicEncryptionLevel::Application, false);
+    ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                 secret.data(), secret_len));
+    const auto server_keys = server.packet_keys(fiber::quic::QuicEncryptionLevel::Application, true);
+    const auto client_keys = client.packet_keys(fiber::quic::QuicEncryptionLevel::Application, false);
     ASSERT_TRUE(server_keys);
     ASSERT_TRUE(client_keys);
     const std::array<std::uint8_t, fiber::quic::kQuicHeaderProtectionSampleLength> hp_sample{

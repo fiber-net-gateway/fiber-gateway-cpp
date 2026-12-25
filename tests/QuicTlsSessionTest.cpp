@@ -46,9 +46,12 @@ fiber::mem::IoBufChain crypto_chain(std::span<const std::uint8_t> bytes) {
 std::vector<std::uint8_t> queued_crypto(fiber::quic::QuicConnection &connection,
                                         fiber::quic::QuicEncryptionLevel level) {
     std::vector<std::uint8_t> out;
-    auto &space = connection.packet_number_space(level);
-    for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
-         frame = space.pending_frames.next_of(*frame)) {
+    auto *space = connection.find_packet_number_space(level);
+    if (space == nullptr) {
+        return out;
+    }
+    for (const fiber::quic::QuicOutputFrame *frame = space->pending_frames.front(); frame != nullptr;
+         frame = space->pending_frames.next_of(*frame)) {
         if (frame->type == fiber::quic::QuicFrameType::Crypto && frame->data && frame->u.crypto.offset == out.size()) {
             const fiber::mem::IoBuf &data = frame->data;
             out.insert(out.end(), data.readable_data(), data.readable_data() + data.readable());
@@ -95,8 +98,7 @@ void with_server_flight(F &&test) {
             return true;
         };
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.init_initial_crypto(server_cid));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -114,8 +116,7 @@ void with_server_flight(F &&test) {
         server_options.remote_connection_id = client_cid;
         server_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.init_initial_crypto(server_cid));
         ASSERT_TRUE(server.tls().init_server(server_tls));
         auto hello_chain = crypto_chain(hello);
         ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
@@ -164,8 +165,7 @@ TEST(QuicTlsSessionTest, RoleMismatchLeavesSessionAvailableForCorrectRole) {
             options.remote_connection_id = cid(0x40);
             options.original_destination_connection_id = options.remote_connection_id;
             fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), options);
-            ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(
-                    connection.crypto(), role, options.original_destination_connection_id, fiber::quic::kQuicV1Spec));
+            ASSERT_TRUE(connection.init_initial_crypto(options.original_destination_connection_id));
             auto &session = connection.tls();
             const bool is_client = role == QuicConnectionRole::Client;
             auto rejected = is_client ? session.init_server(server_tls) : session.init_client(client_tls, true);
@@ -213,8 +213,7 @@ TEST(QuicTlsSessionTest, CryptoBelowProvidedLevelClosesWithUnexpectedMessage) {
         client_options.remote_connection_id = server_cid;
         client_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.init_initial_crypto(server_cid));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -232,8 +231,7 @@ TEST(QuicTlsSessionTest, CryptoBelowProvidedLevelClosesWithUnexpectedMessage) {
         server_options.remote_connection_id = client_cid;
         server_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.init_initial_crypto(server_cid));
         ASSERT_TRUE(server.tls().init_server(server_tls));
         auto hello_chain = crypto_chain(hello);
         ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
@@ -404,8 +402,7 @@ TEST(QuicTlsSessionTest, TerminalFailureReleasesHandshakeStateAndLatchesError) {
         client_options.remote_connection_id = server_cid;
         client_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.init_initial_crypto(server_cid));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -423,8 +420,7 @@ TEST(QuicTlsSessionTest, TerminalFailureReleasesHandshakeStateAndLatchesError) {
         server_options.remote_connection_id = client_cid;
         server_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.init_initial_crypto(server_cid));
         ASSERT_TRUE(server.tls().init_server(server_tls));
 
         auto hello_chain = crypto_chain(hello);
@@ -487,8 +483,7 @@ TEST(QuicTlsSessionTest, ServerHandshakeFlightCoalescesIntoSingleCryptoFrame) {
         client_options.remote_connection_id = server_cid;
         client_options.original_destination_connection_id = server_cid;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(client.crypto(), fiber::quic::QuicConnectionRole::Client,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.init_initial_crypto(server_cid));
         fiber::net::TlsClientParam client_tls{};
         client_tls.min_version = 0x0304;
         client_tls.max_version = 0x0304;
@@ -506,8 +501,7 @@ TEST(QuicTlsSessionTest, ServerHandshakeFlightCoalescesIntoSingleCryptoFrame) {
         server_options.remote_connection_id = client_cid;
         server_options.original_destination_connection_id = client_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(server.crypto(), fiber::quic::QuicConnectionRole::Server,
-                                                          server_cid, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.init_initial_crypto(server_cid));
         ASSERT_TRUE(server.tls().init_server(server_tls));
 
         auto hello_chain = crypto_chain(hello);
@@ -517,11 +511,12 @@ TEST(QuicTlsSessionTest, ServerHandshakeFlightCoalescesIntoSingleCryptoFrame) {
         EXPECT_EQ(server_driven.error(), fiber::common::IoErr::WouldBlock);
 
         // EE + Cert + CV + Fin at Handshake level coalesce into a single CRYPTO frame.
-        auto &hs_space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        auto *hs_space = server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        ASSERT_NE(hs_space, nullptr);
         std::size_t crypto_frames = 0;
         std::size_t total_bytes = 0;
-        for (const fiber::quic::QuicOutputFrame *f = hs_space.pending_frames.front(); f != nullptr;
-             f = hs_space.pending_frames.next_of(*f)) {
+        for (const fiber::quic::QuicOutputFrame *f = hs_space->pending_frames.front(); f != nullptr;
+             f = hs_space->pending_frames.next_of(*f)) {
             if (f->type == fiber::quic::QuicFrameType::Crypto) {
                 ++crypto_frames;
                 total_bytes += f->data.readable();

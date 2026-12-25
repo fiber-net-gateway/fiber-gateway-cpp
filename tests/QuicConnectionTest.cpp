@@ -380,7 +380,7 @@ void grant_max_data(fiber::quic::QuicConnection &conn, std::uint64_t limit) {
 }
 
 std::size_t count_pending_frame_type(const fiber::quic::QuicConnection &conn, fiber::quic::QuicFrameType type) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -403,7 +403,7 @@ std::size_t count_path_pending_frame_type(const fiber::quic::QuicPath &path, fib
 }
 
 std::size_t count_pending_data_blocked(const fiber::quic::QuicConnection &conn, std::uint64_t limit) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -416,7 +416,7 @@ std::size_t count_pending_data_blocked(const fiber::quic::QuicConnection &conn, 
 
 std::size_t count_pending_stream_data_blocked(const fiber::quic::QuicConnection &conn, std::uint64_t stream_id,
                                               std::uint64_t limit) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -430,7 +430,7 @@ std::size_t count_pending_stream_data_blocked(const fiber::quic::QuicConnection 
 
 std::size_t count_pending_max_streams(const fiber::quic::QuicConnection &conn, fiber::quic::QuicFrameType type,
                                       std::uint64_t limit) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -443,7 +443,7 @@ std::size_t count_pending_max_streams(const fiber::quic::QuicConnection &conn, f
 
 std::size_t count_pending_streams_blocked(const fiber::quic::QuicConnection &conn, fiber::quic::QuicFrameType type,
                                           std::uint64_t limit) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -575,9 +575,10 @@ TEST(QuicConnectionTest, EarlyDataRejectionDropsReplaySafeStreamsWithoutReplay) 
         remembered.initial_max_stream_data_bidi_remote = 1024;
         remembered.initial_max_streams_bidi = 1;
         ASSERT_TRUE(conn.remember_peer_transport(remembered));
-        ASSERT_TRUE(conn.crypto().ensure_transient());
-        conn.crypto().early_write().packet->ready = true;
-        conn.crypto().early_write().header->ready = true;
+        ASSERT_NE(conn.handshake_state(), nullptr);
+        conn.handshake_state()->crypto.early_is_write = true;
+        conn.handshake_state()->crypto.early_key.packet.ready = true;
+        conn.handshake_state()->crypto.early_key.header.ready = true;
         ASSERT_TRUE(conn.start_handshake());
 
         auto stream = make_test_stream();
@@ -586,14 +587,14 @@ TEST(QuicConnectionTest, EarlyDataRejectionDropsReplaySafeStreamsWithoutReplay) 
         ASSERT_TRUE(attached.has_value()) << static_cast<int>(attached.error());
         ASSERT_TRUE((*attached)->try_write(slice_of("early"), true));
         ASSERT_EQ(conn.active_stream_count(), 1U);
-        ASSERT_FALSE(conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).pending_frames.empty());
+        ASSERT_FALSE(conn.application_space().pending_frames.empty());
 
         conn.on_early_data_rejected();
 
         EXPECT_TRUE(state.called);
         EXPECT_EQ(conn.active_stream_count(), 0U);
         EXPECT_EQ(conn.find_stream(0), nullptr);
-        EXPECT_TRUE(conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).pending_frames.empty());
+        EXPECT_TRUE(conn.application_space().pending_frames.empty());
         auto next = conn.next_local_stream_id(fiber::quic::QuicStreamType::Bidirectional);
         ASSERT_TRUE(next.has_value());
         EXPECT_EQ(*next, 0U);
@@ -613,9 +614,12 @@ TEST(QuicConnectionTest, EarlyDataRejectionWakesParkedWaitersAndUnlinksConnectio
         remembered.initial_max_stream_data_bidi_remote = 1024;
         remembered.initial_max_streams_bidi = 1;
         EXPECT_TRUE(conn.remember_peer_transport(remembered));
-        EXPECT_TRUE(conn.crypto().ensure_transient());
-        conn.crypto().early_write().packet->ready = true;
-        conn.crypto().early_write().header->ready = true;
+        EXPECT_NE(conn.handshake_state(), nullptr);
+        if (conn.handshake_state() != nullptr) {
+            conn.handshake_state()->crypto.early_is_write = true;
+            conn.handshake_state()->crypto.early_key.packet.ready = true;
+            conn.handshake_state()->crypto.early_key.header.ready = true;
+        }
         EXPECT_TRUE(conn.start_handshake());
 
         auto attached = conn.try_attach_local_stream(make_test_stream(), fiber::quic::QuicStreamType::Bidirectional,
@@ -699,9 +703,13 @@ TEST(QuicConnectionTest, InitializesThreePacketNumberSpaces) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), fiber::test::quic_options());
 
-        auto &initial = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
-        auto &handshake = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-        auto &application = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto initial_res = conn.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        auto handshake_res = conn.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        ASSERT_TRUE(initial_res.has_value());
+        ASSERT_TRUE(handshake_res.has_value());
+        auto &initial = **initial_res;
+        auto &handshake = **handshake_res;
+        auto &application = conn.application_space();
 
         EXPECT_EQ(initial.level, fiber::quic::QuicEncryptionLevel::Initial);
         EXPECT_EQ(handshake.level, fiber::quic::QuicEncryptionLevel::Handshake);
@@ -719,10 +727,10 @@ TEST(QuicConnectionTest, MapsEarlyDataToApplicationPacketNumberSpace) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), fiber::test::quic_options());
 
-        auto &early = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::EarlyData);
-        auto &application = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto *early = conn.find_packet_number_space(fiber::quic::QuicEncryptionLevel::EarlyData);
+        auto &application = conn.application_space();
 
-        EXPECT_EQ(&early, &application);
+        EXPECT_EQ(early, &application);
         EXPECT_EQ(fiber::quic::QuicConnection::packet_number_space_index(fiber::quic::QuicEncryptionLevel::Initial),
                   0U);
         EXPECT_EQ(fiber::quic::QuicConnection::packet_number_space_index(fiber::quic::QuicEncryptionLevel::Handshake),
@@ -738,8 +746,12 @@ TEST(QuicConnectionTest, AdvancesPacketNumbersIndependentlyPerSpace) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), fiber::test::quic_options());
 
-        auto &initial = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
-        auto &handshake = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        auto initial_res = conn.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        auto handshake_res = conn.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        ASSERT_TRUE(initial_res.has_value());
+        ASSERT_TRUE(handshake_res.has_value());
+        auto &initial = **initial_res;
+        auto &handshake = **handshake_res;
 
         EXPECT_EQ(fiber::quic::quic_use_next_packet_number(initial), 0U);
         EXPECT_EQ(fiber::quic::quic_use_next_packet_number(initial), 1U);
@@ -752,7 +764,9 @@ TEST(QuicConnectionTest, AdvancesPacketNumbersIndependentlyPerSpace) {
 TEST(QuicConnectionTest, QueuesFramesIntrusively) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), fiber::test::quic_options());
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        auto space_res = conn.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_TRUE(space_res.has_value());
+        auto &space = **space_res;
         fiber::quic::QuicOutputFrame *first = space.alloc_frame();
         fiber::quic::QuicOutputFrame *second = space.alloc_frame();
         ASSERT_NE(first, nullptr);
@@ -791,7 +805,7 @@ TEST(QuicConnectionTest, StreamWriteSubmitsConnectionSendWork) {
 
         ASSERT_TRUE(written.has_value());
         EXPECT_EQ(*written, 3U);
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         ASSERT_FALSE(space.pending_frames.empty());
         ASSERT_NE(space.pending_frames.front(), nullptr);
         EXPECT_EQ(space.pending_frames.front()->type, fiber::quic::QuicFrameType::Stream);
@@ -1069,7 +1083,7 @@ TEST(QuicConnectionTest, AckHandlerPromotesMtuProbePacket) {
         params.active_connection_id_limit = 2;
         ASSERT_TRUE(conn.apply_peer_transport_params(params).has_value());
 
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         auto *probe = space.alloc_frame();
         ASSERT_NE(probe, nullptr);
         probe->type = fiber::quic::QuicFrameType::Ping;
@@ -1768,8 +1782,8 @@ TEST(QuicConnectionTest, KeepaliveTimerQueuesApplicationPingWhenEstablished) {
     options.keepalive_interval = std::chrono::milliseconds(5);
     fiber::quic::QuicConnection conn(endpoint.get(), options);
     ASSERT_TRUE(conn.mark_established());
-    conn.crypto().application_write().packet->ready = true;
-    conn.crypto().application_write().header->ready = true;
+    conn.app_crypto().write().packet->ready = true;
+    conn.app_crypto().write().header->ready = true;
 
     std::promise<KeepaliveTimerSnapshot> done;
     auto future = done.get_future();
@@ -1948,27 +1962,30 @@ TEST(QuicConnectionTest, TransitionVersionRekeysInitialAndStashesLegacy) {
         options.version_preference_count = 2;
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
         ASSERT_TRUE(conn.start_handshake());
-        ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(conn.crypto(), fiber::quic::QuicConnectionRole::Client, odcid,
-                                                          fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(conn.init_initial_crypto(odcid));
 
         auto transitioned = conn.transition_version(fiber::quic::kQuicVersion2);
         ASSERT_TRUE(transitioned.has_value()) << static_cast<int>(transitioned.error());
         EXPECT_EQ(conn.version(), fiber::quic::kQuicVersion2);
         EXPECT_EQ(conn.original_version(), fiber::quic::kQuicVersion1);
         EXPECT_TRUE(conn.version_transitioned());
-        EXPECT_TRUE(conn.crypto().has_legacy_initial());
-        EXPECT_EQ(conn.crypto().legacy_initial_version(), fiber::quic::kQuicVersion1);
+        EXPECT_TRUE(conn.has_legacy_initial());
+        EXPECT_EQ(conn.legacy_initial_version(), fiber::quic::kQuicVersion1);
 
         // Client role reads with the server secret: v1 legacy keeps the
         // pre-transition IV; the current epoch matches the v2 vectors.
-        EXPECT_EQ(vec_hex(conn.crypto().legacy_initial_read().packet->iv), "0ac1493ca1905853b0bba03e");
-        EXPECT_EQ(vec_hex(conn.crypto().initial_read().packet->iv), "dd13c276499c0249d3310652");
-        EXPECT_EQ(vec_hex(conn.crypto().initial_write().packet->iv), "91f73e2351d8fa91660e909f");
+        ASSERT_NE(conn.handshake_state(), nullptr);
+        EXPECT_EQ(vec_hex(conn.handshake_state()->crypto.legacy_initial_read_keys().packet->iv),
+                  "0ac1493ca1905853b0bba03e");
+        EXPECT_EQ(vec_hex(conn.packet_keys(fiber::quic::QuicEncryptionLevel::Initial, false).packet->iv),
+                  "dd13c276499c0249d3310652");
+        EXPECT_EQ(vec_hex(conn.packet_keys(fiber::quic::QuicEncryptionLevel::Initial, true).packet->iv),
+                  "91f73e2351d8fa91660e909f");
 
         // Routing: the Version field picks the epoch, deterministically.
-        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion1).packet->iv),
+        EXPECT_EQ(vec_hex(conn.select_initial_read_keys(fiber::quic::kQuicVersion1).packet->iv),
                   "0ac1493ca1905853b0bba03e");
-        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion2).packet->iv),
+        EXPECT_EQ(vec_hex(conn.select_initial_read_keys(fiber::quic::kQuicVersion2).packet->iv),
                   "dd13c276499c0249d3310652");
 
         // Defensive paths: no second transition, no unknown or current target.
@@ -1978,9 +1995,9 @@ TEST(QuicConnectionTest, TransitionVersionRekeysInitialAndStashesLegacy) {
 
         // Retirement: after discard, every version routes to the current
         // epoch (RFC 9369 §4.1's legacy-key drop).
-        conn.crypto().discard_legacy_initial();
-        EXPECT_FALSE(conn.crypto().has_legacy_initial());
-        EXPECT_EQ(vec_hex(conn.crypto().select_initial_read(fiber::quic::kQuicVersion1).packet->iv),
+        conn.handshake_state()->crypto.discard_legacy_initial();
+        EXPECT_FALSE(conn.has_legacy_initial());
+        EXPECT_EQ(vec_hex(conn.select_initial_read_keys(fiber::quic::kQuicVersion1).packet->iv),
                   "dd13c276499c0249d3310652");
     });
 }
@@ -2219,7 +2236,7 @@ TEST(QuicConnectionTest, RecvStreamFrameExtendsConnectionFlowControlAtLowWater) 
         ASSERT_TRUE(received.has_value());
         EXPECT_EQ(conn.recv_data_consumed(), 16U);
         EXPECT_EQ(conn.recv_data_limit(), 40U);
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         ASSERT_NE(space.pending_frames.front(), nullptr);
         EXPECT_EQ(space.pending_frames.front()->type, fiber::quic::QuicFrameType::MaxData);
         EXPECT_EQ(space.pending_frames.front()->u.max_data.max_data, 40U);
@@ -2248,7 +2265,7 @@ TEST(QuicConnectionTest, StreamReadExtendsStreamFlowControlOnly) {
         ASSERT_TRUE(taken.has_value());
         EXPECT_EQ(*taken, 6U);
         EXPECT_EQ(conn.recv_data_limit(), 100U);
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         ASSERT_NE(space.pending_frames.front(), nullptr);
         EXPECT_EQ(space.pending_frames.front()->type, fiber::quic::QuicFrameType::MaxStreamData);
         EXPECT_EQ(space.pending_frames.front()->u.max_stream_data.id, 0U);
@@ -2695,7 +2712,7 @@ TEST(QuicConnectionTest, StopReadQueuesStopSendingFrame) {
         auto stopped = stream->stop_read(7);
 
         ASSERT_TRUE(stopped.has_value());
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         ASSERT_NE(space.pending_frames.front(), nullptr);
         EXPECT_EQ(space.pending_frames.front()->type, fiber::quic::QuicFrameType::StopSending);
         EXPECT_EQ(space.pending_frames.front()->u.stop_sending.id, 0U);
@@ -2726,7 +2743,7 @@ TEST(QuicConnectionTest, RemoteStopSendingQueuesResetStreamFrame) {
         ASSERT_TRUE(stopped.has_value());
         EXPECT_TRUE(stream->send_aborted());
         EXPECT_EQ(callback_state.calls, 1U);
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         const fiber::quic::QuicOutputFrame *reset_frame = nullptr;
         for (const fiber::quic::QuicOutputFrame *pending = space.pending_frames.front(); pending != nullptr;
              pending = space.pending_frames.next_of(*pending)) {
@@ -3148,7 +3165,7 @@ TEST(QuicConnectionTest, LostDataBlockedFrameRequeuesOnlyWhileStillBlocked) {
         grant_max_stream_data(conn, 0, 1024);
         ASSERT_FALSE((*stream)->try_write(iobuf_of("a")).has_value());
 
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         fiber::quic::QuicOutputFrame *frame = space.pending_frames.pop_front();
         ASSERT_NE(frame, nullptr);
         ASSERT_EQ(frame->type, fiber::quic::QuicFrameType::DataBlocked);
@@ -3177,7 +3194,7 @@ TEST(QuicConnectionTest, LostDataBlockedFrameDropsAfterConnectionLimitIncreases)
         grant_max_stream_data(conn, 0, 1024);
         ASSERT_FALSE((*stream)->try_write(iobuf_of("a")).has_value());
 
-        auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = conn.application_space();
         fiber::quic::QuicOutputFrame *frame = space.pending_frames.pop_front();
         ASSERT_NE(frame, nullptr);
         ASSERT_EQ(frame->type, fiber::quic::QuicFrameType::DataBlocked);
@@ -3829,7 +3846,7 @@ fiber::quic::QuicConnection::Options peer_pool_options() {
 }
 
 std::size_t count_pending_retire_for(const fiber::quic::QuicConnection &conn, std::uint64_t sequence_number) {
-    const auto &space = conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = conn.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -4171,9 +4188,8 @@ struct KeyUpdateTestContext {
     [[nodiscard]] bool init_keys() noexcept {
         constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
         const auto install = [&](fiber::quic::QuicConnection &conn, bool write) noexcept {
-            return fiber::quic::quic_set_encryption_secret(conn.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                           write, suite, secret.data(), secret.size(),
-                                                           fiber::quic::kQuicV1Spec);
+            return conn.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, write, suite,
+                                                  secret.data(), secret.size());
         };
         return install(client, false).has_value() && install(client, true).has_value() &&
                install(server, false).has_value() && install(server, true).has_value();
@@ -4247,7 +4263,7 @@ TEST(QuicConnectionTest, RequestKeyUpdateRejectsUnconfirmedOrClosingConnection) 
         auto early = context.client.request_key_update();
         ASSERT_FALSE(early.has_value());
         EXPECT_EQ(early.error(), fiber::common::IoErr::Invalid);
-        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
 
         // Terminal states reject it too (nothing may flip keys again).
         context.client.close();
@@ -4255,7 +4271,7 @@ TEST(QuicConnectionTest, RequestKeyUpdateRejectsUnconfirmedOrClosingConnection) 
         auto closing = context.client.request_key_update();
         EXPECT_FALSE(closing.has_value());
         EXPECT_EQ(closing.error(), fiber::common::IoErr::Invalid);
-        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
     });
 }
 
@@ -4263,36 +4279,36 @@ TEST(QuicConnectionTest, PendingKeyUpdateFlipsPhaseAtNextPacketBuild) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.app_crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
         context.server.confirm_handshake();
         // Generation 0 already settled: its first packet was acked and the
         // 3*PTO backoff has expired — the state request_key_update() waits for.
-        context.client.crypto().epoch().current_write_acked = true;
+        context.client.app_crypto().epoch().current_write_acked = true;
 
         ASSERT_TRUE(context.client.request_key_update().has_value());
-        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_TRUE(context.client.app_crypto().epoch().pending_key_update);
         EXPECT_FALSE(context.client.key_phase());
-        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 0U);
 
         auto encoded = context.encode_ping();
         ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
         context.last_packet_len = encoded->packet_len;
 
         // The very packet that carried the request flips the phase.
-        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.client.key_phase());
-        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
-        EXPECT_EQ(context.client.crypto().epoch().encrypted_packets, 1U);
-        EXPECT_EQ(context.client.crypto().epoch().current_write_first_pn, encoded->packet_number);
-        EXPECT_TRUE(context.client.crypto().next_application_keys_ready());
+        EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.app_crypto().epoch().encrypted_packets, 1U);
+        EXPECT_EQ(context.client.app_crypto().epoch().current_write_first_pn, encoded->packet_number);
+        EXPECT_TRUE(context.client.app_crypto().next_keys_ready());
 
         // And the peer authenticates the flip and promotes in turn.
         auto processed = fiber::quic::quic_process_datagram(context.server, context.received_from_client(),
                                                             static_cast<std::uint8_t>(context.server_cid.size()));
         ASSERT_TRUE(processed.has_value()) << static_cast<int>(processed.error());
-        EXPECT_EQ(context.server.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.server.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.server.key_phase());
     });
 }
@@ -4301,7 +4317,7 @@ TEST(QuicConnectionTest, PendingKeyUpdateWaitsForGenerationAckAndBackoff) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
 
         // Fresh epoch: generation 0 has no acked packet yet, so the request
@@ -4310,29 +4326,29 @@ TEST(QuicConnectionTest, PendingKeyUpdateWaitsForGenerationAckAndBackoff) {
         auto first = context.encode_ping();
         ASSERT_TRUE(first.has_value()) << static_cast<int>(first.error());
         context.last_packet_len = first->packet_len;
-        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 0U);
         EXPECT_FALSE(context.client.key_phase());
-        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
-        EXPECT_EQ(context.client.crypto().epoch().current_write_first_pn, first->packet_number);
+        EXPECT_TRUE(context.client.app_crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.app_crypto().epoch().current_write_first_pn, first->packet_number);
 
         // The ACK that settles generation 0 also arms the 3*PTO backoff.
-        context.client.crypto().epoch().current_write_acked = true;
-        context.client.crypto().epoch().next_update_not_before =
+        context.client.app_crypto().epoch().current_write_acked = true;
+        context.client.app_crypto().epoch().next_update_not_before =
                 std::chrono::steady_clock::now() + std::chrono::seconds(30);
         auto second = context.encode_ping();
         ASSERT_TRUE(second.has_value()) << static_cast<int>(second.error());
         context.last_packet_len = second->packet_len;
-        EXPECT_EQ(context.client.crypto().epoch().generation, 0U);
-        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 0U);
+        EXPECT_TRUE(context.client.app_crypto().epoch().pending_key_update);
 
         // Once the backoff expires the next packet build flips the phase.
-        context.client.crypto().epoch().next_update_not_before = {};
+        context.client.app_crypto().epoch().next_update_not_before = {};
         auto third = context.encode_ping();
         ASSERT_TRUE(third.has_value()) << static_cast<int>(third.error());
         context.last_packet_len = third->packet_len;
-        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.client.key_phase());
-        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
     });
 }
 
@@ -4340,25 +4356,25 @@ TEST(QuicConnectionTest, PeerKeyUpdateDoesNotCancelPendingLocalRequest) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         KeyUpdateTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
         context.client.confirm_handshake();
 
         ASSERT_TRUE(context.client.request_key_update().has_value());
-        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_TRUE(context.client.app_crypto().epoch().pending_key_update);
 
         // The peer flips first: the local request simply re-aims at the new
         // generation instead of being swallowed by the peer's update.
         ASSERT_TRUE(context.client.apply_peer_key_update(4).has_value());
-        EXPECT_EQ(context.client.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.client.key_phase());
-        EXPECT_TRUE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_TRUE(context.client.app_crypto().epoch().pending_key_update);
 
         // The peer update reset the ack bookkeeping; settle it and build.
-        context.client.crypto().epoch().current_write_acked = true;
+        context.client.app_crypto().epoch().current_write_acked = true;
         auto encoded = context.encode_ping();
         ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
         context.last_packet_len = encoded->packet_len;
-        EXPECT_EQ(context.client.crypto().epoch().generation, 2U);
-        EXPECT_FALSE(context.client.crypto().epoch().pending_key_update);
+        EXPECT_EQ(context.client.app_crypto().epoch().generation, 2U);
+        EXPECT_FALSE(context.client.app_crypto().epoch().pending_key_update);
     });
 }

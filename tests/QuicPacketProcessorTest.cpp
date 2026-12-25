@@ -77,7 +77,7 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
                             fiber::quic::QuicPacketHeader &packet, const std::uint8_t *plaintext,
                             std::size_t plaintext_len) {
     const auto dcid = cid_from_hex("8394c8f03e515708");
-    fiber::quic::QuicCryptoState crypto{};
+    fiber::quic::QuicHandshakeCrypto crypto{};
     ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(crypto, fiber::quic::QuicConnectionRole::Server, dcid,
                                                       fiber::quic::kQuicV1Spec));
 
@@ -107,11 +107,11 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
     packet.ciphertext_len = plaintext_len + fiber::quic::kAeadTagLength;
 
     auto sealed = fiber::quic::quic_encrypt_packet_payload(
-            packet, crypto.initial_read(), plaintext, plaintext_len, pn + packet.pn_len,
+            packet, crypto.initial_read_keys(), plaintext, plaintext_len, pn + packet.pn_len,
             datagram.size() - static_cast<std::size_t>(pn + packet.pn_len - datagram.data()));
     ASSERT_TRUE(sealed.has_value());
     packet.packet_len = static_cast<std::size_t>(pn + packet.pn_len - datagram.data()) + *sealed;
-    ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, crypto.initial_read(), datagram.data(),
+    ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, crypto.initial_read_keys(), datagram.data(),
                                                           packet.packet_len));
 }
 
@@ -159,21 +159,17 @@ struct ApplicationPacketTestContext {
 
     [[nodiscard]] bool init_keys() noexcept {
         constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
-        return fiber::quic::quic_set_encryption_secret(client.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                       false, suite, secret.data(), secret.size(),
-                                                       fiber::quic::kQuicV1Spec)
+        return client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                secret.data(), secret.size())
                        .has_value() &&
-               fiber::quic::quic_set_encryption_secret(client.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                       true, suite, secret.data(), secret.size(),
-                                                       fiber::quic::kQuicV1Spec)
+               client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                secret.data(), secret.size())
                        .has_value() &&
-               fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                       false, suite, secret.data(), secret.size(),
-                                                       fiber::quic::kQuicV1Spec)
+               server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                secret.data(), secret.size())
                        .has_value() &&
-               fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                       true, suite, secret.data(), secret.size(),
-                                                       fiber::quic::kQuicV1Spec)
+               server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                secret.data(), secret.size())
                        .has_value();
     }
 
@@ -237,9 +233,10 @@ TEST(QuicPacketProcessorTest, ProcessesClientInitialCryptoFrame) {
         EXPECT_TRUE(result->ack_eliciting);
         EXPECT_TRUE(result->send_ack);
         EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Handshaking);
-        EXPECT_TRUE(conn.crypto().initial_ready());
-        EXPECT_EQ(conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).largest_received_packet_number,
-                  2U);
+        EXPECT_TRUE(conn.initial_keys_ready());
+        const auto *initial_space = conn.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_NE(initial_space, nullptr);
+        EXPECT_EQ(initial_space->largest_received_packet_number, 2U);
     });
 }
 
@@ -285,8 +282,9 @@ TEST(QuicPacketProcessorTest, RejectsTamperedInitialWithoutPacketNumberUpdate) {
         auto result = fiber::quic::quic_process_initial_datagram(conn, received);
 
         EXPECT_FALSE(result.has_value());
-        EXPECT_EQ(conn.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).largest_received_packet_number,
-                  fiber::quic::kUnsetPacketNumber);
+        const auto *initial_space = conn.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_NE(initial_space, nullptr);
+        EXPECT_EQ(initial_space->largest_received_packet_number, fiber::quic::kUnsetPacketNumber);
     });
 }
 
@@ -333,10 +331,10 @@ TEST(QuicPacketProcessorTest, MalformedInitialTailIsRejectedBeforeStateCommit) {
         EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
         EXPECT_EQ(server.state(), fiber::quic::QuicConnectionState::Init);
         EXPECT_FALSE(server.tls().initialized());
-        EXPECT_EQ(server.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).largest_received_packet_number,
-                  fiber::quic::kUnsetPacketNumber);
-        EXPECT_EQ(server.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).pending_ack,
-                  fiber::quic::kUnsetPacketNumber);
+        const auto *server_initial = server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_NE(server_initial, nullptr);
+        EXPECT_EQ(server_initial->largest_received_packet_number, fiber::quic::kUnsetPacketNumber);
+        EXPECT_EQ(server_initial->pending_ack, fiber::quic::kUnsetPacketNumber);
     });
 }
 
@@ -414,9 +412,8 @@ TEST(QuicPacketProcessorTest, ProcessesApplicationPingPacket) {
         fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
         client_options.role = fiber::quic::QuicConnectionRole::Client;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, true, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32));
 
         fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
         server_options.role = fiber::quic::QuicConnectionRole::Server;
@@ -425,9 +422,8 @@ TEST(QuicPacketProcessorTest, ProcessesApplicationPingPacket) {
         server_options.local_connection_id = server_cid;
         server_options.remote_connection_id = client_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, false, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                     secret.data(), 32));
         // The server only processes 1-RTT once its handshake is complete.
         server.confirm_handshake();
 
@@ -459,7 +455,7 @@ TEST(QuicPacketProcessorTest, ProcessesApplicationPingPacket) {
         EXPECT_EQ(result->packet_number, 0U);
         EXPECT_TRUE(result->ack_eliciting);
         EXPECT_TRUE(result->send_ack);
-        EXPECT_EQ(server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).pending_ack, 0U);
+        EXPECT_EQ(server.application_space().pending_ack, 0U);
     });
 }
 
@@ -496,7 +492,7 @@ TEST(QuicPacketProcessorTest, ServerDropsOneRttBeforeHandshakeCompletes) {
         // No ACK state was created for the gated packets: the peer must
         // retransmit them under new packet numbers. (No Initial packet was
         // ever delivered either, so the connection never left Init.)
-        const auto &space = context.server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        const auto &space = context.server.application_space();
         EXPECT_EQ(space.pending_ack, fiber::quic::kUnsetPacketNumber);
         EXPECT_EQ(space.ack_range_count, 0U);
         EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Init);
@@ -595,7 +591,9 @@ TEST(QuicPacketProcessorTest, DiscardingHandshakeSpaceReleasesInFlightBytes) {
 
         // The client's retransmitted Finished sits unacknowledged in the
         // Handshake space: the server's ACK for it was lost in flight.
-        auto &handshake = context.client.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        auto hs_res = context.client.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        ASSERT_TRUE(hs_res.has_value());
+        auto &handshake = **hs_res;
         fiber::quic::QuicOutputFrame *finished = handshake.alloc_frame();
         ASSERT_NE(finished, nullptr);
         finished->type = fiber::quic::QuicFrameType::Crypto;
@@ -698,7 +696,7 @@ TEST(QuicPacketProcessorTest, MalformedApplicationTailClosesWithFrameEncodingErr
         EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
         EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Closing);
         EXPECT_EQ(context.server.close_error(), fiber::quic::QuicErrorCode::FrameEncodingError);
-        const auto &space = context.server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        const auto &space = context.server.application_space();
         const fiber::quic::QuicOutputFrame *close = space.pending_frames.front();
         ASSERT_NE(close, nullptr);
         EXPECT_EQ(close->type, fiber::quic::QuicFrameType::ConnectionClose);
@@ -726,7 +724,7 @@ TEST(QuicPacketProcessorTest, DisallowedApplicationFrameClosesWithProtocolViolat
         EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
         EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Closing);
         EXPECT_EQ(context.server.close_error(), fiber::quic::QuicErrorCode::ProtocolViolation);
-        const auto &space = context.server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        const auto &space = context.server.application_space();
         const fiber::quic::QuicOutputFrame *close = space.pending_frames.front();
         ASSERT_NE(close, nullptr);
         EXPECT_EQ(close->u.close.frame_type, static_cast<std::uint64_t>(fiber::quic::QuicFrameType::HandshakeDone));
@@ -790,12 +788,12 @@ TEST(QuicPacketProcessorTest, MalformedKeyUpdatePacketDoesNotRotateKeys) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.app_crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
-        context.client.crypto().epoch().phase = true;
+        ASSERT_TRUE(context.client.app_crypto().promote_keys(fiber::quic::kQuicV1Spec).has_value());
+        context.client.app_crypto().epoch().phase = true;
         ASSERT_TRUE(context.client.key_phase());
         ASSERT_FALSE(context.server.key_phase());
 
@@ -811,8 +809,8 @@ TEST(QuicPacketProcessorTest, MalformedKeyUpdatePacketDoesNotRotateKeys) {
         EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Closing);
         EXPECT_EQ(context.server.close_error(), fiber::quic::QuicErrorCode::FrameEncodingError);
         EXPECT_FALSE(context.server.key_phase());
-        EXPECT_FALSE(context.server.crypto().previous_application_keys_ready());
-        EXPECT_TRUE(context.server.crypto().next_application_keys_ready());
+        EXPECT_FALSE(context.server.app_crypto().previous_keys_ready());
+        EXPECT_TRUE(context.server.app_crypto().next_keys_ready());
     });
 }
 
@@ -820,12 +818,12 @@ TEST(QuicPacketProcessorTest, AppliesAuthenticatedPeerKeyUpdate) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.app_crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
-        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
-        context.client.crypto().epoch().phase = true;
+        ASSERT_TRUE(context.client.app_crypto().promote_keys(fiber::quic::kQuicV1Spec).has_value());
+        context.client.app_crypto().epoch().phase = true;
         const std::array<std::uint8_t, 1> payload{0x01};
         auto encoded = context.encode(payload.data(), payload.size(), 1);
         ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
@@ -835,11 +833,11 @@ TEST(QuicPacketProcessorTest, AppliesAuthenticatedPeerKeyUpdate) {
                                                          static_cast<std::uint8_t>(context.server_cid.size()));
 
         ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
-        EXPECT_EQ(context.server.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.server.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.server.key_phase());
-        EXPECT_EQ(context.server.crypto().epoch().current_read_lowest_pn, encoded->packet_number);
-        EXPECT_TRUE(context.server.crypto().previous_application_keys_ready());
-        EXPECT_TRUE(context.server.crypto().next_application_keys_ready());
+        EXPECT_EQ(context.server.app_crypto().epoch().current_read_lowest_pn, encoded->packet_number);
+        EXPECT_TRUE(context.server.app_crypto().previous_keys_ready());
+        EXPECT_TRUE(context.server.app_crypto().next_keys_ready());
     });
 }
 
@@ -847,8 +845,8 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         ApplicationPacketTestContext context;
         ASSERT_TRUE(context.init_keys());
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.crypto(), fiber::quic::kQuicV1Spec));
-        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.client.app_crypto(), fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(fiber::quic::quic_derive_next_read_key(context.server.app_crypto(), fiber::quic::kQuicV1Spec));
         context.server.confirm_handshake();
 
         const std::array<std::uint8_t, 1> payload{0x01};
@@ -856,8 +854,8 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
         ASSERT_TRUE(previous.has_value()) << static_cast<int>(previous.error());
         std::array<std::uint8_t, 256> previous_datagram = context.datagram;
 
-        ASSERT_TRUE(context.client.crypto().promote_application_keys(fiber::quic::kQuicV1Spec).has_value());
-        context.client.crypto().epoch().phase = true;
+        ASSERT_TRUE(context.client.app_crypto().promote_keys(fiber::quic::kQuicV1Spec).has_value());
+        context.client.app_crypto().epoch().phase = true;
         auto current = context.encode(payload.data(), payload.size(), 1);
         ASSERT_TRUE(current.has_value()) << static_cast<int>(current.error());
         ASSERT_GT(current->packet_number, previous->packet_number);
@@ -866,14 +864,14 @@ TEST(QuicPacketProcessorTest, DecryptsReorderedPacketWithPreviousEpoch) {
         auto current_result = fiber::quic::quic_process_datagram(context.server, received_current,
                                                                  static_cast<std::uint8_t>(context.server_cid.size()));
         ASSERT_TRUE(current_result.has_value()) << static_cast<int>(current_result.error());
-        ASSERT_EQ(context.server.crypto().epoch().generation, 1U);
+        ASSERT_EQ(context.server.app_crypto().epoch().generation, 1U);
 
         auto received_previous = received_datagram(previous_datagram.data(), previous->packet_len);
         auto previous_result = fiber::quic::quic_process_datagram(context.server, received_previous,
                                                                   static_cast<std::uint8_t>(context.server_cid.size()));
         ASSERT_TRUE(previous_result.has_value()) << static_cast<int>(previous_result.error());
         EXPECT_EQ(previous_result->packet_number, previous->packet_number);
-        EXPECT_EQ(context.server.crypto().epoch().generation, 1U);
+        EXPECT_EQ(context.server.app_crypto().epoch().generation, 1U);
         EXPECT_TRUE(context.server.key_phase());
     });
 }
@@ -894,9 +892,8 @@ TEST(QuicPacketProcessorTest, ProcessesEarlyDataStreamPacketWithEarlyKeys) {
         client_options.local_connection_id = client_cid;
         client_options.remote_connection_id = server_cid;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::EarlyData, true, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::EarlyData, true, suite,
+                                                     secret.data(), 32));
 
         fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
         server_options.role = fiber::quic::QuicConnectionRole::Server;
@@ -906,9 +903,8 @@ TEST(QuicPacketProcessorTest, ProcessesEarlyDataStreamPacketWithEarlyKeys) {
         server_options.remote_connection_id = client_cid;
         server_options.ops.create_stream = create_stream;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::EarlyData, false, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::EarlyData, false, suite,
+                                                     secret.data(), 32));
         fiber::quic::QuicTransportParams peer_params{};
         peer_params.initial_source_connection_id = client_cid;
         peer_params.has_initial_source_connection_id = true;
@@ -948,13 +944,13 @@ TEST(QuicPacketProcessorTest, ProcessesEarlyDataStreamPacketWithEarlyKeys) {
         packet.ciphertext = pn + packet.pn_len;
         packet.ciphertext_len = stream_payload.size() + fiber::quic::kAeadTagLength;
 
+        const auto early_write = client.packet_keys(fiber::quic::QuicEncryptionLevel::EarlyData, true);
         auto sealed = fiber::quic::quic_encrypt_packet_payload(
-                packet, client.crypto().early_write(), stream_payload.data(), stream_payload.size(), pn + packet.pn_len,
+                packet, early_write, stream_payload.data(), stream_payload.size(), pn + packet.pn_len,
                 datagram.size() - static_cast<std::size_t>(pn + packet.pn_len - datagram.data()));
         ASSERT_TRUE(sealed.has_value()) << static_cast<int>(sealed.error());
         packet.packet_len = static_cast<std::size_t>(pn + packet.pn_len - datagram.data()) + *sealed;
-        ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, client.crypto().early_write(), datagram.data(),
-                                                              packet.packet_len));
+        ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, early_write, datagram.data(), packet.packet_len));
         auto received = received_datagram(datagram.data(), packet.packet_len);
         auto result =
                 fiber::quic::quic_process_datagram(server, received, static_cast<std::uint8_t>(server_cid.size()));
@@ -965,7 +961,7 @@ TEST(QuicPacketProcessorTest, ProcessesEarlyDataStreamPacketWithEarlyKeys) {
         EXPECT_EQ(result->packet_count, 1U);
         EXPECT_TRUE(result->ack_eliciting);
         EXPECT_TRUE(result->send_ack);
-        EXPECT_EQ(server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).pending_ack, 0U);
+        EXPECT_EQ(server.application_space().pending_ack, 0U);
         fiber::quic::QuicStream *stream = server.find_stream(0);
         ASSERT_NE(stream, nullptr);
         fiber::mem::IoBufChain stream_data;
@@ -994,9 +990,8 @@ TEST(QuicPacketProcessorTest, ConnectionCloseDuringGracefulShutdownEntersDrainin
         fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
         client_options.role = fiber::quic::QuicConnectionRole::Client;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, true, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32));
 
         fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
         server_options.role = fiber::quic::QuicConnectionRole::Server;
@@ -1006,9 +1001,8 @@ TEST(QuicPacketProcessorTest, ConnectionCloseDuringGracefulShutdownEntersDrainin
         server_options.remote_connection_id = client_cid;
         server_options.ops.create_stream = create_stream;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, false, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                     secret.data(), 32));
         ASSERT_TRUE(server.mark_established().has_value());
         // A server confirms its handshake in the same transition that
         // establishes it; 1-RTT frames only flow once confirmed.
@@ -1063,9 +1057,8 @@ TEST(QuicPacketProcessorTest, PathChallengeQueuesPathResponse) {
         fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
         client_options.role = fiber::quic::QuicConnectionRole::Client;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, true, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32));
 
         fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
         server_options.role = fiber::quic::QuicConnectionRole::Server;
@@ -1074,9 +1067,8 @@ TEST(QuicPacketProcessorTest, PathChallengeQueuesPathResponse) {
         server_options.local_connection_id = server_cid;
         server_options.remote_connection_id = client_cid;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, false, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                     secret.data(), 32));
         // Path challenges arrive on 1-RTT, which the server only processes
         // once its handshake is complete.
         server.confirm_handshake();
@@ -1114,9 +1106,7 @@ TEST(QuicPacketProcessorTest, PathChallengeQueuesPathResponse) {
         EXPECT_EQ(std::memcmp(response->u.path_response.data, frame.u.path_challenge.data,
                               sizeof(frame.u.path_challenge.data)),
                   0);
-        EXPECT_EQ(
-                server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application).pending_frames.front()->type,
-                fiber::quic::QuicFrameType::Ping);
+        EXPECT_EQ(server.application_space().pending_frames.front()->type, fiber::quic::QuicFrameType::Ping);
     });
 }
 
@@ -1135,9 +1125,8 @@ TEST(QuicPacketProcessorTest, FreedBoundPathMidPacketIsIgnoredByFollowingFramesA
         fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
         client_options.role = fiber::quic::QuicConnectionRole::Client;
         fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, true, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32));
 
         fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
         server_options.role = fiber::quic::QuicConnectionRole::Server;
@@ -1147,9 +1136,8 @@ TEST(QuicPacketProcessorTest, FreedBoundPathMidPacketIsIgnoredByFollowingFramesA
         server_options.remote_connection_id = client_cid0;
         server_options.initial_path_validated = true;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
-        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
-                                                            fiber::quic::QuicEncryptionLevel::Application, false, suite,
-                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                     secret.data(), 32));
         server.confirm_handshake();
 
         // Install remote CID seq 1 and move the active path to seq 1, then create
