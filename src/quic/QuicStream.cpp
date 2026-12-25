@@ -120,10 +120,9 @@ private:
     // released by await_resume or the destructor, whichever the caller reaches.
     static void detach_from_connection_window(async::WaitAwaiter &base) noexcept {
         auto &self = static_cast<WriteAwaiter &>(base);
-        if (self.stream_ == nullptr || self.stream_->conn_ == nullptr || !self.peer_data_wait_link_.linked()) {
-            return;
+        if (self.peer_data_wait_link_.linked()) {
+            self.peer_data_wait_link_.unlink_self();
         }
-        self.stream_->conn_->cancel_peer_data_wait(self);
     }
 
     // WriteAwaiter is not standard-layout, but it is non-polymorphic, which
@@ -185,7 +184,10 @@ QuicStream::QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept
     FIBER_ASSERT(on_destroy_ != nullptr);
 }
 
-QuicStream::~QuicStream() { FIBER_ASSERT(send_aborted_callback_ == nullptr); }
+QuicStream::~QuicStream() {
+    FIBER_ASSERT(send_aborted_callback_ == nullptr);
+    FIBER_ASSERT(write_waiter_ == nullptr);
+}
 
 std::uint64_t QuicStream::sequence() const noexcept {
     FIBER_ASSERT(stream_id_assigned());
@@ -805,13 +807,23 @@ void QuicStream::assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id,
 }
 
 void QuicStream::detach_from_connection() noexcept {
+    const common::IoErr terminal = terminal_error_ != common::IoErr::None ? terminal_error_ : common::IoErr::Canceled;
+    if (recv_queue_.initialized() && !recv_queue_.finished() && !recv_queue_.reset_received() &&
+        !recv_queue_.stop_sending()) {
+        recv_queue_.stop_receiving(0, terminal);
+        sync_recv_state_from_queue();
+    }
+    const bool abort_send = send_queue_.initialized() && !send_queue_.fin_acked();
+    if (abort_send && !send_queue_.reset_sent()) {
+        (void) send_queue_.reset(0);
+    }
+    notify_write_waiter(terminal);
     conn_ = nullptr;
     attached_to_connection_ = false;
     stream_send_pending_ = false;
     stream_data_blocked_reported_ = false;
-    // 兜底：退役瞬间若发送侧尚未关闭，显式 reset 释放缓冲，避免悬挂。
-    if (send_queue_.initialized() && !send_queue_.reset_sent()) {
-        (void) send_queue_.reset(0);
+    if (abort_send) {
+        mark_send_aborted();
     }
 }
 

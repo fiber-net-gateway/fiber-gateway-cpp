@@ -600,6 +600,78 @@ TEST(QuicConnectionTest, EarlyDataRejectionDropsReplaySafeStreamsWithoutReplay) 
     });
 }
 
+TEST(QuicConnectionTest, EarlyDataRejectionWakesParkedWaitersAndUnlinksConnectionWindow) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
+        EarlyDataRejectState state{};
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        options.owner = &state;
+        options.ops.on_early_data_rejected = on_early_data_rejected;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        fiber::quic::QuicTransportSettings remembered{};
+        remembered.initial_max_data = 4;
+        remembered.initial_max_stream_data_bidi_remote = 1024;
+        remembered.initial_max_streams_bidi = 1;
+        EXPECT_TRUE(conn.remember_peer_transport(remembered));
+        EXPECT_TRUE(conn.crypto().ensure_transient());
+        conn.crypto().early_write().packet->ready = true;
+        conn.crypto().early_write().header->ready = true;
+        EXPECT_TRUE(conn.start_handshake());
+
+        auto attached = conn.try_attach_local_stream(make_test_stream(), fiber::quic::QuicStreamType::Bidirectional,
+                                                     fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+        EXPECT_TRUE(attached.has_value());
+        if (!attached.has_value()) {
+            co_return;
+        }
+        auto lease = (*attached)->lease();
+        SendAbortedCallbackState abort_state{};
+        EXPECT_EQ(lease->set_send_aborted_callback(&on_send_aborted, &abort_state), fiber::common::IoErr::None);
+
+        // Exhaust the connection-wide peer_data window so the next write parks on peer_data_wait_anchor_.
+        auto first_write = lease->try_write(slice_of("abcd"), false);
+        EXPECT_TRUE(first_write.has_value());
+        if (first_write.has_value()) {
+            EXPECT_EQ(*first_write, 4U);
+        }
+
+        bool writer_done = false;
+        fiber::common::IoErr writer_err = fiber::common::IoErr::None;
+        fiber::async::spawn(loop, [lease = lease->lease(), &writer_done, &writer_err]() -> fiber::async::DetachedTask {
+            auto result = co_await lease->write(slice_of("efgh"), false, std::chrono::seconds(5));
+            writer_err = result ? fiber::common::IoErr::None : result.error();
+            writer_done = true;
+        });
+
+        bool reader_done = false;
+        fiber::common::IoErr reader_err = fiber::common::IoErr::None;
+        fiber::async::spawn(loop, [lease = lease->lease(), &reader_done, &reader_err]() -> fiber::async::DetachedTask {
+            fiber::mem::IoBufChain out;
+            auto result = co_await lease->read(64, out, std::chrono::seconds(5));
+            reader_err = result ? fiber::common::IoErr::None : result.error();
+            reader_done = true;
+        });
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+        EXPECT_FALSE(writer_done);
+        EXPECT_FALSE(reader_done);
+
+        conn.on_early_data_rejected();
+
+        EXPECT_TRUE(state.called);
+        EXPECT_EQ(abort_state.calls, 1U);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        EXPECT_EQ(conn.find_stream(0), nullptr);
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+        EXPECT_TRUE(writer_done);
+        EXPECT_EQ(writer_err, fiber::common::IoErr::Canceled);
+        EXPECT_TRUE(reader_done);
+        EXPECT_EQ(reader_err, fiber::common::IoErr::Canceled);
+        co_return;
+    });
+}
+
 TEST(QuicConnectionTest, TryAttachLocalStreamQueuesStreamsBlockedAtLimit) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
