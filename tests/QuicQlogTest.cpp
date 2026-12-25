@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -12,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fiber/async/Sleep.h>
@@ -1040,6 +1044,124 @@ TEST(QuicQlogFileSinkTest, AsyncDirectoryFactoryDrainsValidRecordsAndCountsBackp
         EXPECT_GE(drop_factory.async_dropped_chunks(), 1U);
         EXPECT_GE(drop_factory.async_dropped_records(), 1U);
     }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(QuicQlogFileSinkTest, AsyncWriterConcurrentStopAndSubmitCloseDoesNotRaceFdClose) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_stop_race_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    for (int iter = 0; iter < 16; ++iter) {
+        const std::filesystem::path file_path = temp_dir / ("trace_" + std::to_string(iter) + ".sqlog");
+        const int fd = ::open(file_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_GE(fd, 0);
+
+        fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
+                .max_queued_chunks = 64,
+        });
+        std::atomic<std::size_t> active{1};
+
+        std::string expected;
+        for (int i = 0; i < 32; ++i) {
+            auto *chunk = writer.acquire_chunk();
+            ASSERT_NE(chunk, nullptr);
+            const char fill = static_cast<char>('a' + (i % 26));
+            chunk->data.fill(fill);
+            chunk->len = 1024;
+            expected.append(1024, fill);
+            writer.submit_chunk(fd, chunk);
+        }
+
+        auto *tail = writer.acquire_chunk();
+        ASSERT_NE(tail, nullptr);
+        constexpr std::string_view kTail = "END_MARKER\n";
+        std::memcpy(tail->data.data(), kTail.data(), kTail.size());
+        tail->len = kTail.size();
+        expected.append(kTail);
+
+        std::thread stopper([&]() { writer.stop(); });
+        writer.submit_close(fd, tail, &active);
+        stopper.join();
+
+        EXPECT_EQ(active.load(std::memory_order_acquire), 0U);
+        EXPECT_EQ(writer.write_errors(), 0U);
+
+        std::ifstream ifs(file_path, std::ios::binary);
+        std::string actual((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(actual, expected);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(QuicQlogFileSinkTest, AsyncWriterSubmitAfterStopCleansUpChunksAndRunsInlineClose) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_after_stop_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    const std::filesystem::path file_path = temp_dir / "after_stop.sqlog";
+    const int fd = ::open(file_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    ASSERT_GE(fd, 0);
+
+    fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
+            .max_queued_chunks = 4,
+    });
+    auto *dropped_chunk = writer.acquire_chunk();
+    auto *close_chunk = writer.acquire_chunk();
+    ASSERT_NE(dropped_chunk, nullptr);
+    ASSERT_NE(close_chunk, nullptr);
+    dropped_chunk->len = 4;
+    constexpr std::string_view kPayload = "inline-close\n";
+    std::memcpy(close_chunk->data.data(), kPayload.data(), kPayload.size());
+    close_chunk->len = kPayload.size();
+
+    writer.stop();
+
+    std::atomic<std::size_t> active{1};
+    writer.submit_chunk(fd, dropped_chunk);
+    writer.submit_close(fd, close_chunk, &active);
+    EXPECT_EQ(active.load(std::memory_order_acquire), 0U);
+    EXPECT_EQ(writer.write_errors(), 0U);
+
+    std::ifstream ifs(file_path, std::ios::binary);
+    std::string actual((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(actual, kPayload);
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(QuicQlogDirectoryFactoryDeathTest, DestructorAssertsWhenActiveTracesRemain) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_death_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    EXPECT_DEATH(
+            {
+                QuicQlogSink leaked{};
+                {
+                    QuicQlogDirectoryFactory factory(QuicQlogDirectoryFactory::Options{
+                            .directory = temp_dir.string(),
+                            .sample_rate = 1,
+                            .max_active_traces = 4,
+                            .async_writer = false,
+                    });
+                    const SocketAddress remote(IpAddress::loopback_v4(), 4433);
+                    const QuicConnectionId odcid = make_cid({0x01, 0x02, 0x03, 0x04});
+                    leaked = factory.open_connection(QuicConnectionRole::Server, odcid, remote, kQuicVersion1);
+                }
+                if (leaked.ops != nullptr && leaked.ops->destroy != nullptr) {
+                    leaked.ops->destroy(leaked.ctx);
+                }
+            },
+            "active_traces_");
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

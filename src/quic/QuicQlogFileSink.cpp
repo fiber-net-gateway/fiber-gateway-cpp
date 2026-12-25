@@ -1,3 +1,4 @@
+#include <fiber/common/Assert.h>
 #include <fiber/quic/QuicQlogFileSink.h>
 
 #include <cerrno>
@@ -137,7 +138,7 @@ void QuicQlogFileSink::close() noexcept {
         fd_ = -1;
     }
     if (active_counter_ != nullptr) {
-        active_counter_->fetch_sub(1, std::memory_order_relaxed);
+        active_counter_->fetch_sub(1, std::memory_order_release);
         active_counter_ = nullptr;
     }
 }
@@ -215,29 +216,37 @@ void QuicQlogAsyncWriter::submit_chunk(int fd, Chunk *chunk) noexcept {
         return;
     }
     bool notify = false;
+    bool destroy_chunk = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_ || fd < 0 || chunk->len == 0) {
-            if (chunk->ephemeral) {
-                delete chunk;
+        if (stopping_ || worker_exited_ || fd < 0 || chunk->len == 0) {
+            if (chunk->ephemeral || stopping_ || worker_exited_) {
+                if (!chunk->ephemeral && allocated_chunks_ > 0) {
+                    --allocated_chunks_;
+                }
+                destroy_chunk = true;
             } else {
                 chunk->next = free_head_;
                 free_head_ = chunk;
             }
-            return;
-        }
-        chunk->fd = fd;
-        chunk->close_fd = false;
-        chunk->active_counter = nullptr;
-        chunk->next = nullptr;
-        notify = (pending_head_ == nullptr);
-        if (pending_tail_ != nullptr) {
-            pending_tail_->next = chunk;
         } else {
-            pending_head_ = chunk;
+            chunk->fd = fd;
+            chunk->close_fd = false;
+            chunk->active_counter = nullptr;
+            chunk->next = nullptr;
+            notify = (pending_head_ == nullptr);
+            if (pending_tail_ != nullptr) {
+                pending_tail_->next = chunk;
+            } else {
+                pending_head_ = chunk;
+            }
+            pending_tail_ = chunk;
+            ++pending_count_;
         }
-        pending_tail_ = chunk;
-        ++pending_count_;
+    }
+    if (destroy_chunk) {
+        delete chunk;
+        return;
     }
     if (notify) {
         cv_.notify_one();
@@ -247,18 +256,19 @@ void QuicQlogAsyncWriter::submit_chunk(int fd, Chunk *chunk) noexcept {
 void QuicQlogAsyncWriter::submit_close(int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept {
     if (fd < 0 && chunk == nullptr) {
         if (active_counter != nullptr) {
-            active_counter->fetch_sub(1, std::memory_order_relaxed);
+            active_counter->fetch_sub(1, std::memory_order_release);
         }
         return;
     }
     if (chunk == nullptr) {
         chunk = new (std::nothrow) Chunk{};
         if (chunk == nullptr) {
+            drain();
             if (fd >= 0) {
                 ::close(fd);
             }
             if (active_counter != nullptr) {
-                active_counter->fetch_sub(1, std::memory_order_relaxed);
+                active_counter->fetch_sub(1, std::memory_order_release);
             }
             return;
         }
@@ -270,8 +280,11 @@ void QuicQlogAsyncWriter::submit_close(int fd, Chunk *chunk, std::atomic<std::si
     bool run_inline = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_) {
+        if (worker_exited_) {
             run_inline = true;
+            if (!chunk->ephemeral && allocated_chunks_ > 0) {
+                --allocated_chunks_;
+            }
         } else {
             chunk->fd = fd;
             chunk->close_fd = true;
@@ -295,15 +308,9 @@ void QuicQlogAsyncWriter::submit_close(int fd, Chunk *chunk, std::atomic<std::si
             ::close(fd);
         }
         if (active_counter != nullptr) {
-            active_counter->fetch_sub(1, std::memory_order_relaxed);
+            active_counter->fetch_sub(1, std::memory_order_release);
         }
-        if (chunk->ephemeral) {
-            delete chunk;
-        } else {
-            std::lock_guard<std::mutex> lock(mu_);
-            chunk->next = free_head_;
-            free_head_ = chunk;
-        }
+        delete chunk;
         return;
     }
     if (notify) {
@@ -319,9 +326,6 @@ void QuicQlogAsyncWriter::drain() noexcept {
 void QuicQlogAsyncWriter::stop() noexcept {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_ && !worker_.joinable()) {
-            return;
-        }
         stopping_ = true;
     }
     cv_.notify_all();
@@ -329,6 +333,7 @@ void QuicQlogAsyncWriter::stop() noexcept {
         worker_.join();
     }
     std::lock_guard<std::mutex> lock(mu_);
+    worker_exited_ = true;
     while (free_head_ != nullptr) {
         Chunk *chunk = free_head_;
         free_head_ = chunk->next;
@@ -343,6 +348,7 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
         cv_.wait(lock, [this]() noexcept { return pending_head_ != nullptr || stopping_; });
         if (pending_head_ == nullptr) {
             if (stopping_) {
+                worker_exited_ = true;
                 break;
             }
             continue;
@@ -371,7 +377,7 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
                     ::close(chunk->fd);
                 }
                 if (chunk->active_counter != nullptr) {
-                    chunk->active_counter->fetch_sub(1, std::memory_order_relaxed);
+                    chunk->active_counter->fetch_sub(1, std::memory_order_release);
                 }
             }
 
@@ -506,7 +512,7 @@ void QuicQlogAsyncFileSink::close() noexcept {
         }
         delete chunk;
         if (counter != nullptr) {
-            counter->fetch_sub(1, std::memory_order_relaxed);
+            counter->fetch_sub(1, std::memory_order_release);
         }
     }
 }
@@ -531,6 +537,7 @@ QuicQlogDirectoryFactory::~QuicQlogDirectoryFactory() {
     if (async_writer_) {
         async_writer_->stop();
     }
+    FIBER_ASSERT(active_traces_.load(std::memory_order_acquire) == 0);
 }
 
 void QuicQlogDirectoryFactory::drain() noexcept {

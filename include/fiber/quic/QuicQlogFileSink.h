@@ -115,6 +115,7 @@ private:
     std::size_t pending_count_ = 0;
     bool writing_batch_ = false;
     bool stopping_ = false;
+    bool worker_exited_ = false;
     std::thread worker_{};
     std::atomic<std::uint64_t> written_chunks_{0};
     std::atomic<std::uint64_t> dropped_chunks_{0};
