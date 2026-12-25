@@ -1119,3 +1119,99 @@ TEST(QuicPacketProcessorTest, PathChallengeQueuesPathResponse) {
                 fiber::quic::QuicFrameType::Ping);
     });
 }
+
+TEST(QuicPacketProcessorTest, FreedBoundPathMidPacketIsIgnoredByFollowingFramesAndMigration) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        constexpr fiber::quic::QuicCryptoSuite suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
+        std::array<std::uint8_t, fiber::quic::kQuicMaxSecretLength> secret{};
+        for (std::size_t i = 0; i < 32; ++i) {
+            secret[i] = static_cast<std::uint8_t>(0x50 + i);
+        }
+
+        const auto server_cid = cid_from_hex("0102030405060708");
+        const auto client_cid0 = cid_from_hex("1112131415161718");
+        const auto client_cid1 = cid_from_hex("2122232425262728");
+
+        fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
+        client_options.role = fiber::quic::QuicConnectionRole::Client;
+        fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
+        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(client.crypto(),
+                                                            fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+
+        fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
+        server_options.role = fiber::quic::QuicConnectionRole::Server;
+        server_options.local_addr = loopback(8443);
+        server_options.remote_addr = loopback(4433);
+        server_options.local_connection_id = server_cid;
+        server_options.remote_connection_id = client_cid0;
+        server_options.initial_path_validated = true;
+        fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
+        ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(),
+                                                            fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                            secret.data(), 32, fiber::quic::kQuicV1Spec));
+        server.confirm_handshake();
+
+        // Install remote CID seq 1 and move the active path to seq 1, then create
+        // a non-active Probe path bound to remote CID seq 0 on port 4444.
+        fiber::quic::QuicNewConnectionIdFrame cid1_frame{};
+        cid1_frame.sequence_number = 1;
+        cid1_frame.retire_prior_to = 0;
+        cid1_frame.cid_len = static_cast<std::uint8_t>(client_cid1.size());
+        std::memcpy(cid1_frame.cid, client_cid1.data(), client_cid1.size());
+        std::memset(cid1_frame.stateless_reset_token, 0x11, sizeof(cid1_frame.stateless_reset_token));
+        ASSERT_TRUE(server.recv_new_connection_id_frame(cid1_frame).has_value());
+
+        auto *active = server.active_path();
+        ASSERT_NE(active, nullptr);
+        active->remote_connection_id = client_cid1;
+        active->remote_connection_id_sequence = 1;
+
+        auto *probe = server.create_path(loopback(4444), loopback(8443), client_cid0, fiber::quic::QuicPathTag::Probe);
+        ASSERT_NE(probe, nullptr);
+        ASSERT_EQ(probe->remote_connection_id_sequence, 0U);
+
+        // Send a packet from probe's address (4444) containing:
+        // 1) NEW_CONNECTION_ID(seq=2, retire_prior_to=1) — retires seq 0 and frees `probe` mid-packet;
+        // 2) PATH_CHALLENGE — must not write PATH_RESPONSE onto the freed `probe` slot.
+        const auto client_cid2 = cid_from_hex("3132333435363738");
+        std::array<fiber::quic::QuicOutputFrame, 2> frames{};
+        frames[0].type = fiber::quic::QuicFrameType::NewConnectionId;
+        frames[0].u.new_connection_id.sequence_number = 2;
+        frames[0].u.new_connection_id.retire_prior_to = 1;
+        frames[0].u.new_connection_id.cid_len = static_cast<std::uint8_t>(client_cid2.size());
+        std::memcpy(frames[0].u.new_connection_id.cid, client_cid2.data(), client_cid2.size());
+        std::memset(frames[0].u.new_connection_id.stateless_reset_token, 0x22,
+                    sizeof(frames[0].u.new_connection_id.stateless_reset_token));
+
+        frames[1].type = fiber::quic::QuicFrameType::PathChallenge;
+        std::memset(frames[1].u.path_challenge.data, 0xaa, sizeof(frames[1].u.path_challenge.data));
+
+        std::array<std::uint8_t, 256> datagram{};
+        std::array<std::uint8_t, 256> encode_plaintext{};
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        spec.dcid = server_cid;
+        spec.frames = frames.data();
+        spec.frame_count = frames.size();
+        auto encoded = fiber::quic::quic_encode_packet(
+                client, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()}, datagram.data(),
+                datagram.size());
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+
+        auto received = received_datagram(datagram.data(), encoded->packet_len);
+        received.peer = loopback(4444);
+        auto result =
+                fiber::quic::quic_process_datagram(server, received, static_cast<std::uint8_t>(server_cid.size()));
+
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+        EXPECT_FALSE(probe->allocated);
+        EXPECT_TRUE(probe->pending_frames.empty());
+        EXPECT_EQ(result->path, nullptr);
+        EXPECT_EQ(server.active_path(), active);
+
+        auto applied = fiber::quic::quic_apply_receive_result(server, *result, fiber::quic::QuicTime{100});
+        ASSERT_TRUE(applied.has_value());
+        EXPECT_EQ(applied->handshake_validated_path, nullptr);
+    });
+}

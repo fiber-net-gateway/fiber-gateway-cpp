@@ -473,3 +473,36 @@ TEST(QuicPathManagerTest, ArmValidationTimerDoesNotStarveDueExpiryUnderContinuou
         co_return;
     });
 }
+
+TEST(QuicPathManagerTest, RetiringSharedCidRebindsActivePathAndFreesBackupSharingSequence) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        QuicConnection::Options options = path_options(5621);
+        options.role = fiber::quic::QuicConnectionRole::Client;
+        QuicConnection conn(fiber::test::quic_endpoint(), options);
+        QuicPath *initial = conn.active_path();
+        ASSERT_NE(initial, nullptr);
+        ASSERT_EQ(initial->remote_connection_id_sequence, 0U);
+
+        // Migrate onto a second path reusing the same remote CID sequence 0 so
+        // paths_[0] (Backup) and paths_[1] (Active) share sequence 0.
+        QuicPath *migrated = conn.create_path(loopback(5622), conn.local_addr(), cid_from({0x10, 0x20, 0x30, 0x40}),
+                                              QuicPathTag::Probe);
+        ASSERT_NE(migrated, nullptr);
+        ASSERT_EQ(migrated->remote_connection_id_sequence, 0U);
+        ASSERT_TRUE(conn.handle_migration(*migrated, false, fiber::quic::QuicTime{100}).has_value());
+        ASSERT_EQ(initial->tag, QuicPathTag::Backup);
+        ASSERT_EQ(conn.active_path(), migrated);
+
+        // Install replacement CID sequence 1, then retire sequence 0.
+        ASSERT_TRUE(conn.recv_new_connection_id_frame(make_new_cid_frame(1, 0, {0xaa, 0xbb}, 0x42)).has_value());
+        ASSERT_TRUE(conn.recv_new_connection_id_frame(make_new_cid_frame(2, 1, {0xcc, 0xdd}, 0x77)).has_value());
+
+        EXPECT_FALSE(conn.closing());
+        EXPECT_FALSE(initial->allocated);
+        EXPECT_EQ(conn.path_count(), 1U);
+        ASSERT_EQ(conn.active_path(), migrated);
+        EXPECT_EQ(migrated->remote_connection_id_sequence, 1U);
+        EXPECT_TRUE(cid_equals(migrated->remote_connection_id, cid_from({0xaa, 0xbb})));
+        EXPECT_TRUE(cid_equals(conn.remote_connection_id(), cid_from({0xaa, 0xbb})));
+    });
+}

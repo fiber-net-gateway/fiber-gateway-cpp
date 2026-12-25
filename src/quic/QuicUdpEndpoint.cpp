@@ -2025,7 +2025,9 @@ void QuicUdpEndpoint::handle_receive_result(QuicConnection &connection,
 
     if (applied_result) {
         queue_token(applied.handshake_validated_path);
-        if (result.path_validated && result.validated_path != applied.handshake_validated_path) {
+        if (result.path_validated && result.validated_path != nullptr && result.validated_path->allocated &&
+            result.validated_path->seqnum == result.validated_path_seqnum &&
+            result.validated_path != applied.handshake_validated_path) {
             queue_token(result.validated_path);
         }
     }

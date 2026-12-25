@@ -3345,34 +3345,41 @@ common::IoResult<bool> QuicConnection::retire_remote_connection_id(QuicRemoteCon
     const QuicRemoteConnectionIdSlot *rotated_to = nullptr;
 #endif
     if (slot.used) {
-        QuicPath *path = path_manager_.find_path_by_remote_cid_sequence(slot.sequence_number);
-        if (path != nullptr) {
-            if (path == path_manager_.active()) {
-                // Active path needs a replacement CID, otherwise we cannot keep
-                // sending; if none available the connection has run out of
-                // peer-provided CIDs and must close (RFC 9000 §5.1.2 — implicit:
-                // a peer that retires more than it issues breaks the protocol).
-                QuicRemoteConnectionIdSlot *replacement = nullptr;
-                for (QuicRemoteConnectionIdSlot &candidate: remote_cids_) {
-                    if (&candidate == &slot) {
-                        continue;
-                    }
-                    if (candidate.in_use && !candidate.used) {
-                        replacement = &candidate;
-                        break;
-                    }
+        QuicPath *active = path_manager_.active();
+        if (active != nullptr && active->allocated && active->remote_connection_id_sequence == slot.sequence_number) {
+            // Active path needs a replacement CID, otherwise we cannot keep
+            // sending; if none available the connection has run out of
+            // peer-provided CIDs and must close (RFC 9000 §5.1.2 — implicit:
+            // a peer that retires more than it issues breaks the protocol).
+            QuicRemoteConnectionIdSlot *replacement = nullptr;
+            for (QuicRemoteConnectionIdSlot &candidate: remote_cids_) {
+                if (&candidate == &slot) {
+                    continue;
                 }
-                if (replacement == nullptr) {
-                    close(QuicErrorCode::InternalError);
-                    return std::unexpected(common::IoErr::Invalid);
+                if (candidate.in_use && !candidate.used) {
+                    replacement = &candidate;
+                    break;
                 }
-                replacement->used = true;
-                (void) path_manager_.rebind_paths_to_cid(slot.sequence_number, *replacement);
+            }
+            if (replacement == nullptr) {
+                close(QuicErrorCode::InternalError);
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            replacement->used = true;
+            for (QuicPath &path: path_manager_.paths()) {
+                if (path.allocated && &path != active && path.remote_connection_id_sequence == slot.sequence_number) {
+                    path_manager_.free(path);
+                }
+            }
+            (void) path_manager_.rebind_paths_to_cid(slot.sequence_number, *replacement);
 #if FIBER_ENABLE_QLOG
-                rotated_to = replacement;
+            rotated_to = replacement;
 #endif
-            } else {
-                path_manager_.free(*path);
+        } else {
+            for (QuicPath &path: path_manager_.paths()) {
+                if (path.allocated && path.remote_connection_id_sequence == slot.sequence_number) {
+                    path_manager_.free(path);
+                }
             }
         }
     }

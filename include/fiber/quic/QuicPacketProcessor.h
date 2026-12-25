@@ -24,7 +24,9 @@ struct QuicReceivedDatagram {
 
 struct QuicPacketProcessResult {
     QuicPath *path = nullptr;
+    std::uint64_t path_seqnum = 0;
     QuicPath *validated_path = nullptr;
+    std::uint64_t validated_path_seqnum = 0;
     QuicPacketType packet_type = QuicPacketType::Initial;
     QuicEncryptionLevel level = QuicEncryptionLevel::Initial;
     std::uint64_t packet_number = 0;

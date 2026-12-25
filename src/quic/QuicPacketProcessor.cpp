@@ -302,6 +302,22 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
     return {};
 }
 
+[[nodiscard]] bool is_live_path(const QuicPath *path, std::uint64_t seqnum) noexcept {
+    return path != nullptr && path->allocated && path->seqnum == seqnum;
+}
+
+void sanitize_result_paths(QuicPacketProcessResult &result) noexcept {
+    if (!is_live_path(result.path, result.path_seqnum)) {
+        result.path = nullptr;
+        result.path_seqnum = 0;
+    }
+    if (!is_live_path(result.validated_path, result.validated_path_seqnum)) {
+        result.validated_path = nullptr;
+        result.validated_path_seqnum = 0;
+        result.path_validated = false;
+    }
+}
+
 [[nodiscard]] common::IoResult<QuicPacketProcessResult>
 process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagram,
                        const QuicPacketDecodeResult &decoded, std::size_t received_len,
@@ -316,6 +332,9 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 
     QuicPacketProcessResult result{};
     result.path = *bound_path;
+    const std::uint64_t bound_path_seqnum = result.path->seqnum;
+    result.path_seqnum = bound_path_seqnum;
+    auto bound_path_alive = [&]() noexcept -> bool { return is_live_path(result.path, bound_path_seqnum); };
     result.created_path = result.path->tag == QuicPathTag::Probe;
     result.rebound =
             result.created_path && (conn.has_active_local_connection_id(packet.dcid) ||
@@ -575,7 +594,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 break;
             }
             case QuicFrameType::PathChallenge: {
-                if (packet.level != QuicEncryptionLevel::Application || path_challenged || result.path == nullptr) {
+                if (packet.level != QuicEncryptionLevel::Application || path_challenged || !bound_path_alive()) {
                     break;
                 }
                 path_challenged = true;
@@ -596,6 +615,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 }
                 if (*validated_path != nullptr) {
                     result.validated_path = *validated_path;
+                    result.validated_path_seqnum = (*validated_path)->seqnum;
                     result.path_validated = true;
                     result.send_output = true;
                     auto activated = conn.on_path_validated(**validated_path, now);
@@ -633,7 +653,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     }
     if (packet.level == QuicEncryptionLevel::Handshake) {
         discard_packet_number_space(conn, QuicEncryptionLevel::Initial);
-        if (result.path != nullptr) {
+        if (bound_path_alive()) {
             result.path->validated = true;
         }
     }
@@ -645,8 +665,8 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // until it observes the client on the preferred one (section 9.6.2), and
     // those packets land on the migrated client's Backup path. Following them
     // would revert the migration and ping-pong between the two addresses.
-    if (result.path != conn.active_path() && result.path->tag != QuicPathTag::Backup && result.non_probing &&
-        packet.packet_number == space.largest_received_packet_number) {
+    if (bound_path_alive() && result.path != conn.active_path() && result.path->tag != QuicPathTag::Backup &&
+        result.non_probing && packet.packet_number == space.largest_received_packet_number) {
         if (packet.level == QuicEncryptionLevel::Application) {
             auto migrated = conn.handle_migration(*result.path, result.rebound, now);
             if (!migrated) {
@@ -673,7 +693,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // unvalidated, non-active path — start_validation is idempotent for a
     // path already Validating, and does nothing for validated paths.
     if (conn.role() == QuicConnectionRole::Server && packet.level == QuicEncryptionLevel::Application &&
-        result.path != nullptr && result.path != conn.active_path() && !result.path->validated) {
+        bound_path_alive() && result.path != conn.active_path() && !result.path->validated) {
         auto validating = conn.start_path_validation(*result.path, now);
         if (!validating) {
             return std::unexpected(validating.error());
@@ -705,6 +725,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 #endif
     }
 
+    sanitize_result_paths(result);
     return result;
 }
 
@@ -713,7 +734,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 common::IoResult<QuicReceiveApplyResult>
 quic_apply_receive_result(QuicConnection &conn, const QuicPacketProcessResult &result, QuicTime now) noexcept {
     QuicReceiveApplyResult applied{};
-    if (result.handshake_confirmed && result.path != nullptr) {
+    if (result.handshake_confirmed && is_live_path(result.path, result.path_seqnum)) {
         result.path->validated = true;
         applied.handshake_validated_path = result.path;
         if (result.path->state == QuicPathState::Idle && result.path->max_mtu == 0) {
@@ -1040,6 +1061,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         has_good_packet = true;
 
         aggregate.path = processed->path;
+        aggregate.path_seqnum = processed->path_seqnum;
         aggregate.packet_type = processed->packet_type;
         aggregate.level = processed->level;
         aggregate.packet_number = processed->packet_number;
@@ -1055,7 +1077,9 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         aggregate.path_validated = aggregate.path_validated || processed->path_validated;
         if (processed->validated_path != nullptr) {
             aggregate.validated_path = processed->validated_path;
+            aggregate.validated_path_seqnum = processed->validated_path_seqnum;
         }
+        sanitize_result_paths(aggregate);
 
         offset += packet->packet_len;
     }
@@ -1063,6 +1087,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
     if (!has_good_packet) {
         return std::unexpected(common::IoErr::NotFound);
     }
+    sanitize_result_paths(aggregate);
     return aggregate;
 }
 
