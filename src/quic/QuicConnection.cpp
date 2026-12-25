@@ -2405,6 +2405,7 @@ common::IoResult<void> QuicConnection::recv_stop_sending_frame(const QuicStopSen
         }
         stream = *created;
     }
+    QuicStream::Lease pin = stream->lease();
     auto stopped = stream->on_remote_stop_sending(frame.error_code);
     if (!stopped) {
         return std::unexpected(stopped.error());

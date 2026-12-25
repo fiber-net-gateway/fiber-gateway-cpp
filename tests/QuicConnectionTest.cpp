@@ -2404,6 +2404,184 @@ TEST(QuicConnectionTest, BidiStreamNotRetiredUntilBothDirectionsDone) {
     });
 }
 
+TEST(QuicConnectionTest, PeerUniStreamWithDataAndFinRetiresWhenTryReadReachesEof) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        constexpr std::uint64_t kStreamId = 2;
+
+        fiber::quic::QuicStreamFrame frame{};
+        frame.stream_id = kStreamId;
+        frame.length = 3;
+        frame.fin = true;
+        ASSERT_TRUE(conn.recv_stream_frame(frame, slice_of("abc")).has_value());
+        auto *stream = conn.find_stream(kStreamId);
+        ASSERT_NE(stream, nullptr);
+        auto lease = stream->lease();
+        EXPECT_EQ(conn.active_stream_count(), 1U);
+
+        fiber::mem::IoBufChain partial;
+        auto first = lease->try_read(2, partial);
+        ASSERT_TRUE(first.has_value());
+        EXPECT_EQ(*first, 2U);
+        EXPECT_FALSE(partial.complete());
+        EXPECT_NE(conn.find_stream(kStreamId), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 1U);
+
+        fiber::mem::IoBufChain rest;
+        auto second = lease->try_read(4, rest);
+        ASSERT_TRUE(second.has_value());
+        EXPECT_EQ(*second, 1U);
+        EXPECT_TRUE(rest.complete());
+        EXPECT_EQ(conn.find_stream(kStreamId), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+    });
+}
+
+TEST(QuicConnectionTest, PeerUniStreamWithDataAndFinRetiresWhenAsyncReadReachesEof) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &) -> fiber::async::Task<void> {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        constexpr std::uint64_t kStreamId = 2;
+
+        fiber::quic::QuicStreamFrame frame{};
+        frame.stream_id = kStreamId;
+        frame.length = 3;
+        frame.fin = true;
+        EXPECT_TRUE(conn.recv_stream_frame(frame, slice_of("abc")).has_value());
+        auto *stream = conn.find_stream(kStreamId);
+        EXPECT_NE(stream, nullptr);
+        if (stream == nullptr) {
+            co_return;
+        }
+        auto lease = stream->lease();
+
+        fiber::mem::IoBufChain out;
+        auto taken = co_await lease->read(8, out);
+        EXPECT_TRUE(taken.has_value());
+        if (taken.has_value()) {
+            EXPECT_EQ(*taken, 3U);
+        }
+        EXPECT_TRUE(out.complete());
+        EXPECT_EQ(conn.find_stream(kStreamId), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        co_return;
+    });
+}
+
+TEST(QuicConnectionTest, ZeroByteFinPeerUniStreamReturnsEofAfterAutoRetire) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &) -> fiber::async::Task<void> {
+        struct CaptureState {
+            fiber::quic::QuicStream::Lease captured{};
+        } capture{};
+
+        fiber::quic::QuicConnection::Options options = fiber::test::quic_options();
+        options.role = fiber::quic::QuicConnectionRole::Server;
+        options.owner = &capture;
+        options.ops.create_stream = [](void *, std::uint64_t) noexcept { return make_test_stream(); };
+        options.ops.on_peer_stream_attached = [](void *owner, fiber::quic::QuicStream &stream) noexcept {
+            static_cast<CaptureState *>(owner)->captured = stream.lease();
+        };
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+
+        fiber::quic::QuicStreamFrame fin{};
+        fin.stream_id = 2;
+        fin.fin = true;
+        EXPECT_TRUE(conn.recv_stream_frame(fin, {}).has_value());
+        EXPECT_EQ(conn.find_stream(2), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        EXPECT_TRUE(static_cast<bool>(capture.captured));
+        if (!capture.captured) {
+            co_return;
+        }
+
+        fiber::mem::IoBufChain sync_out;
+        auto sync_read = capture.captured->try_read(64, sync_out);
+        EXPECT_TRUE(sync_read.has_value());
+        if (sync_read.has_value()) {
+            EXPECT_EQ(*sync_read, 0U);
+        }
+        EXPECT_TRUE(sync_out.complete());
+
+        fiber::mem::IoBufChain async_out;
+        auto async_read = co_await capture.captured->read(64, async_out);
+        EXPECT_TRUE(async_read.has_value());
+        if (async_read.has_value()) {
+            EXPECT_EQ(*async_read, 0U);
+        }
+        EXPECT_TRUE(async_out.complete());
+        co_return;
+    });
+}
+
+TEST(QuicConnectionTest, BidiStreamRetiresOnTryReadEofAfterSendAlreadyAcked) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        constexpr std::uint64_t kStreamId = 0;
+
+        fiber::quic::QuicStreamFrame frame{};
+        frame.stream_id = kStreamId;
+        frame.length = 3;
+        frame.fin = true;
+        ASSERT_TRUE(conn.recv_stream_frame(frame, slice_of("abc")).has_value());
+        auto *stream = conn.find_stream(kStreamId);
+        ASSERT_NE(stream, nullptr);
+        auto lease = stream->lease();
+
+        ASSERT_TRUE(lease->try_write(fiber::mem::IoBuf{}, true).has_value());
+        conn.drop_stream_send_ticket(kStreamId);
+        ASSERT_TRUE(conn.on_stream_send_acked(kStreamId, 0, 0, true).has_value());
+        EXPECT_NE(conn.find_stream(kStreamId), nullptr);
+
+        fiber::mem::IoBufChain out;
+        auto taken = lease->try_read(8, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 3U);
+        EXPECT_TRUE(out.complete());
+        EXPECT_EQ(conn.find_stream(kStreamId), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+    });
+}
+
+TEST(QuicConnectionTest, LocalUniAndRecvDoneBidiStreamsRetireOnReset) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        StreamCallbackState state{};
+        auto options = server_options_with_factory(state);
+        options.max_local_unidirectional_streams = 4;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        ASSERT_TRUE(conn.mark_established());
+
+        auto uni = conn.try_attach_local_stream(make_test_stream(), fiber::quic::QuicStreamType::Unidirectional);
+        ASSERT_TRUE(uni.has_value());
+        const std::uint64_t uni_id = (*uni)->stream_id();
+        auto uni_lease = (*uni)->lease();
+        ASSERT_TRUE(uni_lease->reset(9).has_value());
+        EXPECT_EQ(conn.find_stream(uni_id), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+
+        fiber::quic::QuicStreamFrame frame{};
+        frame.stream_id = 0;
+        frame.length = 3;
+        frame.fin = true;
+        ASSERT_TRUE(conn.recv_stream_frame(frame, slice_of("abc")).has_value());
+        auto *bidi = conn.find_stream(0);
+        ASSERT_NE(bidi, nullptr);
+        auto bidi_lease = bidi->lease();
+        fiber::mem::IoBufChain out;
+        ASSERT_TRUE(bidi_lease->try_read(8, out).has_value());
+        EXPECT_NE(conn.find_stream(0), nullptr);
+
+        ASSERT_TRUE(bidi_lease->reset(11).has_value());
+        EXPECT_EQ(conn.find_stream(0), nullptr);
+        EXPECT_EQ(conn.active_stream_count(), 0U);
+        EXPECT_TRUE(bidi_lease->stop_read(11).has_value());
+    });
+}
+
 TEST(QuicConnectionTest, ResetStreamCountsFinalSizeGrowthForConnectionFlowControl) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         StreamCallbackState state{};

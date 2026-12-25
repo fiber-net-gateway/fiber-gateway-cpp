@@ -215,6 +215,12 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
         return std::unexpected(terminal);
     }
     if (!attached_to_connection_) {
+        if (recv_queue_.finished()) {
+            if (max_bytes > 0) {
+                out.mark_complete();
+            }
+            return 0;
+        }
         return std::unexpected(common::IoErr::Invalid);
     }
     auto taken = recv_queue_.try_take(max_bytes, out);
@@ -223,7 +229,11 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
     }
     sync_recv_state_from_queue();
     maybe_extend_recv_flow_control();
-    return *taken;
+    const std::size_t result = *taken;
+    if (conn_ != nullptr && !conn_->terminal_closing()) {
+        conn_->try_release_stream(*this);
+    }
+    return result;
 }
 
 async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_bytes, mem::IoBufChain &out,
@@ -235,6 +245,12 @@ async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_byte
         co_return std::unexpected(terminal);
     }
     if (!attached_to_connection_) {
+        if (recv_queue_.finished()) {
+            if (max_bytes > 0) {
+                out.mark_complete();
+            }
+            co_return 0;
+        }
         co_return std::unexpected(common::IoErr::Invalid);
     }
     auto taken = co_await recv_queue_.take(max_bytes, out, timeout);
@@ -243,7 +259,11 @@ async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_byte
     }
     sync_recv_state_from_queue();
     maybe_extend_recv_flow_control();
-    co_return *taken;
+    const std::size_t result = *taken;
+    if (conn_ != nullptr && !conn_->terminal_closing()) {
+        conn_->try_release_stream(*this);
+    }
+    co_return result;
 }
 
 common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool fin) noexcept {
@@ -486,6 +506,9 @@ common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept 
         return {};
     }
     if (!attached_to_connection_) {
+        if (recv_queue_.finished() || recv_queue_.reset_received()) {
+            return {};
+        }
         return std::unexpected(common::IoErr::Invalid);
     }
     if (conn_ != nullptr) {
@@ -516,6 +539,7 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
     if (!attached_to_connection_) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    Lease self_pin = lease();
     auto final_size = send_queue_.reset(error_code);
     if (!final_size) {
         return std::unexpected(final_size.error());
@@ -528,7 +552,11 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
     if (conn_ == nullptr) {
         return {};
     }
-    return conn_->queue_reset_stream_frame(stream_id_, error_code, *final_size);
+    auto queued = conn_->queue_reset_stream_frame(stream_id_, error_code, *final_size);
+    if (conn_ != nullptr && !conn_->terminal_closing()) {
+        conn_->try_release_stream(*this);
+    }
+    return queued;
 }
 
 common::IoErr QuicStream::set_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept {
