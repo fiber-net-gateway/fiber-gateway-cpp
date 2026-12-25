@@ -48,6 +48,12 @@ struct QuicUdpEndpointTestAccess {
         endpoint.handle_socket_ready(event, common::IoErr::ConnReset);
     }
     static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_->fd(); }
+    static common::IoResult<QuicBuildSendResult> build_send_datagram(QuicUdpEndpoint &endpoint,
+                                                                     QuicConnection &connection,
+                                                                     QuicSendDatagram &datagram,
+                                                                     QuicSendBuildState &build_state) noexcept {
+        return endpoint.build_send_datagram(connection, datagram, build_state);
+    }
 };
 
 } // namespace fiber::quic
@@ -4826,6 +4832,73 @@ TEST(QuicUdpEndpointTest, StartPumpsWhenSocketAlreadyReadReadyAfterRecvOnce) {
         EXPECT_EQ(endpoint.dropped_datagram_count(), 3U);
 
         client.close();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, BuildSendDatagramRollsBackPriorLevelWhenAckGenerationFails) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    EmbeddedConnectionFactoryState state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("1122334455667788");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = loopback(4433);
+        auto lease = create_embedded_connection(&state, endpoint, connection_options);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, lease->lease()));
+
+        std::array<std::uint8_t, 32> secret{};
+        secret.fill(0x42U);
+        EXPECT_TRUE(fiber::quic::quic_set_encryption_secret(
+                lease->crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
+                fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
+        EXPECT_TRUE(fiber::quic::quic_set_encryption_secret(
+                lease->crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
+                fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
+
+        // Queue a frame in Handshake so level 1 moves it into sending_frames first.
+        auto &hs_space = lease->packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        auto *ping = hs_space.alloc_frame();
+        EXPECT_NE(ping, nullptr);
+        if (ping != nullptr) {
+            ping->type = fiber::quic::QuicFrameType::Ping;
+            hs_space.pending_frames.push_back(*ping);
+        }
+
+        // Trigger a deterministic quic_prepare_ack_frame failure in Application (level 2).
+        auto &app_space = lease->packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        app_space.send_ack = true;
+        app_space.send_ack_count = fiber::quic::kQuicMaxAckGap;
+        app_space.pending_ack = 1;
+        app_space.largest_range = 10;
+        app_space.ack_range_count = 1;
+        app_space.ack_ranges[0].gap = fiber::quic::kMaxVarint + 1;
+        app_space.ack_ranges[0].range = 0;
+
+        std::array<std::uint8_t, 1500> wire{};
+        fiber::quic::QuicSendDatagram datagram{};
+        datagram.data = wire.data();
+        datagram.capacity = wire.size();
+        fiber::quic::QuicSendBuildState build_state{};
+        build_state.congestion = lease->congestion();
+        build_state.paths[0].path = lease->active_path();
+
+        auto built =
+                fiber::quic::QuicUdpEndpointTestAccess::build_send_datagram(endpoint, *lease, datagram, build_state);
+        EXPECT_FALSE(built.has_value());
+        EXPECT_EQ(datagram.length, 0U);
+        EXPECT_EQ(datagram.packet_count, 0U);
+        EXPECT_TRUE(hs_space.sending_frames.empty());
+        EXPECT_FALSE(hs_space.pending_frames.empty());
+
+        lease->close_immediately(fiber::quic::QuicErrorCode::NoError);
+        lease.reset();
         co_await endpoint.shutdown();
         loop.stop();
     });

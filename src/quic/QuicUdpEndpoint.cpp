@@ -2318,27 +2318,6 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             continue;
         }
 
-        if (level != QuicEncryptionLevel::EarlyData) {
-            auto generated_ack =
-                    generate_ack_frame_into_pending(space, now, connection.local_transport().ack_delay_exponent);
-            if (!generated_ack) {
-                return std::unexpected(generated_ack.error());
-            }
-        }
-
-        QuicSendPacketRecord &packet = datagram.packets[datagram.packet_count];
-        packet = QuicSendPacketRecord{};
-        packet.level = level;
-
-        std::size_t min_packet_len = 0;
-        if (level_index == pad_level && datagram.length < kMinInitialDatagramSize) {
-            min_packet_len = kMinInitialDatagramSize - datagram.length;
-            if (min_packet_len > datagram.capacity - datagram.length) {
-                rollback_encoded();
-                return QuicBuildSendResult{QuicBuildSendStatus::Blocked};
-            }
-        }
-
         const std::size_t max_packet_len = datagram.capacity - datagram.length;
         const auto keys = quic_packet_keys(connection.crypto(), level, true);
         if (!keys.ready()) {
@@ -2346,8 +2325,34 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
                 continue;
             }
             discard_pending_frames(connection, space);
+            if (level != QuicEncryptionLevel::EarlyData) {
+                space.send_ack = false;
+                space.send_ack_count = 0;
+            }
             continue;
         }
+
+        std::size_t min_packet_len = 0;
+        if (level_index == pad_level && datagram.length < kMinInitialDatagramSize) {
+            min_packet_len = kMinInitialDatagramSize - datagram.length;
+            if (min_packet_len > max_packet_len) {
+                rollback_encoded();
+                return QuicBuildSendResult{QuicBuildSendStatus::Blocked};
+            }
+        }
+
+        if (level != QuicEncryptionLevel::EarlyData) {
+            auto generated_ack =
+                    generate_ack_frame_into_pending(space, now, connection.local_transport().ack_delay_exponent);
+            if (!generated_ack) {
+                rollback_encoded();
+                return std::unexpected(generated_ack.error());
+            }
+        }
+
+        QuicSendPacketRecord &packet = datagram.packets[datagram.packet_count];
+        packet = QuicSendPacketRecord{};
+        packet.level = level;
 
         QuicPacketHeader header{};
         quic_init_packet_header(header, space, connection.version_spec(), connection.key_phase());
