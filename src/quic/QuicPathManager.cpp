@@ -737,35 +737,42 @@ void QuicPathManager::arm_validation_timer() noexcept {
     if (connection_.active_timer_loop() == nullptr) {
         return;
     }
-    if (validation_timer_entry_.is_in_heap()) {
-        connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
-    }
     if (connection_.closing()) {
+        cancel_validation_timer();
         return;
     }
 
-    const QuicTime now = quic_time_ms(connection_.loop_.now());
     bool found = false;
-    QuicTime delay{0};
+    QuicTime earliest{0};
     for (const QuicPath &path: paths_) {
         if (!path.allocated || path.state == QuicPathState::Idle) {
             continue;
         }
-
-        QuicTime left = path.expires - now;
-        if (left < QuicTime{1}) {
-            left = QuicTime{1};
-        }
-        if (!found || left < delay) {
-            delay = left;
+        if (!found || path.expires < earliest) {
+            earliest = path.expires;
             found = true;
         }
     }
 
     if (!found) {
+        cancel_validation_timer();
         return;
     }
 
+    if (validation_timer_entry_.is_in_heap() && earliest == armed_expires_) {
+        return;
+    }
+
+    const QuicTime now = quic_time_ms(connection_.loop_.now());
+    const QuicTime delay = earliest > now ? earliest - now : QuicTime{0};
+    if (validation_timer_entry_.is_in_heap()) {
+        if (earliest <= now && armed_expires_ <= now) {
+            return;
+        }
+        connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
+    }
+
+    armed_expires_ = earliest;
     connection_.loop_
             .post_at<QuicPathManager, &QuicPathManager::validation_timer_entry_, &QuicPathManager::on_validation_timer>(
                     connection_.loop_.now() + delay, *this);
@@ -778,10 +785,12 @@ void QuicPathManager::cancel_validation_timer() noexcept {
     if (validation_timer_entry_.is_in_heap()) {
         connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
     }
+    armed_expires_ = QuicTime{0};
 }
 
 void QuicPathManager::cancel_validation_timer_quiesced() noexcept {
     connection_.loop_.cancel_quiesced<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
+    armed_expires_ = QuicTime{0};
 }
 
 void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {

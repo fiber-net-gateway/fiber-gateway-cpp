@@ -98,6 +98,7 @@ private:
     std::array<QuicPath, kQuicMaxPaths> paths_{};
     QuicPath *active_ = nullptr;
     std::uint64_t next_seqnum_ = 0;
+    QuicTime armed_expires_{0};
     event::EventLoop::TimerEntry validation_timer_entry_{};
 };
 

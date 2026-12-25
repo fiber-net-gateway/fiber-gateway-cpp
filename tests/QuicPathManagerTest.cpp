@@ -5,6 +5,8 @@
 #include <cstring>
 #include <initializer_list>
 
+#include <fiber/async/Sleep.h>
+#include <fiber/async/Spawn.h>
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicFrame.h>
 #include <fiber/quic/QuicPath.h>
@@ -441,5 +443,33 @@ TEST(QuicPathManagerTest, MigrationWithRebindRevalidatesOldActivePath) {
         auto again = conn.handle_migration(*migrated, true, fiber::quic::QuicTime{600});
         ASSERT_TRUE(again.has_value());
         EXPECT_EQ(initial->expires, fiber::quic::QuicTime{1500});
+    });
+}
+
+TEST(QuicPathManagerTest, ArmValidationTimerDoesNotStarveDueExpiryUnderContinuousRearm) {
+    fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
+        QuicConnection conn(fiber::test::quic_endpoint(), path_options(5620));
+        QuicPath *active = conn.active_path();
+        EXPECT_NE(active, nullptr);
+        if (active == nullptr) {
+            co_return;
+        }
+
+        const fiber::quic::QuicTime now = fiber::quic::quic_time_ms(loop.now());
+        EXPECT_TRUE(conn.paths().start_validation(*active, now).has_value());
+        // Make the deadline expire very soon (5 ms), then continuously call
+        // arm_validation_timer() faster than 1 ms to simulate sustained packet RX.
+        active->expires = now + fiber::quic::QuicTime{5};
+        conn.paths().arm_validation_timer();
+        EXPECT_TRUE(conn.paths().validation_timer_armed());
+
+        const auto deadline = loop.now() + std::chrono::milliseconds(100);
+        while (active->tries == 0 && loop.now() < deadline) {
+            conn.paths().arm_validation_timer();
+            co_await fiber::async::sleep(std::chrono::microseconds(200));
+        }
+
+        EXPECT_GE(active->tries, 1U);
+        co_return;
     });
 }
