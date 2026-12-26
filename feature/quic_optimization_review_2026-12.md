@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/quic/`（26 个头文件）与 `src/quic/`（34 个源文件），共 25,956 行代码，及直接交互的 `src/net/detail/DatagramFd.cpp`、`src/common/mem/IoBuf*.cpp`、`src/common/json/JsonEncode.cpp`
 - **审查方式**：基于当前代码库从零进行的一阶源码审查与编译期结构体布局实测（未参考历史审计报告）
 - **审查维度**：正确性与安全、成员变量生命周期与所有权、CPU 热路径性能、内存占用与布局
-- **状态更新**：2026-12-26（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
+- **状态更新**：2026-12-26（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项、3.3 全部 3 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
 
 ---
 
@@ -35,7 +35,7 @@
 | **P0**（已全部修复） | 内存安全 / 并发 | `QuicPacketNumberSpace::on_packet_received` 间隙分裂 16 B 越界写 + 颠倒区间伪造 ACK（`469e82b6`）；`QuicStreamSendQueue::mark_failed` 合并后 UAF/遍历 free-list（`db948090`）；`QuicQlogAsyncWriter::submit_close` 并发 `::close(fd)` 与 `::write(fd)` 导致 FD 复用串写（`b12d6fa3`） |
 | **P0**（已全部修复） | 生命周期 / 死锁 | `QuicStream::try_read`/`read`/`reset` 漏调 `try_release_stream` 导致流泄漏与 `MAX_STREAMS` 耗尽（`1e1ff4d5`）；`detach_from_connection` 孤立等待协程且 `WriteAwaiter` 无法摘链（`a4fbf293`）；`QuicUdpEndpoint::start()` 忽略 `io_pump_again_` 致读死锁（`1a9c1229`）；`QuicPathManager::arm_validation_timer` 每包推迟到期定时器致路径验证/PMTUD 饿死（`ca735b9c`） |
 | **P0**（已全部修复） | 协议 / `noexcept` | `recv_max_stream_data_frame` 复活已退役对端双向流（`193fe309`）；`drop_ack_ranges()` 为死代码致 `ack_ranges` 永久饱和在 32（`ba964509`）；单一 `reset_packet_number_` 致迁移后 `in_flight` 永久泄漏（`ba964509`）；`handle_peer_stateless_reset` 触发 Stateless Reset 反射（`ba964509`）；`version_information` 反转 `owner` 校验（`ba964509`）；`finish_handshake` 提前置 `result_taken_`（`ba964509`）；`noexcept` 中调用抛异常的 `make_unique`/`std::vector`/`std::thread`（`1984080c`） |
-| **P1** | CPU 热路径 | `qlog_frames[64]` 8.5 KiB 栈清零与 `flush_connection` / `DatagramFd` 批清零及空转第二轮已落地（`f2d3605c`）；`handle_ack_range` 已随 `QuicSentPacketRing` 升级为 O(1)/O(log N)（`27a1ab41`）；每包/批内 64× Timer 二叉堆 `cancel+post_at` 抖动（`validation` 定时器已去重，`ca735b9c`）；`mark_acked`/`mark_failed` 无早停 `O(N²)`（`mark_failed` 已补早停，`db948090`）；`quic_decode_packet` 每包堆分配 `IoBuf`；`dcid_tree_` 红黑树 + 无种子 FNV-1a Hash-Flooding DoS |
+| **P1** | CPU 热路径 | `qlog_frames[64]` 8.5 KiB 栈清零与 `flush_connection` / `DatagramFd` 批清零及空转第二轮已落地（`f2d3605c`）；`handle_ack_range` 已随 `QuicSentPacketRing` 升级为 O(1)/O(log N)（`27a1ab41`）；`QuicStreamSendQueue::mark_acked`/`mark_failed` 与 `QuicDataReassembler::insert` 退化已全部优化（`97291428`）；每包/批内 64× Timer 二叉堆 `cancel+post_at` 抖动（`validation` 定时器已去重，`ca735b9c`）；`quic_decode_packet` 每包堆分配 `IoBuf`；`dcid_tree_` 红黑树 + 无种子 FNV-1a Hash-Flooding DoS |
 | **P1** | 生命周期与内存滞留 | 非 TLS 告警关闭时 `QuicTlsSession::engine_` (~64–72 KiB) / `post_buf_` 滞留至析构（`handshake_`/`initial_token` 已于 `cac88222` 落地）；`original_dcid_index` 握手后永不注销；`QuicUdpEndpoint::close()` 对象池滞留已解决（`QuicCryptoBlockPool` 移除 `cac88222`，`output_frame_pool_` Slab 化并 `trim_empty()` `27a1ab41`）；每次 QLog 异步关闭分配 16 KiB `Chunk` 仅作 close 哨兵 |
 | **P2** | CPU 深度优化 | Varint 跨 TU 逐字节编解码与双 pass 帧编码；`QuicPacketHeader`(176 B)/`QuicInputFrame`(88 B) 多次值拷贝；1-RTT TX 双缓冲；`QuicStream::read()` 双层协程帧；`QuicPacer` x87 `long double` + 7 次除法；`QuicCongestion` `w_est` 归零/RTT 冻结/Newton 过冲；未认证 Initial 预分配连接；`QuicToken`/Retry/HMAC 每次重建密钥上下文；`read_buffer_` 64 KiB 缓存组冲突 & 缺 `UDP_GRO`；QLog 阻塞 `::open()` 与 `json::Generator` 虚调用 |
 | **P2** | 内存瘦身 | `QuicConnection` 9,776 B 已降至 7,520 B（`cac88222`, `27a1ab41`），剩余可进一步压缩至 ~4,600–5,200 B；`QuicSentPacket` 64 B 环缓冲 + 128 B `QuicOutputFrame` Slab 池已落地（`27a1ab41`）；`QuicStream` 368 B → ~312 B + `QuicStreamTable` 滞回缩容；`QuicUdpEndpoint` 按角色/容量瘦身；`QuicQlogTrace` 8,920 B → ~120 B |
@@ -296,15 +296,13 @@
 
 ---
 
-### 3.3 ACK 处理、发送队列与重组器算法退化（`O(BDP²)` / `O(N²)`）
+### 3.3 ACK 处理、发送队列与重组器算法退化（`O(BDP²)` / `O(N²)`） —— **[已全部落地，commits `27a1ab41`, `97291428`]**
 1. **`QuicAckHandler::handle_ack_range` 反向遍历 `sent_frames` 导致 `O(BDP²)`/RTT**（`src/quic/QuicAckHandler.cpp`） —— **[已落地，commit `27a1ab41`]**
    - 已随 §4.2 切换至连续 64 B `QuicSentPacketRing`：顺序 ACK 走 O(1) 队首快路径，乱序/SACK 使用单调绝对游标 `cursor_abs` + `lower_bound_abs()`（O(1) 偏移直达与 O(log min(delta, N)) 上界二分），帧末统一 `maybe_shrink()`。
-2. **`QuicStreamSendQueue::mark_acked` / `mark_failed` 无早停且重复扫描 `ready_head_`**（`src/quic/QuicStreamSendQueue.cpp:352-438`） —— **[部分落地，commit `db948090`]**
-   - 链表严格按 `offset` 升序：`mark_failed` 已于 `db948090` 补上 `if (cur->offset >= end) break;` 早停；`mark_acked` 仍无早停且随后从 `head_` 再次遍历重算 `ready_head_`（删除 `Inflight` 节点根本不可能改变 `ready_head_`！）。
-   - **优化**：为 `mark_acked` 补齐 `if (cur->offset >= end) break;` 并删除冗余 `ready_head_` 重算扫描；`mark_failed` 单遍维护 `first_ready` O(1) 更新 `ready_head_`，并支持向后与 `prev` 合并。
-3. **`QuicDataReassembler::insert` 缺少顺序追加快路径与 `OutOfOrderOnly` 冗余遍历**（`src/quic/QuicDataReassembler.cpp:56-236`）
-   - 99%+ 顺序到达数据仍走 `insert_cost()` + 主插入循环两遍扫描；`OutOfOrderOnly` 模式下第 84–93 行额外跑了 `contiguous_end_after_insert()` + 第二次 `insert_cost()`（数学上恒等于 `cost->bytes`！）。高乱序下（最高 4,096 个 extent）单链表退化至 O(N²)。
-   - **优化**：增加 `tail_ == nullptr || offset >= tail_end` 的 O(1) 顺序追加快路径；修复第 84–93 行冗余遍历；缓存 `insert_cost` 定位到的 `(prev, cur)` 避免二次从 `head_` 扫描；大 extent 场景可切换至仓库已有的 `IntrusiveRbTree`。
+2. **`QuicStreamSendQueue::mark_acked` / `mark_failed` 无早停且重复扫描 `ready_head_`**（`src/quic/QuicStreamSendQueue.cpp`） —— **[已落地，commit `97291428`]**
+   - `mark_acked` 已补齐 `length > 0` 守卫与 `if (cur->offset >= end) break;` 早停，并移除冗余 `ready_head_` 重算扫描；`mark_failed` 已改为单遍维护 `first_ready` O(1) 更新 `ready_head_`（`length == 0` 跳过链表扫描），`try_merge_with_next` 返回 `bool` 支持同时向后与 `prev` 合并及向前与 `next` 合并。
+3. **`QuicDataReassembler::insert` 缺少顺序追加快路径与 `OutOfOrderOnly` 冗余遍历**（`src/quic/QuicDataReassembler.cpp`） —— **[已落地，commit `97291428`]**
+   - 已新增 `tail_ == nullptr || offset >= tail_end` 顺序追加与 `data_end <= head_->offset` 首部前插的 O(1) 单洞快路径（跳过 `insert_cost` 与通用循环）；已移除 `OutOfOrderOnly` 下冗余的 `contiguous_end_after_insert()` 及二次 `insert_cost()` 扫描；通用路径通过 `locate(offset)` 一次性定位并缓存 `(prev, cur)` 复用于 `insert_cost`/`compact_missing`/主插入循环，并修复左合并失败时漏尝右合并及右合并吸收 `cur` 后游标推进；当活跃乱序 extent 达到 32 时按需构建基于 `IntrusiveRbTree` + 64 项 Slab 的 `OutOfOrderIndex`（队列排空或 OOM 时自动释放，保持 `sizeof(QuicDataReassembler) == 104 B` 与零 `IoBufNode` 膨胀）。
 
 ---
 
