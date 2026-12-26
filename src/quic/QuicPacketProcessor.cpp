@@ -423,8 +423,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     bool path_challenged = false;
 #if FIBER_ENABLE_QLOG
     QuicQlogTrace *qlog = conn.qlog();
-    std::array<QuicQlogFrameSummary, 64> qlog_frames{};
-    std::size_t qlog_frame_count = 0;
+    QuicQlogFrameCollector qlog_frames{};
 #endif
     QuicReadCursor payload(decoded.payload.readable_data(), decoded.payload.readable());
     while (!payload.empty()) {
@@ -444,8 +443,8 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 
         QuicInputFrame &frame = parsed->frame;
 #if FIBER_ENABLE_QLOG
-        if (qlog != nullptr && qlog_frame_count < qlog_frames.size()) {
-            qlog_frames[qlog_frame_count++] = QuicQlogFrameSummary::from_input(frame);
+        if (qlog != nullptr) [[unlikely]] {
+            qlog_frames.push_input(frame);
         }
 #endif
         ++result.frame_count;
@@ -471,10 +470,9 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
             case QuicFrameType::ConnectionClose:
             case QuicFrameType::ConnectionCloseApp:
 #if FIBER_ENABLE_QLOG
-                if (qlog != nullptr) {
-                    (void) qlog->emit_packet_received(
-                            datagram.received_at, packet.type, packet.packet_number, packet.packet_len,
-                            std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count));
+                if (qlog != nullptr) [[unlikely]] {
+                    (void) qlog->emit_packet_received(datagram.received_at, packet.type, packet.packet_number,
+                                                      packet.packet_len, qlog_frames.frames(), qlog_frames.truncated());
                 }
 #endif
                 conn.begin_draining(QuicCloseInfo{
@@ -640,9 +638,9 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // on_packet_received handles forced ACK creation internally when range
     // overflow or too-old conditions occur (mirrors ngx_quic_ack_packet).
 #if FIBER_ENABLE_QLOG
-    if (qlog != nullptr) {
+    if (qlog != nullptr) [[unlikely]] {
         (void) qlog->emit_packet_received(datagram.received_at, packet.type, packet.packet_number, packet.packet_len,
-                                          std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count));
+                                          qlog_frames.frames(), qlog_frames.truncated());
     }
 #endif
     const bool space_active = conn.find_packet_number_space(packet.level) != nullptr;

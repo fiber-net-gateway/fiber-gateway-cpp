@@ -2,6 +2,9 @@
 
 #include <charconv>
 #include <cstring>
+#include <memory>
+
+#include <fiber/common/Assert.h>
 
 namespace fiber::quic {
 
@@ -233,6 +236,13 @@ void format_hex_u32(std::uint32_t value, char out[8]) noexcept {
     return std::chrono::duration_cast<std::chrono::microseconds>(value).count();
 }
 
+struct QlogPacketFrameScratch {
+    alignas(QuicQlogFrameSummary) unsigned char storage[kQuicQlogMaxPacketFrames * sizeof(QuicQlogFrameSummary)];
+    bool in_use = false;
+};
+
+thread_local QlogPacketFrameScratch g_packet_frame_scratch{};
+
 } // namespace
 
 QuicQlogFrameSummary QuicQlogFrameSummary::from_output(const QuicOutputFrame &frame) noexcept {
@@ -240,36 +250,46 @@ QuicQlogFrameSummary QuicQlogFrameSummary::from_output(const QuicOutputFrame &fr
     summary.type = frame.type;
     switch (frame.type) {
         case QuicFrameType::Padding:
-            summary.length = frame.u.padding.length;
+            summary.u.padding = Padding{.length = frame.u.padding.length};
             break;
         case QuicFrameType::Ping:
+        case QuicFrameType::PathChallenge:
+        case QuicFrameType::PathResponse:
         case QuicFrameType::HandshakeDone:
             break;
         case QuicFrameType::Ack:
         case QuicFrameType::AckEcn:
-            summary.largest = frame.u.ack.largest;
-            summary.delay = frame.u.ack.delay;
-            summary.range_count = frame.u.ack.range_count;
-            summary.first_range = frame.u.ack.first_range;
-            summary.ect0 = frame.u.ack.ect0;
-            summary.ect1 = frame.u.ack.ect1;
-            summary.ce = frame.u.ack.ce;
+            summary.u.ack = Ack{
+                    .largest = frame.u.ack.largest,
+                    .delay = frame.u.ack.delay,
+                    .first_range = frame.u.ack.first_range,
+                    .range_count = frame.u.ack.range_count,
+                    .ect0 = frame.u.ack.ect0,
+                    .ect1 = frame.u.ack.ect1,
+                    .ce = frame.u.ack.ce,
+            };
             break;
         case QuicFrameType::ResetStream:
-            summary.stream_id = frame.u.reset_stream.id;
-            summary.error_code = frame.u.reset_stream.error_code;
-            summary.length = frame.u.reset_stream.final_size;
+            summary.u.reset_stream = ResetStream{
+                    .stream_id = frame.u.reset_stream.id,
+                    .error_code = frame.u.reset_stream.error_code,
+                    .final_size = frame.u.reset_stream.final_size,
+            };
             break;
         case QuicFrameType::StopSending:
-            summary.stream_id = frame.u.stop_sending.id;
-            summary.error_code = frame.u.stop_sending.error_code;
+            summary.u.stop_sending = StopSending{
+                    .stream_id = frame.u.stop_sending.id,
+                    .error_code = frame.u.stop_sending.error_code,
+            };
             break;
         case QuicFrameType::Crypto:
-            summary.offset = frame.u.crypto.offset;
-            summary.length = frame.data.readable();
+            summary.u.crypto = Crypto{
+                    .offset = frame.u.crypto.offset,
+                    .length = frame.data.readable(),
+            };
             break;
         case QuicFrameType::NewToken:
-            summary.length = frame.data.readable();
+            summary.u.new_token = NewToken{.length = frame.data.readable()};
             break;
         case QuicFrameType::Stream:
         case QuicFrameType::Stream1:
@@ -279,49 +299,56 @@ QuicQlogFrameSummary QuicQlogFrameSummary::from_output(const QuicOutputFrame &fr
         case QuicFrameType::Stream5:
         case QuicFrameType::Stream6:
         case QuicFrameType::Stream7:
-            summary.stream_id = frame.u.stream.stream_id;
-            summary.offset = frame.u.stream.offset;
-            summary.length = frame.u.stream.length;
-            summary.fin = frame.u.stream.fin;
+            summary.u.stream = Stream{
+                    .stream_id = frame.u.stream.stream_id,
+                    .offset = frame.u.stream.offset,
+                    .length = frame.u.stream.length,
+                    .fin = frame.u.stream.fin,
+            };
             break;
         case QuicFrameType::MaxData:
-            summary.limit = frame.u.max_data.max_data;
+            summary.u.limit = Limit{.limit = frame.u.max_data.max_data};
             break;
         case QuicFrameType::MaxStreamData:
-            summary.stream_id = frame.u.max_stream_data.id;
-            summary.limit = frame.u.max_stream_data.limit;
+            summary.u.stream_limit = StreamLimit{
+                    .stream_id = frame.u.max_stream_data.id,
+                    .limit = frame.u.max_stream_data.limit,
+            };
             break;
         case QuicFrameType::MaxStreamsBidi:
         case QuicFrameType::MaxStreamsUni:
-            summary.limit = frame.u.max_streams.limit;
+            summary.u.limit = Limit{.limit = frame.u.max_streams.limit};
             break;
         case QuicFrameType::DataBlocked:
-            summary.limit = frame.u.data_blocked.limit;
+            summary.u.limit = Limit{.limit = frame.u.data_blocked.limit};
             break;
         case QuicFrameType::StreamDataBlocked:
-            summary.stream_id = frame.u.stream_data_blocked.id;
-            summary.limit = frame.u.stream_data_blocked.limit;
+            summary.u.stream_limit = StreamLimit{
+                    .stream_id = frame.u.stream_data_blocked.id,
+                    .limit = frame.u.stream_data_blocked.limit,
+            };
             break;
         case QuicFrameType::StreamsBlockedBidi:
         case QuicFrameType::StreamsBlockedUni:
-            summary.limit = frame.u.streams_blocked.limit;
+            summary.u.limit = Limit{.limit = frame.u.streams_blocked.limit};
             break;
         case QuicFrameType::NewConnectionId:
-            summary.sequence_number = frame.u.new_connection_id.sequence_number;
-            summary.retire_prior_to = frame.u.new_connection_id.retire_prior_to;
-            summary.length = frame.u.new_connection_id.cid_len;
+            summary.u.new_connection_id = NewConnectionId{
+                    .sequence_number = frame.u.new_connection_id.sequence_number,
+                    .retire_prior_to = frame.u.new_connection_id.retire_prior_to,
+                    .length = frame.u.new_connection_id.cid_len,
+            };
             break;
         case QuicFrameType::RetireConnectionId:
-            summary.sequence_number = frame.u.retire_connection_id.sequence_number;
-            break;
-        case QuicFrameType::PathChallenge:
-        case QuicFrameType::PathResponse:
-            summary.length = 8;
+            summary.u.retire_connection_id =
+                    RetireConnectionId{.sequence_number = frame.u.retire_connection_id.sequence_number};
             break;
         case QuicFrameType::ConnectionClose:
         case QuicFrameType::ConnectionCloseApp:
-            summary.error_code = frame.u.close.error_code;
-            summary.frame_type = frame.u.close.frame_type;
+            summary.u.close = Close{
+                    .error_code = frame.u.close.error_code,
+                    .frame_type = frame.u.close.frame_type,
+            };
             break;
     }
     return summary;
@@ -332,36 +359,46 @@ QuicQlogFrameSummary QuicQlogFrameSummary::from_input(const QuicInputFrame &fram
     summary.type = frame.type;
     switch (frame.type) {
         case QuicFrameType::Padding:
-            summary.length = frame.u.padding.length;
+            summary.u.padding = Padding{.length = frame.u.padding.length};
             break;
         case QuicFrameType::Ping:
+        case QuicFrameType::PathChallenge:
+        case QuicFrameType::PathResponse:
         case QuicFrameType::HandshakeDone:
             break;
         case QuicFrameType::Ack:
         case QuicFrameType::AckEcn:
-            summary.largest = frame.u.ack.largest;
-            summary.delay = frame.u.ack.delay;
-            summary.range_count = frame.u.ack.range_count;
-            summary.first_range = frame.u.ack.first_range;
-            summary.ect0 = frame.u.ack.ect0;
-            summary.ect1 = frame.u.ack.ect1;
-            summary.ce = frame.u.ack.ce;
+            summary.u.ack = Ack{
+                    .largest = frame.u.ack.largest,
+                    .delay = frame.u.ack.delay,
+                    .first_range = frame.u.ack.first_range,
+                    .range_count = frame.u.ack.range_count,
+                    .ect0 = frame.u.ack.ect0,
+                    .ect1 = frame.u.ack.ect1,
+                    .ce = frame.u.ack.ce,
+            };
             break;
         case QuicFrameType::ResetStream:
-            summary.stream_id = frame.u.reset_stream.id;
-            summary.error_code = frame.u.reset_stream.error_code;
-            summary.length = frame.u.reset_stream.final_size;
+            summary.u.reset_stream = ResetStream{
+                    .stream_id = frame.u.reset_stream.id,
+                    .error_code = frame.u.reset_stream.error_code,
+                    .final_size = frame.u.reset_stream.final_size,
+            };
             break;
         case QuicFrameType::StopSending:
-            summary.stream_id = frame.u.stop_sending.id;
-            summary.error_code = frame.u.stop_sending.error_code;
+            summary.u.stop_sending = StopSending{
+                    .stream_id = frame.u.stop_sending.id,
+                    .error_code = frame.u.stop_sending.error_code,
+            };
             break;
         case QuicFrameType::Crypto:
-            summary.offset = frame.u.crypto.offset;
-            summary.length = frame.u.crypto.length;
+            summary.u.crypto = Crypto{
+                    .offset = frame.u.crypto.offset,
+                    .length = frame.u.crypto.length,
+            };
             break;
         case QuicFrameType::NewToken:
-            summary.length = frame.u.new_token.length;
+            summary.u.new_token = NewToken{.length = frame.u.new_token.length};
             break;
         case QuicFrameType::Stream:
         case QuicFrameType::Stream1:
@@ -371,52 +408,99 @@ QuicQlogFrameSummary QuicQlogFrameSummary::from_input(const QuicInputFrame &fram
         case QuicFrameType::Stream5:
         case QuicFrameType::Stream6:
         case QuicFrameType::Stream7:
-            summary.stream_id = frame.u.stream.stream_id;
-            summary.offset = frame.u.stream.offset;
-            summary.length = frame.u.stream.length;
-            summary.fin = frame.u.stream.fin;
+            summary.u.stream = Stream{
+                    .stream_id = frame.u.stream.stream_id,
+                    .offset = frame.u.stream.offset,
+                    .length = frame.u.stream.length,
+                    .fin = frame.u.stream.fin,
+            };
             break;
         case QuicFrameType::MaxData:
-            summary.limit = frame.u.max_data.max_data;
+            summary.u.limit = Limit{.limit = frame.u.max_data.max_data};
             break;
         case QuicFrameType::MaxStreamData:
-            summary.stream_id = frame.u.max_stream_data.id;
-            summary.limit = frame.u.max_stream_data.limit;
+            summary.u.stream_limit = StreamLimit{
+                    .stream_id = frame.u.max_stream_data.id,
+                    .limit = frame.u.max_stream_data.limit,
+            };
             break;
         case QuicFrameType::MaxStreamsBidi:
         case QuicFrameType::MaxStreamsUni:
-            summary.limit = frame.u.max_streams.limit;
+            summary.u.limit = Limit{.limit = frame.u.max_streams.limit};
             break;
         case QuicFrameType::DataBlocked:
-            summary.limit = frame.u.data_blocked.limit;
+            summary.u.limit = Limit{.limit = frame.u.data_blocked.limit};
             break;
         case QuicFrameType::StreamDataBlocked:
-            summary.stream_id = frame.u.stream_data_blocked.id;
-            summary.limit = frame.u.stream_data_blocked.limit;
+            summary.u.stream_limit = StreamLimit{
+                    .stream_id = frame.u.stream_data_blocked.id,
+                    .limit = frame.u.stream_data_blocked.limit,
+            };
             break;
         case QuicFrameType::StreamsBlockedBidi:
         case QuicFrameType::StreamsBlockedUni:
-            summary.limit = frame.u.streams_blocked.limit;
+            summary.u.limit = Limit{.limit = frame.u.streams_blocked.limit};
             break;
         case QuicFrameType::NewConnectionId:
-            summary.sequence_number = frame.u.new_connection_id.sequence_number;
-            summary.retire_prior_to = frame.u.new_connection_id.retire_prior_to;
-            summary.length = frame.u.new_connection_id.cid_len;
+            summary.u.new_connection_id = NewConnectionId{
+                    .sequence_number = frame.u.new_connection_id.sequence_number,
+                    .retire_prior_to = frame.u.new_connection_id.retire_prior_to,
+                    .length = frame.u.new_connection_id.cid_len,
+            };
             break;
         case QuicFrameType::RetireConnectionId:
-            summary.sequence_number = frame.u.retire_connection_id.sequence_number;
-            break;
-        case QuicFrameType::PathChallenge:
-        case QuicFrameType::PathResponse:
-            summary.length = 8;
+            summary.u.retire_connection_id =
+                    RetireConnectionId{.sequence_number = frame.u.retire_connection_id.sequence_number};
             break;
         case QuicFrameType::ConnectionClose:
         case QuicFrameType::ConnectionCloseApp:
-            summary.error_code = frame.u.close.error_code;
-            summary.frame_type = frame.u.close.frame_type;
+            summary.u.close = Close{
+                    .error_code = frame.u.close.error_code,
+                    .frame_type = frame.u.close.frame_type,
+            };
             break;
     }
     return summary;
+}
+
+QuicQlogFrameSummary *QuicQlogFrameCollector::acquire_slot() noexcept {
+    if (truncated_) {
+        return nullptr;
+    }
+    if (buf_ == nullptr) {
+        if (g_packet_frame_scratch.in_use) {
+            truncated_ = true;
+            return nullptr;
+        }
+        g_packet_frame_scratch.in_use = true;
+        buf_ = reinterpret_cast<QuicQlogFrameSummary *>(g_packet_frame_scratch.storage);
+    }
+    if (count_ >= kQuicQlogMaxPacketFrames) {
+        truncated_ = true;
+        return nullptr;
+    }
+    return buf_ + count_++;
+}
+
+void QuicQlogFrameCollector::push_output(const QuicOutputFrame &frame) noexcept {
+    if (QuicQlogFrameSummary *slot = acquire_slot(); slot != nullptr) {
+        std::construct_at(slot, QuicQlogFrameSummary::from_output(frame));
+    }
+}
+
+void QuicQlogFrameCollector::push_input(const QuicInputFrame &frame) noexcept {
+    if (QuicQlogFrameSummary *slot = acquire_slot(); slot != nullptr) {
+        std::construct_at(slot, QuicQlogFrameSummary::from_input(frame));
+    }
+}
+
+void QuicQlogFrameCollector::release() noexcept {
+    FIBER_ASSERT(buf_ == reinterpret_cast<QuicQlogFrameSummary *>(g_packet_frame_scratch.storage));
+    FIBER_ASSERT(g_packet_frame_scratch.in_use);
+    g_packet_frame_scratch.in_use = false;
+    buf_ = nullptr;
+    count_ = 0;
+    truncated_ = false;
 }
 
 void QuicQlogTrace::FixedRecordSink::begin_record() noexcept {
@@ -677,7 +761,7 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
     switch (frame.type) {
         case QuicFrameType::Padding:
             ok = ok && write_kv_string("frame_type", "padding");
-            ok = ok && write_kv_uint("payload_length", frame.length);
+            ok = ok && write_kv_uint("payload_length", frame.u.padding.length);
             break;
         case QuicFrameType::Ping:
             ok = ok && write_kv_string("frame_type", "ping");
@@ -685,37 +769,37 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
         case QuicFrameType::Ack:
         case QuicFrameType::AckEcn:
             ok = ok && write_kv_string("frame_type", "ack");
-            ok = ok && write_kv_uint("ack_delay", frame.delay);
-            ok = ok && write_kv_uint("largest_acknowledged", frame.largest);
-            ok = ok && write_kv_uint("first_ack_range", frame.first_range);
-            if (frame.range_count != 0) {
-                ok = ok && write_kv_uint("ack_range_count", frame.range_count);
+            ok = ok && write_kv_uint("ack_delay", frame.u.ack.delay);
+            ok = ok && write_kv_uint("largest_acknowledged", frame.u.ack.largest);
+            ok = ok && write_kv_uint("first_ack_range", frame.u.ack.first_range);
+            if (frame.u.ack.range_count != 0) {
+                ok = ok && write_kv_uint("ack_range_count", frame.u.ack.range_count);
             }
             if (frame.type == QuicFrameType::AckEcn) {
-                ok = ok && write_kv_uint("ect0", frame.ect0);
-                ok = ok && write_kv_uint("ect1", frame.ect1);
-                ok = ok && write_kv_uint("ce", frame.ce);
+                ok = ok && write_kv_uint("ect0", frame.u.ack.ect0);
+                ok = ok && write_kv_uint("ect1", frame.u.ack.ect1);
+                ok = ok && write_kv_uint("ce", frame.u.ack.ce);
             }
             break;
         case QuicFrameType::ResetStream:
             ok = ok && write_kv_string("frame_type", "reset_stream");
-            ok = ok && write_kv_uint("stream_id", frame.stream_id);
-            ok = ok && write_kv_uint("error_code", frame.error_code);
-            ok = ok && write_kv_uint("final_size", frame.length);
+            ok = ok && write_kv_uint("stream_id", frame.u.reset_stream.stream_id);
+            ok = ok && write_kv_uint("error_code", frame.u.reset_stream.error_code);
+            ok = ok && write_kv_uint("final_size", frame.u.reset_stream.final_size);
             break;
         case QuicFrameType::StopSending:
             ok = ok && write_kv_string("frame_type", "stop_sending");
-            ok = ok && write_kv_uint("stream_id", frame.stream_id);
-            ok = ok && write_kv_uint("error_code", frame.error_code);
+            ok = ok && write_kv_uint("stream_id", frame.u.stop_sending.stream_id);
+            ok = ok && write_kv_uint("error_code", frame.u.stop_sending.error_code);
             break;
         case QuicFrameType::Crypto:
             ok = ok && write_kv_string("frame_type", "crypto");
-            ok = ok && write_kv_uint("offset", frame.offset);
-            ok = ok && write_kv_uint("length", frame.length);
+            ok = ok && write_kv_uint("offset", frame.u.crypto.offset);
+            ok = ok && write_kv_uint("length", frame.u.crypto.length);
             break;
         case QuicFrameType::NewToken:
             ok = ok && write_kv_string("frame_type", "new_token");
-            ok = ok && write_kv_uint("length", frame.length);
+            ok = ok && write_kv_uint("length", frame.u.new_token.length);
             break;
         case QuicFrameType::Stream:
         case QuicFrameType::Stream1:
@@ -726,39 +810,39 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
         case QuicFrameType::Stream6:
         case QuicFrameType::Stream7:
             ok = ok && write_kv_string("frame_type", "stream");
-            ok = ok && write_kv_uint("stream_id", frame.stream_id);
-            ok = ok && write_kv_uint("offset", frame.offset);
-            if (frame.fin) {
+            ok = ok && write_kv_uint("stream_id", frame.u.stream.stream_id);
+            ok = ok && write_kv_uint("offset", frame.u.stream.offset);
+            if (frame.u.stream.fin) {
                 ok = ok && write_kv_bool("fin", true);
             }
             ok = ok && write_key("raw") && gen_.map_open() == json::Generator::Result::OK;
-            ok = ok && write_kv_uint("length", frame.length);
+            ok = ok && write_kv_uint("length", frame.u.stream.length);
             ok = ok && gen_.map_close() == json::Generator::Result::OK;
             break;
         case QuicFrameType::MaxData:
             ok = ok && write_kv_string("frame_type", "max_data");
-            ok = ok && write_kv_uint("maximum", frame.limit);
+            ok = ok && write_kv_uint("maximum", frame.u.limit.limit);
             break;
         case QuicFrameType::MaxStreamData:
             ok = ok && write_kv_string("frame_type", "max_stream_data");
-            ok = ok && write_kv_uint("stream_id", frame.stream_id);
-            ok = ok && write_kv_uint("maximum", frame.limit);
+            ok = ok && write_kv_uint("stream_id", frame.u.stream_limit.stream_id);
+            ok = ok && write_kv_uint("maximum", frame.u.stream_limit.limit);
             break;
         case QuicFrameType::MaxStreamsBidi:
         case QuicFrameType::MaxStreamsUni:
             ok = ok && write_kv_string("frame_type", "max_streams");
             ok = ok && write_kv_string("stream_type", frame.type == QuicFrameType::MaxStreamsBidi ? "bidirectional"
                                                                                                   : "unidirectional");
-            ok = ok && write_kv_uint("maximum", frame.limit);
+            ok = ok && write_kv_uint("maximum", frame.u.limit.limit);
             break;
         case QuicFrameType::DataBlocked:
             ok = ok && write_kv_string("frame_type", "data_blocked");
-            ok = ok && write_kv_uint("limit", frame.limit);
+            ok = ok && write_kv_uint("limit", frame.u.limit.limit);
             break;
         case QuicFrameType::StreamDataBlocked:
             ok = ok && write_kv_string("frame_type", "stream_data_blocked");
-            ok = ok && write_kv_uint("stream_id", frame.stream_id);
-            ok = ok && write_kv_uint("limit", frame.limit);
+            ok = ok && write_kv_uint("stream_id", frame.u.stream_limit.stream_id);
+            ok = ok && write_kv_uint("limit", frame.u.stream_limit.limit);
             break;
         case QuicFrameType::StreamsBlockedBidi:
         case QuicFrameType::StreamsBlockedUni:
@@ -766,17 +850,17 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
             ok = ok &&
                  write_kv_string("stream_type",
                                  frame.type == QuicFrameType::StreamsBlockedBidi ? "bidirectional" : "unidirectional");
-            ok = ok && write_kv_uint("limit", frame.limit);
+            ok = ok && write_kv_uint("limit", frame.u.limit.limit);
             break;
         case QuicFrameType::NewConnectionId:
             ok = ok && write_kv_string("frame_type", "new_connection_id");
-            ok = ok && write_kv_uint("sequence_number", frame.sequence_number);
-            ok = ok && write_kv_uint("retire_prior_to", frame.retire_prior_to);
-            ok = ok && write_kv_uint("length", frame.length);
+            ok = ok && write_kv_uint("sequence_number", frame.u.new_connection_id.sequence_number);
+            ok = ok && write_kv_uint("retire_prior_to", frame.u.new_connection_id.retire_prior_to);
+            ok = ok && write_kv_uint("length", frame.u.new_connection_id.length);
             break;
         case QuicFrameType::RetireConnectionId:
             ok = ok && write_kv_string("frame_type", "retire_connection_id");
-            ok = ok && write_kv_uint("sequence_number", frame.sequence_number);
+            ok = ok && write_kv_uint("sequence_number", frame.u.retire_connection_id.sequence_number);
             break;
         case QuicFrameType::PathChallenge:
             ok = ok && write_kv_string("frame_type", "path_challenge");
@@ -789,9 +873,9 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
             ok = ok && write_kv_string("frame_type", "connection_close");
             ok = ok && write_kv_string("error_space",
                                        frame.type == QuicFrameType::ConnectionCloseApp ? "application" : "transport");
-            ok = ok && write_kv_uint("error_code", frame.error_code);
-            if (frame.type == QuicFrameType::ConnectionClose && frame.frame_type != 0) {
-                ok = ok && write_kv_uint("trigger_frame_type", frame.frame_type);
+            ok = ok && write_kv_uint("error_code", frame.u.close.error_code);
+            if (frame.type == QuicFrameType::ConnectionClose && frame.u.close.frame_type != 0) {
+                ok = ok && write_kv_uint("trigger_frame_type", frame.u.close.frame_type);
             }
             break;
         case QuicFrameType::HandshakeDone:
@@ -803,8 +887,8 @@ bool QuicQlogTrace::write_frame_summary(const QuicQlogFrameSummary &frame) noexc
 }
 
 bool QuicQlogTrace::write_packet_common(QuicPacketType packet_type, std::uint64_t packet_number, std::size_t raw_length,
-                                        std::span<const QuicQlogFrameSummary> frames,
-                                        std::string_view trigger) noexcept {
+                                        std::span<const QuicQlogFrameSummary> frames, std::string_view trigger,
+                                        bool frames_truncated) noexcept {
     bool ok = write_key("header") && gen_.map_open() == json::Generator::Result::OK;
     ok = ok && write_kv_string("packet_type", packet_type_name(packet_type));
     if (packet_type != QuicPacketType::Retry && packet_type != QuicPacketType::VersionNegotiation &&
@@ -821,8 +905,8 @@ bool QuicQlogTrace::write_packet_common(QuicPacketType packet_type, std::uint64_
         ok = ok && write_kv_string("trigger", trigger);
     }
 
-    if (!frames.empty()) {
-        bool truncated = false;
+    if (!frames.empty() || frames_truncated) {
+        bool truncated = frames_truncated;
         ok = ok && write_key("frames") && gen_.array_open() == json::Generator::Result::OK;
         for (const QuicQlogFrameSummary &frame: frames) {
             // Stop before the fixed buffer fills so we can always emit a valid
@@ -846,11 +930,12 @@ bool QuicQlogTrace::write_packet_common(QuicPacketType packet_type, std::uint64_
 
 bool QuicQlogTrace::emit_packet_sent(std::chrono::steady_clock::time_point now, QuicPacketType packet_type,
                                      std::uint64_t packet_number, std::size_t raw_length,
-                                     std::span<const QuicQlogFrameSummary> frames, std::string_view trigger) noexcept {
+                                     std::span<const QuicQlogFrameSummary> frames, std::string_view trigger,
+                                     bool frames_truncated) noexcept {
     if (!begin_event(now, "quic:packet_sent")) {
         return false;
     }
-    if (!write_packet_common(packet_type, packet_number, raw_length, frames, trigger)) {
+    if (!write_packet_common(packet_type, packet_number, raw_length, frames, trigger, frames_truncated)) {
         ++dropped_events_;
         return false;
     }
@@ -859,11 +944,11 @@ bool QuicQlogTrace::emit_packet_sent(std::chrono::steady_clock::time_point now, 
 
 bool QuicQlogTrace::emit_packet_received(std::chrono::steady_clock::time_point now, QuicPacketType packet_type,
                                          std::uint64_t packet_number, std::size_t raw_length,
-                                         std::span<const QuicQlogFrameSummary> frames) noexcept {
+                                         std::span<const QuicQlogFrameSummary> frames, bool frames_truncated) noexcept {
     if (!begin_event(now, "quic:packet_received")) {
         return false;
     }
-    if (!write_packet_common(packet_type, packet_number, raw_length, frames, {})) {
+    if (!write_packet_common(packet_type, packet_number, raw_length, frames, {}, frames_truncated)) {
         ++dropped_events_;
         return false;
     }

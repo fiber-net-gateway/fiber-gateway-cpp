@@ -1,6 +1,7 @@
 #ifndef FIBER_QUIC_QUIC_SEND_SCHEDULER_H
 #define FIBER_QUIC_QUIC_SEND_SCHEDULER_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -110,6 +111,12 @@ private:
         std::size_t packets_sent = 0;
     };
 
+    struct SendMessageBatch {
+        std::array<net::UdpPacketSendSpec, net::kUdpMaxBatchSize> specs{};
+        std::array<std::size_t, net::kUdpMaxBatchSize> datagram_ends{};
+        std::size_t count = 0;
+    };
+
     // QuicConnection is not standard-layout, but it is non-polymorphic, which
     // is what container_of actually needs.
 #pragma GCC diagnostic push
@@ -117,6 +124,8 @@ private:
     using ReadyList = common::IntrusiveList<QuicConnection, offsetof(QuicConnection, send_queue_hook_)>;
 #pragma GCC diagnostic pop
 
+    static void fill_send_messages(const QuicSendDatagram *datagrams, std::size_t datagram_count, bool allow_gso,
+                                   SendMessageBatch &messages) noexcept;
     void enqueue_ready(QuicConnection &connection) noexcept;
     void rotate_front_to_back(QuicConnection &connection) noexcept;
     [[nodiscard]] QuicConnection *front_ready() noexcept;
@@ -128,6 +137,8 @@ private:
     net::UdpSocket *socket_ = nullptr;
     Options options_{};
     ReadyList ready_{};
+    std::array<QuicSendDatagram, kQuicSendMaxDatagramsPerBatch> datagrams_{};
+    SendMessageBatch messages_{};
     common::IoErr stop_reason_ = common::IoErr::None;
     bool initialized_ = false;
     bool closing_ = false;

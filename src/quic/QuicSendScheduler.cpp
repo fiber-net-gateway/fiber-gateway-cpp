@@ -1,5 +1,6 @@
 #include <fiber/quic/QuicSendScheduler.h>
 
+#include <algorithm>
 #include <array>
 #include <expected>
 #include <limits>
@@ -81,54 +82,6 @@ void reserve_datagram(QuicConnection &connection, QuicSendBuildState &state,
     return datagram.path != nullptr && datagram.path->validated && !datagram.mtu_probe && datagram.pacing_controlled &&
            datagram.packet_count == 1 && datagram.packets[0].level == QuicEncryptionLevel::Application &&
            datagram.packets[0].ack_eliciting;
-}
-
-struct QuicSendMessageBatch {
-    std::array<net::UdpPacketSendSpec, net::kUdpMaxBatchSize> specs{};
-    std::array<std::size_t, net::kUdpMaxBatchSize> datagram_ends{};
-    std::size_t count = 0;
-};
-
-[[nodiscard]] QuicSendMessageBatch make_send_messages(const QuicSendDatagram *datagrams, std::size_t datagram_count,
-                                                      bool allow_gso) noexcept {
-    QuicSendMessageBatch messages{};
-    std::size_t index = 0;
-    while (index < datagram_count) {
-        const QuicSendDatagram &first = datagrams[index];
-        std::size_t end = index + 1;
-        std::size_t total = first.length;
-
-        if (allow_gso && gso_datagram_eligible(first) && first.length == first.path->mtu && first.length != 0 &&
-            first.length <= UINT16_MAX && first.length <= kQuicMaxGsoPayloadSize) {
-            while (end < datagram_count && end - index < kQuicSendMaxGsoSegments) {
-                const QuicSendDatagram &next = datagrams[end];
-                if (!gso_datagram_eligible(next) || next.path != first.path || next.spec.ecn != first.spec.ecn ||
-                    next.data != first.data + total || next.length > first.length ||
-                    next.length > kQuicMaxGsoPayloadSize - total) {
-                    break;
-                }
-                total += next.length;
-                ++end;
-                if (next.length < first.length) {
-                    break;
-                }
-            }
-        }
-
-        net::UdpPacketSendSpec spec = first.spec;
-        if (end - index >= 3) {
-            spec.buf = first.data;
-            spec.len = total;
-            spec.gso_segment_size = static_cast<std::uint16_t>(first.length);
-        } else {
-            end = index + 1;
-        }
-        messages.specs[messages.count] = spec;
-        messages.datagram_ends[messages.count] = end;
-        ++messages.count;
-        index = end;
-    }
-    return messages;
 }
 
 // The kernel rejects a UDP_SEGMENT (GSO) batch with EIO, EINVAL or EMSGSIZE for
@@ -266,6 +219,47 @@ void QuicSendScheduler::clear_ready() noexcept {
     }
 }
 
+void QuicSendScheduler::fill_send_messages(const QuicSendDatagram *datagrams, std::size_t datagram_count,
+                                           bool allow_gso, SendMessageBatch &messages) noexcept {
+    messages.count = 0;
+    std::size_t index = 0;
+    while (index < datagram_count) {
+        const QuicSendDatagram &first = datagrams[index];
+        std::size_t end = index + 1;
+        std::size_t total = first.length;
+
+        if (allow_gso && gso_datagram_eligible(first) && first.length == first.path->mtu && first.length != 0 &&
+            first.length <= UINT16_MAX && first.length <= kQuicMaxGsoPayloadSize) {
+            while (end < datagram_count && end - index < kQuicSendMaxGsoSegments) {
+                const QuicSendDatagram &next = datagrams[end];
+                if (!gso_datagram_eligible(next) || next.path != first.path || next.spec.ecn != first.spec.ecn ||
+                    next.data != first.data + total || next.length > first.length ||
+                    next.length > kQuicMaxGsoPayloadSize - total) {
+                    break;
+                }
+                total += next.length;
+                ++end;
+                if (next.length < first.length) {
+                    break;
+                }
+            }
+        }
+
+        net::UdpPacketSendSpec spec = first.spec;
+        if (end - index >= 3) {
+            spec.buf = first.data;
+            spec.len = total;
+            spec.gso_segment_size = static_cast<std::uint16_t>(first.length);
+        } else {
+            end = index + 1;
+        }
+        messages.specs[messages.count] = spec;
+        messages.datagram_ends[messages.count] = end;
+        ++messages.count;
+        index = end;
+    }
+}
+
 QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnection &connection) noexcept {
     FIBER_ASSERT(socket_ != nullptr);
     FIBER_ASSERT(connection.send_queue_hook_.linked());
@@ -273,8 +267,6 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
     FlushResult result{};
     connection.cancel_pacing_timer();
     for (;;) {
-        std::array<QuicSendDatagram, net::kUdpMaxBatchSize> datagrams{};
-        std::array<net::UdpPacketSendSpec, net::kUdpMaxBatchSize> specs{};
         QuicSendBuildState build_state = make_build_state(connection);
         const auto *initial_space = connection.find_packet_number_space(QuicEncryptionLevel::Initial);
         const auto *handshake_space = connection.find_packet_number_space(QuicEncryptionLevel::Handshake);
@@ -294,6 +286,7 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         std::size_t batch_packets = 0;
         QuicBuildSendStatus terminal_status = QuicBuildSendStatus::Encoded;
         bool pacing_delayed = false;
+        bool arena_limited = false;
         std::chrono::steady_clock::time_point pacing_deadline{};
 
         while (datagram_count < kQuicSendMaxDatagramsPerBatch && arena_used < kQuicSendBufferSize &&
@@ -304,9 +297,12 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
                                                  connection.rtt(), path_mtu, loop_.now());
             const QuicBuildMode mode = pacing.ready ? QuicBuildMode::Normal : QuicBuildMode::PacingExemptOnly;
 
-            QuicSendDatagram &datagram = datagrams[datagram_count];
+            QuicSendDatagram &datagram = datagrams_[datagram_count];
             datagram.data = endpoint_.send_buffer_.get() + arena_used;
             datagram.capacity = kQuicSendBufferSize - arena_used;
+            const std::size_t min_unconstrained_capacity = std::max(path_mtu, kMinInitialDatagramSize);
+            const bool attempt_arena_limited = arena_used != 0 && (datagram.capacity < min_unconstrained_capacity ||
+                                                                   connection.has_path_send_work());
 
             auto built = endpoint_.build_send_datagram(connection, datagram, build_state, mode);
             if (!built) {
@@ -316,7 +312,8 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             }
             terminal_status = built->status;
             if (built->status != QuicBuildSendStatus::Encoded) {
-                if (built->status == QuicBuildSendStatus::NoWork && !pacing.ready &&
+                arena_limited = attempt_arena_limited;
+                if (!arena_limited && built->status == QuicBuildSendStatus::NoWork && !pacing.ready &&
                     endpoint_.connection_has_send_work(connection)) {
                     pacing_delayed = true;
                     pacing_deadline = pacing.deadline;
@@ -326,7 +323,6 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
 
             FIBER_ASSERT(datagram.length != 0);
             FIBER_ASSERT(mode == QuicBuildMode::Normal || !datagram.pacing_controlled);
-            specs[datagram_count] = datagram.spec;
             arena_used += datagram.length;
             batch_packets += datagram.packet_count;
             reserve_datagram(connection, build_state, datagram);
@@ -346,26 +342,35 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             return result;
         }
 
-        QuicSendMessageBatch messages = make_send_messages(datagrams.data(), datagram_count, allow_gso);
-        auto sent = socket_->try_send_packets(messages.specs.data(), messages.count);
+        fill_send_messages(datagrams_.data(), datagram_count, allow_gso, messages_);
+        common::IoResult<std::size_t> sent{};
+        if (messages_.count == 1) {
+            auto one = socket_->try_send_packet(messages_.specs[0]);
+            sent = one ? common::IoResult<std::size_t>{1} : std::unexpected(one.error());
+        } else {
+            sent = socket_->try_send_packets(messages_.specs.data(), messages_.count);
+        }
         bool used_individual_fallback = false;
-        if (!sent && messages.count != 0 && messages.specs[0].gso_segment_size != 0 &&
+        if (!sent && messages_.count != 0 && messages_.specs[0].gso_segment_size != 0 &&
             gso_retryable_error(sent.error())) {
             if (gso_unavailable_error(sent.error())) {
                 gso_enabled_ = false;
             }
-            sent = socket_->try_send_packets(specs.data(), datagram_count);
+            for (std::size_t i = 0; i < datagram_count; ++i) {
+                messages_.specs[i] = datagrams_[i].spec;
+            }
+            sent = socket_->try_send_packets(messages_.specs.data(), datagram_count);
             used_individual_fallback = true;
         }
         if (!sent) {
             for (std::size_t i = datagram_count; i != 0; --i) {
-                endpoint_.rollback_send_datagram(connection, datagrams[i - 1]);
+                endpoint_.rollback_send_datagram(connection, datagrams_[i - 1]);
             }
             endpoint_.finish_send_batch(connection);
-            if (sent.error() == common::IoErr::MessageTooLarge && datagrams[0].mtu_probe &&
-                datagrams[0].path != nullptr) {
+            if (sent.error() == common::IoErr::MessageTooLarge && datagrams_[0].mtu_probe &&
+                datagrams_[0].path != nullptr) {
                 const QuicTime now = quic_time_ms(loop_.now());
-                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams[0].path, now);
+                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams_[0].path, now);
                 if (!handled) {
                     result.error = handled.error();
                     return result;
@@ -379,22 +384,25 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         }
 
         const std::size_t sent_message_count = *sent;
-        FIBER_ASSERT(sent_message_count <= (used_individual_fallback ? datagram_count : messages.count));
-        const std::size_t last_datagram_end =
-                sent_message_count == 0 ? 0 : messages.datagram_ends[sent_message_count - 1];
-        const std::size_t sent_count = used_individual_fallback ? sent_message_count : last_datagram_end;
+        FIBER_ASSERT(sent_message_count <= (used_individual_fallback ? datagram_count : messages_.count));
+        std::size_t sent_count = 0;
+        if (used_individual_fallback) {
+            sent_count = sent_message_count;
+        } else if (sent_message_count != 0) {
+            sent_count = messages_.datagram_ends[sent_message_count - 1];
+        }
         FIBER_ASSERT(sent_count <= datagram_count);
         for (std::size_t i = 0; i < sent_count; ++i) {
-            if (datagrams[i].pacing_controlled) {
-                quic_pacer_on_datagram_sent(connection.pacer_, datagrams[i].length);
+            if (datagrams_[i].pacing_controlled) {
+                quic_pacer_on_datagram_sent(connection.pacer_, datagrams_[i].length);
             }
-            endpoint_.commit_send_datagram(connection, datagrams[i]);
+            endpoint_.commit_send_datagram(connection, datagrams_[i]);
         }
         for (std::size_t i = datagram_count; i > sent_count; --i) {
-            endpoint_.rollback_send_datagram(connection, datagrams[i - 1]);
+            endpoint_.rollback_send_datagram(connection, datagrams_[i - 1]);
         }
         endpoint_.finish_send_batch(connection);
-        result.packets_sent += datagram_packet_count(datagrams.data(), sent_count);
+        result.packets_sent += datagram_packet_count(datagrams_.data(), sent_count);
 
         if (result.error != common::IoErr::None) {
             return result;
@@ -412,8 +420,13 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             remove(connection);
             return result;
         }
-        if (sent_count < datagram_count) {
-            continue;
+        if (sent_count == datagram_count && !arena_limited &&
+            (pacing_delayed || terminal_status != QuicBuildSendStatus::Encoded)) {
+            remove(connection);
+            if (pacing_delayed) {
+                connection.arm_pacing_timer(pacing_deadline);
+            }
+            return result;
         }
     }
 }

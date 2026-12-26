@@ -68,6 +68,7 @@ using fiber::quic::QuicPacerState;
 using fiber::quic::QuicPacketType;
 using fiber::quic::QuicQlogCongestionState;
 using fiber::quic::QuicQlogDirectoryFactory;
+using fiber::quic::QuicQlogFrameCollector;
 using fiber::quic::QuicQlogFrameSummary;
 using fiber::quic::QuicQlogKeyTrigger;
 using fiber::quic::QuicQlogKeyType;
@@ -342,9 +343,12 @@ TEST(QuicQlogTest, TruncatesOversizedFrameListAndCountsSinkDrops) {
     for (std::uint64_t i = 0; i < 300; ++i) {
         QuicQlogFrameSummary frame{};
         frame.type = QuicFrameType::Stream;
-        frame.stream_id = i * 4;
-        frame.offset = i * 100;
-        frame.length = 100;
+        frame.u.stream = QuicQlogFrameSummary::Stream{
+                .stream_id = i * 4,
+                .offset = i * 100,
+                .length = 100,
+                .fin = false,
+        };
         many_frames.push_back(frame);
     }
 
@@ -356,6 +360,64 @@ TEST(QuicQlogTest, TruncatesOversizedFrameListAndCountsSinkDrops) {
     mem_sink.fail_writes = true;
     EXPECT_FALSE(trace.emit_packet_dropped(t0 + 6ms, QuicPacketType::Short, 100, QuicQlogPacketDropTrigger::Unknown));
     EXPECT_EQ(trace.dropped_events(), 1U);
+}
+
+TEST(QuicQlogTest, FrameCollectorMarksTruncatedPastCapAndHandlesReentrancy) {
+    static_assert(sizeof(QuicQlogFrameSummary) == 64);
+
+    MemoryQlogSink mem_sink;
+    const auto t0 = std::chrono::steady_clock::time_point{200ms};
+    QuicQlogTrace trace(mem_sink.as_sink(), QuicQlogTraceInit{
+                                                    .role = QuicConnectionRole::Server,
+                                                    .odcid = make_cid({0xaa, 0xbb, 0xcc, 0xdd}),
+                                                    .reference_time = t0,
+                                            });
+
+    {
+        QuicQlogFrameCollector collector;
+        QuicInputFrame ping{};
+        ping.type = QuicFrameType::Ping;
+        for (std::size_t i = 0; i < fiber::quic::kQuicQlogMaxPacketFrames + 6; ++i) {
+            collector.push_input(ping);
+        }
+        EXPECT_EQ(collector.frames().size(), fiber::quic::kQuicQlogMaxPacketFrames);
+        EXPECT_TRUE(collector.truncated());
+
+        // A nested collector while the scratch buffer is in use fails closed
+        // without corrupting the outer collector's frames.
+        QuicQlogFrameCollector nested;
+        nested.push_input(ping);
+        EXPECT_TRUE(nested.frames().empty());
+        EXPECT_TRUE(nested.truncated());
+        EXPECT_EQ(collector.frames().size(), fiber::quic::kQuicQlogMaxPacketFrames);
+
+        ASSERT_TRUE(trace.emit_packet_received(t0 + 1ms, QuicPacketType::Short, 1, 1200, collector.frames(),
+                                               collector.truncated()));
+        ASSERT_EQ(mem_sink.records.size(), 2U);
+        assert_valid_json_seq_record(mem_sink.records.back());
+        EXPECT_NE(mem_sink.records.back().find("\"frames_truncated\":true"), std::string::npos);
+    }
+
+    // After the outer collector releases the scratch buffer, a fresh collector
+    // reuses it cleanly.
+    QuicQlogFrameCollector reused;
+    QuicOutputFrame out_stream{};
+    out_stream.type = QuicFrameType::Stream;
+    out_stream.u.stream.stream_id = 8;
+    out_stream.u.stream.offset = 16;
+    out_stream.u.stream.length = 32;
+    out_stream.u.stream.fin = true;
+    reused.push_output(out_stream);
+    EXPECT_EQ(reused.frames().size(), 1U);
+    EXPECT_FALSE(reused.truncated());
+    ASSERT_TRUE(
+            trace.emit_packet_sent(t0 + 2ms, QuicPacketType::Short, 2, 1200, reused.frames(), {}, reused.truncated()));
+    ASSERT_EQ(mem_sink.records.size(), 3U);
+    assert_valid_json_seq_record(mem_sink.records.back());
+    EXPECT_EQ(mem_sink.records.back().find("\"frames_truncated\""), std::string::npos);
+    EXPECT_NE(mem_sink.records.back().find(
+                      R"("frame_type":"stream","stream_id":8,"offset":16,"fin":true,"raw":{"length":32})"),
+              std::string::npos);
 }
 
 TEST(QuicQlogFileSinkTest, DirectoryFactoryEnforcesNamingLimitsSamplingAndFlushesOnClose) {
@@ -989,11 +1051,11 @@ TEST(QuicQlogFileSinkTest, AsyncDirectoryFactoryDrainsValidRecordsAndCountsBackp
                                       });
             QuicQlogFrameSummary frame{};
             frame.type = QuicFrameType::Stream;
-            frame.stream_id = 0;
-            frame.length = 1200;
+            frame.u.stream.stream_id = 0;
+            frame.u.stream.length = 1200;
             // Emit enough events (> 20 KiB) to span multiple 16 KiB async chunks.
             for (std::uint64_t pn = 0; pn < 200; ++pn) {
-                frame.offset = pn * 1200;
+                frame.u.stream.offset = pn * 1200;
                 EXPECT_TRUE(trace.emit_packet_sent(t0 + std::chrono::milliseconds(pn), QuicPacketType::Short, pn, 1232,
                                                    std::span<const QuicQlogFrameSummary>(&frame, 1)));
             }

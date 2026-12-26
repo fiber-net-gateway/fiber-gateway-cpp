@@ -78,6 +78,10 @@ private:
     fiber::common::IoResult<void> refresh_local_addr() noexcept;
     fiber::common::IoErr recv_packet_once(void *buf, size_t len, UdpPacketRecvResult &out) noexcept;
     fiber::common::IoErr send_packet_once(const UdpPacketSendSpec &spec, size_t &out) noexcept;
+    [[nodiscard]] fiber::common::IoResult<size_t> try_recv_packets_batch(UdpPacketRecvSlot *slots,
+                                                                         size_t count) noexcept;
+    [[nodiscard]] fiber::common::IoResult<size_t> try_send_packets_batch(const UdpPacketSendSpec *specs,
+                                                                         size_t count) noexcept;
 
     RWFd rwfd_;
     SocketAddress local_addr_{};

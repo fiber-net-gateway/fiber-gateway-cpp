@@ -580,6 +580,72 @@ DetachedTask client_sleep_then_send(fiber::event::EventLoop *loop, uint16_t port
     delete client;
 }
 
+struct SingleBatchFastPathOutcome {
+    fiber::common::IoErr err = fiber::common::IoErr::Unknown;
+    bool payload_matched = false;
+    bool drained_to_would_block = false;
+    bool blocked_after_drain = false;
+};
+
+DetachedTask single_packet_batch_fast_path(fiber::event::EventLoop *loop,
+                                           std::promise<SingleBatchFastPathOutcome> *done_promise) {
+    fiber::net::UdpSocket server(*loop);
+    fiber::net::UdpSocket client(*loop);
+    auto bound = server.bind(fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 0), {});
+    if (!bound) {
+        done_promise->set_value(SingleBatchFastPathOutcome{.err = bound.error()});
+        co_return;
+    }
+    bound = client.bind(fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 0), {});
+    if (!bound) {
+        done_promise->set_value(SingleBatchFastPathOutcome{.err = bound.error()});
+        server.close();
+        co_return;
+    }
+
+    constexpr std::string_view payload = "single-fast-path";
+    fiber::net::UdpPacketSendSpec spec{};
+    spec.buf = payload.data();
+    spec.len = payload.size();
+    spec.peer = server.local_addr();
+    auto sent = client.try_send_packets(&spec, 1);
+    if (!sent || *sent != 1) {
+        done_promise->set_value(SingleBatchFastPathOutcome{.err = sent ? fiber::common::IoErr::Unknown : sent.error()});
+        client.close();
+        server.close();
+        co_return;
+    }
+
+    auto readable = co_await server.wait_readable(std::chrono::seconds(2));
+    if (!readable) {
+        done_promise->set_value(SingleBatchFastPathOutcome{.err = readable.error()});
+        client.close();
+        server.close();
+        co_return;
+    }
+
+    std::array<char, 32> buf{};
+    fiber::net::UdpPacketRecvSlot slot{};
+    slot.buf = buf.data();
+    slot.capacity = buf.size();
+    auto received = server.try_recv_packets(&slot, 1);
+    SingleBatchFastPathOutcome outcome{};
+    if (!received || *received != 1) {
+        outcome.err = received ? fiber::common::IoErr::Unknown : received.error();
+    } else {
+        outcome.err = fiber::common::IoErr::None;
+        outcome.payload_matched = std::string_view(buf.data(), slot.result.size) == payload &&
+                                  slot.result.peer.ip() == client.local_addr().ip() &&
+                                  slot.result.peer.port() == client.local_addr().port();
+        auto probe = server.try_recv_packets(&slot, 1);
+        outcome.drained_to_would_block = !probe && probe.error() == fiber::common::IoErr::WouldBlock;
+        outcome.blocked_after_drain = !server.read_ready();
+    }
+    client.close();
+    server.close();
+    done_promise->set_value(outcome);
+}
+
 DetachedTask wait_writable_succeeds(fiber::event::EventLoop *loop,
                                     std::promise<fiber::common::IoResult<void>> *done_promise) {
     auto *socket = new fiber::net::UdpSocket(*loop);
@@ -1004,4 +1070,23 @@ TEST(UdpSocketTest, WaitWritableSucceeds) {
 
     group.stop();
     group.join();
+}
+
+TEST(UdpSocketTest, SinglePacketBatchFastPathMatchesBatchSemantics) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    std::promise<SingleBatchFastPathOutcome> promise;
+    auto future = promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return single_packet_batch_fast_path(&group.at(0), &promise); });
+
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const SingleBatchFastPathOutcome outcome = future.get();
+    group.stop();
+    group.join();
+
+    EXPECT_EQ(outcome.err, fiber::common::IoErr::None);
+    EXPECT_TRUE(outcome.payload_matched);
+    EXPECT_TRUE(outcome.drained_to_would_block);
+    EXPECT_TRUE(outcome.blocked_after_drain);
 }

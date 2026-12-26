@@ -918,8 +918,27 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
         }
     };
 
+    bool probe_single = false;
     drain_pending();
     while (!closing_ && recv_pending_count_ == 0 && budget_available()) {
+        if (probe_single) {
+            auto received = socket_.try_recv_packet(recv_slots_[0].buf, recv_slots_[0].capacity);
+            if (!received) {
+                if (received.error() == common::IoErr::WouldBlock) {
+                    read_ready_ = false;
+                } else {
+                    result.error = received.error();
+                }
+                return result;
+            }
+            recv_slots_[0].result = *received;
+            recv_pending_index_ = 0;
+            recv_pending_count_ = 1;
+            probe_single = false;
+            drain_pending();
+            continue;
+        }
+
         auto received = socket_.try_recv_packets(recv_slots_.data(), kQuicUdpRecvBatchSize);
         if (!received) {
             if (received.error() == common::IoErr::WouldBlock) {
@@ -933,6 +952,7 @@ QuicUdpEndpoint::ReceivePumpResult QuicUdpEndpoint::pump_receive() noexcept {
             read_ready_ = false;
             return result;
         }
+        probe_single = *received < kQuicUdpRecvBatchSize;
         recv_pending_index_ = 0;
         recv_pending_count_ = *received;
         drain_pending();
@@ -2667,6 +2687,10 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
                                       datagram.path->ecn_state == QuicEcnState::Testing;
 
     record_sent_ecn_counters(connection, datagram);
+#if FIBER_ENABLE_QLOG
+    QuicQlogTrace *qlog = connection.qlog();
+    QuicQlogFrameCollector qlog_frames{};
+#endif
 
     for (std::size_t packet_index = 0; packet_index < datagram.packet_count; ++packet_index) {
         const QuicSendPacketRecord &packet = datagram.packets[packet_index];
@@ -2674,9 +2698,9 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
         FIBER_ASSERT(space_ptr != nullptr);
         QuicPacketNumberSpace &space = *space_ptr;
 #if FIBER_ENABLE_QLOG
-        QuicQlogTrace *qlog = connection.qlog();
-        std::array<QuicQlogFrameSummary, 64> qlog_frames{};
-        std::size_t qlog_frame_count = 0;
+        if (qlog != nullptr) [[unlikely]] {
+            qlog_frames.clear();
+        }
         bool qlog_zero_rtt = false;
         bool qlog_pto_probe = false;
 #endif
@@ -2685,12 +2709,10 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
             FIBER_ASSERT(frame != nullptr);
             FIBER_ASSERT(frame->packet_number == packet.packet_number);
 #if FIBER_ENABLE_QLOG
-            if (qlog != nullptr) {
+            if (qlog != nullptr) [[unlikely]] {
                 qlog_zero_rtt = qlog_zero_rtt || frame->zero_rtt;
                 qlog_pto_probe = qlog_pto_probe || frame->pto_probe;
-                if (qlog_frame_count < qlog_frames.size()) {
-                    qlog_frames[qlog_frame_count++] = QuicQlogFrameSummary::from_output(*frame);
-                }
+                qlog_frames.push_output(*frame);
             }
 #endif
             if (frame == &space.ack_frame) {
@@ -2731,7 +2753,7 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
             }
         }
 #if FIBER_ENABLE_QLOG
-        if (qlog != nullptr) {
+        if (qlog != nullptr) [[unlikely]] {
             QuicPacketType qlog_type = QuicPacketType::Short;
             if (packet.level == QuicEncryptionLevel::Initial) {
                 qlog_type = QuicPacketType::Initial;
@@ -2747,8 +2769,7 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
                 trigger = "mtu_probe";
             }
             (void) qlog->emit_packet_sent(connection.loop().now(), qlog_type, packet.packet_number, packet.length,
-                                          std::span<const QuicQlogFrameSummary>(qlog_frames.data(), qlog_frame_count),
-                                          trigger);
+                                          qlog_frames.frames(), trigger, qlog_frames.truncated());
         }
 #endif
     }
