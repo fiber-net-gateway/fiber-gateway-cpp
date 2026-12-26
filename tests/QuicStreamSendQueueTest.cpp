@@ -241,3 +241,122 @@ TEST(QuicStreamSendQueueTest, MarkFailedAfterMergeWithFullPoolDoesNotUseAfterFre
         EXPECT_EQ(queue.active_extent_count(), 1U);
     });
 }
+
+TEST(QuicStreamSendQueueTest, MarkFailedMergesBackwardAndForwardIntoSingleExtent) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+        ASSERT_TRUE(queue.try_append(iobuf_of("abcdef")).has_value());
+
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 4);
+        ASSERT_TRUE(f1.has_value());
+        ASSERT_TRUE(f1->encoded);
+        ASSERT_EQ(f1->offset, 0U);
+        ASSERT_EQ(f1->data_len, 2U);
+
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        ASSERT_TRUE(f2.has_value());
+        ASSERT_TRUE(f2->encoded);
+        ASSERT_EQ(f2->offset, 2U);
+        ASSERT_EQ(f2->data_len, 2U);
+
+        auto f3 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        ASSERT_TRUE(f3.has_value());
+        ASSERT_TRUE(f3->encoded);
+        ASSERT_EQ(f3->offset, 4U);
+        ASSERT_EQ(f3->data_len, 2U);
+
+        // Ready[0..2] -> Inflight[2..4] -> Ready[4..6]
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 0, 2, false).has_value());
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 4, 2, false).has_value());
+        ASSERT_EQ(queue.active_extent_count(), 3U);
+        ASSERT_EQ(queue.inflight_bytes(), 2U);
+        ASSERT_EQ(queue.ready_bytes(), 4U);
+
+        // Failing the middle extent must merge backward with [0..2] and forward with [4..6].
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 2, 2, false).has_value());
+        EXPECT_EQ(queue.active_extent_count(), 1U);
+        EXPECT_EQ(queue.inflight_bytes(), 0U);
+        EXPECT_EQ(queue.ready_bytes(), 6U);
+
+        auto retry = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(retry.has_value());
+        ASSERT_TRUE(retry->encoded);
+        EXPECT_EQ(retry->offset, 0U);
+        EXPECT_EQ(retry->data_len, 6U);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, MarkFailedUpdatesReadyHeadWhenMergingWithOldReadyHead) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+        ASSERT_TRUE(queue.try_append(iobuf_of("abcdef")).has_value());
+
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 4);
+        ASSERT_TRUE(f1.has_value());
+        ASSERT_TRUE(f1->encoded);
+        ASSERT_EQ(f1->offset, 0U);
+        ASSERT_EQ(f1->data_len, 2U);
+
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        ASSERT_TRUE(f2.has_value());
+        ASSERT_TRUE(f2->encoded);
+        ASSERT_EQ(f2->offset, 2U);
+        ASSERT_EQ(f2->data_len, 2U);
+
+        // Inflight[0..2] -> Inflight[2..4] -> Ready[4..6] (ready_head_ == [4..6]).
+        ASSERT_EQ(queue.active_extent_count(), 3U);
+        ASSERT_EQ(queue.inflight_bytes(), 4U);
+        ASSERT_EQ(queue.ready_bytes(), 2U);
+
+        // Failing [2..4] merges with old ready_head_ [4..6] (releasing [4..6]) and must update ready_head_ to [2..6].
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 2, 2, false).has_value());
+        EXPECT_EQ(queue.active_extent_count(), 2U);
+        EXPECT_EQ(queue.inflight_bytes(), 2U);
+        EXPECT_EQ(queue.ready_bytes(), 4U);
+
+        auto retry = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(retry.has_value());
+        ASSERT_TRUE(retry->encoded);
+        EXPECT_EQ(retry->offset, 2U);
+        EXPECT_EQ(retry->data_len, 4U);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, MarkAckedPreservesReadyHeadAcrossInterleavedExtents) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+        ASSERT_TRUE(queue.try_append(iobuf_of("aa")).has_value());
+        ASSERT_TRUE(queue.try_append(iobuf_of("bb")).has_value());
+        ASSERT_TRUE(queue.try_append(iobuf_of("cc")).has_value());
+        ASSERT_TRUE(queue.try_append(iobuf_of("dd")).has_value());
+
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        auto f3 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(f1.has_value() && f2.has_value() && f3.has_value());
+
+        // Inflight[0..2] -> Ready[2..4] -> Inflight[4..6] -> Ready[6..8]
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 2, 2, false).has_value());
+        ASSERT_EQ(queue.inflight_bytes(), 4U);
+        ASSERT_EQ(queue.ready_bytes(), 4U);
+
+        // Acking [0..2] and [4..6] must preserve ready_head_ at [2..4].
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_acked(queue, 0, 2, false).has_value());
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_acked(queue, 4, 2, false).has_value());
+        EXPECT_EQ(queue.inflight_bytes(), 0U);
+        EXPECT_EQ(queue.ready_bytes(), 4U);
+        EXPECT_EQ(queue.active_extent_count(), 2U);
+
+        auto next1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        auto next2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(next1.has_value() && next1->encoded);
+        ASSERT_TRUE(next2.has_value() && next2->encoded);
+        EXPECT_EQ(next1->offset, 2U);
+        EXPECT_EQ(next1->data_len, 2U);
+        EXPECT_EQ(next2->offset, 6U);
+        EXPECT_EQ(next2->data_len, 2U);
+    });
+}

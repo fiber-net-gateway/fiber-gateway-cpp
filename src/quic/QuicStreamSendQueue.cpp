@@ -388,40 +388,42 @@ common::IoResult<void> QuicStreamSendQueue::mark_acked(std::size_t offset, std::
         return {};
     }
 
-    const std::size_t end = offset + length;
-    mem::IoBufNode *prev = nullptr;
-    mem::IoBufNode *cur = head_;
+    if (length > 0) {
+        const std::size_t end = offset + length;
+        mem::IoBufNode *prev = nullptr;
+        mem::IoBufNode *cur = head_;
 
-    while (cur != nullptr) {
-        mem::IoBufNode *next = cur->next;
-        const std::size_t extent_end = static_cast<std::size_t>(cur->offset) + cur->buf.readable();
+        while (cur != nullptr) {
+            if (static_cast<std::size_t>(cur->offset) >= end) {
+                break;
+            }
+            mem::IoBufNode *next = cur->next;
+            const std::size_t extent_end = static_cast<std::size_t>(cur->offset) + cur->buf.readable();
 
-        if (cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight) &&
-            static_cast<std::size_t>(cur->offset) >= offset && extent_end <= end) {
+            if (cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight) &&
+                static_cast<std::size_t>(cur->offset) >= offset && extent_end <= end) {
 
-            if (prev != nullptr) {
-                prev->next = next;
+                if (prev != nullptr) {
+                    prev->next = next;
+                } else {
+                    head_ = next;
+                }
+                if (cur == tail_) {
+                    tail_ = prev;
+                }
+
+                inflight_bytes_ -= cur->buf.readable();
+                pool_->release(cur);
+                --active_extent_count_;
             } else {
-                head_ = next;
-            }
-            if (cur == tail_) {
-                tail_ = prev;
+                prev = cur;
             }
 
-            inflight_bytes_ -= cur->buf.readable();
-            pool_->release(cur);
-            --active_extent_count_;
-        } else {
-            prev = cur;
+            cur = next;
         }
-
-        cur = next;
     }
 
-    ready_head_ = head_;
-    while (ready_head_ != nullptr && ready_head_->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight)) {
-        ready_head_ = ready_head_->next;
-    }
+    FIBER_ASSERT(ready_head_ == nullptr || ready_head_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready));
 
     if (encoded_fin) {
         fin_acked_ = true;
@@ -437,33 +439,47 @@ common::IoResult<void> QuicStreamSendQueue::mark_failed(std::size_t offset, std:
         return {};
     }
 
-    const std::size_t end = offset + length;
-    mem::IoBufNode *cur = head_;
+    if (length > 0) {
+        const std::size_t end = offset + length;
+        mem::IoBufNode *prev = nullptr;
+        mem::IoBufNode *cur = head_;
+        mem::IoBufNode *first_ready = nullptr;
 
-    while (cur != nullptr) {
-        if (static_cast<std::size_t>(cur->offset) >= end) {
-            break;
+        while (cur != nullptr) {
+            if (static_cast<std::size_t>(cur->offset) >= end) {
+                break;
+            }
+            const std::size_t extent_end = static_cast<std::size_t>(cur->offset) + cur->buf.readable();
+
+            if (cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight) &&
+                static_cast<std::size_t>(cur->offset) >= offset && extent_end <= end) {
+
+                cur->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
+                const std::size_t bytes = cur->buf.readable();
+                inflight_bytes_ -= bytes;
+                ready_bytes_ += bytes;
+
+                if (prev != nullptr && try_merge_with_next(prev)) {
+                    cur = prev;
+                }
+                try_merge_with_next(cur);
+                if (first_ready == nullptr) {
+                    first_ready = cur;
+                }
+            } else if (first_ready == nullptr && cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready)) {
+                first_ready = cur;
+            }
+
+            prev = cur;
+            cur = cur->next;
         }
-        const std::size_t extent_end = static_cast<std::size_t>(cur->offset) + cur->buf.readable();
 
-        if (cur->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight) &&
-            static_cast<std::size_t>(cur->offset) >= offset && extent_end <= end) {
-
-            cur->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
-            const std::size_t bytes = cur->buf.readable();
-            inflight_bytes_ -= bytes;
-            ready_bytes_ += bytes;
-
-            try_merge_with_next(cur);
+        if (first_ready != nullptr) {
+            ready_head_ = first_ready;
         }
-
-        cur = cur->next;
     }
 
-    ready_head_ = head_;
-    while (ready_head_ != nullptr && ready_head_->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight)) {
-        ready_head_ = ready_head_->next;
-    }
+    FIBER_ASSERT(ready_head_ == nullptr || ready_head_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready));
 
     if (encoded_fin) {
         fin_inflight_ = false;
@@ -532,23 +548,23 @@ void QuicStreamSendQueue::clear_extents() noexcept {
     active_extent_count_ = 0;
 }
 
-void QuicStreamSendQueue::try_merge_with_next(mem::IoBufNode *extent) noexcept {
+bool QuicStreamSendQueue::try_merge_with_next(mem::IoBufNode *extent) noexcept {
     mem::IoBufNode *next = extent->next;
     if (next == nullptr) {
-        return;
+        return false;
     }
     if (extent->state != static_cast<std::uint8_t>(QuicSendExtentState::Ready) ||
         next->state != static_cast<std::uint8_t>(QuicSendExtentState::Ready)) {
-        return;
+        return false;
     }
     if (static_cast<std::size_t>(extent->offset) + extent->buf.readable() != static_cast<std::size_t>(next->offset)) {
-        return;
+        return false;
     }
     if (!extent->buf.same_storage(next->buf)) {
-        return;
+        return false;
     }
     if (!extent->buf.try_merge_adjacent(std::move(next->buf))) {
-        return;
+        return false;
     }
 
     extent->next = next->next;
@@ -557,6 +573,7 @@ void QuicStreamSendQueue::try_merge_with_next(mem::IoBufNode *extent) noexcept {
     }
     pool_->release(next);
     --active_extent_count_;
+    return true;
 }
 
 } // namespace fiber::quic

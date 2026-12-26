@@ -62,33 +62,48 @@ public:
     [[nodiscard]] bool initialized() const noexcept { return pool_ != nullptr; }
 
 private:
+    struct OutOfOrderIndex;
+
     struct InsertCost {
         std::size_t bytes = 0;
         std::size_t extents = 0;
     };
 
-    [[nodiscard]] common::IoResult<InsertCost> insert_cost(std::uint64_t offset, std::size_t len) const noexcept;
+    struct LocateResult {
+        mem::IoBufNode *prev = nullptr;
+        mem::IoBufNode *cur = nullptr;
+    };
+
+    [[nodiscard]] LocateResult locate(std::uint64_t offset) const noexcept;
+    [[nodiscard]] common::IoResult<InsertCost> insert_cost(std::uint64_t offset, std::size_t len,
+                                                           LocateResult start) const noexcept;
     [[nodiscard]] common::IoResult<mem::IoBuf> compact_missing(std::uint64_t offset, const mem::IoBuf &data,
-                                                               std::size_t retained_bytes) const noexcept;
-    [[nodiscard]] std::uint64_t contiguous_end_after_insert(std::uint64_t offset, std::size_t len) const noexcept;
+                                                               std::size_t retained_bytes,
+                                                               LocateResult start) const noexcept;
     [[nodiscard]] mem::IoBufNode *reserve_nodes(std::size_t count) noexcept;
     void release_nodes(mem::IoBufNode *nodes) noexcept;
     void insert_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept;
-    [[nodiscard]] mem::IoBufNode *try_merge_with_next(mem::IoBufNode *extent) noexcept;
+    bool try_merge_with_next(mem::IoBufNode *extent) noexcept;
     void unlink_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept;
+    void destroy_index() noexcept;
+    void maybe_build_index() noexcept;
+    void index_insert(mem::IoBufNode &extent) noexcept;
+    void index_erase(std::uint64_t offset) noexcept;
+    void index_update_head_offset(std::uint64_t old_offset, std::uint64_t new_offset) noexcept;
 
     mem::IoBufNodePool *pool_ = nullptr;
     mem::IoBufNode *head_ = nullptr;
     mem::IoBufNode *tail_ = nullptr;
     mem::IoBufNode *last_insert_ = nullptr;
+    OutOfOrderIndex *index_ = nullptr;
     std::size_t buffer_limit_ = kQuicMaxCryptoBuffered;
     std::size_t max_active_extents_ = kQuicCryptoRecvMaxActiveExtents;
     std::size_t buffered_bytes_ = 0;
     std::size_t active_extent_count_ = 0;
     std::uint64_t next_offset_ = 0;
-    BufferAccounting buffer_accounting_ = BufferAccounting::OutOfOrderOnly;
     mem::IoBufStorageBudget *storage_budget_ = nullptr;
     std::size_t compact_min_backing_capacity_ = kQuicRecvCompactMinBackingCapacity;
+    BufferAccounting buffer_accounting_ = BufferAccounting::OutOfOrderOnly;
     std::uint8_t compact_ratio_ = kQuicRecvCompactRatio;
 };
 

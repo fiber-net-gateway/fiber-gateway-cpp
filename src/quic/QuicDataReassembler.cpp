@@ -1,14 +1,158 @@
 #include <fiber/quic/QuicDataReassembler.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <new>
 #include <utility>
 
 #include <fiber/common/Assert.h>
+#include <fiber/common/IntrusiveRbTree.h>
 
 namespace fiber::quic {
+
+namespace {
+
+constexpr std::size_t kIndexBuildThreshold = 32;
+constexpr std::size_t kIndexSlabCapacity = 64;
+
+} // namespace
+
+struct QuicDataReassembler::OutOfOrderIndex {
+    struct Entry {
+        common::IntrusiveRbTreeHook hook{};
+        mem::IoBufNode *extent = nullptr;
+        std::uint64_t offset = 0;
+        Entry *next_free = nullptr;
+    };
+
+    struct Slab {
+        Slab *next = nullptr;
+        Entry entries[kIndexSlabCapacity]{};
+    };
+
+    struct EntryLess {
+        [[nodiscard]] bool operator()(const Entry *lhs, const Entry *rhs) const noexcept {
+            return lhs->offset < rhs->offset;
+        }
+    };
+
+    using Tree = common::IntrusiveRbTree<Entry, offsetof(Entry, hook), EntryLess>;
+
+    Tree tree{};
+    Entry *free_head = nullptr;
+    Slab *slabs = nullptr;
+
+    ~OutOfOrderIndex() {
+        while (Entry *root = tree.root()) {
+            tree.erase(*root);
+        }
+        Slab *slab = slabs;
+        while (slab != nullptr) {
+            Slab *next = slab->next;
+            delete slab;
+            slab = next;
+        }
+        slabs = nullptr;
+        free_head = nullptr;
+    }
+
+    [[nodiscard]] static Entry *entry_from_hook(common::IntrusiveRbTreeHook *hook) noexcept {
+        if (hook == nullptr || !hook->linked()) {
+            return nullptr;
+        }
+        return reinterpret_cast<Entry *>(reinterpret_cast<std::uint8_t *>(hook) - offsetof(Entry, hook));
+    }
+
+    [[nodiscard]] static const Entry *entry_from_hook(const common::IntrusiveRbTreeHook *hook) noexcept {
+        if (hook == nullptr || !hook->linked()) {
+            return nullptr;
+        }
+        return reinterpret_cast<const Entry *>(reinterpret_cast<const std::uint8_t *>(hook) - offsetof(Entry, hook));
+    }
+
+    [[nodiscard]] Entry *alloc_entry() noexcept {
+        if (free_head == nullptr) {
+            auto *slab = new (std::nothrow) Slab();
+            if (slab == nullptr) [[unlikely]] {
+                return nullptr;
+            }
+            slab->next = slabs;
+            slabs = slab;
+            for (std::size_t i = kIndexSlabCapacity; i > 0; --i) {
+                Entry &entry = slab->entries[i - 1];
+                entry.next_free = free_head;
+                free_head = &entry;
+            }
+        }
+        Entry *entry = free_head;
+        free_head = entry->next_free;
+        entry->next_free = nullptr;
+        return entry;
+    }
+
+    void release_entry(Entry *entry) noexcept {
+        entry->extent = nullptr;
+        entry->offset = 0;
+        entry->next_free = free_head;
+        free_head = entry;
+    }
+
+    [[nodiscard]] bool insert(mem::IoBufNode &extent) noexcept {
+        Entry *entry = alloc_entry();
+        if (entry == nullptr) [[unlikely]] {
+            return false;
+        }
+        entry->extent = &extent;
+        entry->offset = extent.offset;
+        tree.insert(*entry);
+        return true;
+    }
+
+    [[nodiscard]] Entry *find_exact(std::uint64_t offset) noexcept {
+        Entry *node = tree.root();
+        while (node != nullptr) {
+            if (offset == node->offset) {
+                return node;
+            }
+            node = offset < node->offset ? entry_from_hook(node->hook.left) : entry_from_hook(node->hook.right);
+        }
+        return nullptr;
+    }
+
+    void erase(std::uint64_t offset) noexcept {
+        Entry *entry = find_exact(offset);
+        FIBER_ASSERT(entry != nullptr);
+        tree.erase(*entry);
+        release_entry(entry);
+    }
+
+    [[nodiscard]] mem::IoBufNode *find_predecessor(std::uint64_t target) const noexcept {
+        const Entry *node = tree.root();
+        const Entry *best = nullptr;
+        while (node != nullptr) {
+            if (node->offset <= target) {
+                best = node;
+                if (node->offset == target) {
+                    break;
+                }
+                node = entry_from_hook(node->hook.right);
+            } else {
+                node = entry_from_hook(node->hook.left);
+            }
+        }
+        return best != nullptr ? best->extent : nullptr;
+    }
+
+    void update_min_offset(std::uint64_t old_offset, std::uint64_t new_offset) noexcept {
+        Entry *min_entry = tree.minimum();
+        FIBER_ASSERT(min_entry != nullptr);
+        FIBER_ASSERT(min_entry->offset == old_offset);
+        min_entry->offset = new_offset;
+    }
+};
 
 QuicDataReassembler::QuicDataReassembler(mem::IoBufNodePool &pool) noexcept : QuicDataReassembler(pool, Options{}) {}
 
@@ -31,6 +175,7 @@ void QuicDataReassembler::init(mem::IoBufNodePool &pool, Options options) noexce
 }
 
 void QuicDataReassembler::discard_buffered() noexcept {
+    destroy_index();
     if (pool_ == nullptr) {
         return;
     }
@@ -74,37 +219,44 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
 
     const std::size_t retained_len = data.readable();
     const std::uint64_t data_end = offset + retained_len;
-    auto cost = insert_cost(offset, retained_len);
-    if (!cost) [[unlikely]] {
-        return std::unexpected(cost.error());
-    }
-
-    std::size_t immediately_takeable_bytes = 0;
     const bool starts_at_next_offset = offset == next_offset_;
-    if (buffer_accounting_ == BufferAccounting::OutOfOrderOnly && starts_at_next_offset) {
-        const std::uint64_t contiguous_end = contiguous_end_after_insert(offset, retained_len);
-        if (contiguous_end > offset) {
-            auto takeable_cost = insert_cost(offset, static_cast<std::size_t>(contiguous_end - offset));
-            if (!takeable_cost) [[unlikely]] {
-                return std::unexpected(takeable_cost.error());
-            }
-            immediately_takeable_bytes = takeable_cost->bytes;
+
+    LocateResult start{};
+    InsertCost cost{};
+    bool fast_single_hole = false;
+
+    if (tail_ == nullptr || offset >= tail_->offset + tail_->buf.readable()) [[likely]] {
+        start = {.prev = tail_, .cur = nullptr};
+        cost = {.bytes = retained_len, .extents = 1};
+        fast_single_hole = true;
+    } else if (data_end <= head_->offset) {
+        start = {.prev = nullptr, .cur = head_};
+        cost = {.bytes = retained_len, .extents = 1};
+        fast_single_hole = true;
+    } else {
+        start = locate(offset);
+        auto computed = insert_cost(offset, retained_len, start);
+        if (!computed) [[unlikely]] {
+            return std::unexpected(computed.error());
         }
+        cost = *computed;
     }
 
-    if (cost->bytes > std::numeric_limits<std::size_t>::max() - buffered_bytes_) [[unlikely]] {
+    if (cost.bytes > std::numeric_limits<std::size_t>::max() - buffered_bytes_) [[unlikely]] {
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
-    const std::size_t retained_after_insert = buffered_bytes_ + cost->bytes;
+    const std::size_t immediately_takeable_bytes =
+            (buffer_accounting_ == BufferAccounting::OutOfOrderOnly && starts_at_next_offset) ? cost.bytes : 0;
+    const std::size_t retained_after_insert = buffered_bytes_ + cost.bytes;
     if (immediately_takeable_bytes > retained_after_insert ||
         retained_after_insert - immediately_takeable_bytes > buffer_limit_) [[unlikely]] {
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
     if ((!starts_at_next_offset || buffer_accounting_ == BufferAccounting::AllRetained) &&
-        cost->extents > max_active_extents_ - std::min(active_extent_count_, max_active_extents_)) [[unlikely]] {
+        cost.extents > max_active_extents_ - std::min(active_extent_count_, max_active_extents_)) [[unlikely]] {
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
-    if (cost->extents == 0) {
+    if (cost.extents == 0) {
         return 0;
     }
 
@@ -112,9 +264,9 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
     bool use_compacted = false;
     if (storage_budget_ != nullptr) {
         const bool amplified = !storage_budget_->retains(data) && data.capacity() >= compact_min_backing_capacity_ &&
-                               cost->bytes <= data.capacity() / compact_ratio_;
+                               cost.bytes <= data.capacity() / compact_ratio_;
         if (!storage_budget_->compatible(data) || amplified) {
-            auto compact = compact_missing(offset, data, cost->bytes);
+            auto compact = compact_missing(offset, data, cost.bytes, start);
             if (!compact) [[unlikely]] {
                 return std::unexpected(compact.error());
             }
@@ -123,17 +275,17 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
         }
     }
 
-    mem::IoBufNode *reserved = reserve_nodes(cost->extents);
+    mem::IoBufNode *reserved = reserve_nodes(cost.extents);
     if (reserved == nullptr) [[unlikely]] {
         return std::unexpected(common::IoErr::NoMem);
     }
 
     if (storage_budget_ != nullptr) {
         mem::IoBuf *backing = use_compacted ? &compacted : &data;
-        const auto refs = static_cast<std::uint32_t>(cost->extents);
+        const auto refs = static_cast<std::uint32_t>(cost.extents);
         bool retained_storage = storage_budget_->try_retain(*backing, refs);
-        if (!retained_storage && !use_compacted && cost->bytes < data.capacity()) [[unlikely]] {
-            auto compact = compact_missing(offset, data, cost->bytes);
+        if (!retained_storage && !use_compacted && cost.bytes < data.capacity()) [[unlikely]] {
+            auto compact = compact_missing(offset, data, cost.bytes, start);
             if (compact) {
                 compacted = std::move(*compact);
                 use_compacted = true;
@@ -147,16 +299,39 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
         }
     }
 
+    if (fast_single_hole) [[likely]] {
+        mem::IoBufNode *new_ext = reserved;
+        new_ext->next = nullptr;
+        new_ext->offset = offset;
+        new_ext->buf = use_compacted ? std::move(compacted) : std::move(data);
+
+        insert_after(start.prev, *new_ext);
+        ++active_extent_count_;
+        buffered_bytes_ += retained_len;
+
+        mem::IoBufNode *inserted = new_ext;
+        if (start.prev != nullptr && start.prev->offset + start.prev->buf.readable() == new_ext->offset &&
+            try_merge_with_next(start.prev)) {
+            inserted = start.prev;
+        }
+        try_merge_with_next(inserted);
+        last_insert_ = inserted;
+        maybe_build_index();
+        return retained_len;
+    }
+
     const std::uint64_t base_offset = offset;
     std::uint64_t cursor = offset;
     std::size_t retained = 0;
     std::size_t compacted_offset = 0;
-    mem::IoBufNode *prev = nullptr;
-    mem::IoBufNode *cur = head_;
+    mem::IoBufNode *prev = start.prev;
+    mem::IoBufNode *cur = start.cur;
 
-    if (last_insert_ != nullptr && last_insert_->offset <= cursor) {
-        prev = last_insert_;
-        cur = last_insert_->next;
+    if (prev != nullptr) {
+        const std::uint64_t prev_end = prev->offset + prev->buf.readable();
+        if (prev_end > cursor) {
+            cursor = std::min(prev_end, data_end);
+        }
     }
 
     while (cursor < data_end) {
@@ -175,17 +350,6 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
             break;
         }
 
-        if (prev != nullptr) {
-            const std::uint64_t prev_end = prev->offset + prev->buf.readable();
-            if (prev_end > cursor) {
-                cursor = std::min(prev_end, data_end);
-                if (cursor >= data_end) {
-                    break;
-                }
-                continue;
-            }
-        }
-
         const std::uint64_t next_start = cur != nullptr ? cur->offset : data_end;
         const std::uint64_t hole_end = std::min(next_start, data_end);
         FIBER_ASSERT(hole_end > cursor);
@@ -198,17 +362,17 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
 
         const std::size_t source_offset = static_cast<std::size_t>(cursor - base_offset);
         const std::size_t hole_len = static_cast<std::size_t>(hole_end - cursor);
-        // The whole-buffer moves are confined to cost->extents == 1, which
+        // The whole-buffer moves are confined to cost.extents == 1, which
         // makes this the loop's single (terminal) iteration; the retain_slice
         // arms only run in multi-extent flows where the source was never
         // moved from.
         // NOLINTBEGIN(bugprone-use-after-move)
-        if (use_compacted && cost->extents == 1) {
+        if (use_compacted && cost.extents == 1) {
             new_ext->buf = std::move(compacted);
         } else if (use_compacted) {
             new_ext->buf = compacted.retain_slice(compacted_offset, hole_len);
             compacted_offset += hole_len;
-        } else if (cost->extents == 1 && source_offset == 0 && hole_len == data.readable()) {
+        } else if (cost.extents == 1 && source_offset == 0 && hole_len == data.readable()) {
             new_ext->buf = std::move(data);
         } else {
             new_ext->buf = data.retain_slice(source_offset, hole_len);
@@ -220,24 +384,24 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
         buffered_bytes_ += hole_len;
         retained += hole_len;
 
-        if (prev != nullptr && prev->offset + prev->buf.readable() == new_ext->offset) {
-            prev = try_merge_with_next(prev);
-        } else {
-            prev = new_ext;
+        mem::IoBufNode *inserted = new_ext;
+        if (prev != nullptr && prev->offset + prev->buf.readable() == new_ext->offset && try_merge_with_next(prev)) {
+            inserted = prev;
         }
-        prev = try_merge_with_next(prev);
+        try_merge_with_next(inserted);
+        prev = inserted;
         cur = prev->next;
-        cursor = hole_end;
+        cursor = std::min(prev->offset + prev->buf.readable(), data_end);
         last_insert_ = prev;
     }
 
     FIBER_ASSERT(reserved == nullptr);
+    maybe_build_index();
     return retained;
 }
 
 common::IoResult<std::size_t> QuicDataReassembler::take_contiguous(mem::IoBufChain &out,
                                                                    std::size_t max_bytes) noexcept {
-
     std::size_t taken = 0;
     while (max_bytes != 0 && head_ != nullptr && head_->offset == next_offset_) {
         mem::IoBufNode *extent = head_;
@@ -264,8 +428,10 @@ common::IoResult<std::size_t> QuicDataReassembler::take_contiguous(mem::IoBufCha
         if (!piece || !out.append(std::move(piece))) [[unlikely]] {
             return std::unexpected(common::IoErr::NoMem);
         }
+        const std::uint64_t old_offset = extent->offset;
         extent->buf.consume(take_bytes);
         extent->offset += take_bytes;
+        index_update_head_offset(old_offset, extent->offset);
         next_offset_ += take_bytes;
         buffered_bytes_ -= take_bytes;
         taken += take_bytes;
@@ -275,8 +441,42 @@ common::IoResult<std::size_t> QuicDataReassembler::take_contiguous(mem::IoBufCha
     return taken;
 }
 
-common::IoResult<QuicDataReassembler::InsertCost> QuicDataReassembler::insert_cost(std::uint64_t offset,
-                                                                                   std::size_t len) const noexcept {
+QuicDataReassembler::LocateResult QuicDataReassembler::locate(std::uint64_t offset) const noexcept {
+    if (head_ == nullptr) {
+        return {};
+    }
+    if (offset < head_->offset) {
+        return {.prev = nullptr, .cur = head_};
+    }
+    if (offset >= tail_->offset) {
+        return {.prev = tail_, .cur = nullptr};
+    }
+    if (last_insert_ != nullptr && last_insert_->offset <= offset) {
+        mem::IoBufNode *next = last_insert_->next;
+        if (next == nullptr || next->offset > offset) {
+            return {.prev = last_insert_, .cur = next};
+        }
+    }
+    if (index_ != nullptr) {
+        mem::IoBufNode *prev = index_->find_predecessor(offset);
+        return {.prev = prev, .cur = prev != nullptr ? prev->next : head_};
+    }
+
+    mem::IoBufNode *prev = nullptr;
+    mem::IoBufNode *cur = head_;
+    if (last_insert_ != nullptr && last_insert_->offset <= offset) {
+        prev = last_insert_;
+        cur = last_insert_->next;
+    }
+    while (cur != nullptr && cur->offset <= offset) {
+        prev = cur;
+        cur = cur->next;
+    }
+    return {.prev = prev, .cur = cur};
+}
+
+common::IoResult<QuicDataReassembler::InsertCost>
+QuicDataReassembler::insert_cost(std::uint64_t offset, std::size_t len, LocateResult start) const noexcept {
     if (offset > std::numeric_limits<std::uint64_t>::max() - len) [[unlikely]] {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -285,16 +485,16 @@ common::IoResult<QuicDataReassembler::InsertCost> QuicDataReassembler::insert_co
     if (data_end <= next_offset_ || len == 0) {
         return InsertCost{};
     }
-    offset = std::max(offset, next_offset_);
 
     InsertCost cost{};
     std::uint64_t cursor = offset;
-    mem::IoBufNode *prev = nullptr;
-    mem::IoBufNode *cur = head_;
+    mem::IoBufNode *cur = start.cur;
 
-    if (last_insert_ != nullptr && last_insert_->offset <= cursor) {
-        prev = last_insert_;
-        cur = last_insert_->next;
+    if (start.prev != nullptr) {
+        const std::uint64_t prev_end = start.prev->offset + start.prev->buf.readable();
+        if (prev_end > cursor) {
+            cursor = std::min(prev_end, data_end);
+        }
     }
 
     while (cursor < data_end) {
@@ -306,19 +506,7 @@ common::IoResult<QuicDataReassembler::InsertCost> QuicDataReassembler::insert_co
                     return cost;
                 }
             }
-            prev = cur;
             cur = cur->next;
-        }
-
-        if (prev != nullptr) {
-            const std::uint64_t prev_end = prev->offset + prev->buf.readable();
-            if (prev_end > cursor) {
-                cursor = std::min(prev_end, data_end);
-                if (cursor >= data_end) {
-                    return cost;
-                }
-                continue;
-            }
         }
 
         const std::uint64_t next_start = cur != nullptr ? cur->offset : data_end;
@@ -335,7 +523,8 @@ common::IoResult<QuicDataReassembler::InsertCost> QuicDataReassembler::insert_co
 }
 
 common::IoResult<mem::IoBuf> QuicDataReassembler::compact_missing(std::uint64_t offset, const mem::IoBuf &data,
-                                                                  std::size_t retained_bytes) const noexcept {
+                                                                  std::size_t retained_bytes,
+                                                                  LocateResult start) const noexcept {
     if (retained_bytes == 0 || offset > std::numeric_limits<std::uint64_t>::max() - data.readable()) [[unlikely]] {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -348,12 +537,13 @@ common::IoResult<mem::IoBuf> QuicDataReassembler::compact_missing(std::uint64_t 
     const std::uint64_t base_offset = offset;
     const std::uint64_t data_end = offset + data.readable();
     std::uint64_t cursor = offset;
-    mem::IoBufNode *prev = nullptr;
-    mem::IoBufNode *cur = head_;
+    mem::IoBufNode *cur = start.cur;
 
-    if (last_insert_ != nullptr && last_insert_->offset <= cursor) {
-        prev = last_insert_;
-        cur = last_insert_->next;
+    if (start.prev != nullptr) {
+        const std::uint64_t prev_end = start.prev->offset + start.prev->buf.readable();
+        if (prev_end > cursor) {
+            cursor = std::min(prev_end, data_end);
+        }
     }
 
     while (cursor < data_end) {
@@ -365,19 +555,10 @@ common::IoResult<mem::IoBuf> QuicDataReassembler::compact_missing(std::uint64_t 
                     break;
                 }
             }
-            prev = cur;
             cur = cur->next;
         }
         if (cursor >= data_end) {
             break;
-        }
-
-        if (prev != nullptr) {
-            const std::uint64_t prev_end = prev->offset + prev->buf.readable();
-            if (prev_end > cursor) {
-                cursor = std::min(prev_end, data_end);
-                continue;
-            }
         }
 
         const std::uint64_t next_start = cur != nullptr ? cur->offset : data_end;
@@ -395,20 +576,6 @@ common::IoResult<mem::IoBuf> QuicDataReassembler::compact_missing(std::uint64_t 
 
     FIBER_ASSERT(compacted.readable() == retained_bytes);
     return compacted;
-}
-
-std::uint64_t QuicDataReassembler::contiguous_end_after_insert(std::uint64_t offset, std::size_t len) const noexcept {
-    const std::uint64_t data_end = offset + len;
-    if (offset != next_offset_ || data_end <= next_offset_) {
-        return next_offset_;
-    }
-
-    std::uint64_t cursor = data_end;
-    for (mem::IoBufNode *node = head_; node != nullptr && node->offset <= cursor; node = node->next) {
-        const std::uint64_t node_end = node->offset + node->buf.readable();
-        cursor = std::max(cursor, node_end);
-    }
-    return cursor;
 }
 
 mem::IoBufNode *QuicDataReassembler::reserve_nodes(std::size_t count) noexcept {
@@ -440,27 +607,28 @@ void QuicDataReassembler::insert_after(mem::IoBufNode *prev, mem::IoBufNode &ext
         if (tail_ == nullptr) {
             tail_ = &extent;
         }
-        return;
+    } else {
+        extent.next = prev->next;
+        prev->next = &extent;
+        if (tail_ == prev) {
+            tail_ = &extent;
+        }
     }
-
-    extent.next = prev->next;
-    prev->next = &extent;
-    if (tail_ == prev) {
-        tail_ = &extent;
-    }
+    index_insert(extent);
 }
 
-mem::IoBufNode *QuicDataReassembler::try_merge_with_next(mem::IoBufNode *extent) noexcept {
+bool QuicDataReassembler::try_merge_with_next(mem::IoBufNode *extent) noexcept {
     if (extent == nullptr || extent->next == nullptr) {
-        return extent;
+        return false;
     }
 
     mem::IoBufNode *right = extent->next;
     if (extent->offset + extent->buf.readable() != right->offset ||
         !extent->buf.try_merge_adjacent(std::move(right->buf))) {
-        return extent;
+        return false;
     }
 
+    index_erase(right->offset);
     extent->next = right->next;
     if (tail_ == right) {
         tail_ = extent;
@@ -473,10 +641,11 @@ mem::IoBufNode *QuicDataReassembler::try_merge_with_next(mem::IoBufNode *extent)
     }
     --active_extent_count_;
     pool_->release(right);
-    return extent;
+    return true;
 }
 
 void QuicDataReassembler::unlink_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept {
+    index_erase(extent.offset);
     if (prev == nullptr) {
         head_ = extent.next;
     } else {
@@ -489,6 +658,52 @@ void QuicDataReassembler::unlink_after(mem::IoBufNode *prev, mem::IoBufNode &ext
         last_insert_ = prev;
     }
     --active_extent_count_;
+    if (active_extent_count_ == 0 && index_ != nullptr) {
+        destroy_index();
+    }
+}
+
+void QuicDataReassembler::destroy_index() noexcept {
+    delete index_;
+    index_ = nullptr;
+}
+
+void QuicDataReassembler::maybe_build_index() noexcept {
+    if (index_ != nullptr || active_extent_count_ < kIndexBuildThreshold) {
+        return;
+    }
+    auto *idx = new (std::nothrow) OutOfOrderIndex();
+    if (idx == nullptr) [[unlikely]] {
+        return;
+    }
+    for (mem::IoBufNode *node = head_; node != nullptr; node = node->next) {
+        if (!idx->insert(*node)) [[unlikely]] {
+            delete idx;
+            return;
+        }
+    }
+    index_ = idx;
+}
+
+void QuicDataReassembler::index_insert(mem::IoBufNode &extent) noexcept {
+    if (index_ == nullptr) {
+        return;
+    }
+    if (!index_->insert(extent)) [[unlikely]] {
+        destroy_index();
+    }
+}
+
+void QuicDataReassembler::index_erase(std::uint64_t offset) noexcept {
+    if (index_ != nullptr) {
+        index_->erase(offset);
+    }
+}
+
+void QuicDataReassembler::index_update_head_offset(std::uint64_t old_offset, std::uint64_t new_offset) noexcept {
+    if (index_ != nullptr) {
+        index_->update_min_offset(old_offset, new_offset);
+    }
 }
 
 } // namespace fiber::quic

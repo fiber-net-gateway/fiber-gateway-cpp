@@ -84,7 +84,7 @@ private:
     [[nodiscard]] common::IoErr terminal_append_error() const noexcept;
     [[nodiscard]] common::IoResult<void> check_append_preconditions(std::size_t bytes) const noexcept;
     void clear_extents() noexcept;
-    void try_merge_with_next(mem::IoBufNode *extent) noexcept;
+    bool try_merge_with_next(mem::IoBufNode *extent) noexcept;
 
     mem::IoBufNodePool *pool_ = nullptr;
     mem::IoBufNode *head_ = nullptr;
