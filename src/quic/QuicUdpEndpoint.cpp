@@ -175,7 +175,20 @@ namespace {
     return has_packet_space_work(space);
 }
 
-void restore_sending_frame(QuicConnection &connection, QuicPacketNumberSpace &space, QuicOutputFrame &frame) noexcept {
+[[nodiscard]] std::size_t send_space_index(QuicEncryptionLevel level) noexcept {
+    switch (level) {
+        case QuicEncryptionLevel::Initial:
+            return 0;
+        case QuicEncryptionLevel::Handshake:
+            return 1;
+        case QuicEncryptionLevel::EarlyData:
+        case QuicEncryptionLevel::Application:
+            return 2;
+    }
+    return 2;
+}
+
+void restore_staged_frame(QuicConnection &connection, QuicPacketNumberSpace &space, QuicOutputFrame &frame) noexcept {
     if (frame.type == QuicFrameType::Stream) {
         (void) connection.on_stream_send_failed(frame.u.stream.stream_id,
                                                 static_cast<std::size_t>(frame.u.stream.offset), frame.u.stream.length,
@@ -195,13 +208,17 @@ void restore_sending_frame(QuicConnection &connection, QuicPacketNumberSpace &sp
     space.pending_frames.push_front(frame);
 }
 
-void restore_sending_frames_after(QuicConnection &connection, QuicPacketNumberSpace &space,
-                                  QuicOutputFrame *tail) noexcept {
-    while (space.sending_frames.back() != tail) {
-        QuicOutputFrame *frame = space.sending_frames.pop_back();
-        FIBER_ASSERT(frame != nullptr);
-        restore_sending_frame(connection, space, *frame);
+void rollback_packet_record(QuicConnection &connection, QuicPacketNumberSpace &space,
+                            QuicSendPacketRecord &record) noexcept {
+    while (QuicOutputFrame *frame = record.staged_frames.pop_back()) {
+        restore_staged_frame(connection, space, *frame);
     }
+    if (record.packet.has_stream()) {
+        (void) connection.on_stream_send_failed(record.packet.stream_id,
+                                                static_cast<std::size_t>(record.packet.stream_offset),
+                                                record.packet.stream_length, record.packet.stream_fin());
+    }
+    record = QuicSendPacketRecord{};
 }
 
 void discard_pending_frames(QuicConnection &connection, QuicPacketNumberSpace &space) noexcept {
@@ -688,6 +705,7 @@ void QuicUdpEndpoint::close() noexcept {
         send_plaintext_buffer_.reset();
         send_buffer_.reset();
     }
+    output_frame_pool_.trim_empty();
     // RWFd readiness dispatch still refers to the UdpSocket after invoking a
     // callback. Keep the closed wrapper alive until reinitialization or
     // destruction instead of resetting it from a callback-driven close.
@@ -2268,6 +2286,14 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
             continue;
         }
 
+        if (!space.sent_packets.reserve_additional(
+                    build_state.staged_packets_per_space[send_space_index(QuicEncryptionLevel::Application)] + 1U)) {
+            while (!coalesced.empty()) {
+                candidate.pending_frames.push_front(*coalesced.pop_back());
+            }
+            return std::unexpected(common::IoErr::NoMem);
+        }
+
         datagram = QuicSendDatagram{};
         datagram.data = data;
         datagram.capacity = allowed;
@@ -2297,30 +2323,32 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
             return std::unexpected(encoded.error());
         }
 
+        FIBER_ASSERT(encoded->packet_len <= UINT16_MAX);
         const QuicTime now = quic_time_ms(loop_.now());
-        std::size_t frame_count = 0;
-        bool accounted_packet = false;
+        QuicSendPacketRecord &record = datagram.packets[0];
+        record = QuicSendPacketRecord{};
+        record.level = QuicEncryptionLevel::Application;
+        record.ack_eliciting = encoded->ack_eliciting;
+        record.packet.packet_number = encoded->packet_number;
+        record.packet.send_time = now;
+        record.packet.packet_len = static_cast<std::uint16_t>(encoded->packet_len);
+        record.packet.set_ack_eliciting(encoded->ack_eliciting);
         while (!coalesced.empty()) {
             QuicOutputFrame *frame = coalesced.pop_front();
-            frame->packet_number = encoded->packet_number;
-            frame->send_time = now;
-            frame->packet_ack_eliciting = encoded->ack_eliciting;
-            frame->packet_len = 0;
-            if (encoded->ack_eliciting && !accounted_packet && quic_output_frame_ack_eliciting(frame->type)) {
-                frame->packet_len = static_cast<std::uint32_t>(encoded->packet_len);
-                accounted_packet = true;
+            if (frame->ignore_loss) {
+                record.packet.set_ignore_loss(true);
             }
-            space.sending_frames.push_back(*frame);
-            ++frame_count;
+            if (frame->mtu_probe) {
+                record.packet.set_mtu_probe(true);
+            }
+            if (frame->zero_rtt) {
+                record.packet.set_zero_rtt(true);
+            }
+#if FIBER_ENABLE_QLOG
+            record.qlog_pto_probe = record.qlog_pto_probe || frame->pto_probe;
+#endif
+            record.staged_frames.push_back(*frame);
         }
-
-        QuicSendPacketRecord &packet = datagram.packets[0];
-        packet = QuicSendPacketRecord{};
-        packet.level = QuicEncryptionLevel::Application;
-        packet.length = encoded->packet_len;
-        packet.packet_number = encoded->packet_number;
-        packet.ack_eliciting = encoded->ack_eliciting;
-        packet.frame_count = frame_count;
 
         datagram.length = encoded->packet_len;
         datagram.packet_count = 1;
@@ -2381,16 +2409,13 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
     const QuicTime now = quic_time_ms(loop_.now());
     const std::size_t pad_level = padding_level_index(connection);
-    QuicOutputFrame *sending_tails[kQuicSendLevelCount]{};
-    for (std::size_t i = 0; i < kQuicSendLevelCount; ++i) {
-        QuicPacketNumberSpace *space = connection.find_packet_number_space(kSendLevels[i]);
-        sending_tails[i] = space != nullptr ? space->sending_frames.back() : nullptr;
-    }
+    std::uint32_t datagram_staged[kQuicPacketNumberSpaceCount]{};
 
     auto rollback_encoded = [&]() noexcept {
-        for (std::size_t i = 0; i < kQuicSendLevelCount; ++i) {
-            if (QuicPacketNumberSpace *space = connection.find_packet_number_space(kSendLevels[i]); space != nullptr) {
-                restore_sending_frames_after(connection, *space, sending_tails[i]);
+        for (std::size_t i = datagram.packet_count; i != 0; --i) {
+            QuicSendPacketRecord &record = datagram.packets[i - 1];
+            if (QuicPacketNumberSpace *space = connection.find_packet_number_space(record.level); space != nullptr) {
+                rollback_packet_record(connection, *space, record);
             }
         }
         datagram.length = 0;
@@ -2408,7 +2433,14 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             continue;
         }
 
-        if (level != QuicEncryptionLevel::EarlyData && should_delay_ack(connection, space, now)) {
+        const std::size_t space_idx = send_space_index(level);
+        if (level != QuicEncryptionLevel::EarlyData && build_state.ack_staged_per_space[space_idx] &&
+            space.pending_frames.empty()) {
+            continue;
+        }
+
+        if (level != QuicEncryptionLevel::EarlyData && !build_state.ack_staged_per_space[space_idx] &&
+            should_delay_ack(connection, space, now)) {
             if (datagram.packet_count != 0) {
                 break;
             }
@@ -2438,7 +2470,14 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             }
         }
 
-        if (level != QuicEncryptionLevel::EarlyData) {
+        if (!connection.closing() &&
+            !space.sent_packets.reserve_additional(build_state.staged_packets_per_space[space_idx] +
+                                                   datagram_staged[space_idx] + 1U)) {
+            rollback_encoded();
+            return std::unexpected(common::IoErr::NoMem);
+        }
+
+        if (level != QuicEncryptionLevel::EarlyData && !build_state.ack_staged_per_space[space_idx]) {
             auto generated_ack =
                     generate_ack_frame_into_pending(space, now, connection.local_transport().ack_delay_exponent);
             if (!generated_ack) {
@@ -2484,6 +2523,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
         const bool ack_only = build_state.congestion.in_flight >= build_state.congestion.window;
         std::size_t payload_len = 0;
+        std::size_t frame_count = 0;
         bool payload_ack_eliciting = false;
         bool payload_has_padding = false;
         while (QuicOutputFrame *source = space.pending_frames.front()) {
@@ -2504,7 +2544,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             if (source->type == QuicFrameType::Stream) {
                 QuicOutputFrame *frame = space.pending_frames.pop_front();
                 if (frame == nullptr) {
-                    packet = QuicSendPacketRecord{};
+                    rollback_packet_record(connection, space, packet);
                     rollback_encoded();
                     return std::unexpected(common::IoErr::Invalid);
                 }
@@ -2513,7 +2553,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
                                                                        max_payload - payload_len);
                 if (!encoded_stream) {
                     space.release_frame(*frame);
-                    packet = QuicSendPacketRecord{};
+                    rollback_packet_record(connection, space, packet);
                     rollback_encoded();
                     return std::unexpected(encoded_stream.error());
                 }
@@ -2530,9 +2570,24 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
                 payload_len += frame->encoded_len;
                 payload_ack_eliciting = true;
-                space.sending_frames.push_back(*frame);
-                ++packet.frame_count;
-                if (!frame->u.stream.has_length) {
+                const bool has_length = frame->u.stream.has_length;
+                if (frame->zero_rtt) {
+                    packet.packet.set_zero_rtt(true);
+                }
+                if (!packet.packet.has_stream()) {
+                    FIBER_ASSERT(frame->u.stream.length <= UINT16_MAX);
+                    packet.packet.set_stream(frame->u.stream.stream_id, frame->u.stream.offset,
+                                             static_cast<std::uint16_t>(frame->u.stream.length), frame->u.stream.fin);
+#if FIBER_ENABLE_QLOG
+                    packet.inline_stream_order =
+                            static_cast<std::uint8_t>(std::min<std::size_t>(frame_count, UINT8_MAX));
+#endif
+                    space.release_frame(*frame);
+                } else {
+                    packet.staged_frames.push_back(*frame);
+                }
+                ++frame_count;
+                if (!has_length) {
                     // LEN-less STREAM data extends to the end of the packet.
                     // The send queue only omits LEN when it fills the capacity,
                     // so packet protection cannot append padding either.
@@ -2544,7 +2599,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
             auto frame_len = quic_output_frame_encoded_len(*source);
             if (!frame_len) {
-                packet = QuicSendPacketRecord{};
+                rollback_packet_record(connection, space, packet);
                 rollback_encoded();
                 return std::unexpected(frame_len.error());
             }
@@ -2552,7 +2607,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             if (payload_len + *frame_len > max_payload) {
                 auto split = split_crypto_frame(space, *source, max_payload - payload_len);
                 if (!split) {
-                    packet = QuicSendPacketRecord{};
+                    rollback_packet_record(connection, space, packet);
                     rollback_encoded();
                     return std::unexpected(split.error());
                 }
@@ -2561,7 +2616,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
                 }
                 frame_len = quic_output_frame_encoded_len(*source);
                 if (!frame_len) {
-                    packet = QuicSendPacketRecord{};
+                    rollback_packet_record(connection, space, packet);
                     rollback_encoded();
                     return std::unexpected(frame_len.error());
                 }
@@ -2569,24 +2624,39 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
 
             QuicOutputFrame *frame = space.pending_frames.pop_front();
             if (frame == nullptr) {
-                packet = QuicSendPacketRecord{};
+                rollback_packet_record(connection, space, packet);
                 rollback_encoded();
                 return std::unexpected(common::IoErr::Invalid);
             }
-            space.sending_frames.push_back(*frame);
-            packet.sends_ack = packet.sends_ack || frame == &space.ack_frame;
+            packet.staged_frames.push_back(*frame);
+            if (ack_frame_type(frame->type)) {
+                packet.packet.set_ack(frame->u.ack.largest);
+                packet.sends_ack = packet.sends_ack || frame == &space.ack_frame;
+            }
+            if (frame->ignore_loss) {
+                packet.packet.set_ignore_loss(true);
+            }
+            if (frame->zero_rtt) {
+                packet.packet.set_zero_rtt(true);
+            }
+            if (frame->mtu_probe) {
+                packet.packet.set_mtu_probe(true);
+            }
+#if FIBER_ENABLE_QLOG
+            packet.qlog_pto_probe = packet.qlog_pto_probe || frame->pto_probe;
+#endif
             payload_ack_eliciting = payload_ack_eliciting || quic_output_frame_ack_eliciting(frame->type);
             payload_has_padding = payload_has_padding || frame->type == QuicFrameType::Padding;
 
             QuicWriteCursor payload_writer(packet_payload + payload_len, max_payload - payload_len);
             auto written = quic_create_output_frame(&payload_writer, *frame);
             if (!written) {
-                packet = QuicSendPacketRecord{};
+                rollback_packet_record(connection, space, packet);
                 rollback_encoded();
                 return std::unexpected(written.error());
             }
             payload_len += *written;
-            ++packet.frame_count;
+            ++frame_count;
             if (frame->pto_probe && frame->type == QuicFrameType::Ping) {
                 // A queued PING probe isolates itself into its own packet so a
                 // PTO expiration produces two separate probe packets (RFC 9002
@@ -2599,7 +2669,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             }
         }
 
-        if (packet.frame_count == 0) {
+        if (frame_count == 0) {
             packet = QuicSendPacketRecord{};
             if (!space.pending_frames.empty()) {
                 if (mode == QuicBuildMode::PacingExemptOnly) {
@@ -2623,7 +2693,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
         }
         spec.payload = packet_payload;
         spec.payload_len = payload_len;
-        spec.payload_frame_count = packet.frame_count;
+        spec.payload_frame_count = frame_count;
         spec.payload_ack_eliciting = payload_ack_eliciting;
         spec.min_packet_len = min_packet_len;
         spec.max_packet_len = max_packet_len;
@@ -2632,8 +2702,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
         auto encoded = quic_encode_packet(connection, spec, plaintext, datagram.data + datagram.length,
                                           datagram.capacity - datagram.length);
         if (!encoded) {
-            restore_sending_frames_after(connection, space, sending_tails[level_index]);
-            packet = QuicSendPacketRecord{};
+            rollback_packet_record(connection, space, packet);
             if (encoded.error() == common::IoErr::NotFound) {
                 discard_pending_frames(connection, space);
                 continue;
@@ -2642,26 +2711,17 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             return std::unexpected(encoded.error());
         }
 
-        packet.length = encoded->packet_len;
-        packet.packet_number = encoded->packet_number;
+        FIBER_ASSERT(encoded->packet_len <= UINT16_MAX);
         packet.ack_eliciting = encoded->ack_eliciting;
+        packet.packet.packet_number = encoded->packet_number;
+        packet.packet.send_time = now;
+        packet.packet.packet_len = static_cast<std::uint16_t>(encoded->packet_len);
+        packet.packet.set_ack_eliciting(encoded->ack_eliciting);
+        if (encoded->ack_eliciting) {
+            ++datagram_staged[space_idx];
+        }
         datagram.pacing_controlled = datagram.pacing_controlled ||
                                      (mode == QuicBuildMode::Normal && (encoded->ack_eliciting || payload_has_padding));
-
-        bool accounted_packet = false;
-        QuicOutputFrame *first_encoded = sending_tails[level_index] == nullptr
-                                                 ? space.sending_frames.front()
-                                                 : space.sending_frames.next_of(*sending_tails[level_index]);
-        for (QuicOutputFrame *frame = first_encoded; frame != nullptr; frame = space.sending_frames.next_of(*frame)) {
-            frame->packet_number = encoded->packet_number;
-            frame->send_time = now;
-            frame->packet_ack_eliciting = encoded->ack_eliciting;
-            frame->packet_len = 0;
-            if (encoded->ack_eliciting && !accounted_packet && quic_output_frame_ack_eliciting(frame->type)) {
-                frame->packet_len = static_cast<std::uint32_t>(encoded->packet_len);
-                accounted_packet = true;
-            }
-        }
 
         datagram.length += encoded->packet_len;
         ++datagram.packet_count;
@@ -2680,7 +2740,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
     return QuicBuildSendResult{QuicBuildSendStatus::Encoded};
 }
 
-void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept {
+void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept {
     bool sent_ack_eliciting = false;
     const std::uint64_t path_seqnum = datagram.path != nullptr ? datagram.path->seqnum : kQuicNoPathSeqnum;
     const bool ecn_validation_probe = datagram.spec.ecn != net::UdpEcn::Unspecified && datagram.path != nullptr &&
@@ -2693,85 +2753,98 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
 #endif
 
     for (std::size_t packet_index = 0; packet_index < datagram.packet_count; ++packet_index) {
-        const QuicSendPacketRecord &packet = datagram.packets[packet_index];
-        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(packet.level);
+        QuicSendPacketRecord &record = datagram.packets[packet_index];
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(record.level);
         FIBER_ASSERT(space_ptr != nullptr);
         QuicPacketNumberSpace &space = *space_ptr;
+        const bool track_in_flight = record.ack_eliciting && !connection.closing();
+
 #if FIBER_ENABLE_QLOG
         if (qlog != nullptr) [[unlikely]] {
             qlog_frames.clear();
         }
-        bool qlog_zero_rtt = false;
-        bool qlog_pto_probe = false;
+        bool inline_stream_logged = !record.packet.has_stream();
+        std::size_t qlog_frame_index = 0;
 #endif
-        for (std::size_t frame_index = 0; frame_index < packet.frame_count; ++frame_index) {
-            QuicOutputFrame *frame = space.sending_frames.pop_front();
-            FIBER_ASSERT(frame != nullptr);
-            FIBER_ASSERT(frame->packet_number == packet.packet_number);
+        while (QuicOutputFrame *frame = record.staged_frames.pop_front()) {
 #if FIBER_ENABLE_QLOG
             if (qlog != nullptr) [[unlikely]] {
-                qlog_zero_rtt = qlog_zero_rtt || frame->zero_rtt;
-                qlog_pto_probe = qlog_pto_probe || frame->pto_probe;
+                if (!inline_stream_logged && qlog_frame_index == record.inline_stream_order) {
+                    qlog_frames.push_stream(record.packet.stream_id, record.packet.stream_offset,
+                                            record.packet.stream_length, record.packet.stream_fin());
+                    inline_stream_logged = true;
+                    ++qlog_frame_index;
+                }
                 qlog_frames.push_output(*frame);
+                ++qlog_frame_index;
             }
 #endif
             if (frame == &space.ack_frame) {
                 space.send_ack = false;
                 space.send_ack_count = 0;
-                if (packet.level == QuicEncryptionLevel::Application) {
+                if (record.level == QuicEncryptionLevel::Application) {
                     connection.cancel_ack_timer();
                 }
             }
 
-            if (ack_frame_type(frame->type)) {
-                if (!connection.closing()) {
-                    space.record_sent_ack(frame->packet_number, frame->u.ack.largest);
-                }
-                space.release_frame(*frame);
-                continue;
-            }
-
-            if (frame->packet_ack_eliciting && !connection.closing()) {
-                if (frame->packet_len != 0) {
-                    quic_congestion_on_packet_sent(connection.congestion(), frame->packet_len, true, false);
-                }
-                frame->packet_ecn = datagram.spec.ecn;
-                frame->packet_path_seqnum = path_seqnum;
-                frame->packet_ecn_validation_probe = ecn_validation_probe;
-                if (frame->mtu_probe && frame->path != nullptr) {
-                    for (std::uint64_t &packet_number: frame->path->mtu_packet_numbers) {
-                        if (packet_number == kUnsetPacketNumber) {
-                            packet_number = frame->packet_number;
-                            break;
-                        }
-                    }
-                }
-                space.sent_frames.push_back(*frame);
-                sent_ack_eliciting = true;
+            if (track_in_flight && quic_output_frame_retransmittable_on_loss(frame->type)) {
+                frame->path = nullptr;
+                record.packet.sidecar.push_back(*frame);
             } else {
+                frame->path = nullptr;
                 space.release_frame(*frame);
             }
         }
 #if FIBER_ENABLE_QLOG
+        if (qlog != nullptr && !inline_stream_logged) [[unlikely]] {
+            qlog_frames.push_stream(record.packet.stream_id, record.packet.stream_offset, record.packet.stream_length,
+                                    record.packet.stream_fin());
+        }
+#endif
+
+        if (track_in_flight) {
+            record.packet.set_ecn(datagram.spec.ecn);
+            record.packet.path_seqnum = path_seqnum;
+            record.packet.set_ecn_validation_probe(ecn_validation_probe);
+            if (record.packet.packet_len != 0) {
+                quic_congestion_on_packet_sent(connection.congestion(), record.packet.packet_len, true, false);
+            }
+            if (record.packet.is_mtu_probe() && datagram.path != nullptr) {
+                for (std::uint64_t &packet_number: datagram.path->mtu_packet_numbers) {
+                    if (packet_number == kUnsetPacketNumber) {
+                        packet_number = record.packet.packet_number;
+                        break;
+                    }
+                }
+            }
+            space.sent_packets.push_back_reserved(record.packet);
+            sent_ack_eliciting = true;
+        } else if (!connection.closing() && record.packet.has_ack()) {
+            space.record_pure_sent_ack(record.packet.packet_number, record.packet.ack_largest);
+        }
+
+#if FIBER_ENABLE_QLOG
         if (qlog != nullptr) [[unlikely]] {
             QuicPacketType qlog_type = QuicPacketType::Short;
-            if (packet.level == QuicEncryptionLevel::Initial) {
+            if (record.level == QuicEncryptionLevel::Initial) {
                 qlog_type = QuicPacketType::Initial;
-            } else if (packet.level == QuicEncryptionLevel::Handshake) {
+            } else if (record.level == QuicEncryptionLevel::Handshake) {
                 qlog_type = QuicPacketType::Handshake;
-            } else if (packet.level == QuicEncryptionLevel::EarlyData || qlog_zero_rtt) {
+            } else if (record.level == QuicEncryptionLevel::EarlyData || record.packet.is_zero_rtt()) {
                 qlog_type = QuicPacketType::ZeroRtt;
             }
             std::string_view trigger{};
-            if (qlog_pto_probe) {
+            if (record.qlog_pto_probe) {
                 trigger = "pto_probe";
             } else if (datagram.mtu_probe) {
                 trigger = "mtu_probe";
             }
-            (void) qlog->emit_packet_sent(connection.loop().now(), qlog_type, packet.packet_number, packet.length,
-                                          qlog_frames.frames(), trigger, qlog_frames.truncated());
+            (void) qlog->emit_packet_sent(connection.loop().now(), qlog_type, record.packet.packet_number,
+                                          record.packet.packet_len, qlog_frames.frames(), trigger,
+                                          qlog_frames.truncated());
         }
 #endif
+        record.packet.sidecar = QuicSidecarFrameList{};
     }
 
     if (datagram.path != nullptr) {
@@ -2789,19 +2862,15 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, const Qui
 #endif
 }
 
-void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept {
+void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept {
     for (std::size_t packet_index = datagram.packet_count; packet_index != 0; --packet_index) {
-        const QuicSendPacketRecord &packet = datagram.packets[packet_index - 1];
-        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(packet.level);
+        QuicSendPacketRecord &record = datagram.packets[packet_index - 1];
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(record.level);
         FIBER_ASSERT(space_ptr != nullptr);
-        QuicPacketNumberSpace &space = *space_ptr;
-        for (std::size_t frame_index = 0; frame_index < packet.frame_count; ++frame_index) {
-            QuicOutputFrame *frame = space.sending_frames.pop_back();
-            FIBER_ASSERT(frame != nullptr);
-            FIBER_ASSERT(frame->packet_number == packet.packet_number);
-            restore_sending_frame(connection, space, *frame);
-        }
+        rollback_packet_record(connection, *space_ptr, record);
     }
+    datagram.packet_count = 0;
+    datagram.length = 0;
 }
 
 void QuicUdpEndpoint::finish_send_batch(QuicConnection &connection) noexcept {

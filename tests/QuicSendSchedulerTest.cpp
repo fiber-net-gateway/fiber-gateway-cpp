@@ -77,17 +77,9 @@ void queue_probe_pings(QuicConnection &connection, std::size_t count) {
     }
 }
 
-std::size_t sent_handshake_frame_count(const QuicConnection &connection) {
+std::size_t sent_handshake_packet_count(const QuicConnection &connection) {
     const auto *space = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-    if (space == nullptr) {
-        return 0;
-    }
-    std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space->sent_frames.front(); frame != nullptr;
-         frame = space->sent_frames.next_of(*frame)) {
-        ++count;
-    }
-    return count;
+    return space != nullptr ? space->sent_packets.live_count() : 0U;
 }
 
 } // namespace
@@ -164,7 +156,7 @@ TEST(QuicSendSchedulerTest, SubmitAndPumpBeforeInitAreInert) {
         EXPECT_EQ(result.packets_sent, 0U);
         EXPECT_FALSE(result.write_blocked);
         EXPECT_FALSE(result.needs_reschedule);
-        EXPECT_EQ(sent_handshake_frame_count(connection), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 0U);
 
         // remove() of a never-submitted connection is a no-op.
         scheduler.remove(connection);
@@ -196,7 +188,7 @@ TEST(QuicSendSchedulerTest, PumpSendsProbeDatagramsAndDrainsConnection) {
         EXPECT_FALSE(result.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
         EXPECT_FALSE(connection.send_queue_hook_.linked());
-        EXPECT_EQ(sent_handshake_frame_count(connection), 2U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 2U);
         EXPECT_GT(connection.congestion().in_flight, 0U);
 
         scheduler.close();
@@ -228,14 +220,14 @@ TEST(QuicSendSchedulerTest, PumpStopsAtPerWakeupBudget) {
         EXPECT_EQ(round1.packets_sent, kWakeupBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kWakeupBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), 0U); // untouched this round
+        EXPECT_EQ(sent_handshake_packet_count(first), kWakeupBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), 0U); // untouched this round
 
         const auto round2 = scheduler.pump();
         EXPECT_EQ(round2.packets_sent, 2U);
         EXPECT_FALSE(round2.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(second), 2U);
+        EXPECT_EQ(sent_handshake_packet_count(second), 2U);
 
         scheduler.close();
         socket.close();
@@ -269,8 +261,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round1.packets_sent, kConnBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), 0U);
         EXPECT_TRUE(first.send_queue_hook_.linked());
         EXPECT_TRUE(second.send_queue_hook_.linked());
 
@@ -280,8 +272,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round2.packets_sent, kConnBudget);
         EXPECT_TRUE(round2.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), kConnBudget);
         EXPECT_TRUE(first.send_queue_hook_.linked());
         EXPECT_TRUE(second.send_queue_hook_.linked());
 
@@ -290,8 +282,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round3.packets_sent, 2U);
         EXPECT_FALSE(round3.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget + 1);
-        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget + 1);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget + 1);
+        EXPECT_EQ(sent_handshake_packet_count(second), kConnBudget + 1);
         EXPECT_FALSE(first.send_queue_hook_.linked());
         EXPECT_FALSE(second.send_queue_hook_.linked());
 
@@ -328,7 +320,7 @@ TEST(QuicSendSchedulerTest, CloseStopsPumpingAndKeepsFirstStopReason) {
         EXPECT_FALSE(result.needs_reschedule);
         scheduler.submit(connection);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(connection), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 0U);
 
         // close() dropped initialized_, so the scheduler can be re-armed.
         ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
@@ -383,7 +375,7 @@ TEST(QuicSendSchedulerTest, PumpContinuesAcrossSendArenaRefillWhenBurstExceedsBu
         EXPECT_FALSE(scheduler.has_work());
         EXPECT_FALSE(connection.send_queue_hook_.linked());
         EXPECT_TRUE(space.pending_frames.empty());
-        EXPECT_EQ(sent_handshake_frame_count(connection), kPackets * 2);
+        EXPECT_EQ(sent_handshake_packet_count(connection), kPackets);
 
         scheduler.close();
         socket.close();

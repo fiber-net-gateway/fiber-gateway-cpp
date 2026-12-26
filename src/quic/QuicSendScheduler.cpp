@@ -58,10 +58,22 @@ void reserve_datagram(QuicConnection &connection, QuicSendBuildState &state,
     if (datagram.pacing_controlled) {
         quic_pacer_on_datagram_sent(state.pacer, datagram.length);
     }
-    if (!connection.closing()) {
-        for (std::size_t i = 0; i < datagram.packet_count; ++i) {
-            const QuicSendPacketRecord &packet = datagram.packets[i];
-            quic_congestion_on_packet_sent(state.congestion, packet.length, packet.ack_eliciting, false);
+    for (std::size_t i = 0; i < datagram.packet_count; ++i) {
+        const QuicSendPacketRecord &packet = datagram.packets[i];
+        std::size_t space_idx = 2U;
+        if (packet.level == QuicEncryptionLevel::Initial) {
+            space_idx = 0U;
+        } else if (packet.level == QuicEncryptionLevel::Handshake) {
+            space_idx = 1U;
+        }
+        if (packet.sends_ack) {
+            state.ack_staged_per_space[space_idx] = true;
+        }
+        if (!connection.closing()) {
+            quic_congestion_on_packet_sent(state.congestion, packet.packet.packet_len, packet.ack_eliciting, false);
+            if (packet.ack_eliciting) {
+                ++state.staged_packets_per_space[space_idx];
+            }
         }
     }
 }

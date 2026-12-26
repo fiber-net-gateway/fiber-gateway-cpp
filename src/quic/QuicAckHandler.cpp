@@ -52,11 +52,11 @@ void add_ecn_path_stat(QuicAckedEcnStats &stats, std::uint64_t path_seqnum, std:
     }
 }
 
-void record_acked_ecn_packet(const QuicOutputFrame &frame, QuicAckedEcnStats &stats) noexcept {
-    switch (frame.packet_ecn) {
+void record_acked_ecn_packet(const QuicSentPacket &packet, QuicAckedEcnStats &stats) noexcept {
+    switch (packet.ecn()) {
         case net::UdpEcn::Ect0:
             ++stats.ect0;
-            add_ecn_path_stat(stats, frame.packet_path_seqnum, 1);
+            add_ecn_path_stat(stats, packet.path_seqnum, 1);
             break;
         case net::UdpEcn::Ect1:
             ++stats.ect1;
@@ -68,8 +68,8 @@ void record_acked_ecn_packet(const QuicOutputFrame &frame, QuicAckedEcnStats &st
     }
 
     stats.has_ect = true;
-    if (stats.newest_ect_send_time < frame.send_time) {
-        stats.newest_ect_send_time = frame.send_time;
+    if (stats.newest_ect_send_time < packet.send_time) {
+        stats.newest_ect_send_time = packet.send_time;
     }
 }
 
@@ -195,85 +195,126 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
                                                       std::uint64_t min_packet_number, std::uint64_t max_packet_number,
                                                       QuicTime now, QuicLossAckStat &stat, QuicAckProcessResult &result,
                                                       QuicAckedEcnStats &ecn_stats,
-                                                      QuicOutputFrame *&scan_cursor) noexcept {
+                                                      std::uint32_t &cursor_abs) noexcept {
     bool found = false;
+    std::uint64_t max_acked_largest = kUnsetPacketNumber;
+    QuicSentPacketRing &ring = space.sent_packets;
 
-    // ACK ranges arrive in descending packet-number order while sent_frames is
-    // ordered ascending. Walk backward once to find this range, then preserve
-    // the existing low-to-high processing order within the range.
-    while (scan_cursor != nullptr && scan_cursor->packet_number > max_packet_number) {
-        scan_cursor = space.sent_frames.prev_of(*scan_cursor);
-    }
-    QuicOutputFrame *prev = scan_cursor;
-    while (prev != nullptr && prev->packet_number >= min_packet_number) {
-        prev = space.sent_frames.prev_of(*prev);
-    }
-    scan_cursor = prev;
+    if (!ring.empty()) {
+        std::uint32_t abs_hi = cursor_abs;
+        const std::uint32_t head = ring.head_index();
+        const std::uint32_t tail = ring.tail_index();
+        if (static_cast<std::int32_t>(abs_hi - tail) > 0) {
+            abs_hi = tail;
+        }
+        if (static_cast<std::int32_t>(abs_hi - head) > 0) {
+            const std::uint64_t first_pn = ring.front()->packet_number;
+            const std::uint64_t last_pn = ring.at_abs(abs_hi - 1U).packet_number;
+            if (max_packet_number < first_pn) {
+                cursor_abs = head;
+            } else if (min_packet_number <= last_pn) {
+                const std::uint32_t abs_start = ring.lower_bound_abs(min_packet_number, abs_hi);
+                cursor_abs = abs_start;
 
-    QuicOutputFrame *frame = prev != nullptr ? space.sent_frames.next_of(*prev) : space.sent_frames.front();
-    while (frame != nullptr && frame->packet_number <= max_packet_number) {
-        QuicOutputFrame *next = space.sent_frames.next_of(*frame);
-        if (frame->packet_len != 0) {
-            record_acked_ecn_packet(*frame, ecn_stats);
-            const bool unblocked =
-                    quic_congestion_on_ack(connection.congestion(),
-                                           QuicAckSample{.packet_len = frame->packet_len,
-                                                         .packet_number = frame->packet_number,
-                                                         .send_time = frame->send_time},
-                                           space.reset_packet_number, now, quic_oldest_sent_time(connection));
-            result.unblocked = result.unblocked || unblocked;
+                std::uint32_t pos = abs_start;
+                while (static_cast<std::int32_t>(abs_hi - pos) > 0) {
+                    const std::uint32_t cur_head = ring.head_index();
+                    if (static_cast<std::int32_t>(pos - cur_head) < 0) {
+                        pos = cur_head;
+                        continue;
+                    }
+                    const std::uint32_t cur_tail = ring.tail_index();
+                    if (static_cast<std::int32_t>(cur_tail - pos) <= 0) {
+                        break;
+                    }
+
+                    const QuicSentPacket &slot = ring.at_abs(pos);
+                    if (slot.packet_number > max_packet_number) {
+                        break;
+                    }
+                    if (!slot.is_live()) {
+                        ++pos;
+                        continue;
+                    }
+
+                    const QuicSentPacket pkt = slot;
+                    if (pkt.packet_len != 0) {
+                        record_acked_ecn_packet(pkt, ecn_stats);
+                        const bool unblocked = quic_congestion_on_ack(connection.congestion(),
+                                                                      QuicAckSample{.packet_len = pkt.packet_len,
+                                                                                    .packet_number = pkt.packet_number,
+                                                                                    .send_time = pkt.send_time},
+                                                                      space.reset_packet_number, now,
+                                                                      quic_oldest_sent_time(connection));
+                        result.unblocked = result.unblocked || unblocked;
 #if FIBER_ENABLE_QLOG
-            if (QuicQlogTrace *qlog = connection.qlog()) {
-                const QuicCongestionState &cg = connection.congestion();
-                if (frame->send_time > cg.recovery_start && cg.window >= cg.ssthresh) {
-                    (void) qlog->maybe_emit_congestion_state(connection.loop().now(),
-                                                             QuicQlogCongestionState::CongestionAvoidance, "ack");
+                        if (QuicQlogTrace *qlog = connection.qlog()) {
+                            const QuicCongestionState &cg = connection.congestion();
+                            if (pkt.send_time > cg.recovery_start && cg.window >= cg.ssthresh) {
+                                (void) qlog->maybe_emit_congestion_state(
+                                        connection.loop().now(), QuicQlogCongestionState::CongestionAvoidance, "ack");
+                            }
+                        }
+#endif
+                    }
+
+                    if (pkt.packet_number == max_packet_number && pkt.is_ack_eliciting()) {
+                        stat.max_packet_send_time = pkt.send_time;
+                        stat.max_packet_ack_eliciting = true;
+                    }
+                    if (stat.oldest == QuicTime::max() || pkt.send_time < stat.oldest) {
+                        stat.oldest = pkt.send_time;
+                    }
+                    if (stat.newest == QuicTime::max() || pkt.send_time > stat.newest) {
+                        stat.newest = pkt.send_time;
+                    }
+                    if (pkt.has_ack() &&
+                        (max_acked_largest == kUnsetPacketNumber || pkt.ack_largest > max_acked_largest)) {
+                        max_acked_largest = pkt.ack_largest;
+                    }
+
+                    QuicSidecarFrameList sidecar = ring.retire_at(pos);
+                    found = true;
+                    result.acked_frames = true;
+
+                    if (pkt.has_stream()) {
+                        auto acked = connection.on_stream_send_acked(pkt.stream_id,
+                                                                     static_cast<std::size_t>(pkt.stream_offset),
+                                                                     pkt.stream_length, pkt.stream_fin());
+                        if (!acked) {
+                            space.release_sidecar(sidecar);
+                            return std::unexpected(acked.error());
+                        }
+                    }
+
+                    while (QuicOutputFrame *frame = sidecar.pop_front()) {
+                        if (frame->type == QuicFrameType::Stream) {
+                            auto acked = connection.on_stream_send_acked(
+                                    frame->u.stream.stream_id, static_cast<std::size_t>(frame->u.stream.offset),
+                                    frame->u.stream.length, frame->u.stream.fin);
+                            space.release_frame(*frame);
+                            if (!acked) {
+                                space.release_sidecar(sidecar);
+                                return std::unexpected(acked.error());
+                            }
+                            continue;
+                        }
+                        space.release_frame(*frame);
+                    }
+
+                    ++pos;
                 }
             }
-#endif
         }
-
-        if (frame->packet_number == max_packet_number && frame->packet_ack_eliciting) {
-            stat.max_packet_send_time = frame->send_time;
-            stat.max_packet_ack_eliciting = true;
-        }
-        if (stat.oldest == QuicTime::max() || frame->send_time < stat.oldest) {
-            stat.oldest = frame->send_time;
-        }
-        if (stat.newest == QuicTime::max() || frame->send_time > stat.newest) {
-            stat.newest = frame->send_time;
-        }
-
-        space.sent_frames.erase(*frame);
-        frame->packet_len = 0;
-        frame->packet_ack_eliciting = false;
-
-        // RFC 9000, 13.2.4: Limiting Ranges by Tracking ACK Frames.
-        // When an ACK frame we sent is acknowledged, drop ranges up to
-        // that point to prevent generating ACKs for already-ACKed data.
-        if (frame->type == QuicFrameType::Ack || frame->type == QuicFrameType::AckEcn) {
-            space.drop_ack_ranges(frame->u.ack.largest);
-        }
-
-        if (frame->type == QuicFrameType::Stream) {
-            auto acked = connection.on_stream_send_acked(frame->u.stream.stream_id,
-                                                         static_cast<std::size_t>(frame->u.stream.offset),
-                                                         frame->u.stream.length, frame->u.stream.fin);
-            if (!acked) {
-                return std::unexpected(acked.error());
-            }
-        }
-
-        space.release_frame(*frame);
-        found = true;
-        result.acked_frames = true;
-        frame = next;
     }
 
     if (!found && max_packet_number >= space.next_packet_number) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    space.on_sent_packet_range_acked(min_packet_number, max_packet_number);
+    if (max_acked_largest != kUnsetPacketNumber) {
+        space.drop_ack_ranges(max_acked_largest);
+    }
+    space.on_pure_sent_ack_range_acked(min_packet_number, max_packet_number);
     if (found) {
         if (space.level == QuicEncryptionLevel::Application) {
             auto mtu = connection.paths().handle_mtu_ack(min_packet_number, max_packet_number, now);
@@ -310,9 +351,9 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
     std::uint64_t min_packet_number = frame.u.ack.largest - frame.u.ack.first_range;
     std::uint64_t max_packet_number = frame.u.ack.largest;
     QuicAckedEcnStats ecn_stats{};
-    QuicOutputFrame *scan_cursor = space.sent_frames.back();
+    std::uint32_t cursor_abs = space.sent_packets.tail_index();
     auto handled = handle_ack_range(connection, space, min_packet_number, max_packet_number, now, stat, result,
-                                    ecn_stats, scan_cursor);
+                                    ecn_stats, cursor_abs);
     if (!handled) {
         return std::unexpected(handled.error());
     }
@@ -343,7 +384,7 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
         }
         min_packet_number = max_packet_number - *range;
         handled = handle_ack_range(connection, space, min_packet_number, max_packet_number, now, stat, result,
-                                   ecn_stats, scan_cursor);
+                                   ecn_stats, cursor_abs);
         if (!handled) {
             return std::unexpected(handled.error());
         }
@@ -359,6 +400,7 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
     if (!lost) {
         return std::unexpected(lost.error());
     }
+    space.sent_packets.maybe_shrink();
     result.unblocked = result.unblocked || lost->unblocked;
     result.lost_frames = result.lost_frames || lost->lost_frames;
     result.force_send = result.force_send || lost->force_send;

@@ -46,12 +46,15 @@ struct QuicBuildSendResult {
 };
 
 struct QuicSendPacketRecord {
+    QuicSentPacket packet{};
+    QuicSidecarFrameList staged_frames{};
     QuicEncryptionLevel level = QuicEncryptionLevel::Initial;
-    std::size_t length = 0;
-    std::uint64_t packet_number = 0;
-    std::size_t frame_count = 0;
     bool sends_ack = false;
     bool ack_eliciting = false;
+#if FIBER_ENABLE_QLOG
+    std::uint8_t inline_stream_order = 0;
+    bool qlog_pto_probe = false;
+#endif
 };
 
 struct QuicSendDatagram {
@@ -76,6 +79,8 @@ struct QuicSendBuildState {
     QuicCongestionState congestion{};
     QuicPacerState pacer{};
     QuicSendPathReservation paths[kQuicMaxPaths]{};
+    std::uint32_t staged_packets_per_space[kQuicPacketNumberSpaceCount]{};
+    bool ack_staged_per_space[kQuicPacketNumberSpaceCount]{};
 };
 
 class QuicSendScheduler : public common::NonCopyable, public common::NonMovable {

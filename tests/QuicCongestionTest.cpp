@@ -37,14 +37,12 @@ void prepare_persistent_congestion_loss(fiber::quic::QuicConnection &connection)
     auto &space = connection.application_space();
     constexpr std::array send_times{fiber::quic::QuicTime{100}, fiber::quic::QuicTime{300}};
     for (std::size_t i = 0; i < send_times.size(); ++i) {
-        fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-        ASSERT_NE(frame, nullptr);
-        frame->type = fiber::quic::QuicFrameType::Ping;
-        frame->packet_number = i;
-        frame->packet_len = 1200;
-        frame->send_time = send_times[i];
-        frame->packet_ack_eliciting = true;
-        space.sent_frames.push_back(*frame);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = i;
+        pkt.packet_len = 1200;
+        pkt.send_time = send_times[i];
+        pkt.set_ack_eliciting(true);
+        ASSERT_TRUE(space.sent_packets.push_back(pkt));
     }
     space.next_packet_number = 5;
     space.largest_acked_packet_number = 4;
@@ -497,15 +495,13 @@ TEST(QuicAckHandlerTest, AckedSentFrameUpdatesCongestionAndRtt) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), options);
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->packet_len = 1200;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     fiber::quic::QuicInputFrame ack{};
@@ -521,7 +517,7 @@ TEST(QuicAckHandlerTest, AckedSentFrameUpdatesCongestionAndRtt) {
 
     ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
     EXPECT_TRUE(result->acked_frames);
-    EXPECT_TRUE(space.sent_frames.empty());
+    EXPECT_TRUE(space.sent_packets.empty());
     EXPECT_EQ(connection.congestion().in_flight, 0U);
     EXPECT_EQ(connection.congestion().window, 13200U);
     EXPECT_EQ(connection.rtt().latest_rtt, fiber::quic::QuicTime{80});
@@ -538,14 +534,12 @@ TEST(QuicAckHandlerTest, PathResetKeepsOtherSpacesInFlightForTheirAcks) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), options);
     auto &handshake = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Handshake);
     for (std::uint64_t pn = 0; pn < 6; ++pn) {
-        fiber::quic::QuicOutputFrame *frame = handshake.alloc_frame();
-        ASSERT_NE(frame, nullptr);
-        frame->type = fiber::quic::QuicFrameType::Ping;
-        frame->packet_number = pn;
-        frame->packet_len = 100;
-        frame->send_time = fiber::quic::QuicTime{10};
-        frame->packet_ack_eliciting = true;
-        handshake.sent_frames.push_back(*frame);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = pn;
+        pkt.packet_len = 100;
+        pkt.send_time = fiber::quic::QuicTime{10};
+        pkt.set_ack_eliciting(true);
+        ASSERT_TRUE(handshake.sent_packets.push_back(pkt));
         fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 100, true, false);
     }
     handshake.next_packet_number = 6;
@@ -557,14 +551,12 @@ TEST(QuicAckHandlerTest, PathResetKeepsOtherSpacesInFlightForTheirAcks) {
     EXPECT_EQ(connection.congestion().in_flight, 0U);
 
     // Send a new Handshake packet (PN=6 < Application.reset_packet_number=50) after reset.
-    fiber::quic::QuicOutputFrame *post_reset = handshake.alloc_frame();
-    ASSERT_NE(post_reset, nullptr);
-    post_reset->type = fiber::quic::QuicFrameType::Ping;
-    post_reset->packet_number = 6;
-    post_reset->packet_len = 150;
-    post_reset->send_time = fiber::quic::QuicTime{25};
-    post_reset->packet_ack_eliciting = true;
-    handshake.sent_frames.push_back(*post_reset);
+    fiber::quic::QuicSentPacket post_reset{};
+    post_reset.packet_number = 6;
+    post_reset.packet_len = 150;
+    post_reset.send_time = fiber::quic::QuicTime{25};
+    post_reset.set_ack_eliciting(true);
+    ASSERT_TRUE(handshake.sent_packets.push_back(post_reset));
     handshake.next_packet_number = 7;
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 150, true, false);
     EXPECT_EQ(connection.congestion().in_flight, 150U);
@@ -578,7 +570,7 @@ TEST(QuicAckHandlerTest, PathResetKeepsOtherSpacesInFlightForTheirAcks) {
     auto result = fiber::quic::quic_handle_ack_frame(connection, fiber::quic::QuicEncryptionLevel::Handshake, ack,
                                                      fiber::quic::QuicTime{30});
     ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
-    EXPECT_TRUE(handshake.sent_frames.empty());
+    EXPECT_TRUE(handshake.sent_packets.empty());
     EXPECT_EQ(connection.congestion().in_flight, 0U);
 }
 
@@ -590,8 +582,8 @@ TEST(QuicAckHandlerTest, AckOfTrackedSentAckDropsRangesWithoutAckFrameInSentFram
     space.on_packet_received(2, fiber::quic::QuicTime{2}, true);
     ASSERT_EQ(space.ack_range_count, 1U);
 
-    // Simulate commit_send_datagram recording the sent ACK and releasing the frame.
-    space.record_sent_ack(50, 10);
+    // Simulate commit_send_datagram recording a pure ACK packet and releasing the frame.
+    space.record_pure_sent_ack(50, 10);
     space.next_packet_number = 51;
 
     space.on_packet_received(12, fiber::quic::QuicTime{3}, true);
@@ -617,16 +609,12 @@ TEST(QuicAckHandlerTest, AckOfAckDropsRangesThroughSentAckLargest) {
 
     space.on_packet_received(10, fiber::quic::QuicTime{1}, true);
 
-    fiber::quic::QuicOutputFrame *sent_ack = space.alloc_frame();
-    ASSERT_NE(sent_ack, nullptr);
-    sent_ack->type = fiber::quic::QuicFrameType::Ack;
-    sent_ack->u.ack.largest = 10;
-    sent_ack->packet_number = 100;
-    sent_ack->send_time = fiber::quic::QuicTime{10};
-    // ACK is not ack-eliciting by itself, but the packet carrying it can be
-    // ack-eliciting when another frame is coalesced into the same packet.
-    sent_ack->packet_ack_eliciting = true;
-    space.sent_frames.push_back(*sent_ack);
+    fiber::quic::QuicSentPacket sent_ack{};
+    sent_ack.packet_number = 100;
+    sent_ack.send_time = fiber::quic::QuicTime{10};
+    sent_ack.set_ack_eliciting(true);
+    sent_ack.set_ack(10);
+    ASSERT_TRUE(space.sent_packets.push_back(sent_ack));
     space.next_packet_number = 101;
 
     // This packet arrived after the ACK above was sent and must remain tracked
@@ -659,15 +647,13 @@ TEST(QuicAckHandlerTest, HandlesDescendingAckRangesWithSingleReverseScan) {
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
     for (std::uint64_t packet_number = 0; packet_number <= 6; ++packet_number) {
-        fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-        ASSERT_NE(frame, nullptr);
-        frame->type = fiber::quic::QuicFrameType::Ping;
-        frame->packet_number = packet_number;
-        frame->packet_len = 100;
-        frame->send_time = fiber::quic::QuicTime{10 + static_cast<std::int64_t>(packet_number)};
-        frame->packet_ack_eliciting = true;
-        space.sent_frames.push_back(*frame);
-        fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), frame->packet_len, true, false);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = packet_number;
+        pkt.packet_len = 100;
+        pkt.send_time = fiber::quic::QuicTime{10 + static_cast<std::int64_t>(packet_number)};
+        pkt.set_ack_eliciting(true);
+        ASSERT_TRUE(space.sent_packets.push_back(pkt));
+        fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), pkt.packet_len, true, false);
     }
     // Model a long-lived packet number space so the interleaved unacknowledged
     // packets are not immediately declared lost by the packet threshold.
@@ -690,18 +676,16 @@ TEST(QuicAckHandlerTest, HandlesDescendingAckRangesWithSingleReverseScan) {
     EXPECT_EQ(connection.congestion().in_flight, 400U);
 
     constexpr std::array<std::uint64_t, 4> remaining{0, 1, 3, 5};
-    fiber::quic::QuicOutputFrame *previous = nullptr;
-    fiber::quic::QuicOutputFrame *frame = space.sent_frames.front();
-    for (std::uint64_t packet_number: remaining) {
-        ASSERT_NE(frame, nullptr);
-        EXPECT_EQ(frame->packet_number, packet_number);
-        EXPECT_EQ(space.sent_frames.prev_of(*frame), previous);
-        previous = frame;
-        frame = space.sent_frames.next_of(*frame);
-    }
-    EXPECT_EQ(frame, nullptr);
-    ASSERT_NE(space.sent_frames.back(), nullptr);
-    EXPECT_EQ(space.sent_frames.back()->packet_number, 5U);
+    std::array<std::uint64_t, 4> actual{};
+    std::size_t idx = 0;
+    space.sent_packets.for_each_live([&](const fiber::quic::QuicSentPacket &pkt) noexcept {
+        ASSERT_LT(idx, actual.size());
+        actual[idx++] = pkt.packet_number;
+    });
+    EXPECT_EQ(idx, remaining.size());
+    EXPECT_EQ(actual, remaining);
+    ASSERT_NE(space.sent_packets.back(), nullptr);
+    EXPECT_EQ(space.sent_packets.back()->packet_number, 5U);
 }
 
 TEST(QuicAckHandlerTest, MissingAckEcnDisablesPathEcn) {
@@ -715,18 +699,16 @@ TEST(QuicAckHandlerTest, MissingAckEcnDisablesPathEcn) {
 
     auto &space = connection.application_space();
     space.ecn_sent_counters.ect0 = 1;
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->packet_len = 1200;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
-    frame->packet_ecn = fiber::net::UdpEcn::Ect0;
-    frame->packet_path_seqnum = path->seqnum;
-    frame->packet_ecn_validation_probe = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
+    pkt.set_ecn(fiber::net::UdpEcn::Ect0);
+    pkt.path_seqnum = path->seqnum;
+    pkt.set_ecn_validation_probe(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     fiber::quic::QuicInputFrame ack{};
@@ -751,18 +733,16 @@ TEST(QuicAckHandlerTest, AckEcnValidatesTestingPath) {
 
     auto &space = connection.application_space();
     space.ecn_sent_counters.ect0 = 1;
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->packet_len = 1200;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
-    frame->packet_ecn = fiber::net::UdpEcn::Ect0;
-    frame->packet_path_seqnum = path->seqnum;
-    frame->packet_ecn_validation_probe = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
+    pkt.set_ecn(fiber::net::UdpEcn::Ect0);
+    pkt.path_seqnum = path->seqnum;
+    pkt.set_ecn_validation_probe(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     fiber::quic::QuicInputFrame ack{};
@@ -790,18 +770,16 @@ TEST(QuicAckHandlerTest, AckEcnCeTriggersCongestionResponse) {
 
     auto &space = connection.application_space();
     space.ecn_sent_counters.ect0 = 1;
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->packet_len = 1200;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
-    frame->packet_ecn = fiber::net::UdpEcn::Ect0;
-    frame->packet_path_seqnum = path->seqnum;
-    frame->packet_ecn_validation_probe = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
+    pkt.set_ecn(fiber::net::UdpEcn::Ect0);
+    pkt.path_seqnum = path->seqnum;
+    pkt.set_ecn_validation_probe(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     fiber::quic::QuicInputFrame ack{};
@@ -829,19 +807,17 @@ TEST(QuicLossRecoveryTest, LostEcnValidationProbeDisablesPathEcn) {
     path->ecn_validation_sent = 1;
 
     auto &space = connection.application_space();
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->packet_len = 1200;
-    frame->send_time = fiber::quic::QuicTime{0};
-    frame->packet_ack_eliciting = true;
-    frame->packet_ecn = fiber::net::UdpEcn::Ect0;
-    frame->packet_path_seqnum = path->seqnum;
-    frame->packet_ecn_validation_probe = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.set_ack_eliciting(true);
+    pkt.set_ecn(fiber::net::UdpEcn::Ect0);
+    pkt.path_seqnum = path->seqnum;
+    pkt.set_ecn_validation_probe(true);
     space.next_packet_number = 4;
     space.largest_acked_packet_number = 3;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     auto result = fiber::quic::quic_detect_lost(connection, fiber::quic::QuicTime{400}, nullptr);
@@ -881,14 +857,12 @@ TEST(QuicLossRecoveryTest, SelectsPtoTimerFromLatestSentPacket) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
 
     const auto timer = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{10}, 0);
 
@@ -900,15 +874,13 @@ TEST(QuicLossRecoveryTest, LossTimerTakesPriorityOverPto) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->send_time = fiber::quic::QuicTime{10};
-    frame->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{10};
+    pkt.set_ack_eliciting(true);
     space.next_packet_number = 4;
     space.largest_acked_packet_number = 3;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
 
     const auto timer = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{10}, 0);
 
@@ -920,14 +892,12 @@ TEST(QuicLossRecoveryTest, PtoQueuesTwoCongestionIgnoringPingProbes) {
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
-    fiber::quic::QuicOutputFrame *sent = space.alloc_frame();
-    ASSERT_NE(sent, nullptr);
-    sent->type = fiber::quic::QuicFrameType::Ping;
-    sent->packet_number = 0;
-    sent->send_time = fiber::quic::QuicTime{0};
-    sent->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket sent{};
+    sent.packet_number = 0;
+    sent.send_time = fiber::quic::QuicTime{0};
+    sent.set_ack_eliciting(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*sent);
+    ASSERT_TRUE(space.sent_packets.push_back(sent));
 
     fiber::quic::QuicOutputFrame *normal = space.alloc_frame();
     ASSERT_NE(normal, nullptr);
@@ -957,26 +927,24 @@ TEST(QuicLossRecoveryTest, PtoQueuesTwoCongestionIgnoringPingProbes) {
 }
 
 TEST(QuicLossRecoveryTest, HandshakePtoRequeueReleasesInFlightBytes) {
-    // A handshake-crypto PTO requeue erases the original frames from
-    // sent_frames and requeues them for retransmission under a new packet
-    // number; an ACK for the old number then finds nothing left to erase, so
-    // the original's bytes must leave in_flight at erase time. Leaving them
-    // counted orphans the bytes: under the interop runner's 30 % corruption
-    // scenario three requeue rounds each stranded ~1.3 KiB, pinning in_flight
-    // above the collapsed window with no packet left to be acknowledged,
-    // declared lost or probed — a permanent congestion deadlock.
+    // A handshake-crypto PTO requeue retires the original packet from
+    // sent_packets and requeues its CRYPTO frame for retransmission under a new
+    // packet number; an ACK for the old number then finds nothing left to erase,
+    // so the original's bytes must leave in_flight at retirement time.
     fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
     fiber::quic::QuicOutputFrame *crypto = space.alloc_frame();
     ASSERT_NE(crypto, nullptr);
     crypto->type = fiber::quic::QuicFrameType::Crypto;
-    crypto->packet_number = 0;
-    crypto->packet_len = 1200;
-    crypto->send_time = fiber::quic::QuicTime{0};
-    crypto->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.set_ack_eliciting(true);
+    pkt.sidecar.push_back(*crypto);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*crypto);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
     ASSERT_EQ(connection.congestion().in_flight, 1200U);
 
@@ -987,7 +955,7 @@ TEST(QuicLossRecoveryTest, HandshakePtoRequeueReleasesInFlightBytes) {
 
     ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
     EXPECT_TRUE(*queued);
-    EXPECT_TRUE(space.sent_frames.empty());
+    EXPECT_TRUE(space.sent_packets.empty());
     // The requeued frame is uncommitted, so nothing is charged for it yet.
     EXPECT_EQ(connection.congestion().in_flight, 0U);
 }
@@ -1000,14 +968,12 @@ namespace {
 void arm_initial_pto(fiber::quic::QuicConnection &connection) {
     auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
 
-    fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
-    ASSERT_NE(frame, nullptr);
-    frame->type = fiber::quic::QuicFrameType::Ping;
-    frame->packet_number = 0;
-    frame->send_time = fiber::quic::QuicTime{0};
-    frame->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.set_ack_eliciting(true);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*frame);
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
 }
 
 } // namespace
@@ -1080,14 +1046,16 @@ TEST(QuicLossRecoveryTest, PtoRetransmitsUnackedHandshakeCryptoAsTheProbe) {
     ASSERT_NE(hello, nullptr);
     hello->type = fiber::quic::QuicFrameType::Crypto;
     hello->u.crypto.offset = 0;
-    hello->packet_number = 0;
-    hello->send_time = fiber::quic::QuicTime{0};
-    hello->packet_len = 1200;
-    hello->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.packet_len = 1200;
+    pkt.set_ack_eliciting(true);
+    pkt.sidecar.push_back(*hello);
     space.next_packet_number = 1;
-    space.sent_frames.push_back(*hello);
-    // Frames tracked in sent_frames carry their in-flight charge (the commit
-    // path always pairs the two); the requeue releases it on erase.
+    ASSERT_TRUE(space.sent_packets.push_back(pkt));
+    // Packets tracked in sent_packets carry their in-flight charge (the commit
+    // path always pairs the two); the requeue releases it on retirement.
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
 
     auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{997}, 0);
@@ -1095,16 +1063,13 @@ TEST(QuicLossRecoveryTest, PtoRetransmitsUnackedHandshakeCryptoAsTheProbe) {
     ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
     EXPECT_TRUE(*queued);
 
-    EXPECT_TRUE(space.sent_frames.empty());
+    EXPECT_TRUE(space.sent_packets.empty());
     fiber::quic::QuicOutputFrame *probe = space.pending_frames.front();
     ASSERT_NE(probe, nullptr);
     EXPECT_EQ(probe->type, fiber::quic::QuicFrameType::Crypto);
     EXPECT_EQ(probe->u.crypto.offset, 0U);
     EXPECT_TRUE(probe->ignore_congestion);
     EXPECT_TRUE(probe->pto_probe);
-    EXPECT_EQ(probe->packet_number, 0U);
-    EXPECT_EQ(probe->packet_len, 0U);
-    EXPECT_EQ(probe->send_time, fiber::quic::QuicTime{0});
     // The retransmitted CRYPTO is the probe: no bare PING stacks on top.
     EXPECT_EQ(space.pending_frames.next_of(*probe), nullptr);
 }
@@ -1290,15 +1255,13 @@ TEST(QuicLossRecoveryTest, ClientHandshakePtoBacksOffUpToCap) {
     fiber::quic::QuicConnection app_client(fiber::test::quic_endpoint(), client_options());
     app_client.confirm_handshake();
     auto &app = app_client.application_space();
-    fiber::quic::QuicOutputFrame *ping = app.alloc_frame();
-    ASSERT_NE(ping, nullptr);
-    ping->type = fiber::quic::QuicFrameType::Ping;
-    ping->packet_number = 0;
-    ping->packet_len = 64;
-    ping->send_time = fiber::quic::QuicTime{0};
-    ping->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket ping{};
+    ping.packet_number = 0;
+    ping.packet_len = 64;
+    ping.send_time = fiber::quic::QuicTime{0};
+    ping.set_ack_eliciting(true);
     app.next_packet_number = 1;
-    app.sent_frames.push_back(*ping);
+    ASSERT_TRUE(app.sent_packets.push_back(ping));
     const std::int64_t expected_app_pto = 997LL + app_client.peer_transport().params.max_ack_delay.count();
     EXPECT_EQ(fiber::quic::quic_loss_detection_timer(app_client, fiber::quic::QuicTime{0}, 2).delay,
               fiber::quic::QuicTime{expected_app_pto << 2});
@@ -1391,20 +1354,22 @@ TEST(QuicLossRecoveryTest, RequeuedHandshakeCryptoAdvancesTheNextArm) {
     ASSERT_NE(fin, nullptr);
     fin->type = fiber::quic::QuicFrameType::Crypto;
     fin->u.crypto.offset = 0;
-    fin->packet_number = 0;
-    fin->send_time = fiber::quic::QuicTime{101};
-    fin->packet_len = 221;
-    fin->packet_ack_eliciting = true;
+    fiber::quic::QuicSentPacket fin_pkt{};
+    fin_pkt.packet_number = 0;
+    fin_pkt.send_time = fiber::quic::QuicTime{101};
+    fin_pkt.packet_len = 221;
+    fin_pkt.set_ack_eliciting(true);
+    fin_pkt.sidecar.push_back(*fin);
     handshake.next_packet_number = 1;
-    handshake.sent_frames.push_back(*fin);
-    // Frames tracked in sent_frames carry their in-flight charge; the
-    // requeue releases it on erase.
+    ASSERT_TRUE(handshake.sent_packets.push_back(fin_pkt));
+    // Packets tracked in sent_packets carry their in-flight charge; the
+    // requeue releases it on retirement.
     fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 221, true, false);
 
     auto queued = fiber::quic::quic_queue_pto_probe_frames(connection, fiber::quic::QuicTime{1101}, 1);
     ASSERT_TRUE(queued.has_value()) << static_cast<int>(queued.error());
     EXPECT_TRUE(*queued);
-    EXPECT_TRUE(handshake.sent_frames.empty());
+    EXPECT_TRUE(handshake.sent_packets.empty());
     ASSERT_NE(handshake.pending_frames.front(), nullptr);
     EXPECT_EQ(handshake.pending_frames.front()->type, fiber::quic::QuicFrameType::Crypto);
 

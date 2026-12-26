@@ -1084,15 +1084,13 @@ TEST(QuicConnectionTest, AckHandlerPromotesMtuProbePacket) {
         ASSERT_TRUE(conn.apply_peer_transport_params(params).has_value());
 
         auto &space = conn.application_space();
-        auto *probe = space.alloc_frame();
-        ASSERT_NE(probe, nullptr);
-        probe->type = fiber::quic::QuicFrameType::Ping;
-        probe->path = path;
-        probe->packet_number = 7;
-        probe->send_time = fiber::quic::QuicTime{100};
-        probe->packet_ack_eliciting = true;
-        probe->mtu_probe = true;
-        space.sent_frames.push_back(*probe);
+        fiber::quic::QuicSentPacket probe{};
+        probe.packet_number = 7;
+        probe.send_time = fiber::quic::QuicTime{100};
+        probe.set_ack_eliciting(true);
+        probe.set_mtu_probe(true);
+        probe.path_seqnum = path->seqnum;
+        ASSERT_TRUE(space.sent_packets.push_back(probe));
         space.next_packet_number = 8;
 
         path->state = fiber::quic::QuicPathState::MtuDiscovery;
@@ -3181,10 +3179,12 @@ TEST(QuicConnectionTest, LostDataBlockedFrameRequeuesOnlyWhileStillBlocked) {
         fiber::quic::QuicOutputFrame *frame = space.pending_frames.pop_front();
         ASSERT_NE(frame, nullptr);
         ASSERT_EQ(frame->type, fiber::quic::QuicFrameType::DataBlocked);
-        frame->packet_number = 0;
-        frame->send_time = fiber::quic::QuicTime{0};
-        frame->packet_ack_eliciting = true;
-        space.sent_frames.push_back(*frame);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = 0;
+        pkt.send_time = fiber::quic::QuicTime{0};
+        pkt.set_ack_eliciting(true);
+        pkt.sidecar.push_back(*frame);
+        ASSERT_TRUE(space.sent_packets.push_back(pkt));
         space.largest_acked_packet_number = 4;
         space.next_packet_number = 5;
 
@@ -3210,10 +3210,12 @@ TEST(QuicConnectionTest, LostDataBlockedFrameDropsAfterConnectionLimitIncreases)
         fiber::quic::QuicOutputFrame *frame = space.pending_frames.pop_front();
         ASSERT_NE(frame, nullptr);
         ASSERT_EQ(frame->type, fiber::quic::QuicFrameType::DataBlocked);
-        frame->packet_number = 0;
-        frame->send_time = fiber::quic::QuicTime{0};
-        frame->packet_ack_eliciting = true;
-        space.sent_frames.push_back(*frame);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = 0;
+        pkt.send_time = fiber::quic::QuicTime{0};
+        pkt.set_ack_eliciting(true);
+        pkt.sidecar.push_back(*frame);
+        ASSERT_TRUE(space.sent_packets.push_back(pkt));
         space.largest_acked_packet_number = 4;
         space.next_packet_number = 5;
         grant_max_data(conn, 1);

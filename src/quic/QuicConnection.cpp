@@ -790,18 +790,19 @@ bool QuicConnection::queue_close_frame_for_level(QuicEncryptionLevel level) noex
     // RFC 9000 §10.2.3: Application-level close uses CONNECTION_CLOSE_APP on the
     // Application level. Initial/Handshake levels always use plain
     // CONNECTION_CLOSE, with error code APPLICATION_ERROR.
+    frame->u.close = QuicOutputCloseFrame{
+            .error_code = close_info_.error_code,
+            .frame_type = close_info_.frame_kind == QuicCloseFrameKind::Transport ? close_info_.frame_type : 0,
+    };
     if (close_info_.frame_kind == QuicCloseFrameKind::Application && level == QuicEncryptionLevel::Application) {
         frame->type = QuicFrameType::ConnectionCloseApp;
-        frame->u.close.error_code = close_info_.error_code;
     } else if (close_info_.frame_kind == QuicCloseFrameKind::Application) {
         // Non-application level: downgrade to transport CC with APPLICATION_ERROR
         frame->type = QuicFrameType::ConnectionClose;
         frame->u.close.error_code = static_cast<std::uint64_t>(QuicErrorCode::ApplicationError);
     } else {
         frame->type = QuicFrameType::ConnectionClose;
-        frame->u.close.error_code = close_info_.error_code;
     }
-    frame->u.close.frame_type = close_info_.frame_kind == QuicCloseFrameKind::Transport ? close_info_.frame_type : 0;
     frame->ignore_congestion = true;
     frame->ignore_loss = true;
 
@@ -856,19 +857,15 @@ void QuicConnection::close_all_streams() noexcept {
 }
 
 void QuicConnection::clear_packet_space_frames_for_detach(QuicPacketNumberSpace &space) noexcept {
-    auto release_queue = [this, &space](QuicOutputFrameList &queue, bool drop_stream_tickets) noexcept {
-        while (QuicOutputFrame *frame = queue.pop_front()) {
-            if (drop_stream_tickets && frame->type == QuicFrameType::Stream) {
-                drop_stream_send_ticket(frame->u.stream.stream_id);
-            }
-            frame->path = nullptr;
-            space.release_frame(*frame);
+    while (QuicOutputFrame *frame = space.pending_frames.pop_front()) {
+        if (frame->type == QuicFrameType::Stream) {
+            drop_stream_send_ticket(frame->u.stream.stream_id);
         }
-    };
-
-    release_queue(space.pending_frames, true);
-    release_queue(space.sending_frames, false);
-    release_queue(space.sent_frames, false);
+        frame->path = nullptr;
+        space.release_frame(*frame);
+    }
+    space.clear_sent_packets();
+    space.clear_pure_sent_acks();
 
     space.ack_frame.reset();
     space.send_ack = false;
@@ -2723,15 +2720,9 @@ void QuicConnection::reset_after_retry() noexcept {
 
     if (QuicPacketNumberSpace *space = find_packet_number_space(QuicEncryptionLevel::Initial); space != nullptr) {
         QuicOutputFrameList retransmit{};
-        auto recover = [&](QuicOutputFrameList &queue) noexcept {
-            while (QuicOutputFrame *frame = queue.pop_front()) {
-                frame->packet_number = 0;
-                frame->packet_len = 0;
-                frame->send_time = QuicTime{0};
-                frame->packet_ack_eliciting = false;
-                frame->packet_ecn = net::UdpEcn::Unspecified;
-                frame->packet_path_seqnum = kQuicNoPathSeqnum;
-                frame->packet_ecn_validation_probe = false;
+        QuicSentPacket pkt{};
+        while (space->sent_packets.pop_front(pkt)) {
+            while (QuicOutputFrame *frame = pkt.sidecar.pop_front()) {
                 if (quic_output_frame_retransmittable_on_loss(frame->type)) {
                     frame->path = nullptr;
                     retransmit.push_back(*frame);
@@ -2739,9 +2730,9 @@ void QuicConnection::reset_after_retry() noexcept {
                     space->release_frame(*frame);
                 }
             }
-        };
-        recover(space->sent_frames);
-        recover(space->sending_frames);
+        }
+        space->sent_packets.clear_and_release();
+        space->clear_pure_sent_acks();
         space->pending_frames.splice_front(retransmit);
 
         space->largest_acked_packet_number = kUnsetPacketNumber;
@@ -2757,28 +2748,49 @@ void QuicConnection::reset_after_retry() noexcept {
 
     QuicPacketNumberSpace &application = application_space_;
     QuicOutputFrameList early_retransmit{};
-    auto recover_early = [&](QuicOutputFrameList &queue) noexcept {
-        QuicOutputFrame *frame = queue.front();
-        while (frame != nullptr) {
-            QuicOutputFrame *next = queue.next_of(*frame);
-            if (frame->zero_rtt) {
-                queue.erase(*frame);
-                frame->packet_number = 0;
-                frame->packet_len = 0;
-                frame->send_time = QuicTime{0};
-                frame->packet_ack_eliciting = false;
-                frame->packet_ecn = net::UdpEcn::Unspecified;
-                frame->packet_path_seqnum = kQuicNoPathSeqnum;
-                frame->packet_ecn_validation_probe = false;
-                frame->path = nullptr;
-                early_retransmit.push_back(*frame);
-            }
-            frame = next;
+    QuicSentPacketRing &app_ring = application.sent_packets;
+    const std::uint32_t app_end = app_ring.tail_index();
+    std::uint32_t pos = app_ring.head_index();
+    while (static_cast<std::int32_t>(app_end - pos) > 0) {
+        const std::uint32_t cur_head = app_ring.head_index();
+        if (static_cast<std::int32_t>(pos - cur_head) < 0) {
+            pos = cur_head;
+            continue;
         }
-    };
-    recover_early(application.sent_frames);
-    recover_early(application.sending_frames);
+        const std::uint32_t cur_tail = app_ring.tail_index();
+        if (static_cast<std::int32_t>(cur_tail - pos) <= 0) {
+            break;
+        }
+        const QuicSentPacket &slot = app_ring.at_abs(pos);
+        if (!slot.is_live() || !slot.is_zero_rtt()) {
+            ++pos;
+            continue;
+        }
+
+        const QuicSentPacket pkt = slot;
+        QuicSidecarFrameList sidecar = app_ring.retire_at(pos);
+        if (pkt.has_stream()) {
+            (void) on_stream_send_failed(pkt.stream_id, static_cast<std::size_t>(pkt.stream_offset), pkt.stream_length,
+                                         pkt.stream_fin());
+        }
+        while (QuicOutputFrame *frame = sidecar.pop_front()) {
+            if (frame->type == QuicFrameType::Stream) {
+                (void) on_stream_send_failed(frame->u.stream.stream_id,
+                                             static_cast<std::size_t>(frame->u.stream.offset), frame->u.stream.length,
+                                             frame->u.stream.fin);
+                application.release_frame(*frame);
+            } else if (quic_output_frame_retransmittable_on_loss(frame->type)) {
+                frame->path = nullptr;
+                frame->zero_rtt = true;
+                early_retransmit.push_back(*frame);
+            } else {
+                application.release_frame(*frame);
+            }
+        }
+        ++pos;
+    }
     application.pending_frames.splice_front(early_retransmit);
+    app_ring.maybe_shrink();
 
     const QuicTime now = active_timer_loop() != nullptr ? quic_time_ms(loop_.now()) : QuicTime{0};
     quic_congestion_reset_for_path(congestion_, rtt_, now);
@@ -3142,25 +3154,42 @@ void QuicConnection::on_early_data_rejected() noexcept {
     }
 
     QuicPacketNumberSpace &space = application_space_;
-    auto discard = [this, &space](QuicOutputFrameList &queue) noexcept {
-        QuicOutputFrame *frame = queue.front();
-        while (frame != nullptr) {
-            QuicOutputFrame *next = queue.next_of(*frame);
-            if (frame->zero_rtt) {
-                queue.erase(*frame);
-                if (frame->type == QuicFrameType::Stream) {
-                    if (QuicStream *stream = find_stream(frame->u.stream.stream_id); stream != nullptr) {
-                        stream->stream_send_pending_ = false;
-                    }
+    QuicOutputFrame *frame = space.pending_frames.front();
+    while (frame != nullptr) {
+        QuicOutputFrame *next = space.pending_frames.next_of(*frame);
+        if (frame->zero_rtt) {
+            space.pending_frames.erase(*frame);
+            if (frame->type == QuicFrameType::Stream) {
+                if (QuicStream *stream = find_stream(frame->u.stream.stream_id); stream != nullptr) {
+                    stream->stream_send_pending_ = false;
                 }
-                space.release_frame(*frame);
             }
-            frame = next;
+            space.release_frame(*frame);
         }
-    };
-    discard(space.pending_frames);
-    discard(space.sending_frames);
-    discard(space.sent_frames);
+        frame = next;
+    }
+
+    QuicSentPacketRing &ring = space.sent_packets;
+    const std::uint32_t end = ring.tail_index();
+    std::uint32_t pos = ring.head_index();
+    while (static_cast<std::int32_t>(end - pos) > 0) {
+        const std::uint32_t cur_head = ring.head_index();
+        if (static_cast<std::int32_t>(pos - cur_head) < 0) {
+            pos = cur_head;
+            continue;
+        }
+        const std::uint32_t cur_tail = ring.tail_index();
+        if (static_cast<std::int32_t>(cur_tail - pos) <= 0) {
+            break;
+        }
+        const QuicSentPacket &slot = ring.at_abs(pos);
+        if (slot.is_live() && slot.is_zero_rtt()) {
+            QuicSidecarFrameList sidecar = ring.retire_at(pos);
+            space.release_sidecar(sidecar);
+        }
+        ++pos;
+    }
+    ring.maybe_shrink();
 
     for (;;) {
         QuicStream *early_stream = nullptr;
@@ -3320,9 +3349,11 @@ QuicConnection::queue_new_connection_id_frame(const QuicLocalConnectionIdSlot &s
     }
 
     frame->type = QuicFrameType::NewConnectionId;
-    frame->u.new_connection_id.sequence_number = slot.sequence_number;
-    frame->u.new_connection_id.retire_prior_to = 0;
-    frame->u.new_connection_id.cid_len = static_cast<std::uint8_t>(cid.size());
+    frame->u.new_connection_id = QuicNewConnectionIdFrame{
+            .sequence_number = slot.sequence_number,
+            .retire_prior_to = 0,
+            .cid_len = static_cast<std::uint8_t>(cid.size()),
+    };
     std::memcpy(frame->u.new_connection_id.cid, cid.data(), cid.size());
     std::memcpy(frame->u.new_connection_id.stateless_reset_token, token, kStatelessResetTokenLength);
     space.pending_frames.push_back(*frame);
@@ -3574,12 +3605,12 @@ void QuicConnection::recount_in_flight_after_reset() noexcept {
         if (space == nullptr) {
             continue;
         }
-        const QuicOutputFrameList &sent = space->sent_frames;
-        for (const QuicOutputFrame *frame = sent.front(); frame != nullptr; frame = sent.next_of(*frame)) {
-            if (frame->packet_len != 0 && frame->packet_number >= space->reset_packet_number) {
-                congestion_.in_flight += frame->packet_len;
+        const std::uint64_t reset_pn = space->reset_packet_number;
+        space->sent_packets.for_each_live([this, reset_pn](const QuicSentPacket &pkt) noexcept {
+            if (pkt.packet_len != 0 && pkt.packet_number >= reset_pn) {
+                congestion_.in_flight += pkt.packet_len;
             }
-        }
+        });
     }
 }
 
@@ -3837,7 +3868,7 @@ common::IoResult<void> QuicConnection::queue_stream_frame(QuicStream &stream) no
     }
 
     frame->type = QuicFrameType::Stream;
-    frame->u.stream.stream_id = stream.stream_id();
+    frame->u.stream = QuicOutputStreamFrame{.stream_id = stream.stream_id()};
     frame->zero_rtt = state_ == QuicConnectionState::Handshaking &&
                       stream.early_data_mode() == QuicStreamEarlyDataMode::ReplaySafe;
     stream.stream_send_pending_ = true;

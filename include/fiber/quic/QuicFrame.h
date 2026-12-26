@@ -1,6 +1,7 @@
 #ifndef FIBER_QUIC_QUIC_FRAME_H
 #define FIBER_QUIC_QUIC_FRAME_H
 
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +29,7 @@ enum class QuicEncryptionLevel : std::uint8_t {
     Application = 3,
 };
 
-enum class QuicFrameType : std::uint64_t {
+enum class QuicFrameType : std::uint8_t {
     Padding = 0x00,
     Ping = 0x01,
     Ack = 0x02,
@@ -236,22 +237,15 @@ struct QuicOutputFrame {
     // Reset only after removal from the sending lists or frame pool.
     void reset() noexcept;
 
-    QuicFrameType type = QuicFrameType::Padding;
     QuicPath *path = nullptr;
-    std::uint64_t packet_number = 0;
-    std::size_t encoded_len = 0;
-    std::uint32_t packet_len = 0;
+    std::uint32_t encoded_len = 0;
     std::uint16_t min_packet_len = 0;
-    std::uint64_t packet_path_seqnum = kQuicNoPathSeqnum;
-    std::chrono::milliseconds send_time{0};
-    net::UdpEcn packet_ecn = net::UdpEcn::Unspecified;
-    bool packet_ack_eliciting = false;
-    bool ignore_loss = false;
-    bool ignore_congestion = false;
-    bool pto_probe = false;
-    bool mtu_probe = false;
-    bool packet_ecn_validation_probe = false;
-    bool zero_rtt = false;
+    QuicFrameType type = QuicFrameType::Padding;
+    bool ignore_loss : 1 = false;
+    bool ignore_congestion : 1 = false;
+    bool pto_probe : 1 = false;
+    bool mtu_probe : 1 = false;
+    bool zero_rtt : 1 = false;
 
     union Payload {
         QuicPaddingFrame padding;
@@ -277,28 +271,151 @@ struct QuicOutputFrame {
     // STREAM payload remains in the stream send buffer.
     mem::IoBuf data{};
 
-    // Shared by the sending lists and pool free list; membership is exclusive.
+    // Shared by pending lists, sidecar lists, and staged lists; membership is exclusive.
     common::IntrusiveListHook hook{};
 };
+static_assert(sizeof(QuicOutputFrame) == 128);
 
 using QuicOutputFrameList = common::IntrusiveList<QuicOutputFrame, offsetof(QuicOutputFrame, hook)>;
 
-inline constexpr std::size_t kQuicOutputFramePoolMaxCached = 1024;
+// Anchorless circular intrusive list of QuicOutputFrame nodes (8 B).
+// Holds no internal pointer to itself, so owning structs (such as
+// QuicSentPacket inside a resizable ring buffer) can be trivially relocated
+// via memcpy without breaking list links.
+class QuicSidecarFrameList {
+public:
+    QuicSidecarFrameList() noexcept = default;
+
+    [[nodiscard]] bool empty() const noexcept { return head_ == nullptr; }
+    [[nodiscard]] const QuicOutputFrame *front() const noexcept { return head_; }
+
+    void push_back(QuicOutputFrame &frame) noexcept {
+        FIBER_ASSERT(!frame.hook.linked());
+        if (head_ == nullptr) {
+            head_ = &frame;
+            return;
+        }
+        frame.hook.insert_before(head_->hook);
+    }
+
+    [[nodiscard]] QuicOutputFrame *pop_front() noexcept {
+        if (head_ == nullptr) {
+            return nullptr;
+        }
+        QuicOutputFrame *cur = head_;
+        if (!cur->hook.linked()) {
+            head_ = nullptr;
+            return cur;
+        }
+        head_ = owner_from_hook(cur->hook.next);
+        cur->hook.unlink_self();
+        return cur;
+    }
+
+    [[nodiscard]] QuicOutputFrame *pop_back() noexcept {
+        if (head_ == nullptr) {
+            return nullptr;
+        }
+        if (!head_->hook.linked()) {
+            QuicOutputFrame *cur = head_;
+            head_ = nullptr;
+            return cur;
+        }
+        QuicOutputFrame *tail = owner_from_hook(head_->hook.prev);
+        tail->hook.unlink_self();
+        return tail;
+    }
+
+    [[nodiscard]] QuicSidecarFrameList take() noexcept {
+        QuicSidecarFrameList taken;
+        taken.head_ = head_;
+        head_ = nullptr;
+        return taken;
+    }
+
+    template<typename Fn>
+    void for_each(Fn &&fn) const noexcept {
+        if (head_ == nullptr) {
+            return;
+        }
+        const QuicOutputFrame *cur = head_;
+        do {
+            const QuicOutputFrame *next = owner_from_hook(cur->hook.next);
+            fn(*cur);
+            cur = next;
+        } while (cur != head_);
+    }
+
+private:
+    [[nodiscard]] static QuicOutputFrame *owner_from_hook(common::IntrusiveListHook *hook) noexcept {
+        return reinterpret_cast<QuicOutputFrame *>(reinterpret_cast<std::uint8_t *>(hook) -
+                                                   offsetof(QuicOutputFrame, hook));
+    }
+
+    [[nodiscard]] static const QuicOutputFrame *owner_from_hook(const common::IntrusiveListHook *hook) noexcept {
+        return reinterpret_cast<const QuicOutputFrame *>(reinterpret_cast<const std::uint8_t *>(hook) -
+                                                         offsetof(QuicOutputFrame, hook));
+    }
+
+    QuicOutputFrame *head_ = nullptr;
+};
+static_assert(sizeof(QuicSidecarFrameList) == sizeof(void *));
+static_assert(std::is_trivially_copyable_v<QuicSidecarFrameList>);
+
+inline constexpr std::size_t kQuicOutputFrameSlabBytes = 4096;
+inline constexpr std::size_t kQuicOutputFrameSlabHeaderBytes = 128;
+inline constexpr std::size_t kQuicOutputFramePoolMaxEmptySlabs = 4;
 
 class QuicOutputFramePool : public common::NonCopyable, public common::NonMovable {
 public:
+    static constexpr std::size_t kFramesPerSlab =
+            (kQuicOutputFrameSlabBytes - kQuicOutputFrameSlabHeaderBytes) / sizeof(QuicOutputFrame);
+    static_assert(kFramesPerSlab == 31);
+
     QuicOutputFramePool() noexcept = default;
     ~QuicOutputFramePool();
 
     [[nodiscard]] QuicOutputFrame *alloc() noexcept;
     void release(QuicOutputFrame *frame) noexcept;
+    void trim_empty() noexcept;
     void clear() noexcept;
 
-    [[nodiscard]] std::size_t cached_count() const noexcept { return cached_count_; }
+    [[nodiscard]] std::size_t cached_count() const noexcept {
+        return (total_slab_count_ * kFramesPerSlab) - active_count_;
+    }
+    [[nodiscard]] std::size_t active_count() const noexcept { return active_count_; }
+    [[nodiscard]] std::size_t cached_empty_slabs() const noexcept { return empty_slab_count_; }
+    [[nodiscard]] std::size_t total_slab_count() const noexcept { return total_slab_count_; }
 
 private:
-    QuicOutputFrameList free_frames_{};
-    std::size_t cached_count_ = 0;
+    struct alignas(kQuicOutputFrameSlabBytes) Slab {
+        common::IntrusiveListHook hook{};
+        std::uint32_t free_mask = 0;
+        std::uint32_t init_mask = 0;
+        std::uint16_t free_count = 0;
+        QuicOutputFramePool *owner = nullptr;
+
+        alignas(kQuicOutputFrameSlabHeaderBytes) std::byte storage[kFramesPerSlab * sizeof(QuicOutputFrame)];
+    };
+    static_assert(sizeof(Slab) == kQuicOutputFrameSlabBytes);
+    static_assert(alignof(Slab) == kQuicOutputFrameSlabBytes);
+    static_assert(offsetof(Slab, storage) == kQuicOutputFrameSlabHeaderBytes);
+
+    using SlabList = common::IntrusiveList<Slab, offsetof(Slab, hook)>;
+
+    static constexpr std::uint32_t kAllSlotsMask =
+            kFramesPerSlab == 32 ? UINT32_MAX : ((std::uint32_t{1} << kFramesPerSlab) - 1U);
+
+    [[nodiscard]] Slab *allocate_slab() noexcept;
+    static void destroy_slab(Slab *slab) noexcept;
+    [[nodiscard]] static Slab *slab_from_frame(QuicOutputFrame *frame) noexcept;
+
+    SlabList partial_slabs_{};
+    SlabList full_slabs_{};
+    SlabList empty_slabs_{};
+    std::size_t active_count_ = 0;
+    std::size_t empty_slab_count_ = 0;
+    std::size_t total_slab_count_ = 0;
 };
 
 struct QuicInputFrameParseResult {

@@ -597,12 +597,14 @@ TEST(QuicPacketProcessorTest, DiscardingHandshakeSpaceReleasesInFlightBytes) {
         fiber::quic::QuicOutputFrame *finished = handshake.alloc_frame();
         ASSERT_NE(finished, nullptr);
         finished->type = fiber::quic::QuicFrameType::Crypto;
-        finished->packet_number = 0;
-        finished->packet_len = 1200;
-        finished->send_time = fiber::quic::QuicTime{10};
-        finished->packet_ack_eliciting = true;
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = 0;
+        pkt.packet_len = 1200;
+        pkt.send_time = fiber::quic::QuicTime{10};
+        pkt.set_ack_eliciting(true);
+        pkt.sidecar.push_back(*finished);
         handshake.next_packet_number = 1;
-        handshake.sent_frames.push_back(*finished);
+        ASSERT_TRUE(handshake.sent_packets.push_back(pkt));
         fiber::quic::quic_congestion_on_packet_sent(context.client.congestion(), 1200, true, false);
         ASSERT_EQ(context.client.congestion().in_flight, 1200U);
 
@@ -629,7 +631,7 @@ TEST(QuicPacketProcessorTest, DiscardingHandshakeSpaceReleasesInFlightBytes) {
         ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
 
         EXPECT_TRUE(context.client.handshake_confirmed());
-        EXPECT_TRUE(handshake.sent_frames.empty());
+        EXPECT_TRUE(handshake.sent_packets.empty());
         // The released frame's bytes leave in_flight with the space.
         EXPECT_EQ(context.client.congestion().in_flight, 0U);
     });

@@ -488,6 +488,21 @@ void QuicQlogFrameCollector::push_output(const QuicOutputFrame &frame) noexcept 
     }
 }
 
+void QuicQlogFrameCollector::push_stream(std::uint64_t stream_id, std::uint64_t offset, std::uint32_t length,
+                                         bool fin) noexcept {
+    if (QuicQlogFrameSummary *slot = acquire_slot(); slot != nullptr) {
+        QuicQlogFrameSummary summary{};
+        summary.type = QuicFrameType::Stream;
+        summary.u.stream = QuicQlogFrameSummary::Stream{
+                .stream_id = stream_id,
+                .offset = offset,
+                .length = length,
+                .fin = fin,
+        };
+        std::construct_at(slot, summary);
+    }
+}
+
 void QuicQlogFrameCollector::push_input(const QuicInputFrame &frame) noexcept {
     if (QuicQlogFrameSummary *slot = acquire_slot(); slot != nullptr) {
         std::construct_at(slot, QuicQlogFrameSummary::from_input(frame));

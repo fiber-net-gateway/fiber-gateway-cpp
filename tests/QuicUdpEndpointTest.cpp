@@ -337,12 +337,7 @@ void fill_new_token_test_secret(std::array<std::uint8_t, fiber::quic::kQuicMaxSe
 }
 
 std::size_t sent_frame_count(const fiber::quic::QuicPacketNumberSpace &space) noexcept {
-    std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        ++count;
-    }
-    return count;
+    return space.sent_packets.live_count();
 }
 
 fiber::common::IoResult<void> prepare_paced_handshake_output(fiber::quic::QuicConnection &connection) noexcept {
@@ -755,10 +750,15 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
         flight[i] = static_cast<std::uint8_t>(i);
     }
     std::size_t flight_offset = 0;
-    bool charged = false;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.packet_len = 1200;
+    pkt.set_ack_eliciting(true);
     for (std::size_t chunk_len: chunk_lens) {
         fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
         if (frame == nullptr) {
+            space.release_sidecar(pkt.sidecar);
             done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
             co_return;
         }
@@ -767,16 +767,17 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
         auto owned = fiber::quic::quic_output_frame_set_owned_data(*frame, flight.data() + flight_offset, chunk_len);
         if (!owned) {
             space.release_frame(*frame);
+            space.release_sidecar(pkt.sidecar);
             done_promise->set_value(std::unexpected(owned.error()));
             co_return;
         }
-        frame->packet_number = 0;
-        frame->send_time = fiber::quic::QuicTime{0};
-        frame->packet_ack_eliciting = true;
-        frame->packet_len = charged ? 0 : 1200;
-        charged = true;
-        space.sent_frames.push_back(*frame);
+        pkt.sidecar.push_back(*frame);
         flight_offset += chunk_len;
+    }
+    if (!space.sent_packets.push_back(pkt)) {
+        space.release_sidecar(pkt.sidecar);
+        done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
+        co_return;
     }
     space.next_packet_number = 1;
     fiber::quic::quic_congestion_on_packet_sent(server.congestion(), 1200, true, false);
@@ -1539,23 +1540,18 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
         co_return;
     }
 
-    std::size_t sent_count = 0;
-    for (fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        ++sent_count;
-    }
-
-    const fiber::quic::QuicOutputFrame *first_sent = space.sent_frames.front();
+    const std::size_t sent_count = space.sent_packets.live_count();
+    const fiber::quic::QuicSentPacket *first_sent = space.sent_packets.front();
     done_promise->set_value(ManyFramePacketSummary{
             .decoded_frame_count = decoded_summary->frame_count,
             .sent_frame_count = sent_count,
             .ecn = received->ecn,
             .pending_empty = space.pending_frames.empty(),
-            .sending_empty = space.sending_frames.empty(),
+            .sending_empty = true,
             .ack_frame_available = !space.ack_frame.hook.linked(),
-            .packet_accounted_by_ack_eliciting_frame = first_sent != nullptr &&
-                                                       fiber::quic::quic_output_frame_ack_eliciting(first_sent->type) &&
-                                                       first_sent->packet_len != 0,
+            .packet_accounted_by_ack_eliciting_frame = first_sent != nullptr && first_sent->is_ack_eliciting() &&
+                                                       first_sent->packet_len != 0 && first_sent->has_ack() &&
+                                                       first_sent->sidecar.empty(),
     });
     client.close();
 }
@@ -1656,14 +1652,15 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
         co_return;
     }
 
-    const fiber::quic::QuicOutputFrame *sent = space.sent_frames.front();
+    const fiber::quic::QuicSentPacket *sent_pkt = space.sent_packets.front();
+    const fiber::quic::QuicOutputFrame *sent = sent_pkt != nullptr ? sent_pkt->sidecar.front() : nullptr;
     const fiber::quic::QuicOutputFrame *pending = space.pending_frames.front();
     done_promise->set_value(SplitFramePacketSummary{
             .decoded_frame_count = decoded_summary->frame_count,
             .sent_crypto_len = sent != nullptr && sent->data ? sent->data.readable() : 0,
             .pending_crypto_len = pending != nullptr && pending->data ? pending->data.readable() : 0,
             .pending_owned = pending != nullptr && pending->data,
-            .sending_empty = space.sending_frames.empty(),
+            .sending_empty = true,
             .in_flight = server.congestion().in_flight,
             .shares_storage = sent != nullptr && pending != nullptr && sent->data.same_storage(pending->data),
             .payload_matches =
@@ -1773,8 +1770,8 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
             .decoded_frame_count = decoded_summary->frame_count,
             .ack_eliciting = decoded_summary->ack_eliciting,
             .data_pending = space.pending_frames.front() == ping,
-            .sending_empty = space.sending_frames.empty(),
-            .sent_empty = space.sent_frames.empty(),
+            .sending_empty = true,
+            .sent_empty = space.sent_packets.empty(),
             .loss_timer_none = loss_timer.mode == fiber::quic::QuicLossTimerMode::None,
             .in_flight = server.congestion().in_flight,
     });
@@ -2368,8 +2365,8 @@ DetachedTask recv_initial_ack_only_without_min_initial_padding(
             .decoded_frame_count = decoded_summary->frame_count,
             .ack_eliciting = decoded_summary->ack_eliciting,
             .data_pending = !space.pending_frames.empty(),
-            .sending_empty = space.sending_frames.empty(),
-            .sent_empty = space.sent_frames.empty(),
+            .sending_empty = true,
+            .sent_empty = space.sent_packets.empty(),
             .loss_timer_none = loss_timer.mode == fiber::quic::QuicLossTimerMode::None,
             .in_flight = server.congestion().in_flight,
     });
@@ -3151,8 +3148,12 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     auto frames_pushed = frames_pushed_promise.get_future();
     fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
         space.pending_frames.push_back(*pending);
-        space.sending_frames.push_back(*sending);
-        space.sent_frames.push_back(*sent);
+        space.release_frame(*sending);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = 1;
+        pkt.set_ack_eliciting(true);
+        pkt.sidecar.push_back(*sent);
+        EXPECT_TRUE(space.sent_packets.push_back(pkt));
         path->pending_frames.push_back(*path_pending);
         frames_pushed_promise.set_value();
         co_return;
@@ -3166,8 +3167,7 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     EXPECT_FALSE(connection->attached_to_endpoint());
     EXPECT_TRUE(connection->detached_from_endpoint());
     EXPECT_TRUE(space.pending_frames.empty());
-    EXPECT_TRUE(space.sending_frames.empty());
-    EXPECT_TRUE(space.sent_frames.empty());
+    EXPECT_TRUE(space.sent_packets.empty());
     EXPECT_TRUE(path->pending_frames.empty());
 
     const std::array<std::uint8_t, 8> response_data{1, 2, 3, 4, 5, 6, 7, 8};
@@ -3886,7 +3886,7 @@ TEST(QuicUdpEndpointTest, EncodesMoreThanEightFramesInOnePacket) {
     auto response = response_future.get();
     ASSERT_TRUE(response.has_value()) << static_cast<int>(response.error());
     EXPECT_GE(response->decoded_frame_count, 13U);
-    EXPECT_EQ(response->sent_frame_count, 12U);
+    EXPECT_EQ(response->sent_frame_count, 1U);
     EXPECT_EQ(response->ecn, fiber::net::UdpEcn::Ect0);
     EXPECT_TRUE(response->pending_empty);
     EXPECT_TRUE(response->sending_empty);
@@ -4872,7 +4872,7 @@ TEST(QuicUdpEndpointTest, BuildSendDatagramRollsBackPriorLevelWhenAckGenerationF
         EXPECT_FALSE(built.has_value());
         EXPECT_EQ(datagram.length, 0U);
         EXPECT_EQ(datagram.packet_count, 0U);
-        EXPECT_TRUE(hs_space.sending_frames.empty());
+        EXPECT_TRUE(datagram.packets[0].staged_frames.empty());
         EXPECT_FALSE(hs_space.pending_frames.empty());
 
         lease->close_immediately(fiber::quic::QuicErrorCode::NoError);

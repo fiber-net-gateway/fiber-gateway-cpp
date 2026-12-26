@@ -364,8 +364,8 @@ private:
     [[nodiscard]] static common::IoResult<QuicStreamFrameEncodeStatus>
     encode_stream_frame_into_payload(QuicConnection &connection, QuicOutputFrame &frame, std::uint8_t *dst,
                                      std::size_t available) noexcept;
-    void commit_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept;
-    void rollback_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept;
+    void commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
+    void rollback_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
     void finish_send_batch(QuicConnection &connection) noexcept;
     [[nodiscard]] bool connection_has_send_work(const QuicConnection &connection) const noexcept;
     void handle_receive_result(QuicConnection &connection, const QuicPacketProcessResult &result) noexcept;

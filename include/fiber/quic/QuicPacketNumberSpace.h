@@ -9,12 +9,13 @@
 #include "QuicCongestion.h"
 #include "QuicDataReassembler.h"
 #include "QuicFrame.h"
+#include "QuicSentPacket.h"
 
 namespace fiber::quic {
 
 inline constexpr std::size_t kQuicPacketNumberSpaceCount = 3;
 inline constexpr std::size_t kQuicMaxAckRanges = 32;
-inline constexpr std::size_t kQuicTrackedAckPackets = 16;
+inline constexpr std::size_t kQuicTrackedPureAckPackets = 8;
 
 struct QuicSentAckRecord {
     std::uint64_t packet_number = UINT64_MAX;
@@ -67,12 +68,14 @@ struct QuicPacketNumberSpace {
     // Drop ACK ranges up to and including largest_acknowledged (nginx's ngx_quic_drop_ack_ranges).
     // Called when an ACK frame we previously sent is itself acknowledged.
     void drop_ack_ranges(std::uint64_t largest_acknowledged) noexcept;
-    void record_sent_ack(std::uint64_t sent_packet_number, std::uint64_t ack_largest) noexcept;
-    void on_sent_packet_range_acked(std::uint64_t min_packet_number, std::uint64_t max_packet_number) noexcept;
-    [[nodiscard]] bool on_sent_packet_lost(std::uint64_t packet_number) noexcept;
+    void record_pure_sent_ack(std::uint64_t sent_packet_number, std::uint64_t ack_largest) noexcept;
+    void on_pure_sent_ack_range_acked(std::uint64_t min_packet_number, std::uint64_t max_packet_number) noexcept;
+    void clear_pure_sent_acks() noexcept;
 
     [[nodiscard]] QuicOutputFrame *alloc_frame() const noexcept;
     void release_frame(QuicOutputFrame &frame) noexcept;
+    void release_sidecar(QuicSidecarFrameList &sidecar) noexcept;
+    void clear_sent_packets() noexcept;
 
     QuicEncryptionLevel level;
 
@@ -85,8 +88,7 @@ struct QuicPacketNumberSpace {
     std::uint64_t largest_received_packet_number = 0;
 
     QuicOutputFrameList pending_frames{};
-    QuicOutputFrameList sending_frames{};
-    QuicOutputFrameList sent_frames{};
+    QuicSentPacketRing sent_packets{};
     QuicOutputFrame ack_frame{};
     QuicOutputFramePool *frame_pool = nullptr;
 
@@ -105,8 +107,9 @@ struct QuicPacketNumberSpace {
     QuicTime ack_delay_start{0};
     std::uint32_t ack_range_count = 0;
     std::array<QuicAckRange, kQuicMaxAckRanges> ack_ranges{};
-    std::array<QuicSentAckRecord, kQuicTrackedAckPackets> sent_acks{};
-    std::uint8_t sent_ack_next = 0;
+    std::array<QuicSentAckRecord, kQuicTrackedPureAckPackets> pure_sent_acks{};
+    std::uint8_t pure_sent_ack_next = 0;
+    std::uint8_t pure_sent_ack_count = 0;
     QuicEcnCounters ecn_counters{};
     QuicEcnCounters ecn_sent_counters{};
     QuicEcnCounters peer_ecn_counters{};

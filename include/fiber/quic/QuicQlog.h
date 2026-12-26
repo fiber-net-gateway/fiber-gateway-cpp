@@ -225,6 +225,7 @@ public:
     }
 
     void push_output(const QuicOutputFrame &frame) noexcept;
+    void push_stream(std::uint64_t stream_id, std::uint64_t offset, std::uint32_t length, bool fin) noexcept;
     void push_input(const QuicInputFrame &frame) noexcept;
     void clear() noexcept {
         count_ = 0;
