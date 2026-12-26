@@ -65,6 +65,12 @@ file(GLOB_RECURSE CPP_SRC_LIST CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/*
 # exclude it entirely via FIBER_BUILD_HTTP_COMPRESSION=OFF.
 list(REMOVE_ITEM CPP_SRC_LIST
     "${CMAKE_CURRENT_LIST_DIR}/src/http/GzipResponseWriter.cpp")
+if (NOT FIBER_ENABLE_QLOG)
+    # QLog tracing is optional. Exclude its sources when FIBER_ENABLE_QLOG=OFF.
+    list(REMOVE_ITEM CPP_SRC_LIST
+        "${CMAKE_CURRENT_LIST_DIR}/src/quic/QuicQlog.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/quic/QuicQlogFileSink.cpp")
+endif()
 
 add_library(fiber_lib STATIC ${CPP_SRC_LIST})
 add_library(fiber_allocator INTERFACE)
@@ -236,6 +242,10 @@ if(FIBER_BUILD_TESTS)
             # The gzip writer tests require the optional writer target.
             list(REMOVE_ITEM FIBER_TEST_SOURCES
                 "${CMAKE_CURRENT_LIST_DIR}/tests/GzipResponseWriterTest.cpp")
+        endif()
+        if (NOT FIBER_ENABLE_QLOG)
+            list(REMOVE_ITEM FIBER_TEST_SOURCES
+                "${CMAKE_CURRENT_LIST_DIR}/tests/QuicQlogTest.cpp")
         endif()
         if (FIBER_TEST_SOURCES)
             add_executable(fiber_tests ${FIBER_TEST_SOURCES}

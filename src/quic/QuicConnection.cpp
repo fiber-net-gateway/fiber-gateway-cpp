@@ -15,7 +15,9 @@
 #include <fiber/event/EventLoopGroup.h>
 #include <fiber/quic/QuicPacketProcessor.h>
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include "quic/QuicCrypto.h"
 #include "quic/QuicLossRecovery.h"

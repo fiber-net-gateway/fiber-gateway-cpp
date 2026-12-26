@@ -10,7 +10,9 @@
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/http/Http3Codec.h>
 #include <fiber/http/Http3ControlStreamDecoder.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include "http/Http3ControlStreamEncoder.h"
 #include "http/Http3QpackControlStreamDecoder.h"
 #include "quic/QuicTransportCodec.h"

@@ -7,7 +7,9 @@
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicPath.h>
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include "quic/QuicLossRecovery.h"
 #include "quic/QuicTransportCodec.h"
 

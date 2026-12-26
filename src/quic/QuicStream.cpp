@@ -12,7 +12,9 @@
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/quic/QuicConnection.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 

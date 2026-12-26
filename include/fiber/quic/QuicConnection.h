@@ -42,7 +42,9 @@ namespace fiber::quic {
 struct QuicTransportParams;
 struct QuicPacketHeader;
 struct QuicReceivedDatagram;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 class QuicQlogTrace;
+#endif
 class QuicSendScheduler;
 class QuicUdpEndpoint;
 
@@ -957,12 +959,9 @@ public:
     [[nodiscard]] QuicRttState &rtt() noexcept { return rtt_; }
     [[nodiscard]] const QuicRttState &rtt() const noexcept { return rtt_; }
     [[nodiscard]] const QuicPacerState &pacer() const noexcept { return pacer_; }
-#if FIBER_ENABLE_QLOG
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     [[nodiscard]] QuicQlogTrace *qlog() noexcept { return qlog_; }
     [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return qlog_; }
-#else
-    [[nodiscard]] QuicQlogTrace *qlog() noexcept { return nullptr; }
-    [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return nullptr; }
 #endif
     [[nodiscard]] std::uint64_t
     reset_packet_number(QuicEncryptionLevel level = QuicEncryptionLevel::Application) const noexcept {

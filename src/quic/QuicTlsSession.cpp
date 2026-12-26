@@ -20,7 +20,9 @@
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicFrame.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include <fiber/tls/TlsConfig.h>
 #include <fiber/tls/TlsTicketService.h>
 #include <fiber/tls/crypto/Tls13KeySchedule.h>

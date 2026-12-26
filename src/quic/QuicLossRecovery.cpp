@@ -4,7 +4,9 @@
 #include <limits>
 
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 

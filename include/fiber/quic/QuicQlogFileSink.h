@@ -1,6 +1,12 @@
 #ifndef FIBER_QUIC_QUIC_QLOG_FILE_SINK_H
 #define FIBER_QUIC_QUIC_QLOG_FILE_SINK_H
 
+#ifndef FIBER_ENABLE_QLOG
+#define FIBER_ENABLE_QLOG 0
+#endif
+
+#if FIBER_ENABLE_QLOG
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -211,5 +217,7 @@ private:
 };
 
 } // namespace fiber::quic
+
+#endif // FIBER_ENABLE_QLOG
 
 #endif // FIBER_QUIC_QUIC_QLOG_FILE_SINK_H

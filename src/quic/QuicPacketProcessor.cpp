@@ -6,7 +6,9 @@
 
 #include <fiber/quic/QuicCursor.h>
 #include <fiber/quic/QuicPacketNumberSpace.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include "quic/QuicAckHandler.h"
 #include "quic/QuicCrypto.h"
 #include "quic/QuicPacketCodec.h"

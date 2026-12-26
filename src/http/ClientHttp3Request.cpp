@@ -13,7 +13,9 @@
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/HttpHeaderLimits.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 #include "http/Http3FrameWriter.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
 #include "http/Huffman.h"

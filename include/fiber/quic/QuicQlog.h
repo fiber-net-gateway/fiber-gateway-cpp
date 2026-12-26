@@ -1,6 +1,12 @@
 #ifndef FIBER_QUIC_QUIC_QLOG_H
 #define FIBER_QUIC_QUIC_QLOG_H
 
+#ifndef FIBER_ENABLE_QLOG
+#define FIBER_ENABLE_QLOG 0
+#endif
+
+#if FIBER_ENABLE_QLOG
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -20,17 +26,9 @@
 #include "QuicPacer.h"
 #include "QuicProtocol.h"
 
-#ifndef FIBER_ENABLE_QLOG
-#define FIBER_ENABLE_QLOG 0
-#endif
-
 namespace fiber::quic {
 
-#if FIBER_ENABLE_QLOG
 inline constexpr bool kQuicQlogCompiled = true;
-#else
-inline constexpr bool kQuicQlogCompiled = false;
-#endif
 inline constexpr std::size_t kQuicQlogMaxRecordBytes = 8192;
 inline constexpr std::size_t kQuicQlogFramesTailReserve = 160;
 inline constexpr std::size_t kQuicQlogMaxPacketFrames = 64;
@@ -392,5 +390,13 @@ private:
 };
 
 } // namespace fiber::quic
+
+#else
+
+namespace fiber::quic {
+inline constexpr bool kQuicQlogCompiled = false;
+} // namespace fiber::quic
+
+#endif // FIBER_ENABLE_QLOG
 
 #endif // FIBER_QUIC_QUIC_QLOG_H

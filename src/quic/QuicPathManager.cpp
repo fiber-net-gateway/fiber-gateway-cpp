@@ -11,7 +11,9 @@
 #include <fiber/quic/QuicFrame.h>
 #include <fiber/quic/QuicPacketNumberSpace.h>
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 
