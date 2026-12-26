@@ -48,6 +48,9 @@ public:
     void init(mem::IoBufNodePool &pool, Options options) noexcept;
 
     [[nodiscard]] common::IoResult<std::size_t> try_append(const mem::IoBuf &buf, bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_append(mem::IoBuf &&buf, bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_append_bytes(const void *data, std::size_t len,
+                                                                 bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t>
     try_append_chain(mem::IoBufChain &chain, std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 

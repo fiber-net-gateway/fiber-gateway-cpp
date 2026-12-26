@@ -57,8 +57,16 @@ public:
 
     void cancel_all(common::IoErr reason) noexcept;
     void cancel_all(QuicStreamType type, common::IoErr reason) noexcept;
-    void on_capacity_change() noexcept;
-    void on_state_change() noexcept;
+    void on_capacity_change() noexcept {
+        if (has_waiters()) [[unlikely]] {
+            handle_waiters_change();
+        }
+    }
+    void on_state_change() noexcept {
+        if (has_waiters()) [[unlikely]] {
+            handle_waiters_change();
+        }
+    }
 
     [[nodiscard]] QuicConnection &connection() const noexcept { return connection_; }
     [[nodiscard]] std::size_t waiter_count() const noexcept { return bidi_.count + uni_.count; }
@@ -81,6 +89,7 @@ private:
         return type == QuicStreamType::Bidirectional ? bidi_ : uni_;
     }
 
+    void handle_waiters_change() noexcept;
     void handle_change(QuicStreamType type) noexcept;
     void wake_waiters(QuicStreamType type) noexcept;
     void link_waiter(Waiter &waiter) noexcept;

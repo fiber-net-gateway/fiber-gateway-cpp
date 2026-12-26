@@ -137,14 +137,13 @@ void QuicLocalStreamGate::cancel_all(QuicStreamType type, common::IoErr reason) 
     }
 }
 
-void QuicLocalStreamGate::on_capacity_change() noexcept {
-    handle_change(QuicStreamType::Bidirectional);
-    handle_change(QuicStreamType::Unidirectional);
-}
-
-void QuicLocalStreamGate::on_state_change() noexcept {
-    handle_change(QuicStreamType::Bidirectional);
-    handle_change(QuicStreamType::Unidirectional);
+void QuicLocalStreamGate::handle_waiters_change() noexcept {
+    if (bidi_.head != nullptr) {
+        handle_change(QuicStreamType::Bidirectional);
+    }
+    if (uni_.head != nullptr) {
+        handle_change(QuicStreamType::Unidirectional);
+    }
 }
 
 void QuicLocalStreamGate::handle_change(QuicStreamType type) noexcept {

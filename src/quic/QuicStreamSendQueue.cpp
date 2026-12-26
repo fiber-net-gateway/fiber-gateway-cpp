@@ -1,6 +1,7 @@
 #include <fiber/quic/QuicStreamSendQueue.h>
 
 #include <algorithm>
+#include <cstring>
 #include <expected>
 
 #include <fiber/common/Assert.h>
@@ -14,6 +15,7 @@ namespace {
 constexpr std::uint8_t kStreamFrameFin = 0x01;
 constexpr std::uint8_t kStreamFrameLen = 0x02;
 constexpr std::uint8_t kStreamFrameOff = 0x04;
+constexpr std::size_t kSmallWriteBufCapacity = 1024 - mem::kIoBufControlBlockSize;
 
 } // namespace
 QuicStreamSendQueue::QuicStreamSendQueue(mem::IoBufNodePool &pool) noexcept : QuicStreamSendQueue(pool, Options{}) {}
@@ -56,23 +58,46 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append(const mem::IoBuf &
         if (!slice) {
             return std::unexpected(common::IoErr::NoMem);
         }
+        return try_append(std::move(slice), fin);
+    }
 
-        mem::IoBufNode *extent = pool_->alloc();
-        if (extent == nullptr) {
-            return std::unexpected(common::IoErr::NoMem);
-        }
+    if (fin) {
+        fin_appended_ = true;
+        final_size_ = total_appended_bytes_;
+    }
+    return 0;
+}
 
-        extent->offset = total_appended_bytes_;
-        extent->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
+common::IoResult<std::size_t> QuicStreamSendQueue::try_append(mem::IoBuf &&buf, bool fin) noexcept {
+    const std::size_t bytes = buf.readable();
+    auto checked = check_append_preconditions(bytes);
+    if (!checked) {
+        return std::unexpected(checked.error());
+    }
 
-        if (tail_ != nullptr && tail_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) && tail_->buf &&
-            slice.same_storage(tail_->buf) && tail_->buf.try_merge_adjacent(std::move(slice))) {
-            pool_->release(extent);
-        } else {
+    if (fin_acked_) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (fin_appended_ && (bytes > 0 || fin)) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    if (bytes > 0) {
+        const bool can_merge_tail =
+                tail_ != nullptr && tail_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) &&
+                static_cast<std::uint64_t>(tail_->offset) + tail_->buf.readable() == total_appended_bytes_ &&
+                tail_->buf && buf.same_storage(tail_->buf);
+        if (!can_merge_tail || !tail_->buf.try_merge_adjacent(std::move(buf))) {
+            mem::IoBufNode *extent = pool_->alloc();
+            if (extent == nullptr) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            extent->offset = total_appended_bytes_;
+            extent->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
             // try_merge_adjacent consumes its rvalue only on success; on the
-            // false path here slice is intact for the extent to take.
+            // false path here buf is intact for the extent to take.
             // NOLINTNEXTLINE(bugprone-use-after-move)
-            extent->buf = std::move(slice);
+            extent->buf = std::move(buf);
             extent->next = nullptr;
             if (tail_ != nullptr) {
                 tail_->next = extent;
@@ -96,6 +121,69 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append(const mem::IoBuf &
     }
 
     return bytes;
+}
+
+common::IoResult<std::size_t> QuicStreamSendQueue::try_append_bytes(const void *data, std::size_t len,
+                                                                    bool fin) noexcept {
+    if (len != 0 && data == nullptr) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    auto checked = check_append_preconditions(len);
+    if (!checked) {
+        return std::unexpected(checked.error());
+    }
+
+    if (fin_acked_) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (fin_appended_ && (len > 0 || fin)) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    if (len > 0) {
+        if (tail_ != nullptr && tail_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) &&
+            static_cast<std::uint64_t>(tail_->offset) + tail_->buf.readable() == total_appended_bytes_ && tail_->buf &&
+            tail_->buf.unique() && tail_->buf.writable() >= len) {
+            std::memcpy(tail_->buf.writable_data(), data, len);
+            tail_->buf.commit(len);
+        } else {
+            const std::size_t alloc_cap = fin ? len : std::max(len, kSmallWriteBufCapacity);
+            mem::IoBuf owned = mem::IoBuf::allocate(alloc_cap);
+            if (!owned) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            mem::IoBufNode *extent = pool_->alloc();
+            if (extent == nullptr) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            std::memcpy(owned.writable_data(), data, len);
+            owned.commit(len);
+            extent->offset = total_appended_bytes_;
+            extent->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
+            extent->buf = std::move(owned);
+            extent->next = nullptr;
+            if (tail_ != nullptr) {
+                tail_->next = extent;
+            } else {
+                head_ = extent;
+            }
+            tail_ = extent;
+            if (ready_head_ == nullptr) {
+                ready_head_ = extent;
+            }
+            ++active_extent_count_;
+        }
+
+        ready_bytes_ += len;
+        total_appended_bytes_ += len;
+    }
+
+    if (fin) {
+        fin_appended_ = true;
+        final_size_ = total_appended_bytes_;
+    }
+
+    return len;
 }
 
 common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufChain &chain,
@@ -128,7 +216,8 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufCh
         extent->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
         extent->next = nullptr;
 
-        if (tail_ != nullptr && tail_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) && tail_->buf &&
+        if (tail_ != nullptr && tail_->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) &&
+            static_cast<std::uint64_t>(tail_->offset) + tail_->buf.readable() == total_appended_bytes_ && tail_->buf &&
             extent->buf.same_storage(tail_->buf) && tail_->buf.try_merge_adjacent(std::move(extent->buf))) {
             pool_->release(extent);
         } else {
@@ -262,71 +351,85 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
         return result;
     }
 
-    const std::size_t data_len = cur->buf.readable();
+    const std::uint64_t start_offset = cur->offset;
     std::size_t base_hdr = 1 + quic_varint_len(stream_id);
-    if (cur->offset > 0) {
-        base_hdr += quic_varint_len(cur->offset);
+    if (start_offset > 0) {
+        base_hdr += quic_varint_len(start_offset);
+    }
+    if (base_hdr >= capacity) {
+        return result;
+    }
+
+    const std::size_t remaining = capacity - base_hdr;
+    // Coalesce contiguous Ready extents into a single STREAM frame up to the
+    // remaining packet capacity; mark_acked / mark_failed already support
+    // ranges spanning multiple extents.
+    std::size_t avail_data = 0;
+    std::uint64_t expected_offset = start_offset;
+    for (mem::IoBufNode *scan = cur; scan != nullptr &&
+                                     scan->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready) &&
+                                     scan->offset == expected_offset;) {
+        const std::size_t node_len = scan->buf.readable();
+        expected_offset += node_len;
+        if (node_len >= remaining - avail_data) {
+            avail_data = remaining;
+            break;
+        }
+        avail_data += node_len;
+        scan = scan->next;
     }
 
     bool use_len = false;
-    // Total under the if/else-if chain below: every path either assigns
-    // actual_data or returns, so no initializer is needed.
-    std::size_t actual_data;
-
-    if (base_hdr < capacity) {
-        const std::size_t remaining = capacity - base_hdr;
-        const std::size_t len_bytes = quic_varint_len(data_len);
-
-        if (len_bytes + data_len <= remaining) {
-            use_len = true;
-            actual_data = data_len;
-        } else if (data_len >= remaining) {
-            use_len = false;
-            actual_data = remaining;
-        } else if (remaining >= 2) {
-            use_len = true;
-            std::size_t max_data = remaining - 1;
-            for (int i = 0; i < 2; ++i) {
-                std::size_t revised = remaining - quic_varint_len(max_data);
-                if (revised == max_data) {
-                    break;
-                }
-                max_data = revised;
+    std::size_t actual_data = 0;
+    const std::size_t len_bytes = quic_varint_len(avail_data);
+    if (len_bytes + avail_data <= remaining) {
+        use_len = true;
+        actual_data = avail_data;
+    } else if (avail_data >= remaining) {
+        use_len = false;
+        actual_data = remaining;
+    } else if (remaining >= 2) {
+        use_len = true;
+        std::size_t max_data = remaining - 1;
+        for (int i = 0; i < 2; ++i) {
+            std::size_t revised = remaining - quic_varint_len(max_data);
+            if (revised == max_data) {
+                break;
             }
-            if (max_data == 0) {
-                return result;
-            }
-            actual_data = std::min(max_data, data_len);
-        } else {
+            max_data = revised;
+        }
+        if (max_data == 0) {
             return result;
         }
+        actual_data = std::min(max_data, avail_data);
     } else {
         return result;
     }
 
-    const bool encode_fin =
-            fin_appended_ && !fin_inflight_ && cur->offset <= final_size_ && actual_data == final_size_ - cur->offset;
-
-    if (actual_data < data_len) {
-        mem::IoBufNode *remainder = pool_->alloc();
-        if (remainder == nullptr) {
-            return std::unexpected(common::IoErr::NoMem);
+    // Check whether the final touched node needs splitting and pre-allocate
+    // the remainder node before mutating any state or writing output bytes.
+    mem::IoBufNode *remainder = nullptr;
+    {
+        std::size_t probe_left = actual_data;
+        for (mem::IoBufNode *probe = cur; probe != nullptr && probe_left > 0; probe = probe->next) {
+            const std::size_t node_len = probe->buf.readable();
+            if (node_len > probe_left) {
+                remainder = pool_->alloc();
+                if (remainder == nullptr) {
+                    return std::unexpected(common::IoErr::NoMem);
+                }
+                break;
+            }
+            probe_left -= node_len;
         }
-        remainder->offset = cur->offset + actual_data;
-        remainder->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
-        remainder->buf = cur->buf.retain_slice(actual_data, data_len - actual_data);
-        remainder->next = cur->next;
-        cur->buf = cur->buf.retain_slice(0, actual_data);
-        cur->next = remainder;
-        if (cur == tail_) {
-            tail_ = remainder;
-        }
-        ++active_extent_count_;
     }
+
+    const bool encode_fin =
+            fin_appended_ && !fin_inflight_ && start_offset <= final_size_ && actual_data == final_size_ - start_offset;
 
     QuicWriteCursor wc(dst, capacity);
     std::uint8_t type_byte = 0x08;
-    if (cur->offset > 0) {
+    if (start_offset > 0) {
         type_byte |= kStreamFrameOff;
     }
     if (use_len) {
@@ -338,33 +441,74 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
 
     auto r = wc.write_u8(type_byte);
     if (!r) {
+        if (remainder != nullptr) {
+            pool_->release(remainder);
+        }
         return std::unexpected(r.error());
     }
     r = quic_write_varint(wc, stream_id);
     if (!r) {
+        if (remainder != nullptr) {
+            pool_->release(remainder);
+        }
         return std::unexpected(r.error());
     }
-    if (cur->offset > 0) {
-        r = quic_write_varint(wc, cur->offset);
+    if (start_offset > 0) {
+        r = quic_write_varint(wc, start_offset);
         if (!r) {
+            if (remainder != nullptr) {
+                pool_->release(remainder);
+            }
             return std::unexpected(r.error());
         }
     }
     if (use_len) {
         r = quic_write_varint(wc, actual_data);
         if (!r) {
+            if (remainder != nullptr) {
+                pool_->release(remainder);
+            }
             return std::unexpected(r.error());
         }
     }
-    r = wc.write_bytes(cur->buf.readable_data(), actual_data);
-    if (!r) {
-        return std::unexpected(r.error());
-    }
 
-    cur->state = static_cast<std::uint8_t>(QuicSendExtentState::Inflight);
+    std::size_t bytes_left = actual_data;
+    mem::IoBufNode *walk = cur;
+    while (bytes_left > 0) {
+        FIBER_ASSERT(walk != nullptr && walk->state == static_cast<std::uint8_t>(QuicSendExtentState::Ready));
+        const std::size_t node_len = walk->buf.readable();
+        if (node_len <= bytes_left) {
+            r = wc.write_bytes(walk->buf.readable_data(), node_len);
+            FIBER_ASSERT(r.has_value());
+            walk->state = static_cast<std::uint8_t>(QuicSendExtentState::Inflight);
+            bytes_left -= node_len;
+            walk = walk->next;
+        } else {
+            FIBER_ASSERT(remainder != nullptr);
+            r = wc.write_bytes(walk->buf.readable_data(), bytes_left);
+            FIBER_ASSERT(r.has_value());
+            remainder->offset = walk->offset + bytes_left;
+            remainder->state = static_cast<std::uint8_t>(QuicSendExtentState::Ready);
+            remainder->buf = walk->buf.retain_slice(bytes_left, node_len - bytes_left);
+            remainder->next = walk->next;
+            walk->buf.uncommit(node_len - bytes_left);
+            walk->next = remainder;
+            if (walk == tail_) {
+                tail_ = remainder;
+            }
+            ++active_extent_count_;
+            walk->state = static_cast<std::uint8_t>(QuicSendExtentState::Inflight);
+            walk = remainder;
+            remainder = nullptr;
+            bytes_left = 0;
+        }
+    }
+    FIBER_ASSERT(remainder == nullptr);
+
     ready_bytes_ -= actual_data;
     inflight_bytes_ += actual_data;
 
+    ready_head_ = walk;
     while (ready_head_ != nullptr && ready_head_->state == static_cast<std::uint8_t>(QuicSendExtentState::Inflight)) {
         ready_head_ = ready_head_->next;
     }
@@ -373,7 +517,7 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
         fin_inflight_ = true;
     }
 
-    result.offset = static_cast<std::size_t>(cur->offset);
+    result.offset = static_cast<std::size_t>(start_offset);
     result.data_len = actual_data;
     result.encoded_len = wc.offset();
     result.has_length = use_len;

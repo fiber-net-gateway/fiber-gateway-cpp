@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include <fiber/common/IntrusiveList.h>
 
@@ -202,7 +203,10 @@ struct QuicPathChallengeFrame {
 };
 
 struct QuicInputFrame {
-    QuicInputFrame() noexcept : u{} {}
+    struct NoInit {};
+
+    QuicInputFrame() noexcept : u(NoInit{}) { std::memset(&u, 0, sizeof(u)); }
+    explicit QuicInputFrame(NoInit /*unused*/) noexcept : u(NoInit{}) {}
 
     QuicFrameType type = QuicFrameType::Padding;
     QuicEncryptionLevel level = QuicEncryptionLevel::Initial;
@@ -210,6 +214,7 @@ struct QuicInputFrame {
     QuicSlice data{};
 
     union Payload {
+        explicit Payload(NoInit /*unused*/) noexcept {}
         QuicPaddingFrame padding;
         QuicAckFrame ack;
         QuicCryptoFrame crypto;

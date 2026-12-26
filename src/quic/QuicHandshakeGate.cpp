@@ -27,10 +27,14 @@ public:
             mark_completed();
             return true;
         }
-        if (timed_out(std::chrono::steady_clock::now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return true;
+        if (has_timer()) {
+            event::EventLoop *loop = event::EventLoop::current_or_null();
+            FIBER_ASSERT(loop != nullptr);
+            if (timed_out(loop->now())) {
+                set_result(common::IoErr::TimedOut);
+                mark_completed();
+                return true;
+            }
         }
         return false;
     }

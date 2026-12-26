@@ -143,6 +143,7 @@ public:
          std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const void *buf, std::size_t len, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const mem::IoBuf &buf, bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBuf &&buf, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBufChain &chain) noexcept;
     [[nodiscard]] async::Task<common::IoResult<std::size_t>>
     write(const void *buf, std::size_t len, bool fin = false,

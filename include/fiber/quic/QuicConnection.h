@@ -697,6 +697,8 @@ public:
     [[nodiscard]] bool graceful_closing() const noexcept { return state_ == QuicConnectionState::GracefulClosing; }
     [[nodiscard]] QuicUdpEndpoint &endpoint() noexcept { return endpoint_; }
     [[nodiscard]] const QuicUdpEndpoint &endpoint() const noexcept { return endpoint_; }
+    [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
+    void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
     // Attached: indexed by the endpoint and serviced by its send scheduler.
     // Detached: closed and unindexed; nothing more is sent, but the object
     // stays alive -- and counted by the endpoint -- until its last lease drops.

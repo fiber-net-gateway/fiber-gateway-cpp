@@ -19,22 +19,12 @@ namespace fiber::quic {
 
 namespace {
 
-[[nodiscard]] bool ip_address_equal(const net::IpAddress &lhs, const net::IpAddress &rhs) noexcept {
-    if (lhs.family() != rhs.family()) {
-        return false;
-    }
-    if (lhs.is_v4()) {
-        return lhs.v4_bytes() == rhs.v4_bytes();
-    }
-    return lhs.scope_id() == rhs.scope_id() && lhs.v6_bytes() == rhs.v6_bytes();
-}
-
 [[nodiscard]] bool socket_address_equal(const net::SocketAddress &lhs, const net::SocketAddress &rhs) noexcept {
-    return lhs.port() == rhs.port() && ip_address_equal(lhs.ip(), rhs.ip());
+    return lhs.port() == rhs.port() && lhs.ip() == rhs.ip();
 }
 
 [[nodiscard]] bool same_peer_ip(const net::SocketAddress &lhs, const net::SocketAddress &rhs) noexcept {
-    return ip_address_equal(lhs.ip(), rhs.ip());
+    return lhs.ip() == rhs.ip();
 }
 
 [[nodiscard]] QuicTime max_validation_delay(QuicTime pto) noexcept { return std::max(pto, QuicTime{1000}); }
@@ -61,6 +51,10 @@ std::size_t QuicPathManager::count() const noexcept {
 }
 
 QuicPath *QuicPathManager::find(const net::SocketAddress &remote, const net::SocketAddress &local) noexcept {
+    if (active_ != nullptr && active_->allocated && socket_address_equal(active_->remote, remote) &&
+        socket_address_equal(active_->local, local)) [[likely]] {
+        return active_;
+    }
     for (QuicPath &path: paths_) {
         if (path.allocated && socket_address_equal(path.remote, remote) && socket_address_equal(path.local, local)) {
             return &path;
@@ -71,6 +65,10 @@ QuicPath *QuicPathManager::find(const net::SocketAddress &remote, const net::Soc
 
 const QuicPath *QuicPathManager::find(const net::SocketAddress &remote,
                                       const net::SocketAddress &local) const noexcept {
+    if (active_ != nullptr && active_->allocated && socket_address_equal(active_->remote, remote) &&
+        socket_address_equal(active_->local, local)) [[likely]] {
+        return active_;
+    }
     for (const QuicPath &path: paths_) {
         if (path.allocated && socket_address_equal(path.remote, remote) && socket_address_equal(path.local, local)) {
             return &path;

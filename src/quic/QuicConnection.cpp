@@ -1904,20 +1904,14 @@ common::IoResult<QuicStream *> QuicConnection::attach_stream(QuicStream::Lease &
     if (lease->attached_to_connection() || lease->stream_id_assigned()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (streams_.find(stream_id) != nullptr) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    if (!streams_.reserve_for_insert()) {
-        return std::unexpected(common::IoErr::NoMem);
+    auto slot = streams_.prepare_insert_slot(stream_id);
+    if (!slot) {
+        return std::unexpected(slot.error());
     }
 
     QuicStream *stream = lease.get();
     stream->assign_conn_ctx(*this, stream_id, recv_options, local_initiated, early_data_mode);
-
-    if (!streams_.insert(std::move(lease))) {
-        stream->detach_from_connection();
-        return std::unexpected(common::IoErr::Invalid);
-    }
+    streams_.commit_insert_slot(*slot, std::move(lease));
     // Deliberately silent. Both callers still have bookkeeping to finish that an
     // on_capacity_change observer reads -- the local stream id counter here, the
     // peer's attach hook there -- so each notifies once it is done.
@@ -2030,6 +2024,14 @@ common::IoResult<void> QuicConnection::record_peer_stream_id(std::uint64_t strea
     return {};
 }
 
+mem::IoBuf QuicConnection::acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept {
+    return endpoint_.acquire_rx_plaintext_buf(min_capacity);
+}
+
+void QuicConnection::return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept {
+    endpoint_.return_rx_plaintext_buf(std::move(buf));
+}
+
 QuicStream *QuicConnection::find_stream(std::uint64_t stream_id) noexcept { return streams_.find(stream_id); }
 
 const QuicStream *QuicConnection::find_stream(std::uint64_t stream_id) const noexcept {
@@ -2120,32 +2122,36 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
         return std::unexpected(common::IoErr::Busy);
     }
 
-    if (find_stream(frame.stream_id) == nullptr && is_gone_peer_stream(frame.stream_id)) {
-        return {};
-    }
+    QuicStream *stream = find_stream(frame.stream_id);
+    if (stream == nullptr) {
+        if (is_gone_peer_stream(frame.stream_id)) {
+            return {};
+        }
 
-    // RFC 9000 §4.6: a stream ID at or beyond the advertised max_streams is a
-    // STREAM_LIMIT_ERROR. The concurrent-active-stream window is a separate,
-    // non-fatal gate handled by get_or_create_peer_stream (returns Busy) and is
-    // NOT closed here.
-    if (find_stream(frame.stream_id) == nullptr && peer_stream_exceeds_advertised_limit(frame.stream_id)) {
-        close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::Stream));
-        return std::unexpected(common::IoErr::Busy);
-    }
+        // RFC 9000 §4.6: a stream ID at or beyond the advertised max_streams is a
+        // STREAM_LIMIT_ERROR. The concurrent-active-stream window is a separate,
+        // non-fatal gate handled by get_or_create_peer_stream (returns Busy) and is
+        // NOT closed here.
+        if (peer_stream_exceeds_advertised_limit(frame.stream_id)) {
+            close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::Stream));
+            return std::unexpected(common::IoErr::Busy);
+        }
 
-    auto stream = get_or_create_peer_stream(frame.stream_id);
-    if (!stream) {
-        return std::unexpected(stream.error());
-    }
-    if (*stream == nullptr) {
-        return {}; // rejected at attach: drop the data like any gone stream's
+        auto created = get_or_create_peer_stream(frame.stream_id);
+        if (!created) {
+            return std::unexpected(created.error());
+        }
+        if (*created == nullptr) {
+            return {}; // rejected at attach: drop the data like any gone stream's
+        }
+        stream = *created;
     }
 
     const std::size_t data_len = data.readable();
     if (frame.offset > std::numeric_limits<std::uint64_t>::max() - data_len) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    const std::uint64_t old_end = (*stream)->recv_queue_.received_end_offset();
+    const std::uint64_t old_end = stream->recv_queue_.received_end_offset();
     const std::uint64_t frame_end = frame.offset + data_len;
     const std::uint64_t pending_delta = frame_end > old_end ? frame_end - old_end : 0;
 
@@ -2161,41 +2167,41 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
     // Per-stream flow control (max_stream_data). nginx gates this on
     // recv_state == RECV (final size not yet known); once the final size is
     // known, data beyond it is a FINAL_SIZE_ERROR, handled below.
-    if (!(*stream)->has_final_size() && frame_end > (*stream)->recv_queue_.max_stream_data()) {
+    if (!stream->has_final_size() && frame_end > stream->recv_queue_.max_stream_data()) {
         close(QuicErrorCode::FlowControlError, static_cast<std::uint64_t>(QuicFrameType::Stream));
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
 
     // FINAL_SIZE_ERROR: data extends beyond an already-known final size
     // (set by a prior FIN or RESET_STREAM).
-    if ((*stream)->has_final_size() && frame_end > (*stream)->final_size()) {
+    if (stream->has_final_size() && frame_end > stream->final_size()) {
         close(QuicErrorCode::FinalSizeError, static_cast<std::uint64_t>(QuicFrameType::Stream));
         return std::unexpected(common::IoErr::Invalid);
     }
 
     if (frame.fin) {
         // FIN final size conflicts with a previously-known final size.
-        if ((*stream)->has_final_size() && (*stream)->final_size() != frame_end) {
+        if (stream->has_final_size() && stream->final_size() != frame_end) {
             close(QuicErrorCode::FinalSizeError, static_cast<std::uint64_t>(QuicFrameType::Stream));
             return std::unexpected(common::IoErr::Invalid);
         }
         // FIN final size is smaller than data already received on the stream
         // (recv_last > last in nginx).
-        if ((*stream)->recv_queue_.received_end_offset() > frame_end) {
+        if (stream->recv_queue_.received_end_offset() > frame_end) {
             close(QuicErrorCode::FinalSizeError, static_cast<std::uint64_t>(QuicFrameType::Stream));
             return std::unexpected(common::IoErr::Invalid);
         }
     }
 
-    auto received = (*stream)->on_stream_data_recv(std::move(data), frame.offset, frame.fin);
+    auto received = stream->on_stream_data_recv(std::move(data), frame.offset, frame.fin);
     if (!received) {
         return std::unexpected(received.error());
     }
     commit_recv_data_delta(*received);
-    if ((*stream)->recv_queue_.stop_sending() || (*stream)->recv_queue_.reset_received()) {
-        (*stream)->sync_conn_recv_data_consumed((*stream)->recv_queue_.received_end_offset());
+    if (stream->recv_queue_.stop_sending() || stream->recv_queue_.reset_received()) {
+        stream->sync_conn_recv_data_consumed(stream->recv_queue_.received_end_offset());
     }
-    try_release_stream(**stream);
+    try_release_stream(*stream);
     return {};
 }
 
@@ -2209,24 +2215,28 @@ common::IoResult<void> QuicConnection::recv_reset_stream_frame(const QuicResetSt
         return std::unexpected(common::IoErr::Busy);
     }
 
-    if (find_stream(frame.id) == nullptr && is_gone_peer_stream(frame.id)) {
-        return {};
+    QuicStream *stream = find_stream(frame.id);
+    if (stream == nullptr) {
+        if (is_gone_peer_stream(frame.id)) {
+            return {};
+        }
+
+        if (peer_stream_exceeds_advertised_limit(frame.id)) {
+            close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
+            return std::unexpected(common::IoErr::Busy);
+        }
+
+        auto created = get_or_create_peer_stream(frame.id);
+        if (!created) {
+            return std::unexpected(created.error());
+        }
+        if (*created == nullptr) {
+            return {}; // rejected at attach: a gone stream
+        }
+        stream = *created;
     }
 
-    if (find_stream(frame.id) == nullptr && peer_stream_exceeds_advertised_limit(frame.id)) {
-        close(QuicErrorCode::StreamLimitError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
-        return std::unexpected(common::IoErr::Busy);
-    }
-
-    auto stream = get_or_create_peer_stream(frame.id);
-    if (!stream) {
-        return std::unexpected(stream.error());
-    }
-    if (*stream == nullptr) {
-        return {}; // rejected at attach: a gone stream
-    }
-
-    const std::uint64_t old_end = (*stream)->recv_queue_.received_end_offset();
+    const std::uint64_t old_end = stream->recv_queue_.received_end_offset();
     // FINAL_SIZE_ERROR: reset final size is smaller than data already received
     // (recv_last > final_size in nginx). Checked before the connection-flow
     // delta to avoid underflow in the subtraction below.
@@ -2244,18 +2254,18 @@ common::IoResult<void> QuicConnection::recv_reset_stream_frame(const QuicResetSt
     }
     // FINAL_SIZE_ERROR: reset final size conflicts with a previously-known
     // final size (recv_final_size != final_size in nginx).
-    if ((*stream)->has_final_size() && (*stream)->final_size() != frame.final_size) {
+    if (stream->has_final_size() && stream->final_size() != frame.final_size) {
         close(QuicErrorCode::FinalSizeError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto reset = (*stream)->on_remote_reset(frame.error_code, frame.final_size);
+    auto reset = stream->on_remote_reset(frame.error_code, frame.final_size);
     if (!reset) {
         return std::unexpected(reset.error());
     }
     commit_recv_data_delta(*reset);
-    (*stream)->sync_conn_recv_data_consumed((*stream)->recv_queue_.received_end_offset());
-    try_release_stream(**stream);
+    stream->sync_conn_recv_data_consumed(stream->recv_queue_.received_end_offset());
+    try_release_stream(*stream);
     return {};
 }
 

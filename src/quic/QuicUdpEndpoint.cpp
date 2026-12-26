@@ -603,6 +603,7 @@ void QuicUdpEndpoint::reset_init_state() noexcept {
     recv_pending_count_ = 0;
     send_plaintext_buffer_.reset();
     send_buffer_.reset();
+    rx_plaintext_buf_ = {};
     active_connection_count_ = 0;
     dropped_datagram_count_ = 0;
     version_negotiation_sent_count_ = 0;
@@ -704,6 +705,7 @@ void QuicUdpEndpoint::close() noexcept {
         recv_pending_count_ = 0;
         send_plaintext_buffer_.reset();
         send_buffer_.reset();
+        rx_plaintext_buf_ = {};
     }
     output_frame_pool_.trim_empty();
     // RWFd readiness dispatch still refers to the UdpSocket after invoking a
@@ -1849,6 +1851,30 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
     return connection;
 }
 
+mem::IoBuf QuicUdpEndpoint::acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept {
+    if (min_capacity == 0) {
+        return {};
+    }
+    if (rx_plaintext_buf_ && rx_plaintext_buf_.unique() && rx_plaintext_buf_.storage_trackable() &&
+        rx_plaintext_buf_.capacity() >= min_capacity) {
+        mem::IoBuf buf = std::move(rx_plaintext_buf_);
+        buf.reset();
+        return buf;
+    }
+    return mem::IoBuf::allocate_trackable(min_capacity);
+}
+
+void QuicUdpEndpoint::return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept {
+    constexpr std::size_t kMaxReuseCapacity = 4096;
+    if (!buf || !buf.unique() || !buf.storage_trackable() || buf.capacity() > kMaxReuseCapacity) {
+        return;
+    }
+    if (!rx_plaintext_buf_ || buf.capacity() > rx_plaintext_buf_.capacity()) {
+        buf.reset();
+        rx_plaintext_buf_ = std::move(buf);
+    }
+}
+
 common::IoResult<QuicUdpReceiveResult>
 QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult recv,
                                   std::chrono::steady_clock::time_point now) noexcept {
@@ -1856,10 +1882,11 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
         ++dropped_datagram_count_;
         return std::unexpected(recv.truncated ? common::IoErr::MessageTooLarge : common::IoErr::Invalid);
     }
-    auto packet = quic_parse_packet_header(data, recv.size, static_cast<std::uint8_t>(kQuicConnectionIdLength));
-    if (!packet) {
+    QuicPacketHeader packet{};
+    auto parsed = quic_parse_packet_header(data, recv.size, static_cast<std::uint8_t>(kQuicConnectionIdLength), packet);
+    if (!parsed) {
         ++dropped_datagram_count_;
-        return std::unexpected(packet.error());
+        return std::unexpected(parsed.error());
     }
 
     QuicReceivedDatagram datagram{};
@@ -1870,10 +1897,10 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
     datagram.ecn = recv.ecn;
     datagram.received_at = now;
 
-    QuicConnection *connection = find_connection(packet->dcid);
+    QuicConnection *connection = find_connection(packet.dcid);
     bool created = false;
     if (connection == nullptr) {
-        if (!packet->long_header && handle_peer_stateless_reset(data, recv.size)) {
+        if (!packet.long_header && handle_peer_stateless_reset(data, recv.size)) {
             return std::unexpected(common::IoErr::WouldBlock);
         }
         if (!server_admission_enabled_) {
@@ -1886,15 +1913,15 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
         // the dead connection down instead of waiting for a timeout. Long
         // headers (Initial/Handshake/0-RTT/Retry/VN) are NOT reset triggers and
         // keep their existing handling below.
-        if (!packet->long_header) {
-            if (packet->packet_len > kQuicStatelessResetMinTriggerSize) {
+        if (!packet.long_header) {
+            if (packet.packet_len > kQuicStatelessResetMinTriggerSize) {
                 if (!allow_stateless_response(QuicStatelessResponseKind::StatelessReset, datagram.peer, now)) {
                     ++dropped_datagram_count_;
                     ++rate_limited_stateless_response_count_;
                     return std::unexpected(common::IoErr::Invalid);
                 }
                 std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
-                auto sent = send_stateless_reset(*packet, out.data(), out.size(), datagram);
+                auto sent = send_stateless_reset(packet, out.data(), out.size(), datagram);
                 if (!sent) {
                     ++dropped_datagram_count_;
                     return std::unexpected(sent.error());
@@ -1918,8 +1945,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             }
             return false;
         };
-        if (packet->type == QuicPacketType::UnsupportedVersion ||
-            (packet->type == QuicPacketType::Initial && !version_offered(packet->version))) {
+        if (packet.type == QuicPacketType::UnsupportedVersion ||
+            (packet.type == QuicPacketType::Initial && !version_offered(packet.version))) {
             // RFC 9000 §5.2.2: an unsupported-version datagram that is too
             // small to initiate a connection in any supported version MUST be
             // dropped; the minimum Initial datagram size is 1200 bytes.
@@ -1936,8 +1963,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             response.long_header = true;
             response.type = QuicPacketType::VersionNegotiation;
             response.flags = kPacketFlagLong | kPacketFlagFixed;
-            response.dcid = packet->scid;
-            response.scid = packet->dcid;
+            response.dcid = packet.scid;
+            response.scid = packet.dcid;
 
             // RFC 9000 §6.3: a server MAY append a reserved 0x?a?a?a?a
             // version to exercise the client's discard logic; it is never
@@ -1965,13 +1992,13 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             ++version_negotiation_sent_count_;
             return std::unexpected(common::IoErr::WouldBlock);
         }
-        if (!packet->long_header || packet->type != QuicPacketType::Initial || !version_offered(packet->version) ||
+        if (!packet.long_header || packet.type != QuicPacketType::Initial || !version_offered(packet.version) ||
             recv.size < kMinInitialDatagramSize) {
             ++dropped_datagram_count_;
             return std::unexpected(common::IoErr::Invalid);
         }
 
-        auto validation = validate_initial_address(*packet, datagram);
+        auto validation = validate_initial_address(packet, datagram);
         if (!validation) {
             ++dropped_datagram_count_;
             return std::unexpected(validation.error());
@@ -1991,8 +2018,8 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
                     ++dropped_datagram_count_;
                     return std::unexpected(generated.error());
                 }
-                if (compare_dcid_key(*generated, packet->dcid) != 0 &&
-                    compare_dcid_key(*generated, packet->scid) != 0 && find_connection(*generated) == nullptr) {
+                if (compare_dcid_key(*generated, packet.dcid) != 0 && compare_dcid_key(*generated, packet.scid) != 0 &&
+                    find_connection(*generated) == nullptr) {
                     retry_scid = *generated;
                     generated_unique_cid = true;
                     break;
@@ -2006,7 +2033,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             const std::uint64_t expires =
                     quic_unix_seconds_now() + static_cast<std::uint64_t>(server_options_.retry_token_lifetime.count());
             auto token = quic_create_address_token(server_options_.address_validation_key, datagram.peer, expires,
-                                                   QuicAddressTokenKind::Retry, packet->version, &packet->dcid);
+                                                   QuicAddressTokenKind::Retry, packet.version, &packet.dcid);
             if (!token) {
                 ++dropped_datagram_count_;
                 return std::unexpected(token.error());
@@ -2014,7 +2041,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
 
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicWriteCursor writer(out.data(), out.size());
-            auto written = encode_retry_packet(*packet, retry_scid, *token, writer);
+            auto written = encode_retry_packet(packet, retry_scid, *token, writer);
             if (!written) {
                 ++dropped_datagram_count_;
                 return std::unexpected(written.error());
@@ -2036,7 +2063,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             std::array<std::uint8_t, kQuicStatelessResponseBufferSize> out{};
             QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(),
                                           .capacity = kQuicUdpPlaintextBufferSize};
-            auto written = encode_invalid_token_close_packet(*packet, validation->close_reason, out.data(), out.size(),
+            auto written = encode_invalid_token_close_packet(packet, validation->close_reason, out.data(), out.size(),
                                                              plaintext);
             if (!written) {
                 ++dropped_datagram_count_;
@@ -2050,7 +2077,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             return std::unexpected(common::IoErr::WouldBlock);
         }
 
-        auto created_connection = create_connection(*packet, datagram, *validation);
+        auto created_connection = create_connection(packet, datagram, *validation);
         if (!created_connection) {
             ++dropped_datagram_count_;
             return std::unexpected(created_connection.error());
@@ -2059,9 +2086,9 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
         created = true;
     }
 
-    if (!created && connection->role() == QuicConnectionRole::Client && packet->long_header) {
-        if (packet->type == QuicPacketType::Retry) {
-            auto accepted = connection->handle_retry(*packet, datagram);
+    if (!created && connection->role() == QuicConnectionRole::Client && packet.long_header) {
+        if (packet.type == QuicPacketType::Retry) {
+            auto accepted = connection->handle_retry(packet, datagram);
             if (!accepted) {
                 connection->fail_client_connect(accepted.error());
                 ++dropped_datagram_count_;
@@ -2078,15 +2105,15 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
             out.packet.send_output = true;
             return out;
         }
-        if (packet->type == QuicPacketType::VersionNegotiation) {
+        if (packet.type == QuicPacketType::VersionNegotiation) {
             ++version_negotiation_received_count_;
-            (void) connection->handle_version_negotiation(*packet);
+            (void) connection->handle_version_negotiation(packet);
             return std::unexpected(common::IoErr::WouldBlock);
         }
     }
 
     auto result =
-            quic_process_datagram(*connection, datagram, *packet, static_cast<std::uint8_t>(kQuicConnectionIdLength));
+            quic_process_datagram(*connection, datagram, packet, static_cast<std::uint8_t>(kQuicConnectionIdLength));
     if (!result) {
         ++dropped_datagram_count_;
         if (created) {
@@ -2244,7 +2271,12 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
             min_packet_len = source->min_packet_len;
         }
 
+        const std::size_t min_payload = std::max(quic_packet_payload_capacity(header, min_packet_len),
+                                                 static_cast<std::size_t>(4U - header.pn_len));
         const std::size_t max_payload = quic_packet_payload_capacity(header, allowed);
+        if (max_payload == 0 || min_payload > max_payload) {
+            continue;
+        }
 
         // Coalesce the path's pending control frames into this one packet
         // instead of spending a datagram per frame. This is a correctness
@@ -2260,6 +2292,8 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         // front frame already fixed.
         QuicOutputFrameList coalesced{};
         std::size_t frames_len = 0;
+        std::size_t frame_count = 0;
+        bool ack_eliciting = false;
         bool payload_has_padding = false;
         while (!candidate.pending_frames.empty()) {
             QuicOutputFrame *next = candidate.pending_frames.front();
@@ -2277,6 +2311,8 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
                 break;
             }
             frames_len += *next_len;
+            ++frame_count;
+            ack_eliciting = ack_eliciting || quic_output_frame_ack_eliciting(next->type);
             payload_has_padding = payload_has_padding || next->type == QuicFrameType::Padding;
             coalesced.push_back(*candidate.pending_frames.pop_front());
         }
@@ -2300,16 +2336,27 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         datagram.path = &candidate;
         datagram.mtu_probe = source->mtu_probe;
 
-        QuicPacketEncodeSpec spec{};
-        spec.level = QuicEncryptionLevel::Application;
-        spec.dcid = candidate.remote_connection_id;
-        spec.scid = connection.local_connection_id();
-        spec.frame_queue = &coalesced;
-        spec.min_packet_len = min_packet_len;
-        spec.max_packet_len = allowed;
+        // 1-RTT short header length is fixed; encode frames directly into the
+        // datagram tail and AEAD-seal in place without touching send_plaintext_buffer_.
+        const std::size_t short_header_len = 1 + header.dcid.size() + header.pn_len;
+        std::uint8_t *packet_payload = datagram.data + short_header_len;
+        QuicWriteCursor payload_writer(packet_payload, max_payload);
+        for (QuicOutputFrame *frame = coalesced.front(); frame != nullptr; frame = coalesced.next_of(*frame)) {
+            auto written = quic_create_output_frame(&payload_writer, *frame);
+            if (!written) {
+                while (!coalesced.empty()) {
+                    candidate.pending_frames.push_front(*coalesced.pop_back());
+                }
+                datagram = QuicSendDatagram{};
+                datagram.data = data;
+                datagram.capacity = capacity;
+                return std::unexpected(written.error());
+            }
+        }
 
-        QuicPacketPlaintext plaintext{.data = send_plaintext_buffer_.get(), .capacity = kQuicUdpPlaintextBufferSize};
-        auto encoded = quic_encode_packet(connection, spec, plaintext, datagram.data, datagram.capacity);
+        auto encoded = quic_seal_prepared_packet(connection, space, header, datagram.data, datagram.capacity,
+                                                 packet_payload, payload_writer.offset(), min_payload, max_payload,
+                                                 frame_count, ack_eliciting);
         if (!encoded) {
             while (!coalesced.empty()) {
                 candidate.pending_frames.push_front(*coalesced.pop_back());
@@ -2511,14 +2558,22 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
         const std::size_t min_payload = std::max(quic_packet_payload_capacity(header, min_packet_len),
                                                  static_cast<std::size_t>(4U - header.pn_len));
         const std::size_t max_payload = quic_packet_payload_capacity(header, max_packet_len);
-        if (min_payload > max_payload) {
+        if (max_payload == 0 || min_payload > max_payload) {
             continue;
         }
-        std::uint8_t *packet_payload = send_plaintext_buffer_.get();
-        constexpr std::size_t packet_payload_cap = kQuicUdpPlaintextBufferSize;
-        if (packet_payload == nullptr || max_payload > packet_payload_cap) {
-            rollback_encoded();
-            return std::unexpected(common::IoErr::NoMem);
+        std::uint8_t *const packet_out = datagram.data + datagram.length;
+        std::uint8_t *packet_payload = nullptr;
+        if (!header.long_header) {
+            // 1-RTT short header length is fixed before frame encoding; write
+            // frames directly into the datagram buffer and AEAD-seal in place.
+            const std::size_t short_header_len = 1 + header.dcid.size() + header.pn_len;
+            packet_payload = packet_out + short_header_len;
+        } else {
+            packet_payload = send_plaintext_buffer_.get();
+            if (packet_payload == nullptr || max_payload > kQuicUdpPlaintextBufferSize) {
+                rollback_encoded();
+                return std::unexpected(common::IoErr::NoMem);
+            }
         }
 
         const bool ack_only = build_state.congestion.in_flight >= build_state.congestion.window;
@@ -2683,24 +2738,9 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
             continue;
         }
 
-        QuicPacketEncodeSpec spec{};
-        spec.level = level;
-        spec.dcid = path->remote_connection_id;
-        spec.scid = connection.local_connection_id();
-        if (connection.role() == QuicConnectionRole::Client && level == QuicEncryptionLevel::Initial) {
-            const mem::IoBuf &token = connection.initial_token();
-            spec.token = {.data = token.readable_data(), .len = token.readable()};
-        }
-        spec.payload = packet_payload;
-        spec.payload_len = payload_len;
-        spec.payload_frame_count = frame_count;
-        spec.payload_ack_eliciting = payload_ack_eliciting;
-        spec.min_packet_len = min_packet_len;
-        spec.max_packet_len = max_packet_len;
-
-        QuicPacketPlaintext plaintext{.data = packet_payload, .capacity = packet_payload_cap};
-        auto encoded = quic_encode_packet(connection, spec, plaintext, datagram.data + datagram.length,
-                                          datagram.capacity - datagram.length);
+        auto encoded =
+                quic_seal_prepared_packet(connection, space, header, packet_out, max_packet_len, packet_payload,
+                                          payload_len, min_payload, max_payload, frame_count, payload_ack_eliciting);
         if (!encoded) {
             rollback_packet_record(connection, space, packet);
             if (encoded.error() == common::IoErr::NotFound) {

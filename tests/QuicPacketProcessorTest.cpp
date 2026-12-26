@@ -1287,3 +1287,115 @@ TEST(QuicPacketProcessorTest, CoalescedSecondPacketNonFatalErrorPreservesFirstPa
         EXPECT_TRUE(result->ack_eliciting);
     });
 }
+
+TEST(QuicPacketProcessorTest, ReusesRxPlaintextBufferAcrossControlPacketsAndMovesSingleStreamFrame) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        const auto client_cid = cid_from_hex("7172737475767778");
+        const auto server_cid = cid_from_hex("8182838485868788");
+        constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
+        std::array<std::uint8_t, 32> secret{};
+        secret.fill(0x5a);
+
+        fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
+        client_options.role = fiber::quic::QuicConnectionRole::Client;
+        client_options.local_addr = loopback(4433);
+        client_options.remote_addr = loopback(8443);
+        client_options.local_connection_id = client_cid;
+        client_options.remote_connection_id = server_cid;
+        client_options.original_destination_connection_id = server_cid;
+        fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
+        ASSERT_TRUE(client.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32));
+        ASSERT_TRUE(client.mark_established().has_value());
+        client.confirm_handshake();
+
+        struct StreamFactory {
+            static fiber::quic::QuicStream::Lease create(void * /*owner*/, std::uint64_t /*stream_id*/) noexcept {
+                return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(
+                        nullptr, [](void * /*owner*/, fiber::quic::QuicStream &s) noexcept { delete &s; }));
+            }
+        };
+
+        fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
+        server_options.role = fiber::quic::QuicConnectionRole::Server;
+        server_options.local_addr = loopback(8443);
+        server_options.remote_addr = loopback(4433);
+        server_options.local_connection_id = server_cid;
+        server_options.remote_connection_id = client_cid;
+        server_options.original_destination_connection_id = server_cid;
+        server_options.initial_path_validated = true;
+        server_options.ops.create_stream = &StreamFactory::create;
+        fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
+        ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                     secret.data(), 32));
+        ASSERT_TRUE(server.mark_established().has_value());
+        server.confirm_handshake();
+
+        // Two consecutive 1-RTT PING packets: the second reuses the recycled RX plaintext buffer.
+        fiber::quic::QuicOutputFrame ping{};
+        ping.type = fiber::quic::QuicFrameType::Ping;
+        std::array<std::uint8_t, 256> datagram{};
+        std::array<std::uint8_t, 256> plaintext{};
+        fiber::quic::QuicPacketEncodeSpec ping_spec{};
+        ping_spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        ping_spec.dcid = server_cid;
+        ping_spec.frames = &ping;
+        ping_spec.frame_count = 1;
+
+        auto enc1 = fiber::quic::quic_encode_packet(client, ping_spec,
+                                                    {.data = plaintext.data(), .capacity = plaintext.size()},
+                                                    datagram.data(), datagram.size());
+        ASSERT_TRUE(enc1.has_value());
+        auto r1 = fiber::quic::quic_process_datagram(server, received_datagram(datagram.data(), enc1->packet_len),
+                                                     static_cast<std::uint8_t>(server_cid.size()));
+        ASSERT_TRUE(r1.has_value());
+
+        fiber::mem::IoBuf recycled = server.acquire_rx_plaintext_buf(1);
+        ASSERT_TRUE(recycled);
+        const std::uint8_t *cached_ptr = recycled.data();
+        server.return_rx_plaintext_buf(std::move(recycled));
+
+        auto enc2 = fiber::quic::quic_encode_packet(client, ping_spec,
+                                                    {.data = plaintext.data(), .capacity = plaintext.size()},
+                                                    datagram.data(), datagram.size());
+        ASSERT_TRUE(enc2.has_value());
+        auto r2 = fiber::quic::quic_process_datagram(server, received_datagram(datagram.data(), enc2->packet_len),
+                                                     static_cast<std::uint8_t>(server_cid.size()));
+        ASSERT_TRUE(r2.has_value());
+
+        fiber::mem::IoBuf after_second = server.acquire_rx_plaintext_buf(1);
+        ASSERT_TRUE(after_second);
+        EXPECT_EQ(after_second.data(), cached_ptr);
+        server.return_rx_plaintext_buf(std::move(after_second));
+
+        // Single-STREAM 1-RTT packet moves decoded payload directly into the stream (refcount stays 1).
+        constexpr std::uint8_t kStreamFrame[] = {0x08, 0x00, 'h', 'e', 'l', 'l', 'o'};
+        fiber::quic::QuicPacketEncodeSpec stream_spec{};
+        stream_spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        stream_spec.dcid = server_cid;
+        stream_spec.payload = kStreamFrame;
+        stream_spec.payload_len = sizeof(kStreamFrame);
+        stream_spec.payload_frame_count = 1;
+        stream_spec.payload_ack_eliciting = true;
+
+        auto enc_stream = fiber::quic::quic_encode_packet(client, stream_spec,
+                                                          {.data = plaintext.data(), .capacity = plaintext.size()},
+                                                          datagram.data(), datagram.size());
+        ASSERT_TRUE(enc_stream.has_value());
+        auto r3 = fiber::quic::quic_process_datagram(server, received_datagram(datagram.data(), enc_stream->packet_len),
+                                                     static_cast<std::uint8_t>(server_cid.size()));
+        ASSERT_TRUE(r3.has_value());
+
+        fiber::quic::QuicStream *stream = server.find_stream(0);
+        ASSERT_NE(stream, nullptr);
+        fiber::mem::IoBufChain read_out;
+        auto n = stream->try_read(16, read_out);
+        ASSERT_TRUE(n.has_value());
+        EXPECT_EQ(*n, 5U);
+        ASSERT_NE(read_out.front(), nullptr);
+        EXPECT_TRUE(read_out.front()->unique());
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(read_out.front()->readable_data()),
+                                   read_out.front()->readable()),
+                  "hello");
+    });
+}

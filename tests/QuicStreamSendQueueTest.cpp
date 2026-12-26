@@ -333,9 +333,9 @@ TEST(QuicStreamSendQueueTest, MarkAckedPreservesReadyHeadAcrossInterleavedExtent
         ASSERT_TRUE(queue.try_append(iobuf_of("dd")).has_value());
 
         std::array<std::uint8_t, 64> out{};
-        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
-        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
-        auto f3 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 4);
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
+        auto f3 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 5);
         ASSERT_TRUE(f1.has_value() && f2.has_value() && f3.has_value());
 
         // Inflight[0..2] -> Ready[2..4] -> Inflight[4..6] -> Ready[6..8]
@@ -358,5 +358,108 @@ TEST(QuicStreamSendQueueTest, MarkAckedPreservesReadyHeadAcrossInterleavedExtent
         EXPECT_EQ(next1->data_len, 2U);
         EXPECT_EQ(next2->offset, 6U);
         EXPECT_EQ(next2->data_len, 2U);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, CoalescesContiguousReadyExtentsAndSplitsFinalExtent) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+        ASSERT_TRUE(queue.try_append(iobuf_of("ab")).has_value());
+        ASSERT_TRUE(queue.try_append(iobuf_of("cd")).has_value());
+        ASSERT_TRUE(queue.try_append(iobuf_of("efgh"), true).has_value());
+        ASSERT_EQ(queue.active_extent_count(), 3U);
+
+        // Capacity 8 at offset 0: type(1) + sid(1) + 6 bytes (no LEN) spans "ab"+"cd"+"ef".
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 8);
+        ASSERT_TRUE(f1.has_value());
+        ASSERT_TRUE(f1->encoded);
+        EXPECT_EQ(f1->offset, 0U);
+        EXPECT_EQ(f1->data_len, 6U);
+        EXPECT_FALSE(f1->fin);
+        EXPECT_FALSE(f1->has_length);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(out.data() + 2), 6), "abcdef");
+        EXPECT_EQ(queue.inflight_bytes(), 6U);
+        EXPECT_EQ(queue.ready_bytes(), 2U);
+
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(f2.has_value());
+        ASSERT_TRUE(f2->encoded);
+        EXPECT_EQ(f2->offset, 6U);
+        EXPECT_EQ(f2->data_len, 2U);
+        EXPECT_TRUE(f2->fin);
+
+        // Failing f1 must restore all 3 coalesced extents to Ready and allow re-encoding.
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, f1->offset, f1->data_len, f1->fin)
+                            .has_value());
+        EXPECT_EQ(queue.ready_bytes(), 6U);
+        EXPECT_EQ(queue.inflight_bytes(), 2U);
+
+        auto retry = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(retry.has_value());
+        ASSERT_TRUE(retry->encoded);
+        EXPECT_EQ(retry->offset, 0U);
+        EXPECT_EQ(retry->data_len, 6U);
+        EXPECT_FALSE(retry->fin);
+
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_acked(queue, retry->offset, retry->data_len,
+                                                                           retry->fin)
+                            .has_value());
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_acked(queue, f2->offset, f2->data_len, f2->fin)
+                            .has_value());
+        EXPECT_TRUE(queue.empty());
+        EXPECT_EQ(queue.active_extent_count(), 0U);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, TryAppendBytesCoalescesIntoUniqueTailAndPreservesOffsetAfterGapAck) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool);
+
+        ASSERT_TRUE(queue.try_append_bytes("hel", 3).has_value());
+        ASSERT_TRUE(queue.try_append_bytes("lo ", 3).has_value());
+        ASSERT_TRUE(queue.try_append_bytes("world", 5).has_value());
+        EXPECT_EQ(queue.active_extent_count(), 1U);
+        EXPECT_EQ(queue.ready_bytes(), 11U);
+
+        // Split [0..4] and [4..11], ACK [4..11] and fail [0..4] so tail_ ends at 4 while total_appended_bytes_ == 11.
+        std::array<std::uint8_t, 64> out{};
+        auto f1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), 6);
+        ASSERT_TRUE(f1.has_value() && f1->encoded && f1->data_len == 4U);
+        auto f2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(f2.has_value() && f2->encoded && f2->offset == 4U && f2->data_len == 7U);
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_acked(queue, 4, 7, false).has_value());
+        ASSERT_TRUE(fiber::quic::QuicStreamSendQueueTestAccess::mark_failed(queue, 0, 4, false).has_value());
+        ASSERT_EQ(queue.active_extent_count(), 1U);
+
+        // Appending new bytes at offset 11 must NOT coalesce onto tail_ [0..4].
+        ASSERT_TRUE(queue.try_append_bytes("!", 1, true).has_value());
+        EXPECT_EQ(queue.active_extent_count(), 2U);
+
+        auto r1 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(r1.has_value() && r1->encoded);
+        EXPECT_EQ(r1->offset, 0U);
+        EXPECT_EQ(r1->data_len, 4U);
+        EXPECT_FALSE(r1->fin);
+
+        auto r2 = fiber::quic::QuicStreamSendQueueTestAccess::encode_stream_frame(queue, 4, out.data(), out.size());
+        ASSERT_TRUE(r2.has_value() && r2->encoded);
+        EXPECT_EQ(r2->offset, 11U);
+        EXPECT_EQ(r2->data_len, 1U);
+        EXPECT_TRUE(r2->fin);
+    });
+}
+
+TEST(QuicStreamSendQueueTest, TryAppendRvalueLeavesInputIntactOnWouldBlock) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue queue(pool, {.buffer_limit = 4});
+        ASSERT_TRUE(queue.try_append(iobuf_of("abcd")).has_value());
+
+        fiber::mem::IoBuf extra = iobuf_of("ef");
+        auto blocked = queue.try_append(std::move(extra));
+        ASSERT_FALSE(blocked.has_value());
+        EXPECT_EQ(blocked.error(), fiber::common::IoErr::WouldBlock);
+        // NOLINTNEXTLINE(bugprone-use-after-move)
+        EXPECT_EQ(extra.readable(), 2U);
     });
 }

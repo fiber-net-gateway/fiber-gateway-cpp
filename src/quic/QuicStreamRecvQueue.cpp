@@ -26,69 +26,70 @@ QuicDataReassembler::Options reassembler_options(QuicStreamRecvQueue::Options op
 
 } // namespace
 
-class QuicStreamRecvQueue::ReadAwaiter : public async::WaitAwaiter {
-public:
-    ReadAwaiter(QuicStreamRecvQueue &queue, std::chrono::steady_clock::time_point deadline) noexcept :
-        WaitAwaiter(deadline, nullptr), queue_(&queue) {}
+QuicStreamRecvQueue::ReadAwaiter::ReadAwaiter(QuicStreamRecvQueue &queue,
+                                              std::chrono::steady_clock::time_point deadline) noexcept :
+    WaitAwaiter(deadline, nullptr), queue_(&queue) {}
 
-    // The queue holds a single read_waiter_ slot rather than a list, and it is
-    // released here or in await_resume -- whichever the caller reaches -- so
-    // complete() has nothing to detach from.
-    ~ReadAwaiter() {
-        if (queue_ != nullptr) {
-            queue_->cancel_read_waiter(this);
-        }
+// The queue holds a single read_waiter_ slot rather than a list, and it is
+// released here or in await_resume -- whichever the caller reaches -- so
+// complete() has nothing to detach from.
+QuicStreamRecvQueue::ReadAwaiter::~ReadAwaiter() {
+    if (queue_ != nullptr) {
+        queue_->cancel_read_waiter(this);
     }
+}
 
-    bool await_ready() noexcept {
-        if (queue_ == nullptr || queue_->can_take_now()) {
-            return true;
-        }
-        if (timed_out(std::chrono::steady_clock::now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return true;
-        }
-        return false;
+bool QuicStreamRecvQueue::ReadAwaiter::await_ready() noexcept {
+    if (queue_ == nullptr || queue_->can_take_now()) {
+        return true;
     }
-
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        if (queue_ == nullptr || queue_->can_take_now()) {
-            return false;
-        }
+    if (has_timer()) {
         event::EventLoop *loop = event::EventLoop::current_or_null();
         FIBER_ASSERT(loop != nullptr);
         if (timed_out(loop->now())) {
             set_result(common::IoErr::TimedOut);
             mark_completed();
-            return false;
+            return true;
         }
-        if (queue_->read_waiter_ != nullptr) {
-            set_result(common::IoErr::Busy);
-            mark_completed();
-            return false;
-        }
+    }
+    return false;
+}
 
-        queue_->read_waiter_ = this;
-        begin_wait(handle, *loop);
-        return true;
+bool QuicStreamRecvQueue::ReadAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept {
+    if (queue_ == nullptr || queue_->can_take_now()) {
+        return false;
+    }
+    event::EventLoop *loop = event::EventLoop::current_or_null();
+    FIBER_ASSERT(loop != nullptr);
+    if (timed_out(loop->now())) {
+        set_result(common::IoErr::TimedOut);
+        mark_completed();
+        return false;
+    }
+    if (queue_->read_waiter_ != nullptr) {
+        set_result(common::IoErr::Busy);
+        mark_completed();
+        return false;
     }
 
-    common::IoErr await_resume() noexcept {
-        const common::IoErr outcome = result();
-        end_wait();
-        if (queue_ != nullptr && queue_->read_waiter_ == this) {
-            queue_->read_waiter_ = nullptr;
-        }
-        queue_ = nullptr;
-        return outcome;
+    queue_->read_waiter_ = this;
+    begin_wait(handle, *loop);
+    return true;
+}
+
+common::IoErr QuicStreamRecvQueue::ReadAwaiter::await_resume() noexcept {
+    const common::IoErr outcome = result();
+    end_wait();
+    if (queue_ != nullptr && queue_->read_waiter_ == this) {
+        queue_->read_waiter_ = nullptr;
     }
+    queue_ = nullptr;
+    return outcome;
+}
 
-    [[nodiscard]] bool should_resume() const noexcept { return queue_ == nullptr || queue_->can_take_now(); }
-
-private:
-    QuicStreamRecvQueue *queue_ = nullptr;
-};
+bool QuicStreamRecvQueue::ReadAwaiter::should_resume() const noexcept {
+    return queue_ == nullptr || queue_->can_take_now();
+}
 
 QuicStreamRecvQueue::QuicStreamRecvQueue(mem::IoBufNodePool &pool) noexcept : QuicStreamRecvQueue(pool, Options{}) {}
 

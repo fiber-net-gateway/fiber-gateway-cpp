@@ -305,6 +305,9 @@ private:
     [[nodiscard]] static const QuicConnectionIdIndex *
     index_from_dcid_hook(const common::IntrusiveRbTreeHook *hook) noexcept;
 
+    [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
+    void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
+
     [[nodiscard]] common::IoResult<void> init_internal(const EndpointOptions &endpoint_options,
                                                        const ServerAdmissionOptions *server_options) noexcept;
     void reset_init_state() noexcept;
@@ -382,6 +385,7 @@ private:
     std::size_t recv_pending_count_ = 0;
     std::unique_ptr<std::uint8_t[]> send_plaintext_buffer_{};
     std::unique_ptr<std::uint8_t[]> send_buffer_{};
+    mem::IoBuf rx_plaintext_buf_{};
     mem::IoBufStorageBudget recv_storage_budget_{};
     QuicOutputFramePool output_frame_pool_{};
     QuicSendScheduler send_scheduler_;

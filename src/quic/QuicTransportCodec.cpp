@@ -21,38 +21,42 @@ enum class FramePermission : std::uint8_t {
     Initial = 0x8,
 };
 
-constexpr std::array<std::uint8_t, static_cast<std::size_t>(kLastFrameType + 1)> kFramePermissionMasks{{
-        0xF, // PADDING
-        0xF, // PING
-        0xD, // ACK
-        0xD, // ACK_ECN
-        0x3, // RESET_STREAM
-        0x3, // STOP_SENDING
-        0xD, // CRYPTO
-        0x0, // NEW_TOKEN: server-only in NGINX's server-side parser
-        0x3, // STREAM
-        0x3, // STREAM1
-        0x3, // STREAM2
-        0x3, // STREAM3
-        0x3, // STREAM4
-        0x3, // STREAM5
-        0x3, // STREAM6
-        0x3, // STREAM7
-        0x3, // MAX_DATA
-        0x3, // MAX_STREAM_DATA
-        0x3, // MAX_STREAMS bidi
-        0x3, // MAX_STREAMS uni
-        0x3, // DATA_BLOCKED
-        0x3, // STREAM_DATA_BLOCKED
-        0x3, // STREAMS_BLOCKED bidi
-        0x3, // STREAMS_BLOCKED uni
-        0x3, // NEW_CONNECTION_ID
-        0x3, // RETIRE_CONNECTION_ID
-        0x3, // PATH_CHALLENGE
-        0x1, // PATH_RESPONSE
-        0xF, // CONNECTION_CLOSE
-        0x3, // CONNECTION_CLOSE_APP
-        0x0, // HANDSHAKE_DONE: server-only in NGINX's server-side parser
+constexpr std::uint8_t kFrameInfoClientApp = 0x10;
+constexpr std::uint8_t kFrameInfoAckEliciting = 0x20;
+constexpr std::uint8_t kFrameInfoLevelMask = 0x0F;
+
+constexpr std::array<std::uint8_t, static_cast<std::size_t>(kLastFrameType + 1)> kFrameInfoTable{{
+        0x0F, // PADDING
+        0x0F | kFrameInfoAckEliciting, // PING
+        0x0D, // ACK
+        0x0D, // ACK_ECN
+        0x03 | kFrameInfoAckEliciting, // RESET_STREAM
+        0x03 | kFrameInfoAckEliciting, // STOP_SENDING
+        0x0D | kFrameInfoAckEliciting, // CRYPTO
+        kFrameInfoClientApp | kFrameInfoAckEliciting, // NEW_TOKEN: server-sent only
+        0x03 | kFrameInfoAckEliciting, // STREAM
+        0x03 | kFrameInfoAckEliciting, // STREAM1
+        0x03 | kFrameInfoAckEliciting, // STREAM2
+        0x03 | kFrameInfoAckEliciting, // STREAM3
+        0x03 | kFrameInfoAckEliciting, // STREAM4
+        0x03 | kFrameInfoAckEliciting, // STREAM5
+        0x03 | kFrameInfoAckEliciting, // STREAM6
+        0x03 | kFrameInfoAckEliciting, // STREAM7
+        0x03 | kFrameInfoAckEliciting, // MAX_DATA
+        0x03 | kFrameInfoAckEliciting, // MAX_STREAM_DATA
+        0x03 | kFrameInfoAckEliciting, // MAX_STREAMS bidi
+        0x03 | kFrameInfoAckEliciting, // MAX_STREAMS uni
+        0x03 | kFrameInfoAckEliciting, // DATA_BLOCKED
+        0x03 | kFrameInfoAckEliciting, // STREAM_DATA_BLOCKED
+        0x03 | kFrameInfoAckEliciting, // STREAMS_BLOCKED bidi
+        0x03 | kFrameInfoAckEliciting, // STREAMS_BLOCKED uni
+        0x03 | kFrameInfoAckEliciting, // NEW_CONNECTION_ID
+        0x03 | kFrameInfoAckEliciting, // RETIRE_CONNECTION_ID
+        0x03 | kFrameInfoAckEliciting, // PATH_CHALLENGE
+        0x01 | kFrameInfoAckEliciting, // PATH_RESPONSE
+        0x0F, // CONNECTION_CLOSE
+        0x03, // CONNECTION_CLOSE_APP
+        kFrameInfoClientApp | kFrameInfoAckEliciting, // HANDSHAKE_DONE: server-sent only
 }};
 
 [[nodiscard]] common::IoResult<void> ensure_fixed_bit(std::uint8_t flags) noexcept {
@@ -94,9 +98,9 @@ constexpr std::array<std::uint8_t, static_cast<std::size_t>(kLastFrameType + 1)>
     }
 }
 
-[[nodiscard]] common::IoResult<QuicPacketHeader> parse_short_header(const std::uint8_t *datagram,
-                                                                    std::size_t datagram_len, std::uint8_t flags,
-                                                                    std::uint8_t short_dcid_len) noexcept {
+[[nodiscard]] common::IoResult<void> parse_short_header(const std::uint8_t *datagram, std::size_t datagram_len,
+                                                        std::uint8_t flags, std::uint8_t short_dcid_len,
+                                                        QuicPacketHeader &packet) noexcept {
     if (short_dcid_len > kMaxConnectionIdLength) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -111,7 +115,6 @@ constexpr std::array<std::uint8_t, static_cast<std::size_t>(kLastFrameType + 1)>
         return std::unexpected(dcid.error());
     }
 
-    QuicPacketHeader packet{};
     packet.packet_data = datagram;
     packet.packet_len = datagram_len;
     packet.protected_flags = flags;
@@ -119,27 +122,44 @@ constexpr std::array<std::uint8_t, static_cast<std::size_t>(kLastFrameType + 1)>
     packet.long_header = false;
     packet.type = QuicPacketType::Short;
     packet.level = QuicEncryptionLevel::Application;
+    packet.version = 0;
     packet.dcid = *dcid;
+    packet.scid.clear();
+    packet.token = {};
+    packet.version_list = {};
+    packet.length = 0;
     packet.protected_pn = in.pos();
     packet.ciphertext = in.pos();
     packet.ciphertext_len = in.remaining();
-    return packet;
+    packet.pn_len = 0;
+    packet.truncated_pn = 0;
+    packet.packet_number = 0;
+    return {};
 }
 
-[[nodiscard]] common::IoResult<QuicPacketHeader>
-parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::uint8_t flags) noexcept {
+[[nodiscard]] common::IoResult<void> parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len,
+                                                       std::uint8_t flags, QuicPacketHeader &packet) noexcept {
     QuicReadCursor in(datagram + 1, datagram_len - 1);
     auto version = in.read_be32();
     if (!version) {
         return std::unexpected(version.error());
     }
 
-    QuicPacketHeader packet{};
     packet.packet_data = datagram;
+    packet.packet_len = 0;
     packet.protected_flags = flags;
     packet.flags = flags;
     packet.long_header = true;
     packet.version = *version;
+    packet.token = {};
+    packet.version_list = {};
+    packet.length = 0;
+    packet.protected_pn = nullptr;
+    packet.ciphertext = nullptr;
+    packet.ciphertext_len = 0;
+    packet.pn_len = 0;
+    packet.truncated_pn = 0;
+    packet.packet_number = 0;
 
     auto dcid_len = in.read_u8();
     if (!dcid_len) {
@@ -166,14 +186,16 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
             return std::unexpected(common::IoErr::Invalid);
         }
         packet.type = QuicPacketType::VersionNegotiation;
+        packet.level = QuicEncryptionLevel::Application;
         packet.version_list = {.data = in.pos(), .len = in.remaining()};
         packet.packet_len = datagram_len;
-        return packet;
+        return {};
     }
     if (!quic_is_supported_version(*version)) {
         packet.type = QuicPacketType::UnsupportedVersion;
+        packet.level = QuicEncryptionLevel::Application;
         packet.packet_len = datagram_len;
-        return packet;
+        return {};
     }
     // The Fixed Bit is a v1 field. In Version Negotiation it is Unused, which
     // clients MUST ignore (RFC 9000 §17.2.1), and other versions define the
@@ -193,7 +215,7 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
         packet.level = QuicEncryptionLevel::Initial;
         packet.token = {.data = in.pos(), .len = in.remaining() - kAeadTagLength};
         packet.packet_len = datagram_len;
-        return packet;
+        return {};
     }
 
     if (long_type == version_spec->initial_type_bits) {
@@ -234,7 +256,7 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
     packet.ciphertext = in.pos();
     packet.ciphertext_len = static_cast<std::size_t>(*length);
     packet.packet_len = in.offset() + static_cast<std::size_t>(*length) + 1;
-    return packet;
+    return {};
 }
 
 [[nodiscard]] std::uint8_t permission_for_level(QuicEncryptionLevel level) noexcept {
@@ -251,31 +273,426 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
     return 0;
 }
 
-[[nodiscard]] common::IoResult<void> write_or_count_varint(QuicWriteCursor *out, std::uint64_t value,
-                                                           std::size_t &len) noexcept {
-    len += quic_varint_len(value);
-    if (out == nullptr) {
-        return {};
+[[nodiscard]] common::IoResult<std::size_t> measure_output_frame(const QuicOutputFrame &frame) noexcept {
+    if (frame.data.readable() > UINT32_MAX) {
+        return std::unexpected(common::IoErr::Invalid);
     }
-    return quic_write_varint(*out, value);
+
+    switch (frame.type) {
+        case QuicFrameType::Padding:
+            return std::max<std::size_t>(1, static_cast<std::size_t>(frame.u.padding.length));
+
+        case QuicFrameType::Ping:
+        case QuicFrameType::HandshakeDone:
+            return 1;
+
+        case QuicFrameType::Ack:
+        case QuicFrameType::AckEcn: {
+            std::size_t len = 1 + quic_varint_len(frame.u.ack.largest) + quic_varint_len(frame.u.ack.delay) +
+                              quic_varint_len(frame.u.ack.range_count) + quic_varint_len(frame.u.ack.first_range) +
+                              frame.data.readable();
+            if (frame.type == QuicFrameType::AckEcn) {
+                len += quic_varint_len(frame.u.ack.ect0) + quic_varint_len(frame.u.ack.ect1) +
+                       quic_varint_len(frame.u.ack.ce);
+            }
+            return len;
+        }
+
+        case QuicFrameType::Crypto: {
+            if (!frame.data) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            const std::size_t data_len = frame.data.readable();
+            return 1 + quic_varint_len(frame.u.crypto.offset) + quic_varint_len(data_len) + data_len;
+        }
+
+        case QuicFrameType::Stream: {
+            std::size_t len = 1 + quic_varint_len(frame.u.stream.stream_id);
+            if (frame.u.stream.offset != 0) {
+                len += quic_varint_len(frame.u.stream.offset);
+            }
+            if (frame.u.stream.has_length) {
+                len += quic_varint_len(frame.u.stream.length);
+            }
+            return len + frame.u.stream.length;
+        }
+
+        case QuicFrameType::ConnectionClose:
+        case QuicFrameType::ConnectionCloseApp: {
+            const std::size_t reason_len = frame.data.readable();
+            std::size_t len = 1 + quic_varint_len(frame.u.close.error_code) + quic_varint_len(reason_len) + reason_len;
+            if (frame.type == QuicFrameType::ConnectionClose) {
+                len += quic_varint_len(frame.u.close.frame_type);
+            }
+            return len;
+        }
+
+        case QuicFrameType::ResetStream:
+            return 1 + quic_varint_len(frame.u.reset_stream.id) + quic_varint_len(frame.u.reset_stream.error_code) +
+                   quic_varint_len(frame.u.reset_stream.final_size);
+
+        case QuicFrameType::StopSending:
+            return 1 + quic_varint_len(frame.u.stop_sending.id) + quic_varint_len(frame.u.stop_sending.error_code);
+
+        case QuicFrameType::MaxData:
+            return 1 + quic_varint_len(frame.u.max_data.max_data);
+
+        case QuicFrameType::MaxStreamData:
+            return 1 + quic_varint_len(frame.u.max_stream_data.id) + quic_varint_len(frame.u.max_stream_data.limit);
+
+        case QuicFrameType::MaxStreamsBidi:
+        case QuicFrameType::MaxStreamsUni:
+            return 1 + quic_varint_len(frame.u.max_streams.limit);
+
+        case QuicFrameType::DataBlocked:
+            return 1 + quic_varint_len(frame.u.data_blocked.limit);
+
+        case QuicFrameType::StreamDataBlocked:
+            return 1 + quic_varint_len(frame.u.stream_data_blocked.id) +
+                   quic_varint_len(frame.u.stream_data_blocked.limit);
+
+        case QuicFrameType::StreamsBlockedBidi:
+        case QuicFrameType::StreamsBlockedUni:
+            return 1 + quic_varint_len(frame.u.streams_blocked.limit);
+
+        case QuicFrameType::NewConnectionId: {
+            const QuicNewConnectionIdFrame &ncid = frame.u.new_connection_id;
+            if (ncid.cid_len == 0 || ncid.cid_len > kMaxConnectionIdLength ||
+                ncid.retire_prior_to > ncid.sequence_number) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            return 1 + quic_varint_len(ncid.sequence_number) + quic_varint_len(ncid.retire_prior_to) + 1 +
+                   ncid.cid_len + kStatelessResetTokenLength;
+        }
+
+        case QuicFrameType::RetireConnectionId:
+            return 1 + quic_varint_len(frame.u.retire_connection_id.sequence_number);
+
+        case QuicFrameType::PathChallenge:
+        case QuicFrameType::PathResponse:
+            return 1 + 8;
+
+        case QuicFrameType::NewToken: {
+            const std::size_t token_len = frame.data.readable();
+            return 1 + quic_varint_len(token_len) + token_len;
+        }
+
+        case QuicFrameType::Stream1:
+        case QuicFrameType::Stream2:
+        case QuicFrameType::Stream3:
+        case QuicFrameType::Stream4:
+        case QuicFrameType::Stream5:
+        case QuicFrameType::Stream6:
+        case QuicFrameType::Stream7:
+            return std::unexpected(common::IoErr::NotSupported);
+    }
+
+    return std::unexpected(common::IoErr::NotSupported);
 }
 
-[[nodiscard]] common::IoResult<void> write_or_count_bytes(QuicWriteCursor *out, const std::uint8_t *data,
-                                                          std::size_t bytes, std::size_t &len) noexcept {
-    len += bytes;
-    if (out == nullptr) {
-        return {};
+[[nodiscard]] common::IoResult<std::size_t> write_output_frame(QuicWriteCursor &out,
+                                                               const QuicOutputFrame &frame) noexcept {
+    if (frame.data.readable() > UINT32_MAX) {
+        return std::unexpected(common::IoErr::Invalid);
     }
-    return out->write_bytes(data, bytes);
-}
+    const std::size_t start = out.offset();
 
-[[nodiscard]] common::IoResult<void> write_or_count_padding(QuicWriteCursor *out, std::size_t bytes,
-                                                            std::size_t &len) noexcept {
-    len += bytes;
-    if (out == nullptr) {
-        return {};
+    switch (frame.type) {
+        case QuicFrameType::Padding: {
+            const std::size_t count = std::max<std::size_t>(1, static_cast<std::size_t>(frame.u.padding.length));
+            if (auto wrote = out.fill(0, count); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::Ping:
+        case QuicFrameType::HandshakeDone: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::Ack:
+        case QuicFrameType::AckEcn: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.ack.largest); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.ack.delay); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.ack.range_count); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.ack.first_range); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(frame.data.readable_data(), frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (frame.type == QuicFrameType::AckEcn) {
+                if (auto wrote = quic_write_varint(out, frame.u.ack.ect0); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+                if (auto wrote = quic_write_varint(out, frame.u.ack.ect1); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+                if (auto wrote = quic_write_varint(out, frame.u.ack.ce); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::Crypto: {
+            if (!frame.data) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::Crypto)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.crypto.offset); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(frame.data.readable_data(), frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::Stream: {
+            std::uint8_t type = static_cast<std::uint8_t>(QuicFrameType::Stream);
+            if (frame.u.stream.offset != 0) {
+                type |= kStreamFrameOff;
+            }
+            if (frame.u.stream.has_length) {
+                type |= kStreamFrameLen;
+            }
+            if (frame.u.stream.fin) {
+                type |= kStreamFrameFin;
+            }
+            if (auto wrote = out.write_u8(type); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.stream.stream_id); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (frame.u.stream.offset != 0) {
+                if (auto wrote = quic_write_varint(out, frame.u.stream.offset); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+            }
+            if (frame.u.stream.has_length) {
+                if (auto wrote = quic_write_varint(out, frame.u.stream.length); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+            }
+            if (frame.u.stream.length != 0) {
+                return std::unexpected(common::IoErr::NotSupported);
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::ConnectionClose:
+        case QuicFrameType::ConnectionCloseApp: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.close.error_code); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (frame.type == QuicFrameType::ConnectionClose) {
+                if (auto wrote = quic_write_varint(out, frame.u.close.frame_type); !wrote) {
+                    return std::unexpected(wrote.error());
+                }
+            }
+            if (auto wrote = quic_write_varint(out, frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(frame.data.readable_data(), frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::ResetStream: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::ResetStream)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.reset_stream.id); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.reset_stream.error_code); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.reset_stream.final_size); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::StopSending: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::StopSending)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.stop_sending.id); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.stop_sending.error_code); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::MaxData: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::MaxData)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.max_data.max_data); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::MaxStreamData: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::MaxStreamData)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.max_stream_data.id); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.max_stream_data.limit); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::MaxStreamsBidi:
+        case QuicFrameType::MaxStreamsUni: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.max_streams.limit); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::DataBlocked: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::DataBlocked)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.data_blocked.limit); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::StreamDataBlocked: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::StreamDataBlocked)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.stream_data_blocked.id); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.stream_data_blocked.limit); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::StreamsBlockedBidi:
+        case QuicFrameType::StreamsBlockedUni: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.streams_blocked.limit); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::NewConnectionId: {
+            const QuicNewConnectionIdFrame &ncid = frame.u.new_connection_id;
+            if (ncid.cid_len == 0 || ncid.cid_len > kMaxConnectionIdLength ||
+                ncid.retire_prior_to > ncid.sequence_number) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::NewConnectionId)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, ncid.sequence_number); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, ncid.retire_prior_to); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_u8(ncid.cid_len); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(ncid.cid, ncid.cid_len); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(ncid.stateless_reset_token, kStatelessResetTokenLength); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::RetireConnectionId: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::RetireConnectionId)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.u.retire_connection_id.sequence_number); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::PathChallenge:
+        case QuicFrameType::PathResponse: {
+            const auto *bytes = frame.type == QuicFrameType::PathChallenge ? frame.u.path_challenge.data
+                                                                           : frame.u.path_response.data;
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(frame.type)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(bytes, 8); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::NewToken: {
+            if (auto wrote = out.write_u8(static_cast<std::uint8_t>(QuicFrameType::NewToken)); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = quic_write_varint(out, frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            if (auto wrote = out.write_bytes(frame.data.readable_data(), frame.data.readable()); !wrote) {
+                return std::unexpected(wrote.error());
+            }
+            return out.offset() - start;
+        }
+
+        case QuicFrameType::Stream1:
+        case QuicFrameType::Stream2:
+        case QuicFrameType::Stream3:
+        case QuicFrameType::Stream4:
+        case QuicFrameType::Stream5:
+        case QuicFrameType::Stream6:
+        case QuicFrameType::Stream7:
+            return std::unexpected(common::IoErr::NotSupported);
     }
-    return out->fill(0, bytes);
+
+    return std::unexpected(common::IoErr::NotSupported);
 }
 
 [[nodiscard]] common::IoResult<void> parse_close_frame(QuicReadCursor &payload, QuicInputFrame &frame) noexcept {
@@ -309,81 +726,17 @@ parse_long_header(const std::uint8_t *datagram, std::size_t datagram_len, std::u
 
 } // namespace
 
-common::IoResult<std::uint64_t> quic_parse_varint(QuicReadCursor &in) noexcept {
-    auto first = in.read_u8();
-    if (!first) {
-        return std::unexpected(first.error());
-    }
-
-    const std::uint8_t len = static_cast<std::uint8_t>(1U << (*first >> 6U));
-    std::uint64_t value = *first & 0x3fU;
-    if (in.remaining() < static_cast<std::size_t>(len - 1U)) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
-    for (std::uint8_t i = 1; i < len; ++i) {
-        auto byte = in.read_u8();
-        if (!byte) {
-            return std::unexpected(byte.error());
-        }
-        value = (value << 8U) | *byte;
-    }
-    return value;
-}
-
-common::IoResult<void> quic_write_varint(QuicWriteCursor &out, std::uint64_t value) noexcept {
-    if (value > kMaxVarint) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
-    const std::size_t len = quic_varint_len(value);
-    if (out.remaining() < len) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-
-    switch (len) {
-        case 1:
-            return out.write_u8(static_cast<std::uint8_t>(value & 0x3fU));
-        case 2:
-            return out.write_be16(static_cast<std::uint16_t>(0x4000U | value));
-        case 4:
-            return out.write_be32(static_cast<std::uint32_t>(0x80000000U | value));
-        case 8: {
-            auto high = out.write_be32(static_cast<std::uint32_t>(0xC0000000U | (value >> 32U)));
-            if (!high) {
-                return high;
-            }
-            return out.write_be32(static_cast<std::uint32_t>(value & 0xffffffffU));
-        }
-        default:
-            return std::unexpected(common::IoErr::Invalid);
-    }
-}
-
-std::size_t quic_varint_len(std::uint64_t value) noexcept {
-    if (value < (1ULL << 6U)) {
-        return 1;
-    }
-    if (value < (1ULL << 14U)) {
-        return 2;
-    }
-    if (value < (1ULL << 30U)) {
-        return 4;
-    }
-    return 8;
-}
-
-common::IoResult<QuicPacketHeader> quic_parse_packet_header(const std::uint8_t *datagram, std::size_t datagram_len,
-                                                            std::uint8_t short_dcid_len) noexcept {
+common::IoResult<void> quic_parse_packet_header(const std::uint8_t *datagram, std::size_t datagram_len,
+                                                std::uint8_t short_dcid_len, QuicPacketHeader &out) noexcept {
     if (datagram == nullptr || datagram_len == 0) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
     const std::uint8_t flags = datagram[0];
-    if (quic_is_short_packet(flags)) {
-        return parse_short_header(datagram, datagram_len, flags, short_dcid_len);
+    if (quic_is_short_packet(flags)) [[likely]] {
+        return parse_short_header(datagram, datagram_len, flags, short_dcid_len, out);
     }
-    return parse_long_header(datagram, datagram_len, flags);
+    return parse_long_header(datagram, datagram_len, flags, out);
 }
 
 common::IoResult<std::size_t> quic_create_packet_header(QuicWriteCursor &out, const QuicPacketHeader &packet,
@@ -630,48 +983,54 @@ bool quic_frame_allowed(QuicEncryptionLevel level, QuicFrameType frame_type) noe
     if (type > kLastFrameType) {
         return false;
     }
-    return (permission_for_level(level) & kFramePermissionMasks[static_cast<std::size_t>(type)]) != 0;
+    return (permission_for_level(level) & (kFrameInfoTable[static_cast<std::size_t>(type)] & kFrameInfoLevelMask)) != 0;
 }
 
 bool quic_frame_allowed_for_receiver(QuicConnectionRole receiver_role, QuicEncryptionLevel level,
                                      QuicFrameType frame_type) noexcept {
-    if (quic_frame_allowed(level, frame_type)) {
-        return true;
-    }
-    if (receiver_role != QuicConnectionRole::Client || level != QuicEncryptionLevel::Application) {
+    const std::uint64_t type = static_cast<std::uint64_t>(frame_type);
+    if (type > kLastFrameType) {
         return false;
     }
-    return frame_type == QuicFrameType::NewToken || frame_type == QuicFrameType::HandshakeDone;
+    const std::uint8_t info = kFrameInfoTable[static_cast<std::size_t>(type)];
+    if ((permission_for_level(level) & (info & kFrameInfoLevelMask)) != 0) {
+        return true;
+    }
+    return receiver_role == QuicConnectionRole::Client && level == QuicEncryptionLevel::Application &&
+           (info & kFrameInfoClientApp) != 0;
 }
 
-common::IoResult<QuicInputFrameParseResult> quic_parse_frame(QuicEncryptionLevel level,
-                                                             QuicReadCursor &payload) noexcept {
-    return quic_parse_frame_for_receiver(QuicConnectionRole::Server, level, payload);
-}
+common::IoResult<void> quic_parse_frame_for_receiver(QuicConnectionRole receiver_role, QuicEncryptionLevel level,
+                                                     QuicReadCursor &payload, QuicInputFrame &frame) noexcept {
+    if (payload.empty()) [[unlikely]] {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    // All valid QUIC frame types fit in a 1-byte varint (<= 0x1E), and RFC 9000
+    // requires minimal encoding for frame types (any multi-byte encoding has
+    // top bits != 00 and therefore value > 0x1E or non-minimal length).
+    const std::uint8_t raw_type = *payload.pos();
+    if (raw_type > kLastFrameType) [[unlikely]] {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    payload.advance_unchecked(1);
 
-common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicConnectionRole receiver_role,
-                                                                          QuicEncryptionLevel level,
-                                                                          QuicReadCursor &payload) noexcept {
-    const std::size_t start = payload.offset();
-    auto type_value = quic_parse_varint(payload);
-    if (!type_value || payload.offset() - start != quic_varint_len(*type_value) || *type_value > kLastFrameType) {
+    const std::uint8_t info = kFrameInfoTable[raw_type];
+    const bool allowed = (permission_for_level(level) & (info & kFrameInfoLevelMask)) != 0 ||
+                         (receiver_role == QuicConnectionRole::Client && level == QuicEncryptionLevel::Application &&
+                          (info & kFrameInfoClientApp) != 0);
+    if (!allowed) [[unlikely]] {
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    QuicInputFrame frame{};
-    frame.type = static_cast<QuicFrameType>(*type_value);
+    frame.type = static_cast<QuicFrameType>(raw_type);
     frame.level = level;
-    frame.ack_eliciting = frame.type != QuicFrameType::Padding && frame.type != QuicFrameType::Ack &&
-                          frame.type != QuicFrameType::AckEcn && frame.type != QuicFrameType::ConnectionClose &&
-                          frame.type != QuicFrameType::ConnectionCloseApp;
-
-    if (!quic_frame_allowed_for_receiver(receiver_role, level, frame.type)) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
+    frame.ack_eliciting = (info & kFrameInfoAckEliciting) != 0;
+    frame.data = {};
 
     switch (frame.type) {
         case QuicFrameType::Padding: {
-            const std::uint8_t *padding_end = payload.pos();
+            const std::uint8_t *padding_start = payload.pos();
+            const std::uint8_t *padding_end = padding_start;
             while (static_cast<std::size_t>(payload.end() - padding_end) >= sizeof(std::uint64_t)) {
                 std::uint64_t padding_word = 0;
                 std::memcpy(&padding_word, padding_end, sizeof(padding_word));
@@ -683,11 +1042,9 @@ common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicCo
             while (padding_end != payload.end() && *padding_end == 0) {
                 ++padding_end;
             }
-            auto skipped = payload.skip(static_cast<std::size_t>(padding_end - payload.pos()));
-            if (!skipped) {
-                return std::unexpected(skipped.error());
-            }
-            frame.u.padding.length = payload.offset() - start;
+            const std::size_t extra = static_cast<std::size_t>(padding_end - padding_start);
+            payload.advance_unchecked(extra);
+            frame.u.padding.length = 1 + extra;
             break;
         }
 
@@ -710,10 +1067,11 @@ common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicCo
 
             const std::uint8_t *ranges = payload.pos();
             for (std::uint64_t i = 0; i < frame.u.ack.range_count; ++i) {
-                auto gap = quic_parse_varint(payload);
-                auto range = gap ? quic_parse_varint(payload) : std::unexpected(gap.error());
-                if (!range) {
-                    return std::unexpected(range.error());
+                if (!quic_skip_varint(payload)) [[unlikely]] {
+                    return std::unexpected(common::IoErr::Invalid);
+                }
+                if (!quic_skip_varint(payload)) [[unlikely]] {
+                    return std::unexpected(common::IoErr::Invalid);
                 }
             }
             frame.u.ack.ranges_length = static_cast<std::uint64_t>(payload.pos() - ranges);
@@ -729,6 +1087,10 @@ common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicCo
                 frame.u.ack.ect0 = *ect0;
                 frame.u.ack.ect1 = *ect1;
                 frame.u.ack.ce = *ce;
+            } else {
+                frame.u.ack.ect0 = 0;
+                frame.u.ack.ect1 = 0;
+                frame.u.ack.ce = 0;
             }
             break;
         }
@@ -771,7 +1133,7 @@ common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicCo
         case QuicFrameType::Stream5:
         case QuicFrameType::Stream6:
         case QuicFrameType::Stream7: {
-            const std::uint8_t stream_bits = static_cast<std::uint8_t>(*type_value & 0x07U);
+            const std::uint8_t stream_bits = static_cast<std::uint8_t>(raw_type & 0x07U);
             frame.u.stream.fin = (stream_bits & kStreamFrameFin) != 0;
             frame.u.stream.has_offset = (stream_bits & kStreamFrameOff) != 0;
             frame.u.stream.has_length = (stream_bits & kStreamFrameLen) != 0;
@@ -959,372 +1321,14 @@ common::IoResult<QuicInputFrameParseResult> quic_parse_frame_for_receiver(QuicCo
             break;
     }
 
-    QuicInputFrameParseResult result{};
-    result.frame = frame;
-    result.consumed = payload.offset() - start;
-    return result;
+    return {};
 }
 
 common::IoResult<std::size_t> quic_create_output_frame(QuicWriteCursor *out, QuicOutputFrame &frame) noexcept {
-    if (frame.data.readable() > UINT32_MAX) {
-        return std::unexpected(common::IoErr::Invalid);
+    if (out == nullptr) {
+        return measure_output_frame(frame);
     }
-    std::size_t len = 0;
-
-    switch (frame.type) {
-        case QuicFrameType::Padding: {
-            const std::size_t count = std::max<std::size_t>(1, static_cast<std::size_t>(frame.u.padding.length));
-            auto wrote = write_or_count_padding(out, count, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::Ping: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::Ping), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::Ack:
-        case QuicFrameType::AckEcn: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(frame.type), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            const std::uint64_t fields[] = {frame.u.ack.largest, frame.u.ack.delay, frame.u.ack.range_count,
-                                            frame.u.ack.first_range};
-            for (std::uint64_t field: fields) {
-                wrote = write_or_count_varint(out, field, len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            wrote = write_or_count_bytes(out, frame.data.readable_data(), frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            if (frame.type == QuicFrameType::AckEcn) {
-                const std::uint64_t ecn[] = {frame.u.ack.ect0, frame.u.ack.ect1, frame.u.ack.ce};
-                for (std::uint64_t field: ecn) {
-                    wrote = write_or_count_varint(out, field, len);
-                    if (!wrote) {
-                        return std::unexpected(wrote.error());
-                    }
-                }
-            }
-            return len;
-        }
-
-        case QuicFrameType::Crypto: {
-            if (!frame.data) {
-                return std::unexpected(common::IoErr::Invalid);
-            }
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::Crypto), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.crypto.offset, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_bytes(out, frame.data.readable_data(), frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::Stream: {
-            std::uint64_t type = static_cast<std::uint64_t>(QuicFrameType::Stream);
-            if (frame.u.stream.offset != 0) {
-                type |= kStreamFrameOff;
-            }
-            if (frame.u.stream.has_length) {
-                type |= kStreamFrameLen;
-            }
-            if (frame.u.stream.fin) {
-                type |= kStreamFrameFin;
-            }
-            auto wrote = write_or_count_varint(out, type, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.stream.stream_id, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            if (frame.u.stream.offset != 0) {
-                wrote = write_or_count_varint(out, frame.u.stream.offset, len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            if (frame.u.stream.has_length) {
-                wrote = write_or_count_varint(out, frame.u.stream.length, len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            len += frame.u.stream.length;
-            if (out != nullptr && frame.u.stream.length != 0) {
-                return std::unexpected(common::IoErr::NotSupported);
-            }
-            return len;
-        }
-
-        case QuicFrameType::ConnectionClose:
-        case QuicFrameType::ConnectionCloseApp: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(frame.type), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.close.error_code, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            if (frame.type == QuicFrameType::ConnectionClose) {
-                wrote = write_or_count_varint(out, frame.u.close.frame_type, len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            wrote = write_or_count_varint(out, frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_bytes(out, frame.data.readable_data(), frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::ResetStream: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::ResetStream), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            const std::uint64_t fields[] = {frame.u.reset_stream.id, frame.u.reset_stream.error_code,
-                                            frame.u.reset_stream.final_size};
-            for (std::uint64_t field: fields) {
-                wrote = write_or_count_varint(out, field, len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            return len;
-        }
-
-        case QuicFrameType::StopSending: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::StopSending), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.stop_sending.id, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.stop_sending.error_code, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::MaxData: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::MaxData), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.max_data.max_data, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::MaxStreamData: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::MaxStreamData), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.max_stream_data.id, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.max_stream_data.limit, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::MaxStreamsBidi:
-        case QuicFrameType::MaxStreamsUni: {
-            const auto type = frame.type == QuicFrameType::MaxStreamsBidi ? QuicFrameType::MaxStreamsBidi
-                                                                          : QuicFrameType::MaxStreamsUni;
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(type), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.max_streams.limit, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::DataBlocked: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::DataBlocked), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.data_blocked.limit, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::StreamDataBlocked: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::StreamDataBlocked), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.stream_data_blocked.id, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.stream_data_blocked.limit, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::StreamsBlockedBidi:
-        case QuicFrameType::StreamsBlockedUni: {
-            const auto type = frame.type == QuicFrameType::StreamsBlockedBidi ? QuicFrameType::StreamsBlockedBidi
-                                                                              : QuicFrameType::StreamsBlockedUni;
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(type), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.streams_blocked.limit, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::NewConnectionId: {
-            const QuicNewConnectionIdFrame &new_connection_id = frame.u.new_connection_id;
-            if (new_connection_id.cid_len == 0 || new_connection_id.cid_len > kMaxConnectionIdLength ||
-                new_connection_id.retire_prior_to > new_connection_id.sequence_number) {
-                return std::unexpected(common::IoErr::Invalid);
-            }
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::NewConnectionId), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, new_connection_id.sequence_number, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, new_connection_id.retire_prior_to, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            ++len;
-            if (out != nullptr) {
-                wrote = out->write_u8(new_connection_id.cid_len);
-                if (!wrote) {
-                    return std::unexpected(wrote.error());
-                }
-            }
-            wrote = write_or_count_bytes(out, new_connection_id.cid, new_connection_id.cid_len, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_bytes(out, new_connection_id.stateless_reset_token, kStatelessResetTokenLength, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::RetireConnectionId: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::RetireConnectionId), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.u.retire_connection_id.sequence_number, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::PathChallenge:
-        case QuicFrameType::PathResponse: {
-            const auto type = frame.type == QuicFrameType::PathChallenge ? QuicFrameType::PathChallenge
-                                                                         : QuicFrameType::PathResponse;
-            const auto *bytes = frame.type == QuicFrameType::PathChallenge ? frame.u.path_challenge.data
-                                                                           : frame.u.path_response.data;
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(type), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_bytes(out, bytes, 8, len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::HandshakeDone: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::HandshakeDone), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::NewToken: {
-            auto wrote = write_or_count_varint(out, static_cast<std::uint64_t>(QuicFrameType::NewToken), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_varint(out, frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            wrote = write_or_count_bytes(out, frame.data.readable_data(), frame.data.readable(), len);
-            if (!wrote) {
-                return std::unexpected(wrote.error());
-            }
-            return len;
-        }
-
-        case QuicFrameType::Stream1:
-        case QuicFrameType::Stream2:
-        case QuicFrameType::Stream3:
-        case QuicFrameType::Stream4:
-        case QuicFrameType::Stream5:
-        case QuicFrameType::Stream6:
-        case QuicFrameType::Stream7:
-            return std::unexpected(common::IoErr::NotSupported);
-    }
-
-    return std::unexpected(common::IoErr::NotSupported);
+    return write_output_frame(*out, frame);
 }
 
 common::IoResult<std::size_t> quic_output_frame_encoded_len(QuicOutputFrame &frame) noexcept {
@@ -1332,11 +1336,11 @@ common::IoResult<std::size_t> quic_output_frame_encoded_len(QuicOutputFrame &fra
         return frame.encoded_len;
     }
 
-    auto frame_len = quic_create_output_frame(nullptr, frame);
+    auto frame_len = measure_output_frame(frame);
     if (!frame_len) {
         return std::unexpected(frame_len.error());
     }
-    frame.encoded_len = *frame_len;
+    frame.encoded_len = static_cast<std::uint32_t>(*frame_len);
     return frame.encoded_len;
 }
 

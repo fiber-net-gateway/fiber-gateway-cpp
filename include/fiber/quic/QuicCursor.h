@@ -6,6 +6,7 @@
 #include <cstring>
 #include <expected>
 
+#include "../common/Assert.h"
 #include "../common/IoError.h"
 #include "QuicProtocol.h"
 
@@ -29,6 +30,10 @@ public:
     common::IoResult<QuicSlice> read_slice(std::size_t len) noexcept;
     common::IoResult<void> copy_bytes(std::uint8_t *dst, std::size_t len) noexcept;
     common::IoResult<void> skip(std::size_t len) noexcept;
+    void advance_unchecked(std::size_t len) noexcept {
+        FIBER_ASSERT(len <= remaining());
+        pos_ += len;
+    }
 
 private:
     const std::uint8_t *begin_ = nullptr;
@@ -52,6 +57,10 @@ public:
     common::IoResult<void> write_be32(std::uint32_t value) noexcept;
     common::IoResult<void> write_bytes(const std::uint8_t *data, std::size_t len) noexcept;
     common::IoResult<void> fill(std::uint8_t value, std::size_t len) noexcept;
+    void advance_unchecked(std::size_t len) noexcept {
+        FIBER_ASSERT(len <= remaining());
+        pos_ += len;
+    }
 
 private:
     std::uint8_t *begin_ = nullptr;

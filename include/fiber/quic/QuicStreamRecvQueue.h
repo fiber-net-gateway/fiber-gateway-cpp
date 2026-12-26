@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "../async/Task.h"
+#include "../async/WaitAwaiter.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -72,7 +73,19 @@ public:
     [[nodiscard]] bool initialized() const noexcept { return reassembler_.initialized(); }
 
 private:
-    class ReadAwaiter;
+    class ReadAwaiter : public async::WaitAwaiter {
+    public:
+        ReadAwaiter(QuicStreamRecvQueue &queue, std::chrono::steady_clock::time_point deadline) noexcept;
+        ~ReadAwaiter();
+
+        bool await_ready() noexcept;
+        bool await_suspend(std::coroutine_handle<> handle) noexcept;
+        common::IoErr await_resume() noexcept;
+        [[nodiscard]] bool should_resume() const noexcept;
+
+    private:
+        QuicStreamRecvQueue *queue_ = nullptr;
+    };
 
     [[nodiscard]] common::IoResult<std::size_t> recv_stream_data(std::uint64_t offset, mem::IoBuf data,
                                                                  bool fin) noexcept;

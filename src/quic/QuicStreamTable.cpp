@@ -60,26 +60,53 @@ const QuicStream *QuicStreamTable::find(std::uint64_t stream_id) const noexcept 
     return buckets_[slot].stream;
 }
 
+common::IoResult<std::size_t> QuicStreamTable::prepare_insert_slot(std::uint64_t stream_id) noexcept {
+    if (bucket_count_ == 0 || (size_ + 1U) * 2U > bucket_count_) {
+        if (find_slot(stream_id) != bucket_count_) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        if (!ensure_capacity_for_insert()) {
+            return std::unexpected(common::IoErr::NoMem);
+        }
+    }
+
+    const std::size_t m = mask();
+    std::size_t slot = hash_stream_id(stream_id) & m;
+    for (std::size_t probed = 0; probed < bucket_count_; ++probed) {
+        const Bucket &bucket = buckets_[slot];
+        if (!bucket.stream) {
+            return slot;
+        }
+        if (bucket.stream_id == stream_id) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        slot = (slot + 1U) & m;
+    }
+    return std::unexpected(common::IoErr::NoMem);
+}
+
+void QuicStreamTable::commit_insert_slot(std::size_t slot, QuicStream::Lease &&lease) noexcept {
+    QuicStream *stream = lease.get();
+    FIBER_ASSERT(stream != nullptr);
+    FIBER_ASSERT(slot < bucket_count_);
+    FIBER_ASSERT(buckets_[slot].stream == nullptr);
+    buckets_[slot] = Bucket{
+            .stream_id = stream->stream_id(),
+            .stream = lease.release_raw(),
+    };
+    ++size_;
+}
+
 bool QuicStreamTable::insert(QuicStream::Lease &&lease) noexcept {
     QuicStream *stream = lease.get();
     if (stream == nullptr) {
         return false;
     }
-    const std::uint64_t stream_id = stream->stream_id();
-    if (find_slot(stream_id) != bucket_count_) {
+    auto slot = prepare_insert_slot(stream->stream_id());
+    if (!slot) {
         return false;
     }
-    if (!ensure_capacity_for_insert()) {
-        return false;
-    }
-
-    const std::size_t slot = find_insert_slot(buckets_.get(), bucket_count_, stream_id);
-    FIBER_ASSERT(slot < bucket_count_);
-    buckets_[slot] = Bucket{
-            .stream_id = stream_id,
-            .stream = lease.release_raw(),
-    };
-    ++size_;
+    commit_insert_slot(*slot, std::move(lease));
     return true;
 }
 

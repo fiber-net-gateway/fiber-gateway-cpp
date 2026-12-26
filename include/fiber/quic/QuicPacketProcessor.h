@@ -59,6 +59,9 @@ quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram
 // first_packet must be freshly parsed from datagram.data, before removing
 // protection. Subsequent coalesced packets are parsed by the processor.
 [[nodiscard]] common::IoResult<QuicPacketProcessResult>
+quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram, QuicPacketHeader &first_packet,
+                      std::uint8_t short_dcid_len = kQuicConnectionIdLength) noexcept;
+[[nodiscard]] common::IoResult<QuicPacketProcessResult>
 quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram, const QuicPacketHeader &first_packet,
                       std::uint8_t short_dcid_len = kQuicConnectionIdLength) noexcept;
 

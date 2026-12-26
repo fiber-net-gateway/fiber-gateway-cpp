@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
 #include "QuicStream.h"
@@ -24,6 +25,8 @@ public:
     [[nodiscard]] const QuicStream *find(std::uint64_t stream_id) const noexcept;
 
     [[nodiscard]] bool insert(QuicStream::Lease &&lease) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> prepare_insert_slot(std::uint64_t stream_id) noexcept;
+    void commit_insert_slot(std::size_t slot, QuicStream::Lease &&lease) noexcept;
     [[nodiscard]] QuicStream::Lease erase(std::uint64_t stream_id) noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }

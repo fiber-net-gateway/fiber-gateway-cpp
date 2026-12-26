@@ -355,55 +355,48 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         }
 
         fill_send_messages(datagrams_.data(), datagram_count, allow_gso, messages_);
-        common::IoResult<std::size_t> sent{};
-        if (messages_.count == 1) {
-            auto one = socket_->try_send_packet(messages_.specs[0]);
-            sent = one ? common::IoResult<std::size_t>{1} : std::unexpected(one.error());
-        } else {
-            sent = socket_->try_send_packets(messages_.specs.data(), messages_.count);
-        }
         bool used_individual_fallback = false;
-        if (!sent && messages_.count != 0 && messages_.specs[0].gso_segment_size != 0 &&
-            gso_retryable_error(sent.error())) {
-            if (gso_unavailable_error(sent.error())) {
-                gso_enabled_ = false;
+        std::size_t msg_offset = 0;
+        std::size_t total_messages = messages_.count;
+        std::size_t sent_count = 0;
+        common::IoErr send_error = common::IoErr::None;
+
+        while (msg_offset < total_messages) {
+            const std::size_t remaining_messages = total_messages - msg_offset;
+            common::IoResult<std::size_t> sent{};
+            if (remaining_messages == 1) {
+                auto one = socket_->try_send_packet(messages_.specs[msg_offset]);
+                sent = one ? common::IoResult<std::size_t>{1} : std::unexpected(one.error());
+            } else {
+                sent = socket_->try_send_packets(&messages_.specs[msg_offset], remaining_messages);
             }
-            for (std::size_t i = 0; i < datagram_count; ++i) {
-                messages_.specs[i] = datagrams_[i].spec;
-            }
-            sent = socket_->try_send_packets(messages_.specs.data(), datagram_count);
-            used_individual_fallback = true;
-        }
-        if (!sent) {
-            for (std::size_t i = datagram_count; i != 0; --i) {
-                endpoint_.rollback_send_datagram(connection, datagrams_[i - 1]);
-            }
-            endpoint_.finish_send_batch(connection);
-            if (sent.error() == common::IoErr::MessageTooLarge && datagrams_[0].mtu_probe &&
-                datagrams_[0].path != nullptr) {
-                const QuicTime now = quic_time_ms(loop_.now());
-                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams_[0].path, now);
-                if (!handled) {
-                    result.error = handled.error();
-                    return result;
+            if (!sent && !used_individual_fallback && messages_.specs[msg_offset].gso_segment_size != 0 &&
+                gso_retryable_error(sent.error())) {
+                if (gso_unavailable_error(sent.error())) {
+                    gso_enabled_ = false;
                 }
-                if (*handled) {
-                    continue;
+                for (std::size_t i = sent_count; i < datagram_count; ++i) {
+                    messages_.specs[i] = datagrams_[i].spec;
                 }
+                used_individual_fallback = true;
+                msg_offset = sent_count;
+                total_messages = datagram_count;
+                continue;
             }
-            result.error = sent.error();
-            return result;
+            if (!sent) {
+                send_error = sent.error();
+                break;
+            }
+            const std::size_t sent_now = *sent;
+            FIBER_ASSERT(sent_now <= remaining_messages);
+            if (sent_now == 0) {
+                break;
+            }
+            msg_offset += sent_now;
+            sent_count = used_individual_fallback ? msg_offset : messages_.datagram_ends[msg_offset - 1];
+            FIBER_ASSERT(sent_count <= datagram_count);
         }
 
-        const std::size_t sent_message_count = *sent;
-        FIBER_ASSERT(sent_message_count <= (used_individual_fallback ? datagram_count : messages_.count));
-        std::size_t sent_count = 0;
-        if (used_individual_fallback) {
-            sent_count = sent_message_count;
-        } else if (sent_message_count != 0) {
-            sent_count = messages_.datagram_ends[sent_message_count - 1];
-        }
-        FIBER_ASSERT(sent_count <= datagram_count);
         for (std::size_t i = 0; i < sent_count; ++i) {
             if (datagrams_[i].pacing_controlled) {
                 quic_pacer_on_datagram_sent(connection.pacer_, datagrams_[i].length);
@@ -415,6 +408,23 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
         }
         endpoint_.finish_send_batch(connection);
         result.packets_sent += datagram_packet_count(datagrams_.data(), sent_count);
+
+        if (send_error != common::IoErr::None) {
+            if (send_error == common::IoErr::MessageTooLarge && sent_count < datagram_count &&
+                datagrams_[sent_count].mtu_probe && datagrams_[sent_count].path != nullptr) {
+                const QuicTime now = quic_time_ms(loop_.now());
+                auto handled = connection.paths().handle_mtu_probe_send_failed(*datagrams_[sent_count].path, now);
+                if (!handled) {
+                    result.error = handled.error();
+                    return result;
+                }
+                if (*handled) {
+                    continue;
+                }
+            }
+            result.error = send_error;
+            return result;
+        }
 
         if (result.error != common::IoErr::None) {
             return result;

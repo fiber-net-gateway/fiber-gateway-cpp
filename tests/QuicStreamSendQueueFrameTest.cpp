@@ -388,22 +388,16 @@ TEST(QuicStreamSendQueueFrameTest, AppendChainTakesReadableNodesAndUsesCompleteA
         auto encoded = QueueAccess::encode_stream_frame(buffer, 8, out.data(), out.size());
         ASSERT_TRUE(encoded.has_value());
         ASSERT_TRUE(encoded->encoded);
-        EXPECT_EQ(encoded->data_len, 2U);
-        EXPECT_FALSE(encoded->fin);
+        EXPECT_EQ(encoded->data_len, 4U);
+        EXPECT_TRUE(encoded->fin);
 
         fiber::quic::QuicInputFrame frame = parse_stream_frame(out.data(), encoded->encoded_len);
-        EXPECT_EQ(frame_data_view(frame), "ab");
-        EXPECT_FALSE(frame.u.stream.fin);
+        EXPECT_EQ(frame_data_view(frame), "abcd");
+        EXPECT_TRUE(frame.u.stream.fin);
 
         ASSERT_TRUE(QueueAccess::mark_acked(buffer, encoded->offset, encoded->data_len, encoded->fin).has_value());
-        encoded = QueueAccess::encode_stream_frame(buffer, 8, out.data(), out.size());
-        ASSERT_TRUE(encoded.has_value());
-        ASSERT_TRUE(encoded->encoded);
-        EXPECT_EQ(encoded->data_len, 2U);
-        EXPECT_TRUE(encoded->fin);
-        frame = parse_stream_frame(out.data(), encoded->encoded_len);
-        EXPECT_EQ(frame_data_view(frame), "cd");
-        EXPECT_TRUE(frame.u.stream.fin);
+        EXPECT_TRUE(buffer.empty());
+        EXPECT_TRUE(buffer.fin_acked());
     });
 }
 
@@ -564,9 +558,8 @@ TEST(QuicStreamSendQueueFrameTest, OmitsLengthWithOffsetAndFin) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
         fiber::quic::QuicStreamSendQueue buffer(pool, {.buffer_limit = static_cast<std::size_t>(128 * 1024)});
 
-        // Append first 5 bytes without FIN, then 5 more bytes with FIN.
+        // Append first 5 bytes without FIN, encode it, then append 5 more bytes with FIN.
         ASSERT_TRUE(buffer.try_append(iobuf_of("abcde")).has_value());
-        ASSERT_TRUE(buffer.try_append(iobuf_of("fghij"), true).has_value());
 
         // First frame: encode 5 bytes at offset 0 with large capacity → uses LEN.
         std::array<std::uint8_t, 64> out1{};
@@ -577,6 +570,8 @@ TEST(QuicStreamSendQueueFrameTest, OmitsLengthWithOffsetAndFin) {
         EXPECT_EQ(enc1->data_len, 5U);
         EXPECT_FALSE(enc1->fin);
         ASSERT_TRUE(QueueAccess::mark_acked(buffer, enc1->offset, enc1->data_len, enc1->fin).has_value());
+
+        ASSERT_TRUE(buffer.try_append(iobuf_of("fghij"), true).has_value());
 
         // Second frame: 5 bytes at offset 5 with FIN.
         // capacity=8: header(type=1 + sid=1 + off=1)=3, remaining=5=available → no LEN.

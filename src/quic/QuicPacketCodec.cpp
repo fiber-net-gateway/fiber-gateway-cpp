@@ -424,6 +424,88 @@ common::IoResult<std::size_t> quic_encode_stateless_initial_packet(const QuicVer
     return packet.packet_len;
 }
 
+common::IoResult<QuicPacketEncodeResult>
+quic_seal_prepared_packet(QuicConnection &connection, QuicPacketNumberSpace &space, QuicPacketHeader &packet,
+                          std::uint8_t *out, std::size_t out_cap, std::uint8_t *plaintext, std::size_t payload_len,
+                          std::size_t min_payload, std::size_t max_payload, std::size_t frame_count,
+                          bool ack_eliciting) noexcept {
+    if (out == nullptr || plaintext == nullptr || frame_count == 0) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (min_payload > max_payload || payload_len > max_payload) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+
+    if (packet.level == QuicEncryptionLevel::Application) {
+        auto prepared = connection.prepare_application_packet_encryption();
+        if (!prepared) {
+            return std::unexpected(prepared.error());
+        }
+        if (connection.key_phase()) {
+            packet.flags |= kPacketFlagKeyPhase;
+        } else {
+            packet.flags &= static_cast<std::uint8_t>(~kPacketFlagKeyPhase);
+        }
+        packet.protected_flags = packet.flags;
+    }
+
+    const auto keys = keys_for_packet(connection, packet.level, true);
+    if (!keys.ready()) {
+        return std::unexpected(common::IoErr::NotFound);
+    }
+
+    const std::size_t padded_payload_len = std::max(payload_len, min_payload);
+    const auto pn_snapshot = quic_preserve_packet_number(space);
+    packet.packet_number = quic_use_next_packet_number(space);
+    packet.truncated_pn = quic_truncate_packet_number(packet.packet_number, packet.pn_len);
+    packet.length = packet.pn_len + padded_payload_len + kAeadTagLength;
+
+    if (payload_len < padded_payload_len) {
+        std::memset(plaintext + payload_len, 0, padded_payload_len - payload_len);
+    }
+
+    QuicWriteCursor writer(out, out_cap);
+    std::uint8_t *pn = nullptr;
+    auto header_len = quic_create_packet_header(writer, packet, &pn);
+    if (!header_len) {
+        quic_restore_packet_number(space, pn_snapshot);
+        return std::unexpected(header_len.error());
+    }
+
+    packet.packet_data = out;
+    packet.packet_len = *header_len + padded_payload_len + kAeadTagLength;
+    packet.protected_pn = pn;
+    packet.ciphertext = pn + packet.pn_len;
+    packet.ciphertext_len = padded_payload_len + kAeadTagLength;
+    if (packet.packet_len > out_cap) {
+        quic_restore_packet_number(space, pn_snapshot);
+        return std::unexpected(common::IoErr::NoMem);
+    }
+
+    auto sealed = quic_encrypt_packet_payload(packet, keys, plaintext, padded_payload_len, out + *header_len,
+                                              out_cap - *header_len);
+    if (!sealed) {
+        quic_restore_packet_number(space, pn_snapshot);
+        return std::unexpected(sealed.error());
+    }
+    packet.packet_len = *header_len + *sealed;
+    if (packet.level == QuicEncryptionLevel::Application) {
+        connection.on_application_packet_encrypted(packet.packet_number);
+    }
+
+    auto protected_header = quic_apply_header_protection(packet, keys, out, packet.packet_len);
+    if (!protected_header) {
+        return std::unexpected(protected_header.error());
+    }
+
+    QuicPacketEncodeResult result{};
+    result.packet_len = packet.packet_len;
+    result.packet_number = packet.packet_number;
+    result.frame_count = static_cast<std::uint32_t>(frame_count);
+    result.ack_eliciting = ack_eliciting;
+    return result;
+}
+
 common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram,
                                                             std::size_t datagram_len,
                                                             std::uint8_t short_dcid_len) noexcept {
@@ -431,16 +513,32 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto packet = quic_parse_packet_header(datagram, datagram_len, short_dcid_len);
-    if (!packet) {
-        return std::unexpected(packet.error());
+    QuicPacketDecodeResult result{};
+    auto parsed = quic_parse_packet_header(datagram, datagram_len, short_dcid_len, result.header);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
 
-    return quic_decode_packet(connection, datagram, *packet);
+    auto decoded = quic_decode_packet(connection, datagram, result.header, result.payload, result.read_epoch);
+    if (!decoded) {
+        return std::unexpected(decoded.error());
+    }
+    return result;
 }
 
 common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram,
                                                             QuicPacketHeader packet) noexcept {
+    QuicPacketDecodeResult result{};
+    result.header = packet;
+    auto decoded = quic_decode_packet(connection, datagram, result.header, result.payload, result.read_epoch);
+    if (!decoded) {
+        return std::unexpected(decoded.error());
+    }
+    return result;
+}
+
+common::IoResult<void> quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram, QuicPacketHeader &packet,
+                                          mem::IoBuf &payload_out, QuicReadKeyEpoch &read_epoch_out) noexcept {
     FIBER_ASSERT(datagram != nullptr && packet.packet_data == datagram);
 
     // Compatible version negotiation: Initial long headers route to the
@@ -459,73 +557,64 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
     if (space_ptr == nullptr) {
         return std::unexpected(common::IoErr::NotFound);
     }
-    mem::IoBuf plaintext = mem::IoBuf::allocate_trackable(packet.ciphertext_len);
+    auto &space = *space_ptr;
+
+    // Remove header protection and decode the packet number BEFORE acquiring
+    // any plaintext buffer so truncated/invalid packets never allocate and the
+    // required plaintext size excludes both pn_len and the 16-byte AEAD tag.
+    auto unprotected = quic_remove_header_protection(packet, keys, datagram, packet.packet_len);
+    if (!unprotected) {
+        return std::unexpected(unprotected.error());
+    }
+    auto read_pn = quic_read_packet_number(packet, space);
+    if (!read_pn) {
+        return std::unexpected(read_pn.error());
+    }
+    if (packet.ciphertext_len <= kAeadTagLength) [[unlikely]] {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    const bool is_short_app = !packet.long_header && packet.level == QuicEncryptionLevel::Application;
+    QuicReadKeyEpoch read_epoch = QuicReadKeyEpoch::Current;
+    QuicPacketProtectionKeyView aead_keys = keys;
+    if (is_short_app) {
+        // RFC 9001 §6.3 — inspect key_phase after HP removal to pick the AEAD epoch.
+        const bool wire_key_phase = (packet.flags & kPacketFlagKeyPhase) != 0;
+        read_epoch = connection.app_crypto().select_read_epoch(wire_key_phase, packet.packet_number);
+        aead_keys = connection.app_crypto().read(read_epoch);
+        if (!aead_keys.ready()) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+    }
+
+    const std::size_t plaintext_needed = packet.ciphertext_len - kAeadTagLength;
+    mem::IoBuf plaintext = connection.acquire_rx_plaintext_buf(plaintext_needed);
     if (!plaintext) [[unlikely]] {
         return std::unexpected(common::IoErr::NoMem);
     }
 
-    auto &space = *space_ptr;
-    const std::uint64_t saved_largest_received = space.largest_received_packet_number;
-
-    auto restore_space = [&]() noexcept { space.largest_received_packet_number = saved_largest_received; };
-
-    QuicReadKeyEpoch read_epoch = QuicReadKeyEpoch::Current;
-    QuicSlice opened_payload{};
-
-    if (!packet.long_header && packet.level == QuicEncryptionLevel::Application) {
-        // RFC 9001 §6.3 — header protection must be removed before the key_phase
-        // bit becomes visible. Remove HP first (HP keys are not rotated by key
-        // update), then inspect the bit and choose the AEAD key set accordingly.
-        auto unprotected = quic_remove_header_protection(packet, keys, datagram, packet.packet_len);
-        if (!unprotected) {
-            return std::unexpected(unprotected.error());
-        }
-        auto read_pn = quic_read_packet_number(packet, space);
-        if (!read_pn) {
-            return std::unexpected(read_pn.error());
-        }
-
-        const bool wire_key_phase = (packet.flags & kPacketFlagKeyPhase) != 0;
-        read_epoch = connection.app_crypto().select_read_epoch(wire_key_phase, packet.packet_number);
-        const auto aead_keys = connection.app_crypto().read(read_epoch);
-        if (!aead_keys.ready()) {
-            restore_space();
-            return std::unexpected(common::IoErr::Invalid);
-        }
-        auto opened = quic_decrypt_aead_payload(packet, aead_keys, plaintext.writable_data(), plaintext.writable());
-        if (!opened) {
+    auto opened = quic_decrypt_aead_payload(packet, aead_keys, plaintext.writable_data(), plaintext.writable());
+    if (!opened) {
+        connection.return_rx_plaintext_buf(std::move(plaintext));
+        if (is_short_app) {
             const bool below_limit = connection.record_application_authentication_failure();
-            restore_space();
             return std::unexpected(below_limit ? opened.error() : common::IoErr::Busy);
         }
-        opened_payload = *opened;
-        space.record_received_packet_number(packet.packet_number);
-    } else {
-        auto opened = quic_decrypt_packet_payload(packet, space, keys, datagram, packet.packet_len,
-                                                  plaintext.writable_data(), plaintext.writable());
-        if (!opened) {
-            return std::unexpected(opened.error());
-        }
-        opened_payload = *opened;
+        return std::unexpected(opened.error());
     }
 
-    if (opened_payload.empty()) {
-        restore_space();
+    if (opened->empty()) {
+        connection.return_rx_plaintext_buf(std::move(plaintext));
         return std::unexpected(common::IoErr::Invalid);
     }
     const std::uint8_t reserved_mask = packet.long_header ? kLongReservedBitsMask : kShortReservedBitsMask;
     if ((packet.flags & reserved_mask) != 0) {
-        restore_space();
+        connection.return_rx_plaintext_buf(std::move(plaintext));
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    FIBER_ASSERT(opened_payload.data == plaintext.writable_data());
-    plaintext.commit(opened_payload.len);
-
-    QuicPacketDecodeResult result{};
-    result.header = packet;
-    result.payload = std::move(plaintext);
-    result.read_epoch = read_epoch;
+    FIBER_ASSERT(opened->data == plaintext.writable_data());
+    plaintext.commit(opened->len);
 
     // Initial protection does not authenticate the sender. Validate the entire
     // payload before any frame has side effects so a malformed Initial can be
@@ -533,17 +622,21 @@ common::IoResult<QuicPacketDecodeResult> quic_decode_packet(QuicConnection &conn
     // Strongly protected packets are parsed once by process_decoded_packet;
     // malformed frames there terminate the authenticated connection.
     if (packet.level == QuicEncryptionLevel::Initial) {
-        QuicReadCursor payload_reader(result.payload.readable_data(), result.payload.readable());
+        QuicReadCursor payload_reader(plaintext.readable_data(), plaintext.readable());
+        QuicInputFrame frame(QuicInputFrame::NoInit{});
         while (!payload_reader.empty()) {
-            auto parsed = quic_parse_frame_for_receiver(connection.role(), packet.level, payload_reader);
+            auto parsed = quic_parse_frame_for_receiver(connection.role(), packet.level, payload_reader, frame);
             if (!parsed) {
-                restore_space();
+                connection.return_rx_plaintext_buf(std::move(plaintext));
                 return std::unexpected(parsed.error());
             }
         }
     }
 
-    return result;
+    space.record_received_packet_number(packet.packet_number);
+    payload_out = std::move(plaintext);
+    read_epoch_out = read_epoch;
+    return {};
 }
 
 } // namespace fiber::quic

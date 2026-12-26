@@ -70,6 +70,15 @@ quic_get_packet_dcid(const std::uint8_t *datagram, std::size_t datagram_len, std
 quic_encode_packet(QuicConnection &connection, const QuicPacketEncodeSpec &spec, QuicPacketPlaintext plaintext,
                    std::uint8_t *out, std::size_t out_cap) noexcept;
 
+// Seals a packet whose header is already initialized and whose payload has
+// already been written into `plaintext`. When `plaintext == out + header_len`
+// (1-RTT short headers), AEAD sealing runs in-place without staging.
+[[nodiscard]] common::IoResult<QuicPacketEncodeResult>
+quic_seal_prepared_packet(QuicConnection &connection, QuicPacketNumberSpace &space, QuicPacketHeader &packet,
+                          std::uint8_t *out, std::size_t out_cap, std::uint8_t *plaintext, std::size_t payload_len,
+                          std::size_t min_payload, std::size_t max_payload, std::size_t frame_count,
+                          bool ack_eliciting) noexcept;
+
 // Encodes a single stateless Initial packet (packet number 0) without
 // constructing a QuicConnection, e.g. for pre-admission INVALID_TOKEN closes.
 [[nodiscard]] common::IoResult<std::size_t>
@@ -88,6 +97,10 @@ quic_encode_stateless_initial_packet(const QuicVersionSpec &version, QuicPacketP
 
 // The header must be freshly parsed from datagram, before removing protection.
 // Reuse it to avoid parsing and hashing the connection IDs again.
+[[nodiscard]] common::IoResult<void> quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram,
+                                                        QuicPacketHeader &packet, mem::IoBuf &payload_out,
+                                                        QuicReadKeyEpoch &read_epoch_out) noexcept;
+
 [[nodiscard]] common::IoResult<QuicPacketDecodeResult>
 quic_decode_packet(QuicConnection &connection, std::uint8_t *datagram, QuicPacketHeader packet) noexcept;
 

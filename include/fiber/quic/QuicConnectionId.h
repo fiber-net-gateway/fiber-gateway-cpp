@@ -41,6 +41,10 @@ public:
     [[nodiscard]] const std::uint8_t *data() const noexcept { return bytes_.data(); }
     [[nodiscard]] std::size_t size() const noexcept { return length_; }
     [[nodiscard]] std::uint64_t hash() const noexcept { return hash_; }
+    void clear() noexcept {
+        length_ = 0;
+        hash_ = kFnvOffset * kFnvPrime;
+    }
 
     static common::IoResult<QuicConnectionId> from_bytes(const std::uint8_t *data, std::size_t len) noexcept;
 

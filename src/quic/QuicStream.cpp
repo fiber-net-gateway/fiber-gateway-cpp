@@ -58,10 +58,14 @@ public:
         if (stream_ == nullptr || should_resume()) {
             return true;
         }
-        if (timed_out(std::chrono::steady_clock::now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return true;
+        if (has_timer()) {
+            event::EventLoop *loop = event::EventLoop::current_or_null();
+            FIBER_ASSERT(loop != nullptr);
+            if (timed_out(loop->now())) {
+                set_result(common::IoErr::TimedOut);
+                mark_completed();
+                return true;
+            }
         }
         return false;
     }
@@ -258,18 +262,43 @@ async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_byte
         }
         co_return std::unexpected(common::IoErr::Invalid);
     }
-    auto taken = co_await recv_queue_.take(max_bytes, out, timeout);
-    if (!taken) {
-        co_return std::unexpected(taken.error());
+    if (timeout < std::chrono::milliseconds::zero()) {
+        timeout = std::chrono::milliseconds::zero();
     }
-    sync_recv_state_from_queue();
-    maybe_extend_recv_flow_control();
-    sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
-    const std::size_t result = *taken;
-    if (conn_ != nullptr && !conn_->terminal_closing()) {
-        conn_->try_release_stream(*this);
+
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    bool deadline_set = timeout == std::chrono::milliseconds::max();
+
+    for (;;) {
+        auto taken = recv_queue_.try_take(max_bytes, out);
+        if (taken || taken.error() != common::IoErr::WouldBlock) {
+            if (!taken) {
+                co_return std::unexpected(taken.error());
+            }
+            sync_recv_state_from_queue();
+            maybe_extend_recv_flow_control();
+            sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
+            const std::size_t result = *taken;
+            if (conn_ != nullptr && !conn_->terminal_closing()) {
+                conn_->try_release_stream(*this);
+            }
+            co_return result;
+        }
+        if (timeout == std::chrono::milliseconds::zero()) {
+            co_return std::unexpected(common::IoErr::TimedOut);
+        }
+        if (!deadline_set) {
+            auto *loop = event::EventLoop::current_or_null();
+            FIBER_ASSERT(loop != nullptr);
+            deadline = loop->now() + timeout;
+            deadline_set = true;
+        }
+
+        common::IoErr wait_result = co_await QuicStreamRecvQueue::ReadAwaiter(recv_queue_, deadline);
+        if (wait_result != common::IoErr::None) {
+            co_return std::unexpected(wait_result);
+        }
     }
-    co_return result;
 }
 
 common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool fin) noexcept {
@@ -284,27 +313,77 @@ common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool 
     }
     const std::size_t bytes = buf.readable();
 
-    mem::IoBuf append_buf = buf;
-    bool append_fin = fin;
     bool report_flow_blocked = false;
-    if (bytes > 0) {
+    common::IoResult<std::size_t> appended{};
+    if (bytes == 0) {
+        appended = send_queue_.try_append(mem::IoBuf{}, fin);
+    } else {
         const std::size_t available = write_available();
         if (available == 0) {
             maybe_report_write_flow_blocked();
             return std::unexpected(common::IoErr::WouldBlock);
         }
         const std::size_t append_bytes = std::min(bytes, available);
-        append_fin = fin && append_bytes == bytes;
         report_flow_blocked = append_bytes < bytes;
-        if (append_bytes < bytes) {
-            append_buf = buf.retain_slice(0, append_bytes);
-            if (!append_buf) {
+        if (append_bytes == bytes) {
+            appended = send_queue_.try_append(buf, fin);
+        } else {
+            mem::IoBuf slice = buf.retain_slice(0, append_bytes);
+            if (!slice) {
                 return std::unexpected(common::IoErr::NoMem);
             }
+            appended = send_queue_.try_append(std::move(slice), false);
         }
     }
 
-    auto appended = send_queue_.try_append(append_buf, append_fin);
+    if (appended && *appended > 0 && conn_ != nullptr) {
+        const bool reserved = conn_->reserve_peer_data(*appended);
+        FIBER_ASSERT(reserved);
+    }
+    if (appended && conn_ != nullptr && has_send_work()) {
+        (void) conn_->queue_stream_frame(*this);
+    }
+    if (appended && report_flow_blocked) {
+        maybe_report_write_flow_blocked();
+    }
+    return appended;
+}
+
+common::IoResult<std::size_t> QuicStream::try_write(mem::IoBuf &&buf, bool fin) noexcept {
+    if (!send_queue_.initialized()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (const common::IoErr terminal = terminal_write_error(); terminal != common::IoErr::None) {
+        return std::unexpected(terminal);
+    }
+    if (!attached_to_connection_) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const std::size_t bytes = buf.readable();
+
+    bool report_flow_blocked = false;
+    common::IoResult<std::size_t> appended{};
+    if (bytes == 0) {
+        appended = send_queue_.try_append(mem::IoBuf{}, fin);
+    } else {
+        const std::size_t available = write_available();
+        if (available == 0) {
+            maybe_report_write_flow_blocked();
+            return std::unexpected(common::IoErr::WouldBlock);
+        }
+        const std::size_t append_bytes = std::min(bytes, available);
+        report_flow_blocked = append_bytes < bytes;
+        if (append_bytes == bytes) {
+            appended = send_queue_.try_append(std::move(buf), fin);
+        } else {
+            mem::IoBuf slice = buf.retain_slice(0, append_bytes);
+            if (!slice) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            appended = send_queue_.try_append(std::move(slice), false);
+        }
+    }
+
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -341,14 +420,8 @@ common::IoResult<std::size_t> QuicStream::try_write(const void *buf, std::size_t
         return std::unexpected(common::IoErr::WouldBlock);
     }
     const std::size_t append_bytes = std::min(len, available);
-    mem::IoBuf owned = mem::IoBuf::allocate(append_bytes);
-    if (!owned) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    std::memcpy(owned.writable_data(), buf, append_bytes);
-    owned.commit(append_bytes);
 
-    auto appended = send_queue_.try_append(owned, fin && append_bytes == len);
+    auto appended = send_queue_.try_append_bytes(buf, append_bytes, fin && append_bytes == len);
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -448,7 +521,9 @@ async::Task<common::IoResult<std::size_t>> QuicStream::write(mem::IoBuf buf, boo
     bool deadline_set = timeout == std::chrono::milliseconds::max();
 
     for (;;) {
-        auto written = try_write(buf, fin);
+        // try_write(IoBuf&&) leaves buf intact on WouldBlock / error.
+        // NOLINTNEXTLINE(bugprone-use-after-move)
+        auto written = try_write(std::move(buf), fin);
         if (written || written.error() != common::IoErr::WouldBlock) {
             co_return written;
         }

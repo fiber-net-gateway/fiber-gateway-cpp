@@ -18,18 +18,8 @@ namespace fiber::quic {
 
 namespace {
 
-[[nodiscard]] bool ip_address_equal(const net::IpAddress &lhs, const net::IpAddress &rhs) noexcept {
-    if (lhs.family() != rhs.family()) {
-        return false;
-    }
-    if (lhs.is_v4()) {
-        return lhs.v4_bytes() == rhs.v4_bytes();
-    }
-    return lhs.scope_id() == rhs.scope_id() && lhs.v6_bytes() == rhs.v6_bytes();
-}
-
 [[nodiscard]] bool socket_address_equal(const net::SocketAddress &lhs, const net::SocketAddress &rhs) noexcept {
-    return lhs.port() == rhs.port() && ip_address_equal(lhs.ip(), rhs.ip());
+    return lhs.port() == rhs.port() && lhs.ip() == rhs.ip();
 }
 
 [[nodiscard]] bool connection_id_equal(const QuicConnectionId &lhs, const QuicConnectionId &rhs) noexcept {
@@ -42,7 +32,8 @@ namespace {
     return std::equal(lhs.data(), lhs.data() + lhs.size(), rhs.data());
 }
 
-[[nodiscard]] common::IoResult<mem::IoBuf> retain_frame_data(const mem::IoBuf &payload, QuicSlice data) noexcept {
+[[nodiscard]] common::IoResult<mem::IoBuf> take_or_retain_frame_data(mem::IoBuf &payload, QuicSlice data,
+                                                                     bool is_last_frame) noexcept {
     if (data.len == 0) {
         return mem::IoBuf{};
     }
@@ -57,7 +48,14 @@ namespace {
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    return payload.retain_slice(static_cast<std::size_t>(frame_begin - begin), data.len);
+    const std::size_t offset = static_cast<std::size_t>(frame_begin - begin);
+    if (is_last_frame) [[likely]] {
+        const std::size_t tail = payload.readable() - (offset + data.len);
+        payload.consume(offset);
+        payload.uncommit(tail);
+        return std::move(payload);
+    }
+    return payload.retain_slice(offset, data.len);
 }
 
 [[nodiscard]] bool probing_frame(QuicFrameType type) noexcept {
@@ -336,10 +334,9 @@ void sanitize_result_paths(QuicPacketProcessResult &result) noexcept {
 }
 
 [[nodiscard]] common::IoResult<QuicPacketProcessResult>
-process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagram,
-                       const QuicPacketDecodeResult &decoded, std::size_t received_len,
+process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagram, const QuicPacketHeader &packet,
+                       mem::IoBuf &decoded_payload, QuicReadKeyEpoch read_epoch, std::size_t received_len,
                        std::uint64_t previous_largest_received) noexcept {
-    const QuicPacketHeader &packet = decoded.header;
     QuicPacketNumberSpace *space_ptr = conn.find_packet_number_space(packet.level);
     if (space_ptr == nullptr) {
         return std::unexpected(common::IoErr::NotFound);
@@ -417,7 +414,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
 #endif
         return result;
     }
-    if (packet.level == QuicEncryptionLevel::Application && decoded.read_epoch == QuicReadKeyEpoch::Next &&
+    if (packet.level == QuicEncryptionLevel::Application && read_epoch == QuicReadKeyEpoch::Next &&
         !conn.handshake_confirmed()) {
         conn.close(QuicErrorCode::KeyUpdateError);
         return std::unexpected(common::IoErr::Invalid);
@@ -429,11 +426,12 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     QuicQlogTrace *qlog = conn.qlog();
     QuicQlogFrameCollector qlog_frames{};
 #endif
-    QuicReadCursor payload(decoded.payload.readable_data(), decoded.payload.readable());
+    QuicReadCursor payload(decoded_payload.readable_data(), decoded_payload.readable());
+    QuicInputFrame frame(QuicInputFrame::NoInit{});
     while (!payload.empty()) {
         const std::uint8_t *frame_data = payload.pos();
         const std::size_t frame_len = payload.remaining();
-        auto parsed = quic_parse_frame_for_receiver(conn.role(), packet.level, payload);
+        auto parsed = quic_parse_frame_for_receiver(conn.role(), packet.level, payload, frame);
         if (!parsed) {
             // Initial payloads were fully prevalidated by quic_decode_packet so
             // this branch is reached only for strongly protected packets in
@@ -445,7 +443,6 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
             return std::unexpected(parsed.error());
         }
 
-        QuicInputFrame &frame = parsed->frame;
 #if FIBER_ENABLE_QLOG
         if (qlog != nullptr) [[unlikely]] {
             qlog_frames.push_input(frame);
@@ -488,13 +485,13 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 });
                 return result;
             case QuicFrameType::Crypto: {
-                auto frame_data = retain_frame_data(decoded.payload, frame.data);
-                if (!frame_data) {
-                    return std::unexpected(frame_data.error());
+                auto frame_buf = take_or_retain_frame_data(decoded_payload, frame.data, payload.empty());
+                if (!frame_buf) {
+                    return std::unexpected(frame_buf.error());
                 }
                 bool handshake_confirmed = false;
                 auto handled =
-                        handle_crypto_frame(conn, packet.level, frame, std::move(*frame_data), handshake_confirmed);
+                        handle_crypto_frame(conn, packet.level, frame, std::move(*frame_buf), handshake_confirmed);
                 if (!handled) {
                     return std::unexpected(handled.error());
                 }
@@ -503,11 +500,11 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 break;
             }
             case QuicFrameType::Stream: {
-                auto frame_data = retain_frame_data(decoded.payload, frame.data);
-                if (!frame_data) {
-                    return std::unexpected(frame_data.error());
+                auto frame_buf = take_or_retain_frame_data(decoded_payload, frame.data, payload.empty());
+                if (!frame_buf) {
+                    return std::unexpected(frame_buf.error());
                 }
-                auto received = conn.recv_stream_frame(frame.u.stream, std::move(*frame_data));
+                auto received = conn.recv_stream_frame(frame.u.stream, std::move(*frame_buf));
                 if (!received) {
                     return std::unexpected(received.error());
                 }
@@ -717,29 +714,30 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
     // RFC 9001 §6.1 — apply key update only after the packet decoded cleanly
     // (frames parsed, no protocol violations). Doing this last guarantees we
     // never rotate keys for a packet that ends up being rejected.
-    if (packet.level == QuicEncryptionLevel::Application && decoded.read_epoch == QuicReadKeyEpoch::Next) {
+    if (packet.level == QuicEncryptionLevel::Application && read_epoch == QuicReadKeyEpoch::Next) {
         auto applied = conn.apply_peer_key_update(packet.packet_number);
         if (!applied) {
             return std::unexpected(applied.error());
         }
         result.send_output = true;
     } else if (packet.level == QuicEncryptionLevel::Application) {
-        conn.on_application_packet_authenticated(decoded.read_epoch, packet.packet_number);
+        conn.on_application_packet_authenticated(read_epoch, packet.packet_number);
     }
-    if (packet.level == QuicEncryptionLevel::Application && conn.role() == QuicConnectionRole::Server) {
+    if (conn.has_handshake_state()) {
+        if (packet.level == QuicEncryptionLevel::Application && conn.role() == QuicConnectionRole::Server) {
 #if FIBER_ENABLE_QLOG
-        const bool had_early = conn.early_read_ready();
+            const bool had_early = conn.early_read_ready();
 #endif
-        conn.discard_encryption_level(QuicEncryptionLevel::EarlyData);
+            conn.discard_encryption_level(QuicEncryptionLevel::EarlyData);
 #if FIBER_ENABLE_QLOG
-        if (had_early && qlog != nullptr) {
-            (void) qlog->emit_key_discarded(datagram.received_at, QuicQlogKeyType::Client0RttSecret, 0,
-                                            QuicQlogKeyTrigger::Tls);
+            if (had_early && qlog != nullptr) {
+                (void) qlog->emit_key_discarded(datagram.received_at, QuicQlogKeyType::Client0RttSecret, 0,
+                                                QuicQlogKeyTrigger::Tls);
+            }
+#endif
         }
-#endif
+        conn.maybe_release_handshake_state();
     }
-
-    conn.maybe_release_handshake_state();
     sanitize_result_paths(result);
     return result;
 }
@@ -772,52 +770,74 @@ common::IoResult<QuicPacketProcessResult> quic_process_initial_datagram(QuicConn
         return std::unexpected(common::IoErr::Canceled);
     }
 
-    auto packet = quic_parse_packet_header(datagram.data, datagram.len, 0);
-    if (!packet) {
-        return std::unexpected(packet.error());
+    QuicPacketHeader packet{};
+    auto parsed_hdr = quic_parse_packet_header(datagram.data, datagram.len, 0, packet);
+    if (!parsed_hdr) {
+        return std::unexpected(parsed_hdr.error());
     }
-    if (!packet->long_header || packet->type != QuicPacketType::Initial ||
-        packet->level != QuicEncryptionLevel::Initial || packet->version != conn.version()) {
+    if (!packet.long_header || packet.type != QuicPacketType::Initial || packet.level != QuicEncryptionLevel::Initial ||
+        packet.version != conn.version()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
     if (!conn.initial_keys_ready()) {
-        auto initialized = conn.init_initial_crypto(packet->dcid);
+        auto initialized = conn.init_initial_crypto(packet.dcid);
         if (!initialized) {
             return std::unexpected(initialized.error());
         }
     }
 
-    QuicPacketNumberSpace *space_ptr = conn.find_packet_number_space(packet->level);
+    QuicPacketNumberSpace *space_ptr = conn.find_packet_number_space(packet.level);
     if (space_ptr == nullptr) {
         return std::unexpected(common::IoErr::NotFound);
     }
     auto &space = *space_ptr;
     const std::uint64_t previous_largest_received = space.largest_received_packet_number;
 
-    if (packet->ciphertext_len == 0) [[unlikely]] {
+    if (packet.ciphertext_len <= kAeadTagLength) [[unlikely]] {
         return std::unexpected(common::IoErr::Invalid);
     }
-    mem::IoBuf plaintext = mem::IoBuf::allocate_trackable(packet->ciphertext_len);
-    if (!plaintext) [[unlikely]] {
-        return std::unexpected(common::IoErr::NoMem);
+
+    // quic_process_initial_datagram never retains frame slices; decrypt into a
+    // stack buffer for normal Initial sizes and borrow the endpoint scratch
+    // buffer for oversized datagrams.
+    const std::size_t plaintext_needed = packet.ciphertext_len - kAeadTagLength;
+    std::uint8_t stack_plaintext[2048];
+    mem::IoBuf heap_plaintext{};
+    std::uint8_t *plaintext_ptr = stack_plaintext;
+    std::size_t plaintext_cap = sizeof(stack_plaintext);
+    if (plaintext_needed > sizeof(stack_plaintext)) {
+        heap_plaintext = conn.acquire_rx_plaintext_buf(plaintext_needed);
+        if (!heap_plaintext) [[unlikely]] {
+            return std::unexpected(common::IoErr::NoMem);
+        }
+        plaintext_ptr = heap_plaintext.writable_data();
+        plaintext_cap = heap_plaintext.writable();
     }
-    auto opened = quic_decrypt_initial_packet(conn, *packet, datagram.data, packet->packet_len,
-                                              plaintext.writable_data(), plaintext.writable());
+    auto opened =
+            quic_decrypt_initial_packet(conn, packet, datagram.data, packet.packet_len, plaintext_ptr, plaintext_cap);
     if (!opened) {
+        if (heap_plaintext) {
+            conn.return_rx_plaintext_buf(std::move(heap_plaintext));
+        }
         return std::unexpected(opened.error());
     }
-    plaintext.commit(opened->len);
 
     if (conn.role() == QuicConnectionRole::Server && !conn.tls().initialized()) {
         auto tls_ok = conn.ensure_server_tls();
         if (!tls_ok) {
+            if (heap_plaintext) {
+                conn.return_rx_plaintext_buf(std::move(heap_plaintext));
+            }
             return std::unexpected(tls_ok.error());
         }
     }
 
-    auto bound_path = bind_datagram_path(conn, datagram, *packet, datagram.len);
+    auto bound_path = bind_datagram_path(conn, datagram, packet, datagram.len);
     if (!bound_path) {
+        if (heap_plaintext) {
+            conn.return_rx_plaintext_buf(std::move(heap_plaintext));
+        }
         return std::unexpected(bound_path.error());
     }
 
@@ -825,28 +845,40 @@ common::IoResult<QuicPacketProcessResult> quic_process_initial_datagram(QuicConn
     result.path = *bound_path;
     result.created_path = result.path->tag == QuicPathTag::Probe;
     result.rebound =
-            result.created_path && (conn.has_active_local_connection_id(packet->dcid) ||
-                                    connection_id_equal(packet->dcid, conn.original_destination_connection_id()));
-    result.packet_type = packet->type;
-    result.level = packet->level;
-    result.packet_number = packet->packet_number;
+            result.created_path && (conn.has_active_local_connection_id(packet.dcid) ||
+                                    connection_id_equal(packet.dcid, conn.original_destination_connection_id()));
+    result.packet_type = packet.type;
+    result.level = packet.level;
+    result.packet_number = packet.packet_number;
 
-    QuicReadCursor payload(plaintext.readable_data(), plaintext.readable());
+    QuicReadCursor payload(opened->data, opened->len);
+    QuicInputFrame frame(QuicInputFrame::NoInit{});
     while (!payload.empty()) {
-        auto parsed = quic_parse_frame(QuicEncryptionLevel::Initial, payload);
+        auto parsed =
+                quic_parse_frame_for_receiver(QuicConnectionRole::Server, QuicEncryptionLevel::Initial, payload, frame);
         if (!parsed) {
+            if (heap_plaintext) {
+                conn.return_rx_plaintext_buf(std::move(heap_plaintext));
+            }
             return std::unexpected(parsed.error());
         }
-        if (parsed->frame.type == QuicFrameType::Ack || parsed->frame.type == QuicFrameType::AckEcn) {
-            auto acked = quic_handle_ack_frame(conn, packet->level, parsed->frame, quic_time_ms(datagram.received_at));
+        if (frame.type == QuicFrameType::Ack || frame.type == QuicFrameType::AckEcn) {
+            auto acked = quic_handle_ack_frame(conn, packet.level, frame, quic_time_ms(datagram.received_at));
             if (!acked) {
+                if (heap_plaintext) {
+                    conn.return_rx_plaintext_buf(std::move(heap_plaintext));
+                }
                 return std::unexpected(acked.error());
             }
             result.send_output = result.send_output || acked->unblocked || acked->lost_frames || acked->force_send;
         }
         ++result.frame_count;
-        result.ack_eliciting = result.ack_eliciting || parsed->frame.ack_eliciting;
-        result.non_probing = result.non_probing || !probing_frame(parsed->frame.type);
+        result.ack_eliciting = result.ack_eliciting || frame.ack_eliciting;
+        result.non_probing = result.non_probing || !probing_frame(frame.type);
+    }
+
+    if (heap_plaintext) {
+        conn.return_rx_plaintext_buf(std::move(heap_plaintext));
     }
 
     if (conn.state() == QuicConnectionState::Init) {
@@ -858,18 +890,18 @@ common::IoResult<QuicPacketProcessResult> quic_process_initial_datagram(QuicConn
 
     if (result.ack_eliciting) {
         const QuicTime now = quic_time_ms(datagram.received_at);
-        quic_record_ack_eliciting_received(space, packet->packet_number, now, previous_largest_received);
+        quic_record_ack_eliciting_received(space, packet.packet_number, now, previous_largest_received);
     }
 
     // Track ACK ranges for every valid received packet.
     // on_packet_received handles forced ACK creation internally when range
     // overflow or too-old conditions occur (mirrors ngx_quic_ack_packet).
     const QuicTime received_time = quic_time_ms(datagram.received_at);
-    space.on_packet_received(packet->packet_number, received_time, result.ack_eliciting, datagram.ecn);
+    space.on_packet_received(packet.packet_number, received_time, result.ack_eliciting, datagram.ecn);
     result.send_ack = space.send_ack;
 
     if (result.path != conn.active_path() && result.non_probing &&
-        packet->packet_number == space.largest_received_packet_number) {
+        packet.packet_number == space.largest_received_packet_number) {
         QuicPath *old = conn.active_path();
         if (old != nullptr && !old->validated) {
             conn.free_path(*old);
@@ -889,16 +921,25 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         return std::unexpected(conn.closed() ? common::IoErr::Canceled : common::IoErr::Invalid);
     }
 
-    auto first_packet = quic_parse_packet_header(datagram.data, datagram.len, short_dcid_len);
-    if (!first_packet) {
-        return std::unexpected(first_packet.error());
+    QuicPacketHeader first_packet{};
+    auto parsed = quic_parse_packet_header(datagram.data, datagram.len, short_dcid_len, first_packet);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
     }
-    return quic_process_datagram(conn, datagram, *first_packet, short_dcid_len);
+    return quic_process_datagram(conn, datagram, first_packet, short_dcid_len);
 }
 
 common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &conn,
                                                                 const QuicReceivedDatagram &datagram,
                                                                 const QuicPacketHeader &first_packet,
+                                                                std::uint8_t short_dcid_len) noexcept {
+    QuicPacketHeader mutable_first = first_packet;
+    return quic_process_datagram(conn, datagram, mutable_first, short_dcid_len);
+}
+
+common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &conn,
+                                                                const QuicReceivedDatagram &datagram,
+                                                                QuicPacketHeader &first_packet,
                                                                 std::uint8_t short_dcid_len) noexcept {
     if (datagram.data == nullptr || datagram.len == 0 || conn.closed()) {
         return std::unexpected(conn.closed() ? common::IoErr::Canceled : common::IoErr::Invalid);
@@ -909,23 +950,27 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
     bool has_good_packet = false;
     bool recorded_datagram_bytes = false;
     std::size_t offset = 0;
+    QuicPacketHeader coalesced_packet{};
 
     while (offset < datagram.len) {
         std::uint8_t *packet_data = datagram.data + offset;
         const std::size_t remaining = datagram.len - offset;
-        auto packet = offset == 0 ? common::IoResult<QuicPacketHeader>(first_packet)
-                                  : quic_parse_packet_header(packet_data, remaining, short_dcid_len);
-        if (!packet) {
+        QuicPacketHeader *packet = &first_packet;
+        if (offset != 0) {
+            packet = &coalesced_packet;
+            auto parsed_hdr = quic_parse_packet_header(packet_data, remaining, short_dcid_len, coalesced_packet);
+            if (!parsed_hdr) {
 #if FIBER_ENABLE_QLOG
-            if (QuicQlogTrace *qlog = conn.qlog()) {
-                (void) qlog->emit_packet_dropped(datagram.received_at, QuicPacketType::UnsupportedVersion, remaining,
-                                                 QuicQlogPacketDropTrigger::HeaderParseError);
-            }
+                if (QuicQlogTrace *qlog = conn.qlog()) {
+                    (void) qlog->emit_packet_dropped(datagram.received_at, QuicPacketType::UnsupportedVersion,
+                                                     remaining, QuicQlogPacketDropTrigger::HeaderParseError);
+                }
 #endif
-            if (has_good_packet) {
-                return aggregate;
+                if (has_good_packet) {
+                    return aggregate;
+                }
+                return std::unexpected(parsed_hdr.error());
             }
-            return std::unexpected(packet.error());
         }
 
         if (packet->long_header && packet->version != conn.version()) {
@@ -1009,7 +1054,9 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
             continue;
         }
         const std::uint64_t previous_largest_received = space->largest_received_packet_number;
-        auto decoded = quic_decode_packet(conn, packet_data, *packet);
+        mem::IoBuf decoded_payload{};
+        QuicReadKeyEpoch read_epoch = QuicReadKeyEpoch::Current;
+        auto decoded = quic_decode_packet(conn, packet_data, *packet, decoded_payload, read_epoch);
         if (!decoded) {
             if (decoded.error() == common::IoErr::NotFound) {
 #if FIBER_ENABLE_QLOG
@@ -1056,6 +1103,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         if (conn.role() == QuicConnectionRole::Client && packet->type == QuicPacketType::Initial) {
             auto adopted = conn.adopt_server_initial_source_connection_id(packet->scid);
             if (!adopted) {
+                conn.return_rx_plaintext_buf(std::move(decoded_payload));
                 if (has_good_packet) {
                     return aggregate;
                 }
@@ -1074,6 +1122,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         if (conn.role() == QuicConnectionRole::Server && !conn.tls().initialized()) {
             auto tls_ok = conn.ensure_server_tls();
             if (!tls_ok) {
+                conn.return_rx_plaintext_buf(std::move(decoded_payload));
                 if (has_good_packet) {
                     return aggregate;
                 }
@@ -1082,7 +1131,9 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         }
 
         const std::size_t received_len = recorded_datagram_bytes ? 0 : datagram.len;
-        auto processed = process_decoded_packet(conn, datagram, *decoded, received_len, previous_largest_received);
+        auto processed = process_decoded_packet(conn, datagram, *packet, decoded_payload, read_epoch, received_len,
+                                                previous_largest_received);
+        conn.return_rx_plaintext_buf(std::move(decoded_payload));
         if (!processed) {
             if (has_good_packet && !conn.closing()) {
                 sanitize_result_paths(aggregate);
