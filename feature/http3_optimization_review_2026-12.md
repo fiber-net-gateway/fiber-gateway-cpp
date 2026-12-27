@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1、1.2 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1–1.3 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -46,7 +46,7 @@
 
 | 优先级 | 类别 | 核心问题摘要 |
 | --- | --- | --- |
-| **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁 |
+| **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
 | **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
 | **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
@@ -110,9 +110,12 @@
 
 ---
 
-### 1.3 `Http3ServerConnection::destroy_connection()` 在建连注册失败路径导致永久泄漏与停机死锁
+### 1.3 `Http3ServerConnection::destroy_connection()` 在建连注册失败路径导致永久泄漏与停机死锁 —— **[已修复，commit `bc300d9d`]**
 - **类别**：生命周期 / 死锁 / 内存泄漏
-- **位置**：`src/http/Http3ServerConnection.cpp:166-175`、`src/http/endpoint/Http3Endpoint.cpp:125-128`、`src/quic/QuicUdpEndpoint.cpp:2153-2171`
+- **位置**：`src/http/Http3ServerConnection.cpp:166-180`、`src/http/endpoint/Http3Endpoint.cpp:125-128`、`src/quic/QuicUdpEndpoint.cpp:2153-2171`
+- **修复与验证**：
+  - 在 `Http3ServerConnection::destroy_connection()` 中，在 `spawn` 清理协程前统一置 `state_ = Http3ConnectionState::Closing`（若尚未处于 `Closing`/`Closed`），并调用 `local_stream_gate_.cancel_all(common::IoErr::Canceled)` 与 `control_.stop(close_error_)`，确保已排队尚未执行的 `run_start()` 立即早退、以及已挂起在 `local_stream_gate_.attach()` 的启动协程立即唤醒并释放对象（§2.1.1 延迟 `start()` 优化仍保留于第二部分后续落地）。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 新增 2 项回归用例：`DestroyConnectionBeforeAttachCancelsQueuedStart`、`DestroyConnectionWhileStartParkedInGateCancelsCleanly`（修复前均确定性超时挂起，修复后立即完成关闭并释放）。
 - **问题分析**：
   触发链路如下：
   1. `QuicUdpEndpoint::create_connection()` 调用 `Http3EndpointWorker::create_connection()`；
