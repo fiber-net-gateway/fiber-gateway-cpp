@@ -25,6 +25,9 @@ struct UdpPacketRecvResult {
     SocketAddress local{};
     UdpEcn ecn = UdpEcn::Unspecified;
     bool truncated = false;
+    // Non-zero when Linux UDP_GRO coalesced multiple datagrams into one receive
+    // buffer; every segment except possibly the last has length gro_segment_size.
+    std::uint16_t gro_segment_size = 0;
 };
 
 struct UdpPacketRecvSlot {

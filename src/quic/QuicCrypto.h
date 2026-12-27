@@ -20,6 +20,21 @@ struct QuicInitialSecrets {
 [[nodiscard]] common::IoResult<QuicInitialSecrets>
 quic_derive_initial_secrets(const QuicVersionSpec &version, const QuicConnectionId &original_dcid) noexcept;
 
+// Derives a single direction's Initial packet/header protection keys (client-in
+// when server_secret == false, server-in when server_secret == true). When
+// initial_secret_out is non-null, writes the intermediate HKDF-Extract secret
+// so a subsequent quic_derive_initial_key_from_secret() can derive the opposite
+// direction without repeating HKDF-Extract.
+[[nodiscard]] common::IoResult<void>
+quic_derive_initial_key_slot(const QuicVersionSpec &version, const QuicConnectionId &destination_cid,
+                             bool server_secret, QuicProtectionKeySlot &out,
+                             std::array<std::uint8_t, kQuicInitialSecretLength> *initial_secret_out = nullptr) noexcept;
+
+[[nodiscard]] common::IoResult<void>
+quic_derive_initial_key_from_secret(const QuicVersionSpec &version,
+                                    const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
+                                    bool server_secret, QuicProtectionKeySlot &out) noexcept;
+
 [[nodiscard]] common::IoResult<void> quic_init_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
                                                               const QuicConnectionId &original_dcid,
                                                               const QuicVersionSpec &version) noexcept;

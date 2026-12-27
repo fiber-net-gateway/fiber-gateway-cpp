@@ -15,6 +15,16 @@ namespace fiber::quic {
 namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
+constexpr int kMaxWritevBatch = 16;
+
+std::atomic<std::uint64_t> g_next_factory_instance_id{1};
+
+struct ThreadLocalSampleState {
+    std::uint64_t factory_id = 0;
+    std::uint64_t counter = 0;
+};
+
+thread_local ThreadLocalSampleState g_qlog_sample_state{};
 
 [[nodiscard]] bool append_slice(char *dst, std::size_t cap, std::size_t &pos, std::string_view text) noexcept {
     if (text.size() >= cap - pos) {
@@ -27,8 +37,8 @@ constexpr char kHexDigits[] = "0123456789abcdef";
 }
 
 [[nodiscard]] bool build_trace_file_path(const std::string &directory, QuicConnectionRole role,
-                                         const QuicConnectionId &odcid, std::uint64_t fallback_seq, char *out,
-                                         std::size_t out_cap) noexcept {
+                                         const QuicConnectionId &odcid, std::uint64_t trace_seq, char *out,
+                                         std::size_t out_cap, std::size_t &out_len) noexcept {
     if (directory.empty() || out == nullptr || out_cap == 0) {
         return false;
     }
@@ -42,7 +52,7 @@ constexpr char kHexDigits[] = "0123456789abcdef";
         }
     }
     if (!odcid.empty()) {
-        char hex[kMaxConnectionIdLength * 2]{};
+        char hex[kMaxConnectionIdLength * 2];
         const std::uint8_t *bytes = odcid.data();
         for (std::size_t i = 0; i < odcid.size(); ++i) {
             hex[i * 2] = kHexDigits[(bytes[i] >> 4U) & 0x0fU];
@@ -52,18 +62,38 @@ constexpr char kHexDigits[] = "0123456789abcdef";
             return false;
         }
     } else {
-        char seq_buf[32]{};
-        auto [ptr, ec] = std::to_chars(seq_buf, seq_buf + sizeof(seq_buf), fallback_seq);
-        if (ec != std::errc()) {
-            return false;
-        }
-        if (!append_slice(out, out_cap, pos, "00_") ||
-            !append_slice(out, out_cap, pos, std::string_view(seq_buf, static_cast<std::size_t>(ptr - seq_buf)))) {
+        if (!append_slice(out, out_cap, pos, "00")) {
             return false;
         }
     }
+
+    char seq_buf[32];
+    auto [ptr, ec] = std::to_chars(seq_buf, seq_buf + sizeof(seq_buf), trace_seq);
+    if (ec != std::errc()) {
+        return false;
+    }
+    if (!append_slice(out, out_cap, pos, "_") ||
+        !append_slice(out, out_cap, pos, std::string_view(seq_buf, static_cast<std::size_t>(ptr - seq_buf)))) {
+        return false;
+    }
+
     const std::string_view suffix = role == QuicConnectionRole::Client ? "_client.sqlog" : "_server.sqlog";
-    return append_slice(out, out_cap, pos, suffix);
+    if (!append_slice(out, out_cap, pos, suffix)) {
+        return false;
+    }
+    out_len = pos;
+    return true;
+}
+
+[[nodiscard]] QuicQlogAsyncWriter::Chunk *chunk_from_op(QuicQlogAsyncWriter::OpNode *op) noexcept {
+    return reinterpret_cast<QuicQlogAsyncWriter::Chunk *>(op);
+}
+
+[[nodiscard]] int resolve_write_fd(const QuicQlogAsyncWriter::OpNode *op) noexcept {
+    if (op->stream != nullptr) {
+        return op->stream->fd;
+    }
+    return op->fd;
 }
 
 } // namespace
@@ -78,6 +108,7 @@ QuicQlogSink QuicQlogFileSink::as_sink() noexcept {
             .write_record = &QuicQlogFileSink::write_record_thunk,
             .flush = &QuicQlogFileSink::flush_thunk,
             .destroy = &QuicQlogFileSink::destroy_thunk,
+            .close_and_destroy = &QuicQlogFileSink::destroy_thunk,
     };
     return QuicQlogSink{
             .ctx = this,
@@ -175,7 +206,7 @@ QuicQlogAsyncWriter::QuicQlogAsyncWriter(Options options) noexcept : max_queued_
 QuicQlogAsyncWriter::~QuicQlogAsyncWriter() { stop(); }
 
 bool QuicQlogAsyncWriter::start() noexcept {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::scoped_lock<std::mutex> lock(mu_);
     if (worker_started_) {
         return true;
     }
@@ -195,21 +226,107 @@ void *QuicQlogAsyncWriter::worker_entry(void *ctx) noexcept {
     return nullptr;
 }
 
+void QuicQlogAsyncWriter::enqueue_op_locked(OpNode *op, bool &notify) noexcept {
+    op->next = nullptr;
+    notify = (pending_head_ == nullptr);
+    if (pending_tail_ != nullptr) {
+        pending_tail_->next = op;
+    } else {
+        pending_head_ = op;
+    }
+    pending_tail_ = op;
+}
+
+QuicQlogAsyncWriter::OpNode *QuicQlogAsyncWriter::acquire_op_locked() noexcept {
+    if (free_op_head_ != nullptr) {
+        OpNode *op = free_op_head_;
+        free_op_head_ = op->next;
+        --free_op_count_;
+        *op = OpNode{};
+        return op;
+    }
+    return nullptr;
+}
+
+QuicQlogAsyncWriter::Stream *QuicQlogAsyncWriter::submit_open(const char *path, std::size_t path_len) noexcept {
+    if (path == nullptr || path_len == 0) {
+        return nullptr;
+    }
+
+    auto *stream = new (std::nothrow) Stream{};
+    if (stream == nullptr) {
+        return nullptr;
+    }
+    auto *path_copy = new (std::nothrow) char[path_len + 1];
+    if (path_copy == nullptr) {
+        delete stream;
+        return nullptr;
+    }
+    std::memcpy(path_copy, path, path_len);
+    path_copy[path_len] = '\0';
+
+    OpNode *op = nullptr;
+    bool notify = false;
+    bool rejected = false;
+    {
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (stopping_ || worker_exited_) {
+            rejected = true;
+        } else {
+            op = acquire_op_locked();
+            if (op != nullptr) {
+                op->kind = OpKind::OpenStream;
+                op->stream = stream;
+                op->arg.open_path = path_copy;
+                enqueue_op_locked(op, notify);
+            }
+        }
+    }
+    if (rejected) {
+        delete[] path_copy;
+        delete stream;
+        return nullptr;
+    }
+    if (op == nullptr) {
+        op = new (std::nothrow) OpNode{};
+        if (op == nullptr) {
+            delete[] path_copy;
+            delete stream;
+            return nullptr;
+        }
+        op->kind = OpKind::OpenStream;
+        op->stream = stream;
+        op->arg.open_path = path_copy;
+
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (stopping_ || worker_exited_) {
+            delete op;
+            delete[] path_copy;
+            delete stream;
+            return nullptr;
+        }
+        enqueue_op_locked(op, notify);
+    }
+    if (notify) {
+        cv_.notify_one();
+    }
+    return stream;
+}
+
 QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::acquire_chunk() noexcept {
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
         if (stopping_ || worker_exited_) {
             dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
         if (free_head_ != nullptr) {
             Chunk *chunk = free_head_;
-            free_head_ = chunk->next;
-            chunk->next = nullptr;
-            chunk->fd = -1;
+            free_head_ = chunk_from_op(chunk->op.next);
+            chunk->op = OpNode{};
+            chunk->op.kind = OpKind::WriteChunk;
             chunk->len = 0;
-            chunk->active_counter = nullptr;
-            chunk->close_fd = false;
+            chunk->close_after_write = false;
             chunk->ephemeral = false;
             return chunk;
         }
@@ -220,47 +337,50 @@ QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::acquire_chunk() noexcept {
         ++allocated_chunks_;
     }
 
-    auto *chunk = new (std::nothrow) Chunk{};
+    auto *chunk = new (std::nothrow) Chunk;
     if (chunk == nullptr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
         --allocated_chunks_;
         dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
+    chunk->op = OpNode{};
+    chunk->op.kind = OpKind::WriteChunk;
+    chunk->len = 0;
+    chunk->close_after_write = false;
+    chunk->ephemeral = false;
     return chunk;
 }
 
-void QuicQlogAsyncWriter::submit_chunk(int fd, Chunk *chunk) noexcept {
+void QuicQlogAsyncWriter::submit_chunk(int fd, Chunk *chunk) noexcept { submit_chunk_impl(nullptr, fd, chunk); }
+
+void QuicQlogAsyncWriter::submit_chunk(Stream *stream, Chunk *chunk) noexcept { submit_chunk_impl(stream, -1, chunk); }
+
+void QuicQlogAsyncWriter::submit_chunk_impl(Stream *stream, int fd, Chunk *chunk) noexcept {
     if (chunk == nullptr) {
         return;
     }
     bool notify = false;
     bool destroy_chunk = false;
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (stopping_ || worker_exited_ || fd < 0 || chunk->len == 0) {
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (stopping_ || worker_exited_ || (stream == nullptr && fd < 0) || chunk->len == 0) {
             if (chunk->ephemeral || stopping_ || worker_exited_) {
                 if (!chunk->ephemeral && allocated_chunks_ > 0) {
                     --allocated_chunks_;
                 }
                 destroy_chunk = true;
             } else {
-                chunk->next = free_head_;
+                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
                 free_head_ = chunk;
             }
         } else {
-            chunk->fd = fd;
-            chunk->close_fd = false;
-            chunk->active_counter = nullptr;
-            chunk->next = nullptr;
-            notify = (pending_head_ == nullptr);
-            if (pending_tail_ != nullptr) {
-                pending_tail_->next = chunk;
-            } else {
-                pending_head_ = chunk;
-            }
-            pending_tail_ = chunk;
-            ++pending_count_;
+            chunk->op.kind = OpKind::WriteChunk;
+            chunk->op.stream = stream;
+            chunk->op.fd = fd;
+            chunk->op.arg.active_counter = nullptr;
+            chunk->close_after_write = false;
+            enqueue_op_locked(&chunk->op, notify);
         }
     }
     if (destroy_chunk) {
@@ -272,64 +392,237 @@ void QuicQlogAsyncWriter::submit_chunk(int fd, Chunk *chunk) noexcept {
     }
 }
 
+QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::submit_and_acquire_chunk(Stream *stream, int fd,
+                                                                          Chunk *chunk) noexcept {
+    if (chunk == nullptr) {
+        return acquire_chunk();
+    }
+
+    bool notify = false;
+    bool destroy_submitted = false;
+    bool need_alloc = false;
+    Chunk *replacement = nullptr;
+    {
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (stopping_ || worker_exited_ || (stream == nullptr && fd < 0) || chunk->len == 0) {
+            if (chunk->ephemeral || stopping_ || worker_exited_) {
+                if (!chunk->ephemeral && allocated_chunks_ > 0) {
+                    --allocated_chunks_;
+                }
+                destroy_submitted = true;
+            } else {
+                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+                free_head_ = chunk;
+            }
+        } else {
+            chunk->op.kind = OpKind::WriteChunk;
+            chunk->op.stream = stream;
+            chunk->op.fd = fd;
+            chunk->op.arg.active_counter = nullptr;
+            chunk->close_after_write = false;
+            enqueue_op_locked(&chunk->op, notify);
+        }
+
+        if (!stopping_ && !worker_exited_ && free_head_ != nullptr) {
+            replacement = free_head_;
+            free_head_ = chunk_from_op(replacement->op.next);
+            replacement->op = OpNode{};
+            replacement->op.kind = OpKind::WriteChunk;
+            replacement->len = 0;
+            replacement->close_after_write = false;
+            replacement->ephemeral = false;
+        } else if (!stopping_ && !worker_exited_ && allocated_chunks_ < max_queued_chunks_) {
+            ++allocated_chunks_;
+            need_alloc = true;
+        } else {
+            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (destroy_submitted) {
+        delete chunk;
+    }
+    if (notify) {
+        cv_.notify_one();
+    }
+    if (!need_alloc) {
+        return replacement;
+    }
+
+    replacement = new (std::nothrow) Chunk;
+    if (replacement == nullptr) {
+        std::scoped_lock<std::mutex> lock(mu_);
+        --allocated_chunks_;
+        dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    replacement->op = OpNode{};
+    replacement->op.kind = OpKind::WriteChunk;
+    replacement->len = 0;
+    replacement->close_after_write = false;
+    replacement->ephemeral = false;
+    return replacement;
+}
+
 void QuicQlogAsyncWriter::submit_close(int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept {
-    if (fd < 0 && chunk == nullptr) {
+    submit_close_impl(nullptr, fd, chunk, active_counter);
+}
+
+void QuicQlogAsyncWriter::submit_close(Stream *stream, Chunk *chunk,
+                                       std::atomic<std::size_t> *active_counter) noexcept {
+    submit_close_impl(stream, -1, chunk, active_counter);
+}
+
+void QuicQlogAsyncWriter::submit_close_impl(Stream *stream, int fd, Chunk *chunk,
+                                            std::atomic<std::size_t> *active_counter) noexcept {
+    if (stream == nullptr && fd < 0 && chunk == nullptr) {
         if (active_counter != nullptr) {
             active_counter->fetch_sub(1, std::memory_order_release);
         }
         return;
     }
-    if (chunk == nullptr) {
-        chunk = new (std::nothrow) Chunk{};
-        if (chunk == nullptr) {
-            drain();
-            if (fd >= 0) {
-                ::close(fd);
+
+    // Fused path: chunk has pending bytes -> carry the close flag directly on
+    // the chunk so zero extra OpNode allocation is needed.
+    if (chunk != nullptr && chunk->len > 0) {
+        bool notify = false;
+        bool run_inline = false;
+        {
+            std::scoped_lock<std::mutex> lock(mu_);
+            if (worker_exited_) {
+                run_inline = true;
+                if (!chunk->ephemeral && allocated_chunks_ > 0) {
+                    --allocated_chunks_;
+                }
+            } else {
+                chunk->op.kind = OpKind::WriteChunk;
+                chunk->op.stream = stream;
+                chunk->op.fd = fd;
+                chunk->op.arg.active_counter = active_counter;
+                chunk->close_after_write = true;
+                enqueue_op_locked(&chunk->op, notify);
             }
+        }
+        if (run_inline) {
+            const int target_fd = stream != nullptr ? stream->fd : fd;
+            if (target_fd >= 0) {
+                write_all_fd(target_fd, chunk->data.data(), chunk->len);
+                ::close(target_fd);
+                if (stream != nullptr) {
+                    stream->fd = -1;
+                }
+            }
+            delete stream;
             if (active_counter != nullptr) {
                 active_counter->fetch_sub(1, std::memory_order_release);
             }
+            delete chunk;
             return;
         }
-        chunk->ephemeral = true;
-        chunk->len = 0;
+        if (notify) {
+            cv_.notify_one();
+        }
+        return;
     }
 
+    // No buffered bytes to write: recycle any empty chunk and enqueue a 32 B
+    // CloseStream / CloseFd OpNode instead of allocating a 16 KiB Chunk.
     bool notify = false;
     bool run_inline = false;
+    bool destroy_empty_chunk = false;
+    OpNode *op = nullptr;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (chunk != nullptr) {
+            if (chunk->ephemeral || stopping_ || worker_exited_) {
+                if (!chunk->ephemeral && allocated_chunks_ > 0) {
+                    --allocated_chunks_;
+                }
+                destroy_empty_chunk = true;
+            } else {
+                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+                free_head_ = chunk;
+            }
+        }
+
         if (worker_exited_) {
             run_inline = true;
-            if (!chunk->ephemeral && allocated_chunks_ > 0) {
-                --allocated_chunks_;
-            }
         } else {
-            chunk->fd = fd;
-            chunk->close_fd = true;
-            chunk->active_counter = active_counter;
-            chunk->next = nullptr;
-            notify = (pending_head_ == nullptr);
-            if (pending_tail_ != nullptr) {
-                pending_tail_->next = chunk;
-            } else {
-                pending_head_ = chunk;
+            op = acquire_op_locked();
+            if (op != nullptr) {
+                op->kind = stream != nullptr ? OpKind::CloseStream : OpKind::CloseFd;
+                op->stream = stream;
+                op->fd = fd;
+                op->arg.active_counter = active_counter;
+                enqueue_op_locked(op, notify);
             }
-            pending_tail_ = chunk;
-            ++pending_count_;
         }
     }
+    if (destroy_empty_chunk) {
+        delete chunk;
+    }
     if (run_inline) {
-        if (fd >= 0 && chunk->len > 0) {
-            write_all_fd(fd, chunk->data.data(), chunk->len);
+        const int target_fd = stream != nullptr ? stream->fd : fd;
+        if (target_fd >= 0) {
+            ::close(target_fd);
+            if (stream != nullptr) {
+                stream->fd = -1;
+            }
         }
-        if (fd >= 0) {
-            ::close(fd);
-        }
+        delete stream;
         if (active_counter != nullptr) {
             active_counter->fetch_sub(1, std::memory_order_release);
         }
-        delete chunk;
+        return;
+    }
+    if (op != nullptr) {
+        if (notify) {
+            cv_.notify_one();
+        }
+        return;
+    }
+
+    op = new (std::nothrow) OpNode{};
+    if (op == nullptr) {
+        drain();
+        const int target_fd = stream != nullptr ? stream->fd : fd;
+        if (target_fd >= 0) {
+            ::close(target_fd);
+            if (stream != nullptr) {
+                stream->fd = -1;
+            }
+        }
+        delete stream;
+        if (active_counter != nullptr) {
+            active_counter->fetch_sub(1, std::memory_order_release);
+        }
+        return;
+    }
+    op->kind = stream != nullptr ? OpKind::CloseStream : OpKind::CloseFd;
+    op->stream = stream;
+    op->fd = fd;
+    op->arg.active_counter = active_counter;
+    {
+        std::scoped_lock<std::mutex> lock(mu_);
+        if (worker_exited_) {
+            run_inline = true;
+        } else {
+            enqueue_op_locked(op, notify);
+        }
+    }
+    if (run_inline) {
+        delete op;
+        const int target_fd = stream != nullptr ? stream->fd : fd;
+        if (target_fd >= 0) {
+            ::close(target_fd);
+            if (stream != nullptr) {
+                stream->fd = -1;
+            }
+        }
+        delete stream;
+        if (active_counter != nullptr) {
+            active_counter->fetch_sub(1, std::memory_order_release);
+        }
         return;
     }
     if (notify) {
@@ -346,7 +639,7 @@ void QuicQlogAsyncWriter::stop() noexcept {
     bool should_join = false;
     pthread_t handle{};
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::scoped_lock<std::mutex> lock(mu_);
         stopping_ = true;
         if (worker_started_) {
             should_join = true;
@@ -358,14 +651,20 @@ void QuicQlogAsyncWriter::stop() noexcept {
     if (should_join) {
         (void) ::pthread_join(handle, nullptr);
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::scoped_lock<std::mutex> lock(mu_);
     worker_exited_ = true;
     while (free_head_ != nullptr) {
         Chunk *chunk = free_head_;
-        free_head_ = chunk->next;
+        free_head_ = chunk_from_op(chunk->op.next);
         delete chunk;
     }
     allocated_chunks_ = 0;
+    while (free_op_head_ != nullptr) {
+        OpNode *op = free_op_head_;
+        free_op_head_ = op->next;
+        delete op;
+    }
+    free_op_count_ = 0;
 }
 
 void QuicQlogAsyncWriter::writer_loop() noexcept {
@@ -380,53 +679,187 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
             continue;
         }
 
-        Chunk *batch = pending_head_;
+        OpNode *batch = pending_head_;
         pending_head_ = nullptr;
         pending_tail_ = nullptr;
-        pending_count_ = 0;
         writing_batch_ = true;
         lock.unlock();
 
-        Chunk *recycled_head = nullptr;
-        Chunk *recycled_tail = nullptr;
-        while (batch != nullptr) {
-            Chunk *chunk = batch;
-            batch = chunk->next;
-            chunk->next = nullptr;
+        Chunk *recycled_chunks_head = nullptr;
+        Chunk *recycled_chunks_tail = nullptr;
+        OpNode *recycled_ops_head = nullptr;
+        OpNode *recycled_ops_tail = nullptr;
+        std::size_t recycled_ops_count = 0;
 
-            if (chunk->fd >= 0 && chunk->len > 0) {
-                write_all_fd(chunk->fd, chunk->data.data(), chunk->len);
-                written_chunks_.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (chunk->close_fd) {
-                if (chunk->fd >= 0) {
-                    ::close(chunk->fd);
-                }
-                if (chunk->active_counter != nullptr) {
-                    chunk->active_counter->fetch_sub(1, std::memory_order_release);
-                }
-            }
-
+        auto recycle_chunk = [&](Chunk *chunk) noexcept {
             if (chunk->ephemeral) {
                 delete chunk;
+                return;
+            }
+            chunk->op = OpNode{};
+            chunk->op.kind = OpKind::WriteChunk;
+            chunk->len = 0;
+            chunk->close_after_write = false;
+            if (recycled_chunks_tail != nullptr) {
+                recycled_chunks_tail->op.next = &chunk->op;
             } else {
-                chunk->fd = -1;
-                chunk->len = 0;
-                chunk->close_fd = false;
-                chunk->active_counter = nullptr;
-                if (recycled_tail != nullptr) {
-                    recycled_tail->next = chunk;
-                } else {
-                    recycled_head = chunk;
+                recycled_chunks_head = chunk;
+            }
+            recycled_chunks_tail = chunk;
+        };
+
+        auto recycle_op = [&](OpNode *op) noexcept {
+            if (recycled_ops_count >= kMaxCachedOpNodes) {
+                delete op;
+                return;
+            }
+            op->next = nullptr;
+            if (recycled_ops_tail != nullptr) {
+                recycled_ops_tail->next = op;
+            } else {
+                recycled_ops_head = op;
+            }
+            recycled_ops_tail = op;
+            ++recycled_ops_count;
+        };
+
+        while (batch != nullptr) {
+            OpNode *op = batch;
+            batch = op->next;
+            op->next = nullptr;
+
+            switch (op->kind) {
+                case OpKind::OpenStream: {
+                    Stream *stream = op->stream;
+                    char *path = op->arg.open_path;
+                    if (stream != nullptr && path != nullptr) {
+                        const int opened_fd = ::open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+                        if (opened_fd >= 0) {
+                            stream->fd = opened_fd;
+                        } else {
+                            stream->failed = true;
+                            write_errors_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    delete[] path;
+                    recycle_op(op);
+                    break;
                 }
-                recycled_tail = chunk;
+
+                case OpKind::WriteChunk: {
+                    Chunk *first = chunk_from_op(op);
+                    Stream *target_stream = op->stream;
+                    const int target_fd = resolve_write_fd(op);
+
+                    Chunk *run[kMaxWritevBatch];
+                    iovec iovs[kMaxWritevBatch];
+                    int run_count = 0;
+                    int iov_count = 0;
+                    run[run_count++] = first;
+                    if (target_fd >= 0 && first->len > 0) {
+                        iovs[iov_count].iov_base = first->data.data();
+                        iovs[iov_count].iov_len = first->len;
+                        ++iov_count;
+                    }
+
+                    Chunk *closing_chunk = first->close_after_write ? first : nullptr;
+                    while (closing_chunk == nullptr && run_count < kMaxWritevBatch && batch != nullptr &&
+                           batch->kind == OpKind::WriteChunk) {
+                        const bool same_target = target_stream != nullptr
+                                                         ? (batch->stream == target_stream)
+                                                         : (batch->stream == nullptr && batch->fd == target_fd);
+                        if (!same_target) {
+                            break;
+                        }
+                        OpNode *next_op = batch;
+                        batch = next_op->next;
+                        next_op->next = nullptr;
+                        Chunk *next_chunk = chunk_from_op(next_op);
+                        run[run_count++] = next_chunk;
+                        if (target_fd >= 0 && next_chunk->len > 0) {
+                            iovs[iov_count].iov_base = next_chunk->data.data();
+                            iovs[iov_count].iov_len = next_chunk->len;
+                            ++iov_count;
+                        }
+                        if (next_chunk->close_after_write) {
+                            closing_chunk = next_chunk;
+                            break;
+                        }
+                    }
+
+                    if (target_fd >= 0 && iov_count > 0) {
+                        if (iov_count == 1) {
+                            write_all_fd(target_fd, static_cast<const char *>(iovs[0].iov_base), iovs[0].iov_len);
+                        } else {
+                            writev_all_fd(target_fd, iovs, iov_count);
+                        }
+                        written_chunks_.fetch_add(static_cast<std::uint64_t>(iov_count), std::memory_order_relaxed);
+                    }
+
+                    if (closing_chunk != nullptr) {
+                        if (target_fd >= 0) {
+                            ::close(target_fd);
+                            if (target_stream != nullptr) {
+                                target_stream->fd = -1;
+                            }
+                        }
+                        std::atomic<std::size_t> *counter = closing_chunk->op.arg.active_counter;
+                        delete target_stream;
+                        if (counter != nullptr) {
+                            counter->fetch_sub(1, std::memory_order_release);
+                        }
+                    }
+
+                    for (int i = 0; i < run_count; ++i) {
+                        recycle_chunk(run[i]);
+                    }
+                    break;
+                }
+
+                case OpKind::CloseStream: {
+                    Stream *stream = op->stream;
+                    if (stream != nullptr) {
+                        if (stream->fd >= 0) {
+                            ::close(stream->fd);
+                            stream->fd = -1;
+                        }
+                        delete stream;
+                    }
+                    if (op->arg.active_counter != nullptr) {
+                        op->arg.active_counter->fetch_sub(1, std::memory_order_release);
+                    }
+                    recycle_op(op);
+                    break;
+                }
+
+                case OpKind::CloseFd: {
+                    if (op->fd >= 0) {
+                        ::close(op->fd);
+                    }
+                    if (op->arg.active_counter != nullptr) {
+                        op->arg.active_counter->fetch_sub(1, std::memory_order_release);
+                    }
+                    recycle_op(op);
+                    break;
+                }
             }
         }
 
         lock.lock();
-        if (recycled_tail != nullptr) {
-            recycled_tail->next = free_head_;
-            free_head_ = recycled_head;
+        if (recycled_chunks_tail != nullptr) {
+            recycled_chunks_tail->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+            free_head_ = recycled_chunks_head;
+        }
+        while (recycled_ops_head != nullptr) {
+            OpNode *op = recycled_ops_head;
+            recycled_ops_head = op->next;
+            if (free_op_count_ < kMaxCachedOpNodes) {
+                op->next = free_op_head_;
+                free_op_head_ = op;
+                ++free_op_count_;
+            } else {
+                delete op;
+            }
         }
         writing_batch_ = false;
         if (pending_head_ == nullptr) {
@@ -451,9 +884,37 @@ void QuicQlogAsyncWriter::write_all_fd(int fd, const char *data, std::size_t len
     }
 }
 
+void QuicQlogAsyncWriter::writev_all_fd(int fd, iovec *iovs, int iov_count) noexcept {
+    int idx = 0;
+    while (idx < iov_count) {
+        const ssize_t rc = ::writev(fd, iovs + idx, iov_count - idx);
+        if (rc > 0) {
+            std::size_t remaining = static_cast<std::size_t>(rc);
+            while (idx < iov_count && remaining >= iovs[idx].iov_len) {
+                remaining -= iovs[idx].iov_len;
+                ++idx;
+            }
+            if (idx < iov_count && remaining > 0) {
+                iovs[idx].iov_base = static_cast<char *>(iovs[idx].iov_base) + remaining;
+                iovs[idx].iov_len -= remaining;
+            }
+            continue;
+        }
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        write_errors_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+
 QuicQlogAsyncFileSink::QuicQlogAsyncFileSink(QuicQlogAsyncWriter &writer, int fd, std::size_t max_bytes,
                                              std::atomic<std::size_t> *active_counter) noexcept :
     writer_(&writer), fd_(fd), max_bytes_(max_bytes), active_counter_(active_counter) {}
+
+QuicQlogAsyncFileSink::QuicQlogAsyncFileSink(QuicQlogAsyncWriter &writer, QuicQlogAsyncWriter::Stream *stream,
+                                             std::size_t max_bytes, std::atomic<std::size_t> *active_counter) noexcept :
+    writer_(&writer), stream_(stream), max_bytes_(max_bytes), active_counter_(active_counter) {}
 
 QuicQlogAsyncFileSink::~QuicQlogAsyncFileSink() { close(); }
 
@@ -462,6 +923,7 @@ QuicQlogSink QuicQlogAsyncFileSink::as_sink() noexcept {
             .write_record = &QuicQlogAsyncFileSink::write_record_thunk,
             .flush = &QuicQlogAsyncFileSink::flush_thunk,
             .destroy = &QuicQlogAsyncFileSink::destroy_thunk,
+            .close_and_destroy = &QuicQlogAsyncFileSink::destroy_thunk,
     };
     return QuicQlogSink{
             .ctx = this,
@@ -470,7 +932,7 @@ QuicQlogSink QuicQlogAsyncFileSink::as_sink() noexcept {
 }
 
 bool QuicQlogAsyncFileSink::write_record(const char *data, std::size_t len) noexcept {
-    if (writer_ == nullptr || fd_ < 0 || limit_reached_ || (data == nullptr && len != 0)) {
+    if (writer_ == nullptr || (stream_ == nullptr && fd_ < 0) || limit_reached_ || (data == nullptr && len != 0)) {
         ++dropped_records_;
         if (writer_ != nullptr) {
             writer_->record_dropped_record();
@@ -480,7 +942,7 @@ bool QuicQlogAsyncFileSink::write_record(const char *data, std::size_t len) noex
     if (len == 0) {
         return true;
     }
-    if (len > kQuicQlogAsyncChunkSize) {
+    if (len > QuicQlogAsyncWriter::kChunkDataCapacity) {
         ++dropped_records_;
         writer_->record_dropped_record();
         return false;
@@ -492,11 +954,14 @@ bool QuicQlogAsyncFileSink::write_record(const char *data, std::size_t len) noex
         return false;
     }
 
-    if (current_chunk_ != nullptr && current_chunk_->len + len > kQuicQlogAsyncChunkSize) {
-        writer_->submit_chunk(fd_, current_chunk_);
-        current_chunk_ = nullptr;
-    }
-    if (current_chunk_ == nullptr) {
+    if (current_chunk_ != nullptr && current_chunk_->len + len > QuicQlogAsyncWriter::kChunkDataCapacity) {
+        current_chunk_ = writer_->submit_and_acquire_chunk(stream_, fd_, current_chunk_);
+        if (current_chunk_ == nullptr) {
+            ++dropped_records_;
+            writer_->record_dropped_record();
+            return false;
+        }
+    } else if (current_chunk_ == nullptr) {
         current_chunk_ = writer_->acquire_chunk();
         if (current_chunk_ == nullptr) {
             ++dropped_records_;
@@ -506,23 +971,30 @@ bool QuicQlogAsyncFileSink::write_record(const char *data, std::size_t len) noex
     }
 
     std::memcpy(current_chunk_->data.data() + current_chunk_->len, data, len);
-    current_chunk_->len += len;
+    current_chunk_->len += static_cast<std::uint32_t>(len);
     total_written_ += len;
     return true;
 }
 
 void QuicQlogAsyncFileSink::flush() noexcept {
-    if (writer_ == nullptr || fd_ < 0 || current_chunk_ == nullptr || current_chunk_->len == 0) {
+    if (writer_ == nullptr || (stream_ == nullptr && fd_ < 0) || current_chunk_ == nullptr ||
+        current_chunk_->len == 0) {
         return;
     }
-    writer_->submit_chunk(fd_, current_chunk_);
+    if (stream_ != nullptr) {
+        writer_->submit_chunk(stream_, current_chunk_);
+    } else {
+        writer_->submit_chunk(fd_, current_chunk_);
+    }
     current_chunk_ = nullptr;
 }
 
 void QuicQlogAsyncFileSink::close() noexcept {
-    if (fd_ < 0 && current_chunk_ == nullptr && active_counter_ == nullptr) {
+    if (stream_ == nullptr && fd_ < 0 && current_chunk_ == nullptr && active_counter_ == nullptr) {
         return;
     }
+    QuicQlogAsyncWriter::Stream *stream = stream_;
+    stream_ = nullptr;
     const int fd = fd_;
     fd_ = -1;
     QuicQlogAsyncWriter::Chunk *chunk = current_chunk_;
@@ -531,9 +1003,18 @@ void QuicQlogAsyncFileSink::close() noexcept {
     active_counter_ = nullptr;
 
     if (writer_ != nullptr) {
-        writer_->submit_close(fd, chunk, counter);
+        if (stream != nullptr) {
+            writer_->submit_close(stream, chunk, counter);
+        } else {
+            writer_->submit_close(fd, chunk, counter);
+        }
     } else {
-        if (fd >= 0) {
+        if (stream != nullptr) {
+            if (stream->fd >= 0) {
+                ::close(stream->fd);
+            }
+            delete stream;
+        } else if (fd >= 0) {
             ::close(fd);
         }
         delete chunk;
@@ -551,7 +1032,8 @@ void QuicQlogAsyncFileSink::flush_thunk(void *ctx) noexcept { static_cast<QuicQl
 
 void QuicQlogAsyncFileSink::destroy_thunk(void *ctx) noexcept { delete static_cast<QuicQlogAsyncFileSink *>(ctx); }
 
-QuicQlogDirectoryFactory::QuicQlogDirectoryFactory(Options options) noexcept : options_(std::move(options)) {
+QuicQlogDirectoryFactory::QuicQlogDirectoryFactory(Options options) noexcept :
+    options_(std::move(options)), instance_id_(g_next_factory_instance_id.fetch_add(1, std::memory_order_relaxed)) {
     if (options_.async_writer && !options_.directory.empty() && options_.sample_rate != 0) {
         auto *writer = new (std::nothrow) QuicQlogAsyncWriter(QuicQlogAsyncWriter::Options{
                 .max_queued_chunks = options_.async_max_queued_chunks,
@@ -604,21 +1086,46 @@ QuicQlogSink QuicQlogDirectoryFactory::open_connection(QuicConnectionRole role, 
     if (options_.directory.empty() || options_.sample_rate == 0) {
         return {};
     }
-    const std::uint64_t seq = seen_connections_.fetch_add(1, std::memory_order_relaxed);
-    if ((seq % options_.sample_rate) != 0) {
-        return {};
+    if (options_.sample_rate > 1) {
+        if (g_qlog_sample_state.factory_id != instance_id_) {
+            g_qlog_sample_state.factory_id = instance_id_;
+            g_qlog_sample_state.counter = 0;
+        }
+        const std::uint64_t seq = g_qlog_sample_state.counter++;
+        if ((seq % options_.sample_rate) != 0) {
+            return {};
+        }
     }
     if (!try_acquire_active_slot()) {
         rejected_traces_.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
 
-    char path[PATH_MAX]{};
-    const std::uint64_t fallback = odcid.empty() ? fallback_seq_.fetch_add(1, std::memory_order_relaxed) : 0;
-    if (!build_trace_file_path(options_.directory, role, odcid, fallback, path, sizeof(path))) {
+    char path[PATH_MAX];
+    std::size_t path_len = 0;
+    const std::uint64_t seq = trace_seq_.fetch_add(1, std::memory_order_relaxed);
+    if (!build_trace_file_path(options_.directory, role, odcid, seq, path, sizeof(path), path_len)) {
         active_traces_.fetch_sub(1, std::memory_order_relaxed);
         rejected_traces_.fetch_add(1, std::memory_order_relaxed);
         return {};
+    }
+
+    if (async_writer_) {
+        QuicQlogAsyncWriter::Stream *stream = async_writer_->submit_open(path, path_len);
+        if (stream == nullptr) {
+            active_traces_.fetch_sub(1, std::memory_order_relaxed);
+            rejected_traces_.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
+        auto *sink = new (std::nothrow)
+                QuicQlogAsyncFileSink(*async_writer_, stream, options_.max_bytes_per_trace, &active_traces_);
+        if (sink == nullptr) {
+            async_writer_->submit_close(stream, nullptr, &active_traces_);
+            rejected_traces_.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
+        opened_traces_.fetch_add(1, std::memory_order_relaxed);
+        return sink->as_sink();
     }
 
     const int fd = ::open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
@@ -626,19 +1133,6 @@ QuicQlogSink QuicQlogDirectoryFactory::open_connection(QuicConnectionRole role, 
         active_traces_.fetch_sub(1, std::memory_order_relaxed);
         rejected_traces_.fetch_add(1, std::memory_order_relaxed);
         return {};
-    }
-
-    if (async_writer_) {
-        auto *sink = new (std::nothrow)
-                QuicQlogAsyncFileSink(*async_writer_, fd, options_.max_bytes_per_trace, &active_traces_);
-        if (sink == nullptr) {
-            ::close(fd);
-            active_traces_.fetch_sub(1, std::memory_order_relaxed);
-            rejected_traces_.fetch_add(1, std::memory_order_relaxed);
-            return {};
-        }
-        opened_traces_.fetch_add(1, std::memory_order_relaxed);
-        return sink->as_sink();
     }
 
     auto *sink = new (std::nothrow) QuicQlogFileSink(fd, options_.max_bytes_per_trace, &active_traces_);

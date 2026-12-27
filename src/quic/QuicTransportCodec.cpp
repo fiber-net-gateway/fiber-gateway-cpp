@@ -867,7 +867,8 @@ common::IoResult<std::uint64_t> quic_decode_packet_number(std::uint32_t truncate
     return candidate;
 }
 
-common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet, const QuicPacketNumberSpace &space) noexcept {
+common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet,
+                                               std::uint64_t largest_received_packet_number) noexcept {
     if (packet.protected_pn == nullptr || packet.packet_data == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -883,7 +884,7 @@ common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet, const Q
         truncated = (truncated << 8U) | packet.protected_pn[i];
     }
 
-    auto decoded = quic_decode_packet_number(truncated, pn_len, space.largest_received_packet_number);
+    auto decoded = quic_decode_packet_number(truncated, pn_len, largest_received_packet_number);
     if (!decoded) {
         return std::unexpected(decoded.error());
     }
@@ -901,6 +902,10 @@ common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet, const Q
         packet.ciphertext_len = static_cast<std::size_t>(packet_end - packet.ciphertext);
     }
     return {};
+}
+
+common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet, const QuicPacketNumberSpace &space) noexcept {
+    return quic_read_packet_number(packet, space.largest_received_packet_number);
 }
 
 void quic_init_packet_header(QuicPacketHeader &packet, const QuicPacketNumberSpace &space,

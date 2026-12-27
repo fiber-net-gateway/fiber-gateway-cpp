@@ -54,6 +54,11 @@ struct QuicUdpEndpointTestAccess {
                                                                      QuicSendBuildState &build_state) noexcept {
         return endpoint.build_send_datagram(connection, datagram, build_state);
     }
+    static common::IoResult<void> create_stateless_reset_token(const QuicUdpEndpoint &endpoint,
+                                                               const QuicConnectionId &cid,
+                                                               std::uint8_t out[kStatelessResetTokenLength]) noexcept {
+        return endpoint.create_stateless_reset_token(cid, out);
+    }
 };
 
 } // namespace fiber::quic
@@ -1079,42 +1084,6 @@ DetachedTask send_initial_then_retry_initial(fiber::event::EventLoop *loop, std:
 
     done_promise->set_value(RetryInitialResult{.retry_scid = retry->scid, .token_len = retry->token.len});
     client.close();
-}
-
-DetachedTask send_two_datagrams_from_distinct_clients(
-        fiber::event::EventLoop *loop, std::uint16_t port, const std::uint8_t *first, std::size_t first_len,
-        const std::uint8_t *second, std::size_t second_len,
-        std::promise<fiber::common::IoResult<std::array<std::uint16_t, 2>>> *done_promise) {
-    fiber::net::UdpSocket first_client(*loop);
-    auto first_bound = first_client.bind(loopback(0), {});
-    if (!first_bound) {
-        done_promise->set_value(std::unexpected(first_bound.error()));
-        co_return;
-    }
-
-    fiber::net::UdpSocket second_client(*loop);
-    auto second_bound = second_client.bind(loopback(0), {});
-    if (!second_bound) {
-        done_promise->set_value(std::unexpected(second_bound.error()));
-        first_client.close();
-        co_return;
-    }
-
-    std::array<std::uint16_t, 2> ports{first_client.local_addr().port(), second_client.local_addr().port()};
-
-    auto first_sent = co_await first_client.send_to(first, first_len, loopback(port));
-    if (!first_sent) {
-        done_promise->set_value(std::unexpected(first_sent.error()));
-        first_client.close();
-        second_client.close();
-        co_return;
-    }
-
-    auto second_sent = co_await second_client.send_to(second, second_len, loopback(port));
-    done_promise->set_value(second_sent ? fiber::common::IoResult<std::array<std::uint16_t, 2>>{ports}
-                                        : std::unexpected(second_sent.error()));
-    first_client.close();
-    second_client.close();
 }
 
 DetachedTask close_endpoint(fiber::quic::QuicUdpEndpoint *endpoint, std::promise<void> *done_promise) {
@@ -2416,23 +2385,54 @@ TwoEndpointResultsWithPorts
 recv_twice_after_send_from_distinct_clients(fiber::event::EventLoopGroup &group, fiber::quic::QuicUdpEndpoint &endpoint,
                                             const std::uint8_t *first, std::size_t first_len,
                                             const std::uint8_t *second, std::size_t second_len) {
-    std::promise<TwoEndpointResults> recv_promise;
-    std::promise<fiber::common::IoResult<std::array<std::uint16_t, 2>>> send_promise;
-    auto recv_future = recv_promise.get_future();
-    auto send_future = send_promise.get_future();
+    // Receive the first datagram before sending the second from a distinct
+    // socket so kernel UDP_GRO flow-list flushing on loopback cannot reorder
+    // the two independent flows.
+    std::promise<TwoEndpointResultsWithPorts> done_promise;
+    auto done_future = done_promise.get_future();
 
-    fiber::async::spawn(group.at(0), [&]() { return recv_endpoint_twice(&endpoint, &recv_promise); });
-    fiber::async::spawn(group.at(0), [&]() {
-        return send_two_datagrams_from_distinct_clients(&group.at(0), endpoint.local_addr().port(), first, first_len,
-                                                        second, second_len, &send_promise);
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        TwoEndpointResultsWithPorts out{};
+        fiber::net::UdpSocket first_client(group.at(0));
+        fiber::net::UdpSocket second_client(group.at(0));
+        auto first_bound = first_client.bind(loopback(0), {});
+        auto second_bound = second_client.bind(loopback(0), {});
+        if (!first_bound || !second_bound) {
+            first_client.close();
+            second_client.close();
+            out.results.first = std::unexpected(first_bound ? second_bound.error() : first_bound.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.ports = {first_client.local_addr().port(), second_client.local_addr().port()};
+
+        auto first_sent = co_await first_client.send_to(first, first_len, loopback(endpoint.local_addr().port()));
+        if (!first_sent) {
+            first_client.close();
+            second_client.close();
+            out.results.first = std::unexpected(first_sent.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.results.first = co_await endpoint.recv_once();
+
+        auto second_sent = co_await second_client.send_to(second, second_len, loopback(endpoint.local_addr().port()));
+        if (!second_sent) {
+            first_client.close();
+            second_client.close();
+            out.results.second = std::unexpected(second_sent.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.results.second = co_await endpoint.recv_once();
+
+        first_client.close();
+        second_client.close();
+        done_promise.set_value(std::move(out));
     });
 
-    EXPECT_EQ(send_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_EQ(recv_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    auto send_result = send_future.get();
-    EXPECT_TRUE(send_result.has_value()) << static_cast<int>(send_result.error());
-    return TwoEndpointResultsWithPorts{.results = recv_future.get(),
-                                       .ports = send_result.value_or(std::array<std::uint16_t, 2>{})};
+    EXPECT_EQ(done_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    return done_future.get();
 }
 
 void close_endpoint_on_loop(fiber::event::EventLoopGroup &group, fiber::quic::QuicUdpEndpoint &endpoint) {
@@ -5061,4 +5061,182 @@ TEST(QuicUdpEndpointTest, FailIoHandlesReentrantStateCallbackRemovingConnection)
         loop.stop();
     });
     loop.run();
+}
+
+TEST(QuicUdpEndpointTest, StatelessResetTokenMatchesOneShotHmacSha256) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto opts = make_endpoint_options();
+    opts.stateless_reset_secret_set = true;
+    for (std::size_t i = 0; i < opts.stateless_reset_secret.size(); ++i) {
+        opts.stateless_reset_secret[i] = static_cast<std::uint8_t>(0xa0U + i);
+    }
+    ASSERT_TRUE(endpoint.init(opts));
+
+    const auto cid = cid_from_hex("0102030405060708");
+    std::uint8_t actual[fiber::quic::kStatelessResetTokenLength]{};
+    ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::create_stateless_reset_token(endpoint, cid, actual));
+
+    std::uint8_t msg[1 + fiber::quic::kMaxConnectionIdLength]{};
+    msg[0] = cid.size();
+    std::memcpy(msg + 1, cid.data(), cid.size());
+    std::uint8_t expected[32]{};
+    unsigned int expected_len = 0;
+    ASSERT_NE(HMAC(EVP_sha256(), opts.stateless_reset_secret.data(),
+                   static_cast<int>(opts.stateless_reset_secret.size()), msg, 1 + cid.size(), expected, &expected_len),
+              nullptr);
+    ASSERT_GE(expected_len, fiber::quic::kStatelessResetTokenLength);
+    EXPECT_EQ(std::memcmp(actual, expected, fiber::quic::kStatelessResetTokenLength), 0);
+
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, ForgedInitialDoesNotInvokeCreateConnectionCallback) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    struct CountingFactory {
+        std::size_t calls = 0;
+    } factory_state{};
+
+    auto server_options = make_server_options();
+    server_options.retry = false;
+    server_options.connection_owner = &factory_state;
+    server_options.create_connection = [](void *owner, fiber::quic::QuicUdpEndpoint &ep,
+                                          const fiber::quic::QuicConnection::Options &options) noexcept {
+        ++static_cast<CountingFactory *>(owner)->calls;
+        return create_heap_connection(nullptr, ep, options);
+    };
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
+
+    const auto dcid = cid_from_hex("0a0b0c0d0e0f1011");
+    const auto scid = cid_from_hex("11223344");
+
+    // 1. Forged AEAD tag (corrupt the last byte inside the Initial packet's AEAD tag).
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> bad_tag{};
+    build_initial_datagram(bad_tag, dcid, scid, 1);
+    fiber::quic::QuicPacketHeader hdr{};
+    ASSERT_TRUE(fiber::quic::quic_parse_packet_header(bad_tag.data(), bad_tag.size(),
+                                                      static_cast<std::uint8_t>(fiber::quic::kQuicConnectionIdLength),
+                                                      hdr)
+                        .has_value());
+    ASSERT_GT(hdr.packet_len, 0U);
+    bad_tag[hdr.packet_len - 1] ^= 0xffU;
+
+    auto bad_res = recv_after_send(group, endpoint, bad_tag.data(), bad_tag.size());
+    EXPECT_FALSE(bad_res.has_value());
+    EXPECT_EQ(factory_state.calls, 0U);
+    EXPECT_EQ(endpoint.active_connection_count(), 0U);
+    EXPECT_EQ(endpoint.dropped_datagram_count(), 1U);
+
+    // 2. Valid Initial allocates exactly one connection.
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> good{};
+    build_initial_datagram(good, dcid, scid, 1);
+    auto good_res = recv_after_send(group, endpoint, good.data(), good.size());
+    ASSERT_TRUE(good_res.has_value()) << static_cast<int>(good_res.error());
+    EXPECT_TRUE(good_res->created);
+    EXPECT_EQ(factory_state.calls, 1U);
+    EXPECT_EQ(endpoint.active_connection_count(), 1U);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, RecvSlotStrideBreaksPowerOfTwoAliasingAndSupportsCustomSlotSize) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+
+    // Out-of-range slot sizes are rejected.
+    auto bad_small = make_endpoint_options();
+    bad_small.recv_buffer_slot_size = fiber::quic::kMinInitialDatagramSize - 1;
+    EXPECT_FALSE(endpoint.init(bad_small).has_value());
+
+    auto bad_large = make_endpoint_options();
+    bad_large.recv_buffer_slot_size = fiber::quic::kQuicUdpReadBufferSize + 1;
+    EXPECT_FALSE(endpoint.init(bad_large).has_value());
+
+    // Default 64 KiB slot gets +64 B stride to break 2^N L1d set aliasing.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+    EXPECT_EQ(endpoint.recv_slot_capacity(), fiber::quic::kQuicUdpReadBufferSize);
+    EXPECT_EQ(endpoint.recv_slot_stride(), fiber::quic::kQuicUdpReadBufferSize + 64U);
+    EXPECT_EQ((endpoint.recv_slot_stride() / 64U) % 2U, 1U);
+    endpoint.close();
+
+    // Custom 2048 B slot gets 2112 B stride and keeps UDP_GRO off to avoid truncation.
+    auto small_opts = make_endpoint_options();
+    small_opts.recv_buffer_slot_size = 2048;
+    small_opts.enable_udp_gro = true;
+    ASSERT_TRUE(endpoint.init(small_opts));
+    EXPECT_EQ(endpoint.recv_slot_capacity(), 2048U);
+    EXPECT_EQ(endpoint.recv_slot_stride(), 2112U);
+    EXPECT_FALSE(endpoint.udp_gro_enabled());
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, GroCoalescedTrainSplitsIntoIndividualQuicDatagrams) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
+
+    const std::array<fiber::quic::QuicConnectionId, 3> dcids{
+            cid_from_hex("1011121314151617"),
+            cid_from_hex("2021222324252627"),
+            cid_from_hex("3031323334353637"),
+    };
+    const auto scid = cid_from_hex("aabbccdd");
+
+    constexpr std::size_t kPktSize = fiber::quic::kMinInitialDatagramSize;
+    std::array<std::uint8_t, kPktSize * 3> train{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        std::array<std::uint8_t, kPktSize> pkt{};
+        build_initial_datagram(pkt, dcids[i], scid, 1);
+        std::memcpy(train.data() + (i * kPktSize), pkt.data(), kPktSize);
+    }
+
+    std::promise<bool> done_promise;
+    auto done_future = done_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        fiber::net::UdpSocket client(group.at(0));
+        if (!client.bind(loopback(0), {})) {
+            done_promise.set_value(false);
+            co_return;
+        }
+        fiber::net::UdpPacketSendSpec spec{};
+        spec.buf = train.data();
+        spec.len = train.size();
+        spec.peer = loopback(endpoint.local_addr().port());
+        spec.gso_segment_size = static_cast<std::uint16_t>(kPktSize);
+        if (!client.try_send_packet(spec)) {
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!(co_await client.send_to(train.data() + (i * kPktSize), kPktSize, spec.peer))) {
+                    client.close();
+                    done_promise.set_value(false);
+                    co_return;
+                }
+            }
+        }
+        bool ok = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            auto r = co_await endpoint.recv_once();
+            ok = ok && r.has_value() && r->created;
+        }
+        client.close();
+        done_promise.set_value(ok);
+    });
+
+    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_TRUE(done_future.get());
+    EXPECT_EQ(endpoint.active_connection_count(), 3U);
+    for (const auto &dcid: dcids) {
+        EXPECT_NE(endpoint.find_connection(dcid), nullptr);
+    }
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
 }

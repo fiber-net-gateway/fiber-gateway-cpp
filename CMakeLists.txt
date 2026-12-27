@@ -12,6 +12,7 @@ set(FETCHCONTENT_BASE_DIR "${FIBER_DEPS_DIR}" CACHE PATH "FetchContent base dire
 option(FIBER_FETCH_DEPS "Allow CMake to download third-party dependencies" ON)
 option(FIBER_USE_JEMALLOC "Link final executables against jemalloc" OFF)
 option(FIBER_ENABLE_UDP_GSO "Compile Linux UDP GSO support when available" ON)
+option(FIBER_ENABLE_UDP_GRO "Compile Linux UDP GRO support when available" ON)
 option(FIBER_FORCE_TIMERFD_POLLER "Force the Linux Poller to use timerfd timeouts" OFF)
 option(FIBER_ENABLE_BENCHMARK_TRACE "Enable benchmark-only hot-path trace counters" OFF)
 option(FIBER_ENABLE_QLOG "Enable QUIC/HTTP3 QLog event tracing" OFF)
@@ -35,6 +36,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 fiber_validate_cxx_toolchain()
 fiber_detect_epoll_pwait2_syscall()
 fiber_detect_udp_gso()
+fiber_detect_udp_gro()
 
 # libFuzzer harnesses under fuzz/ (fuzz/README.md). A fuzz build is its own
 # build tree: every fiber target (not the third-party deps above, so coverage
@@ -91,7 +93,8 @@ target_compile_definitions(fiber_lib
         FIBER_ENABLE_QLOG=$<BOOL:${FIBER_ENABLE_QLOG}>
     PRIVATE
         _GNU_SOURCE
-        FIBER_HAVE_UDP_SEGMENT=$<BOOL:${FIBER_HAVE_UDP_SEGMENT}>)
+        FIBER_HAVE_UDP_SEGMENT=$<BOOL:${FIBER_HAVE_UDP_SEGMENT}>
+        FIBER_HAVE_UDP_GRO=$<BOOL:${FIBER_HAVE_UDP_GRO}>)
 set(FIBER_CLANG_CONSTEXPR_STEPS "16777216" CACHE STRING
     "Clang constexpr evaluator step limit for compile-time generated tables")
 target_compile_options(fiber_lib PRIVATE

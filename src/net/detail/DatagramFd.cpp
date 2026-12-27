@@ -5,7 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
-#if FIBER_HAVE_UDP_SEGMENT
+#if FIBER_HAVE_UDP_SEGMENT || FIBER_HAVE_UDP_GRO
 #include <netinet/udp.h>
 #endif
 #include <sys/socket.h>
@@ -41,8 +41,8 @@ fiber::common::IoResult<std::chrono::milliseconds> remaining_timeout(Deadline de
     return remaining;
 }
 
-constexpr std::size_t kRecvControlCapacity =
-        CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(int));
+constexpr std::size_t kRecvControlCapacity = CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) +
+                                             CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(std::uint16_t));
 constexpr std::size_t kSendControlCapacity = CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) +
                                              CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(std::uint16_t));
 
@@ -146,6 +146,17 @@ fiber::common::IoErr configure_packet_options(int fd, int domain, const UdpBindO
         }
     }
 
+    if (options.recv_gro) {
+#if FIBER_HAVE_UDP_GRO
+        fiber::common::IoErr err = set_sockopt_flag(fd, SOL_UDP, UDP_GRO, true);
+        if (err != fiber::common::IoErr::None) {
+            return err;
+        }
+#else
+        return fiber::common::IoErr::NotSupported;
+#endif
+    }
+
     return fiber::common::IoErr::None;
 }
 
@@ -176,6 +187,7 @@ void apply_ipv6_local(sockaddr_storage &storage, std::uint16_t port, const in6_a
 void parse_control_messages(const msghdr &msg, const SocketAddress &bound, UdpPacketRecvResult &result) noexcept {
     fill_default_local_from_bound(bound, result);
     result.ecn = UdpEcn::Unspecified;
+    result.gro_segment_size = 0;
 
     sockaddr_storage local_storage{};
     bool local_ready = false;
@@ -213,6 +225,15 @@ void parse_control_messages(const msghdr &msg, const SocketAddress &bound, UdpPa
             cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
             int tclass = *reinterpret_cast<const int *>(CMSG_DATA(cmsg));
             result.ecn = static_cast<UdpEcn>(tclass & 0x03);
+            continue;
+        }
+#endif
+#if FIBER_HAVE_UDP_GRO
+        if (cmsg->cmsg_level == SOL_UDP && cmsg->cmsg_type == UDP_GRO &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(std::uint16_t))) {
+            std::uint16_t gro_size = 0;
+            std::memcpy(&gro_size, CMSG_DATA(cmsg), sizeof(gro_size));
+            result.gro_segment_size = gro_size;
             continue;
         }
 #endif
@@ -429,6 +450,21 @@ fiber::common::IoResult<void> DatagramFd::bind(const SocketAddress &addr, const 
         return std::unexpected(local_result.error());
     }
     return {};
+}
+
+fiber::common::IoResult<void> DatagramFd::set_recv_gro(bool enabled) noexcept {
+    if (!valid()) {
+        return std::unexpected(fiber::common::IoErr::BadFd);
+    }
+#if FIBER_HAVE_UDP_GRO
+    const fiber::common::IoErr err = set_sockopt_flag(rwfd_.fd(), SOL_UDP, UDP_GRO, enabled);
+    if (err != fiber::common::IoErr::None) {
+        return std::unexpected(err);
+    }
+    return {};
+#else
+    return enabled ? std::unexpected(fiber::common::IoErr::NotSupported) : fiber::common::IoResult<void>{};
+#endif
 }
 
 bool DatagramFd::valid() const noexcept { return rwfd_.valid(); }

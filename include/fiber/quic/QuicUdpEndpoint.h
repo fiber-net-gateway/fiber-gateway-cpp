@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <memory>
 
+#include <openssl/sha2.h>
+
 #include "../async/LocalWaitGroup.h"
 #include "../async/Task.h"
 #include "../common/IntrusiveList.h"
@@ -99,6 +101,12 @@ public:
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
+        // Per-slot receive buffer capacity [kMinInitialDatagramSize, kQuicUdpReadBufferSize].
+        // Defaults to 64 KiB so Linux UDP_GRO can coalesce multi-packet trains into a single slot;
+        // callers that do not use UDP_GRO may shrink this (e.g. 2048 B) to reduce memory usage.
+        std::size_t recv_buffer_slot_size = kQuicUdpReadBufferSize;
+        // Enables Linux UDP_GRO when the kernel supports it and recv_buffer_slot_size == 64 KiB.
+        bool enable_udp_gro = true;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
@@ -176,6 +184,9 @@ public:
     void close() noexcept;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool running() const noexcept { return started_ && !closing_; }
+    [[nodiscard]] bool udp_gro_enabled() const noexcept { return udp_gro_enabled_; }
+    [[nodiscard]] std::size_t recv_slot_capacity() const noexcept { return recv_slot_capacity_; }
+    [[nodiscard]] std::size_t recv_slot_stride() const noexcept { return recv_slot_stride_; }
     [[nodiscard]] event::EventLoop &loop() const noexcept { return loop_; }
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
@@ -310,6 +321,8 @@ private:
 
     [[nodiscard]] common::IoResult<void> init_internal(const EndpointOptions &endpoint_options,
                                                        const ServerAdmissionOptions *server_options) noexcept;
+    void init_stateless_reset_hmac() noexcept;
+    void clear_stateless_reset_hmac() noexcept;
     void reset_init_state() noexcept;
     void detach_connection(QuicConnection &connection) noexcept;
     void force_detach_connection(QuicConnection &connection) noexcept;
@@ -380,12 +393,18 @@ private:
     event::EventLoop &loop_;
     net::UdpSocket socket_;
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
+    std::size_t recv_slot_capacity_ = 0;
+    std::size_t recv_slot_stride_ = 0;
     std::array<net::UdpPacketRecvSlot, kQuicUdpRecvBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;
     std::size_t recv_pending_count_ = 0;
+    std::size_t recv_pending_offset_ = 0;
     std::unique_ptr<std::uint8_t[]> send_plaintext_buffer_{};
     std::unique_ptr<std::uint8_t[]> send_buffer_{};
     mem::IoBuf rx_plaintext_buf_{};
+    QuicAddressTokenCodec address_token_codec_{};
+    SHA256_CTX stateless_reset_inner_ctx_{};
+    SHA256_CTX stateless_reset_outer_ctx_{};
     mem::IoBufStorageBudget recv_storage_budget_{};
     QuicOutputFramePool output_frame_pool_{};
     QuicSendScheduler send_scheduler_;
@@ -415,6 +434,8 @@ private:
     event::EventLoop::DeferEntry io_pump_entry_{};
     bool initialized_ = false;
     bool server_admission_enabled_ = false;
+    bool stateless_reset_hmac_ready_ = false;
+    bool udp_gro_enabled_ = false;
     bool started_ = false;
     bool closing_ = false;
     bool draining_ = false;

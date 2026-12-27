@@ -46,6 +46,13 @@ struct QuicReceiveApplyResult {
     QuicPath *handshake_validated_path = nullptr;
 };
 
+// Pre-authenticated first Initial packet produced before server connection
+// allocation so forged Initial packets never allocate QuicConnection state.
+struct QuicPreDecodedInitial {
+    const std::uint8_t *plaintext = nullptr;
+    std::size_t plaintext_len = 0;
+};
+
 [[nodiscard]] common::IoResult<QuicReceiveApplyResult>
 quic_apply_receive_result(QuicConnection &conn, const QuicPacketProcessResult &result, QuicTime now) noexcept;
 
@@ -57,10 +64,12 @@ quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram
                       std::uint8_t short_dcid_len = kQuicConnectionIdLength) noexcept;
 
 // first_packet must be freshly parsed from datagram.data, before removing
-// protection. Subsequent coalesced packets are parsed by the processor.
+// protection (or already unprotected/decoded when pre_decoded is non-null).
+// Subsequent coalesced packets are parsed by the processor.
 [[nodiscard]] common::IoResult<QuicPacketProcessResult>
 quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram, QuicPacketHeader &first_packet,
-                      std::uint8_t short_dcid_len = kQuicConnectionIdLength) noexcept;
+                      std::uint8_t short_dcid_len = kQuicConnectionIdLength,
+                      const QuicPreDecodedInitial *pre_decoded = nullptr) noexcept;
 [[nodiscard]] common::IoResult<QuicPacketProcessResult>
 quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram, const QuicPacketHeader &first_packet,
                       std::uint8_t short_dcid_len = kQuicConnectionIdLength) noexcept;

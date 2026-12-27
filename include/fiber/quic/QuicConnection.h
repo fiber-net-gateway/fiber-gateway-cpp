@@ -248,8 +248,10 @@ struct QuicPacketProtectionKeys : public common::NonCopyable {
     bool ready = false;
 };
 
-struct QuicHeaderProtectionKeys : public common::NonCopyable, public common::NonMovable {
+struct QuicHeaderProtectionKeys : public common::NonCopyable {
     QuicHeaderProtectionKeys() noexcept = default;
+    QuicHeaderProtectionKeys(QuicHeaderProtectionKeys &&other) noexcept;
+    QuicHeaderProtectionKeys &operator=(QuicHeaderProtectionKeys &&other) noexcept;
     ~QuicHeaderProtectionKeys();
 
     void reset() noexcept;
@@ -270,8 +272,10 @@ struct QuicPacketProtectionKeyView {
     [[nodiscard]] bool ready() const noexcept { return *this && packet->ready && header->ready; }
 };
 
-struct QuicProtectionKeySlot : public common::NonCopyable, public common::NonMovable {
+struct QuicProtectionKeySlot : public common::NonCopyable {
     QuicProtectionKeySlot() noexcept = default;
+    QuicProtectionKeySlot(QuicProtectionKeySlot &&) noexcept = default;
+    QuicProtectionKeySlot &operator=(QuicProtectionKeySlot &&) noexcept = default;
     ~QuicProtectionKeySlot() = default;
 
     void reset() noexcept {
@@ -1036,6 +1040,12 @@ public:
     [[nodiscard]] QuicTlsSession &tls() noexcept { return tls_; }
     [[nodiscard]] const QuicTlsSession &tls() const noexcept { return tls_; }
     common::IoResult<void> init_initial_crypto(const QuicConnectionId &original_dcid) noexcept;
+    // Installs a server connection's pre-verified Initial read keys (derived
+    // before QuicConnection construction) and derives the matching Initial
+    // write keys from the already-extracted initial secret.
+    common::IoResult<void>
+    install_preverified_initial_crypto(const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
+                                       QuicProtectionKeySlot &&initial_read_keys) noexcept;
     common::IoResult<void> reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept;
     [[nodiscard]] common::IoResult<void>
     adopt_server_initial_source_connection_id(const QuicConnectionId &cid) noexcept;

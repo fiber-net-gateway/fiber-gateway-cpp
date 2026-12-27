@@ -36,6 +36,7 @@ public:
     ~DatagramFd();
 
     fiber::common::IoResult<void> bind(const SocketAddress &addr, const UdpBindOptions &options);
+    [[nodiscard]] fiber::common::IoResult<void> set_recv_gro(bool enabled) noexcept;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] int fd() const noexcept;
     [[nodiscard]] const SocketAddress &local_addr() const noexcept;

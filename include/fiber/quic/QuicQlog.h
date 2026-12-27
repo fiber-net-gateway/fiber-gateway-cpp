@@ -17,7 +17,6 @@
 
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
-#include "../common/json/JsonEncode.h"
 #include "../net/SocketAddress.h"
 #include "QuicCongestion.h"
 #include "QuicConnection.h"
@@ -30,7 +29,10 @@ namespace fiber::quic {
 
 inline constexpr bool kQuicQlogCompiled = true;
 inline constexpr std::size_t kQuicQlogMaxRecordBytes = 8192;
-inline constexpr std::size_t kQuicQlogFramesTailReserve = 160;
+// Must exceed worst-case single frame summary (AckEcn with max uint64 fields:
+// ~258 B) plus the closing `],"frames_truncated":true}}\n` (28 B) so an event
+// is never dropped mid-frame-array.
+inline constexpr std::size_t kQuicQlogFramesTailReserve = 320;
 inline constexpr std::size_t kQuicQlogMaxPacketFrames = 64;
 inline constexpr std::string_view kQuicQlogVersion = "0.3";
 inline constexpr std::string_view kQuicQlogFormat = "JSON-SEQ";
@@ -44,6 +46,10 @@ struct QuicQlogSinkOps {
     bool (*write_record)(void *ctx, const char *data, std::size_t len) noexcept = nullptr;
     void (*flush)(void *ctx) noexcept = nullptr;
     void (*destroy)(void *ctx) noexcept = nullptr;
+    // Optional fused flush+close+destroy hook. When set, QuicQlogTrace::close()
+    // invokes it instead of flush() followed by destroy() so async sinks can
+    // coalesce the final buffered chunk with the close operation in one lock.
+    void (*close_and_destroy)(void *ctx) noexcept = nullptr;
 };
 
 struct QuicQlogSink {
@@ -252,8 +258,8 @@ struct QuicQlogTraceInit {
 };
 
 // Single-connection QLog serializer producing RFC 7464 JSON-SEQ (.sqlog) records.
-// Reuses one fixed record buffer and one fiber::json::Generator across all events
-// so steady-state emission performs zero heap allocations.
+// Formats directly into a thread-local scratch record buffer with zero virtual
+// calls and zero heap allocations on steady-state emission.
 class QuicQlogTrace : public common::NonCopyable, public common::NonMovable {
 public:
     QuicQlogTrace(QuicQlogSink sink, const QuicQlogTraceInit &init) noexcept;
@@ -326,30 +332,11 @@ public:
                                 std::uint64_t frame_type, std::uint64_t payload_length) noexcept;
 
 private:
-    class FixedRecordSink final : public json::OutputSink {
-    public:
-        FixedRecordSink() noexcept = default;
-
-        void begin_record() noexcept;
-        [[nodiscard]] bool finish_record() noexcept;
-        [[nodiscard]] bool write(const char *data, std::size_t len) noexcept override;
-        void reset() noexcept override {}
-
-        [[nodiscard]] const char *data() const noexcept { return buf_.data(); }
-        [[nodiscard]] std::size_t size() const noexcept { return len_; }
-        [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
-
-    private:
-        std::array<char, kQuicQlogMaxRecordBytes> buf_{};
-        std::size_t len_ = 0;
-        bool overflowed_ = false;
-    };
-
     struct RecoveryMetricsSnapshot {
-        std::int64_t min_rtt_us = -1;
-        std::int64_t smoothed_rtt_us = -1;
-        std::int64_t rtt_variance_us = -1;
-        std::int64_t latest_rtt_us = -1;
+        std::int64_t min_rtt_ms = -1;
+        std::int64_t smoothed_rtt_ms = -1;
+        std::int64_t rtt_variance_ms = -1;
+        std::int64_t latest_rtt_ms = -1;
         std::size_t cwnd = 0;
         std::size_t bytes_in_flight = 0;
         std::size_t ssthresh = 0;
@@ -359,29 +346,13 @@ private:
     };
 
     void emit_trace_header(const QuicQlogTraceInit &init) noexcept;
-    [[nodiscard]] double relative_time_ms(std::chrono::steady_clock::time_point now) const noexcept;
-    [[nodiscard]] bool begin_event(std::chrono::steady_clock::time_point now, std::string_view name) noexcept;
-    [[nodiscard]] bool finish_event() noexcept;
-    [[nodiscard]] bool write_key(std::string_view key) noexcept;
-    [[nodiscard]] bool write_kv_string(std::string_view key, std::string_view value) noexcept;
-    [[nodiscard]] bool write_kv_uint(std::string_view key, std::uint64_t value) noexcept;
-    [[nodiscard]] bool write_kv_double(std::string_view key, double value) noexcept;
-    [[nodiscard]] bool write_kv_bool(std::string_view key, bool value) noexcept;
-    [[nodiscard]] bool write_kv_hex_u32(std::string_view key, std::uint32_t value) noexcept;
-    [[nodiscard]] bool write_kv_cid(std::string_view key, const QuicConnectionId &cid) noexcept;
-    [[nodiscard]] bool write_packet_common(QuicPacketType packet_type, std::uint64_t packet_number,
-                                           std::size_t raw_length, std::span<const QuicQlogFrameSummary> frames,
-                                           std::string_view trigger, bool frames_truncated) noexcept;
-    [[nodiscard]] bool write_frame_summary(const QuicQlogFrameSummary &frame) noexcept;
-    [[nodiscard]] bool write_path_endpoint(std::string_view key, const net::SocketAddress &addr) noexcept;
+    [[nodiscard]] std::int64_t relative_time_us(std::chrono::steady_clock::time_point now) const noexcept;
     [[nodiscard]] bool emit_http_frame_event(std::chrono::steady_clock::time_point now, std::string_view event_name,
                                              std::uint64_t stream_id, std::uint64_t frame_type,
                                              std::uint64_t payload_length) noexcept;
 
     QuicQlogSink sink_{};
     std::chrono::steady_clock::time_point reference_time_{};
-    FixedRecordSink record_sink_{};
-    json::Generator gen_;
     RecoveryMetricsSnapshot recovery_snapshot_{};
     QuicQlogCongestionState last_congestion_state_ = QuicQlogCongestionState::SlowStart;
     QuicEncryptionLevel last_loss_timer_level_ = QuicEncryptionLevel::Initial;

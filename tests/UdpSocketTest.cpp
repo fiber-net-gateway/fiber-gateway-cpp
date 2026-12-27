@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <coroutine>
+#include <cstring>
 #include <future>
 #include <netinet/udp.h>
 #include <string_view>
@@ -38,6 +39,13 @@ struct GsoOutcome {
     fiber::common::IoErr err = fiber::common::IoErr::Unknown;
     bool supported = true;
     bool ordered_segments = false;
+};
+
+struct GroOutcome {
+    fiber::common::IoErr err = fiber::common::IoErr::None;
+    bool supported = true;
+    bool payload_matched = false;
+    std::size_t segments_received = 0;
 };
 
 struct BatchValidationOutcome {
@@ -451,6 +459,88 @@ DetachedTask gso_send_segments(fiber::event::EventLoop *loop, std::promise<GsoOu
         }
         outcome.ordered_segments = outcome.ordered_segments && std::string_view(buf.data(), received->size) == i;
     }
+    client.close();
+    server.close();
+    done_promise->set_value(outcome);
+}
+
+DetachedTask gro_recv_gso_train(fiber::event::EventLoop *loop, std::promise<GroOutcome> *done_promise) {
+    fiber::net::UdpSocket server(*loop);
+    fiber::net::UdpSocket client(*loop);
+    fiber::net::UdpBindOptions server_opts{};
+    server_opts.recv_packet_info = true;
+    server_opts.recv_ecn = true;
+    auto bound = server.bind(fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 0), server_opts);
+    if (!bound) {
+        done_promise->set_value(GroOutcome{.err = bound.error()});
+        co_return;
+    }
+    auto gro_ok = server.set_recv_gro(true);
+    if (!gro_ok) {
+        server.close();
+        const bool unsupported =
+                gro_ok.error() == fiber::common::IoErr::NotSupported || gro_ok.error() == fiber::common::IoErr::Invalid;
+        done_promise->set_value(GroOutcome{.err = unsupported ? fiber::common::IoErr::None : gro_ok.error(),
+                                           .supported = !unsupported});
+        co_return;
+    }
+
+    bound = client.bind(fiber::net::SocketAddress(fiber::net::IpAddress::loopback_v4(), 0), {});
+    if (!bound) {
+        server.close();
+        done_promise->set_value(GroOutcome{.err = bound.error()});
+        co_return;
+    }
+
+    constexpr std::uint16_t kSegSize = 1200;
+    constexpr std::size_t kSegCount = 3;
+    std::array<std::uint8_t, kSegSize * kSegCount> send_buf{};
+    for (std::size_t seg = 0; seg < kSegCount; ++seg) {
+        std::memset(send_buf.data() + (seg * kSegSize), static_cast<int>(0x41 + seg), kSegSize);
+    }
+
+    fiber::net::UdpPacketSendSpec spec{};
+    spec.buf = send_buf.data();
+    spec.len = send_buf.size();
+    spec.peer = server.local_addr();
+    spec.gso_segment_size = kSegSize;
+    auto sent = client.try_send_packet(spec);
+    if (!sent) {
+        for (std::size_t seg = 0; seg < kSegCount; ++seg) {
+            auto one = co_await client.send_to(send_buf.data() + (seg * kSegSize), kSegSize, server.local_addr());
+            if (!one) {
+                client.close();
+                server.close();
+                done_promise->set_value(GroOutcome{.err = one.error()});
+                co_return;
+            }
+        }
+    }
+
+    GroOutcome outcome{};
+    std::array<std::uint8_t, 65536> recv_buf{};
+    std::array<std::uint8_t, kSegSize * kSegCount> assembled{};
+    std::size_t assembled_len = 0;
+    while (assembled_len < send_buf.size()) {
+        auto received = co_await server.recv_packet(recv_buf.data(), recv_buf.size(), std::chrono::seconds(2));
+        if (!received) {
+            outcome.err = received.error();
+            break;
+        }
+        if (received->truncated || assembled_len + received->size > assembled.size()) {
+            outcome.err = fiber::common::IoErr::MessageTooLarge;
+            break;
+        }
+        std::memcpy(assembled.data() + assembled_len, recv_buf.data(), received->size);
+        assembled_len += received->size;
+        if (received->gro_segment_size > 0 && received->gro_segment_size < received->size) {
+            outcome.segments_received += (received->size + received->gro_segment_size - 1) / received->gro_segment_size;
+        } else {
+            ++outcome.segments_received;
+        }
+    }
+    outcome.payload_matched =
+            assembled_len == send_buf.size() && std::memcmp(assembled.data(), send_buf.data(), send_buf.size()) == 0;
     client.close();
     server.close();
     done_promise->set_value(outcome);
@@ -958,6 +1048,26 @@ TEST(UdpSocketTest, UdpGsoSplitsOneMessageIntoDatagrams) {
     }
     EXPECT_EQ(outcome.err, fiber::common::IoErr::None);
     EXPECT_TRUE(outcome.ordered_segments);
+}
+
+TEST(UdpSocketTest, UdpGroReceivesMultiSegmentTrain) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    std::promise<GroOutcome> promise;
+    auto future = promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() { return gro_recv_gso_train(&group.at(0), &promise); });
+
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    const GroOutcome outcome = future.get();
+    group.stop();
+    group.join();
+    if (!outcome.supported) {
+        GTEST_SKIP() << "UDP_GRO is not supported by this kernel";
+    }
+    EXPECT_EQ(outcome.err, fiber::common::IoErr::None);
+    EXPECT_TRUE(outcome.payload_matched);
+    EXPECT_EQ(outcome.segments_received, 3U);
 }
 
 TEST(UdpSocketTest, TrySendPacketsValidatesWholeBatchBeforeSending) {

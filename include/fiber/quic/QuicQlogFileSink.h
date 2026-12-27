@@ -16,6 +16,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include <sys/uio.h>
 
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -60,39 +61,75 @@ private:
     std::atomic<std::size_t> *active_counter_ = nullptr;
     bool limit_reached_ = false;
     bool failed_ = false;
-    std::array<char, kQuicQlogFileSinkBufferSize> buf_{};
+    std::array<char, kQuicQlogFileSinkBufferSize> buf_;
 };
 
-// Background single-thread writer for QLog file chunks. Isolates POSIX write()/close()
-// and page-cache stalls from EventLoop threads using a bounded pool of 16 KiB chunks.
-// When the chunk pool is saturated, new records are dropped and counted rather than blocking.
+// Background single-thread writer for QLog files. Isolates POSIX open()/writev()/close()
+// and page-cache stalls from EventLoop threads using a bounded pool of 16 KiB chunks
+// and lightweight 32 B control operation nodes. When the chunk pool is saturated,
+// new records are dropped and counted rather than blocking.
 class QuicQlogAsyncWriter : public common::NonCopyable, public common::NonMovable {
 public:
     struct Options {
         std::size_t max_queued_chunks = kQuicQlogDefaultAsyncMaxQueuedChunks;
     };
 
-    struct Chunk {
-        Chunk *next = nullptr;
+    // Opaque per-trace descriptor whose file descriptor is opened and closed
+    // exclusively on the writer thread (or inline after the writer stops).
+    struct Stream {
         int fd = -1;
-        std::size_t len = 0;
-        std::atomic<std::size_t> *active_counter = nullptr;
-        bool close_fd = false;
-        bool ephemeral = false;
-        std::array<char, kQuicQlogAsyncChunkSize> data{};
+        bool failed = false;
     };
+
+    enum class OpKind : std::uint8_t {
+        WriteChunk,
+        OpenStream,
+        CloseStream,
+        CloseFd,
+    };
+
+    struct OpNode {
+        OpNode *next = nullptr;
+        Stream *stream = nullptr;
+        union Arg {
+            std::atomic<std::size_t> *active_counter;
+            char *open_path;
+        } arg{};
+        int fd = -1;
+        OpKind kind = OpKind::CloseFd;
+    };
+    static_assert(sizeof(OpNode) == 32);
+
+    static constexpr std::size_t kChunkHeaderSize = sizeof(OpNode) + sizeof(std::uint32_t) + 4;
+    static constexpr std::size_t kChunkDataCapacity = kQuicQlogAsyncChunkSize - kChunkHeaderSize;
+
+    struct Chunk {
+        OpNode op{};
+        std::uint32_t len = 0;
+        bool close_after_write = false;
+        bool ephemeral = false;
+        std::uint8_t pad_[2]{};
+        // Intentionally uninitialized to avoid zero-filling 16 KiB on allocation.
+        std::array<char, kChunkDataCapacity> data;
+    };
+    static_assert(offsetof(Chunk, op) == 0);
+    static_assert(sizeof(Chunk) == kQuicQlogAsyncChunkSize);
 
     QuicQlogAsyncWriter() noexcept;
     explicit QuicQlogAsyncWriter(Options options) noexcept;
     ~QuicQlogAsyncWriter();
 
     [[nodiscard]] bool start() noexcept;
+    [[nodiscard]] Stream *submit_open(const char *path, std::size_t path_len) noexcept;
     [[nodiscard]] Chunk *acquire_chunk() noexcept;
     void submit_chunk(int fd, Chunk *chunk) noexcept;
+    void submit_chunk(Stream *stream, Chunk *chunk) noexcept;
+    [[nodiscard]] Chunk *submit_and_acquire_chunk(Stream *stream, int fd, Chunk *chunk) noexcept;
     void submit_close(int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept;
+    void submit_close(Stream *stream, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept;
     void record_dropped_record() noexcept { dropped_records_.fetch_add(1, std::memory_order_relaxed); }
 
-    // Blocks until all previously submitted writes and closes complete.
+    // Blocks until all previously submitted opens, writes, and closes complete.
     void drain() noexcept;
     void stop() noexcept;
 
@@ -111,16 +148,24 @@ private:
     static void *worker_entry(void *ctx) noexcept;
     void writer_loop() noexcept;
     void write_all_fd(int fd, const char *data, std::size_t len) noexcept;
+    void writev_all_fd(int fd, iovec *iovs, int iov_count) noexcept;
+    void enqueue_op_locked(OpNode *op, bool &notify) noexcept;
+    [[nodiscard]] OpNode *acquire_op_locked() noexcept;
+    void submit_chunk_impl(Stream *stream, int fd, Chunk *chunk) noexcept;
+    void submit_close_impl(Stream *stream, int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept;
+
+    static constexpr std::size_t kMaxCachedOpNodes = 256;
 
     std::size_t max_queued_chunks_ = kQuicQlogDefaultAsyncMaxQueuedChunks;
     std::mutex mu_{};
     std::condition_variable cv_{};
     std::condition_variable drain_cv_{};
     Chunk *free_head_ = nullptr;
-    Chunk *pending_head_ = nullptr;
-    Chunk *pending_tail_ = nullptr;
+    OpNode *free_op_head_ = nullptr;
+    std::size_t free_op_count_ = 0;
+    OpNode *pending_head_ = nullptr;
+    OpNode *pending_tail_ = nullptr;
     std::size_t allocated_chunks_ = 0;
-    std::size_t pending_count_ = 0;
     bool writing_batch_ = false;
     bool stopping_ = false;
     bool worker_exited_ = true;
@@ -137,6 +182,8 @@ private:
 class QuicQlogAsyncFileSink : public common::NonCopyable, public common::NonMovable {
 public:
     QuicQlogAsyncFileSink(QuicQlogAsyncWriter &writer, int fd, std::size_t max_bytes,
+                          std::atomic<std::size_t> *active_counter = nullptr) noexcept;
+    QuicQlogAsyncFileSink(QuicQlogAsyncWriter &writer, QuicQlogAsyncWriter::Stream *stream, std::size_t max_bytes,
                           std::atomic<std::size_t> *active_counter = nullptr) noexcept;
     ~QuicQlogAsyncFileSink();
 
@@ -155,6 +202,7 @@ private:
     static void destroy_thunk(void *ctx) noexcept;
 
     QuicQlogAsyncWriter *writer_ = nullptr;
+    QuicQlogAsyncWriter::Stream *stream_ = nullptr;
     int fd_ = -1;
     std::size_t max_bytes_ = kQuicQlogDefaultMaxBytesPerTrace;
     std::size_t total_written_ = 0;
@@ -164,9 +212,9 @@ private:
     bool limit_reached_ = false;
 };
 
-// Directory-backed QLog factory naming files as <dir>/<odcid_hex>_<server|client>.sqlog.
-// Thread-safe across worker loops: sampling, active-trace caps, and fallback sequence
-// counters use lock-free atomics. Must outlive all QuicQlogFileSink instances it opens.
+// Directory-backed QLog factory naming files as <dir>/<odcid_hex>_<seq>_<server|client>.sqlog.
+// Thread-safe across worker loops: sampling uses a per-thread counter and trace
+// limits use cache-line-separated atomics. Must outlive all sinks it opens.
 class QuicQlogDirectoryFactory : public common::NonCopyable, public common::NonMovable {
 public:
     struct Options {
@@ -175,8 +223,8 @@ public:
         std::uint32_t sample_rate = 1;
         std::size_t max_active_traces = kQuicQlogDefaultMaxActiveTraces;
         std::size_t max_bytes_per_trace = kQuicQlogDefaultMaxBytesPerTrace;
-        // When true, writes are offloaded to a background QuicQlogAsyncWriter thread.
-        bool async_writer = false;
+        // Offload open/writev/close to a background QuicQlogAsyncWriter thread by default.
+        bool async_writer = true;
         std::size_t async_max_queued_chunks = kQuicQlogDefaultAsyncMaxQueuedChunks;
     };
 
@@ -207,10 +255,13 @@ private:
                                               const net::SocketAddress &remote_addr, std::uint32_t version) noexcept;
     [[nodiscard]] bool try_acquire_active_slot() noexcept;
 
+    // Read-only after construction.
     Options options_{};
+    std::uint64_t instance_id_ = 0;
     std::unique_ptr<QuicQlogAsyncWriter> async_writer_{};
-    std::atomic<std::uint64_t> seen_connections_{0};
-    std::atomic<std::uint64_t> fallback_seq_{0};
+
+    // Mutable counters isolated from read-only config fields to avoid false sharing.
+    alignas(64) std::atomic<std::uint64_t> trace_seq_{0};
     std::atomic<std::size_t> active_traces_{0};
     std::atomic<std::uint64_t> opened_traces_{0};
     std::atomic<std::uint64_t> rejected_traces_{0};

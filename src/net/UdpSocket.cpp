@@ -12,6 +12,8 @@ fiber::common::IoResult<void> UdpSocket::bind(const SocketAddress &addr, const U
     return socket_.bind(addr, options);
 }
 
+fiber::common::IoResult<void> UdpSocket::set_recv_gro(bool enabled) noexcept { return socket_.set_recv_gro(enabled); }
+
 bool UdpSocket::valid() const noexcept { return socket_.valid(); }
 
 int UdpSocket::fd() const noexcept { return socket_.fd(); }

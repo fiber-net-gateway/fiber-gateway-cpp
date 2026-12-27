@@ -166,6 +166,8 @@ quic_parse_packet_header(const std::uint8_t *datagram, std::size_t datagram_len,
 quic_decode_packet_number(std::uint32_t truncated_packet_number, std::uint8_t pn_len,
                           std::uint64_t largest_received_packet_number) noexcept;
 [[nodiscard]] common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet,
+                                                             std::uint64_t largest_received_packet_number) noexcept;
+[[nodiscard]] common::IoResult<void> quic_read_packet_number(QuicPacketHeader &packet,
                                                              const QuicPacketNumberSpace &space) noexcept;
 void quic_init_packet_header(QuicPacketHeader &packet, const QuicPacketNumberSpace &space,
                              const QuicVersionSpec &version, bool key_phase = false) noexcept;

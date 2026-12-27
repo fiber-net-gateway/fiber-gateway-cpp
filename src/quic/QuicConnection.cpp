@@ -129,6 +129,29 @@ void QuicPacketProtectionKeys::reset() noexcept {
     ready = false;
 }
 
+QuicHeaderProtectionKeys::QuicHeaderProtectionKeys(QuicHeaderProtectionKeys &&other) noexcept {
+    if (other.ready) {
+        std::memcpy(&storage_, &other.storage_, sizeof(storage_));
+    }
+    chacha20 = other.chacha20;
+    ready = other.ready;
+    other.reset();
+}
+
+QuicHeaderProtectionKeys &QuicHeaderProtectionKeys::operator=(QuicHeaderProtectionKeys &&other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    reset();
+    if (other.ready) {
+        std::memcpy(&storage_, &other.storage_, sizeof(storage_));
+    }
+    chacha20 = other.chacha20;
+    ready = other.ready;
+    other.reset();
+    return *this;
+}
+
 QuicHeaderProtectionKeys::~QuicHeaderProtectionKeys() { reset(); }
 
 void QuicHeaderProtectionKeys::reset() noexcept {
@@ -2660,6 +2683,35 @@ common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionI
     }
 #endif
     return res;
+}
+
+common::IoResult<void> QuicConnection::install_preverified_initial_crypto(
+        const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
+        QuicProtectionKeySlot &&initial_read_keys) noexcept {
+    if (initial_discarded_ || options_.role != QuicConnectionRole::Server || !initial_read_keys.view().ready()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    auto hs = ensure_handshake_state();
+    if (!hs) {
+        return std::unexpected(hs.error());
+    }
+    QuicHandshakeCrypto &crypto = (*hs)->crypto;
+    crypto.reset();
+    crypto.initial_read = std::move(initial_read_keys);
+    auto derived = quic_derive_initial_key_from_secret(version_spec(), initial_secret, /*server_secret=*/true,
+                                                       crypto.initial_write);
+    if (!derived) {
+        crypto.reset_initial_keys();
+        return std::unexpected(derived.error());
+    }
+#if FIBER_ENABLE_QLOG
+    if (qlog_ != nullptr) {
+        const auto now = loop_.now();
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ClientInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+        (void) qlog_->emit_key_updated(now, QuicQlogKeyType::ServerInitialSecret, 0, QuicQlogKeyTrigger::Tls);
+    }
+#endif
+    return {};
 }
 
 common::IoResult<void> QuicConnection::reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept {

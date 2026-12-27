@@ -937,10 +937,9 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
     return quic_process_datagram(conn, datagram, mutable_first, short_dcid_len);
 }
 
-common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &conn,
-                                                                const QuicReceivedDatagram &datagram,
-                                                                QuicPacketHeader &first_packet,
-                                                                std::uint8_t short_dcid_len) noexcept {
+common::IoResult<QuicPacketProcessResult>
+quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram, QuicPacketHeader &first_packet,
+                      std::uint8_t short_dcid_len, const QuicPreDecodedInitial *pre_decoded) noexcept {
     if (datagram.data == nullptr || datagram.len == 0 || conn.closed()) {
         return std::unexpected(conn.closed() ? common::IoErr::Canceled : common::IoErr::Invalid);
     }
@@ -1042,7 +1041,7 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
             }
         }
 
-        const QuicPacketNumberSpace *space = conn.find_packet_number_space(packet->level);
+        QuicPacketNumberSpace *space = conn.find_packet_number_space(packet->level);
         if (space == nullptr) {
 #if FIBER_ENABLE_QLOG
             if (QuicQlogTrace *qlog = conn.qlog()) {
@@ -1056,48 +1055,60 @@ common::IoResult<QuicPacketProcessResult> quic_process_datagram(QuicConnection &
         const std::uint64_t previous_largest_received = space->largest_received_packet_number;
         mem::IoBuf decoded_payload{};
         QuicReadKeyEpoch read_epoch = QuicReadKeyEpoch::Current;
-        auto decoded = quic_decode_packet(conn, packet_data, *packet, decoded_payload, read_epoch);
-        if (!decoded) {
-            if (decoded.error() == common::IoErr::NotFound) {
+        if (offset == 0 && pre_decoded != nullptr) {
+            FIBER_ASSERT(packet->level == QuicEncryptionLevel::Initial);
+            FIBER_ASSERT(pre_decoded->plaintext != nullptr && pre_decoded->plaintext_len != 0);
+            decoded_payload = conn.acquire_rx_plaintext_buf(pre_decoded->plaintext_len);
+            if (!decoded_payload) [[unlikely]] {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            std::memcpy(decoded_payload.writable_data(), pre_decoded->plaintext, pre_decoded->plaintext_len);
+            decoded_payload.commit(pre_decoded->plaintext_len);
+            space->record_received_packet_number(packet->packet_number);
+        } else {
+            auto decoded = quic_decode_packet(conn, packet_data, *packet, decoded_payload, read_epoch);
+            if (!decoded) {
+                if (decoded.error() == common::IoErr::NotFound) {
+#if FIBER_ENABLE_QLOG
+                    if (QuicQlogTrace *qlog = conn.qlog()) {
+                        (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
+                                                         QuicQlogPacketDropTrigger::KeyUnavailable);
+                    }
+#endif
+                    offset += packet->packet_len;
+                    continue;
+                }
+                // RFC 9000 §10.3: a short-header (1-RTT) packet that fails to
+                // decrypt may be a stateless reset. A stateless reset occupies an
+                // entire datagram, so only the first packet of a datagram can be
+                // one; a short header can never be coalesced behind another packet,
+                // so for the first packet packet_len spans the whole datagram and
+                // its trailing 16 bytes are the datagram's trailing 16 bytes. If
+                // they match a stateless_reset_token the peer advertised, enter the
+                // DRAINING state SILENTLY — no CONNECTION_CLOSE is sent (§10.2.2:
+                // the peer already lost state, so a close frame is pointless).
+                if (!conn.closing() && offset == 0 && !packet->long_header &&
+                    packet->level == QuicEncryptionLevel::Application &&
+                    conn.detects_stateless_reset(packet_data, packet->packet_len)) {
+                    conn.begin_draining(QuicCloseInfo{
+                            .source = QuicCloseSource::StatelessReset,
+                            .frame_kind = QuicCloseFrameKind::Transport,
+                            .error_code = static_cast<std::uint64_t>(QuicErrorCode::NoError),
+                            .frame_type = 0,
+                    });
+                    return aggregate;
+                }
 #if FIBER_ENABLE_QLOG
                 if (QuicQlogTrace *qlog = conn.qlog()) {
                     (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
-                                                     QuicQlogPacketDropTrigger::KeyUnavailable);
+                                                     QuicQlogPacketDropTrigger::PayloadDecryptError);
                 }
 #endif
-                offset += packet->packet_len;
-                continue;
+                if (has_good_packet) {
+                    return aggregate;
+                }
+                return std::unexpected(decoded.error());
             }
-            // RFC 9000 §10.3: a short-header (1-RTT) packet that fails to
-            // decrypt may be a stateless reset. A stateless reset occupies an
-            // entire datagram, so only the first packet of a datagram can be
-            // one; a short header can never be coalesced behind another packet,
-            // so for the first packet packet_len spans the whole datagram and
-            // its trailing 16 bytes are the datagram's trailing 16 bytes. If
-            // they match a stateless_reset_token the peer advertised, enter the
-            // DRAINING state SILENTLY — no CONNECTION_CLOSE is sent (§10.2.2:
-            // the peer already lost state, so a close frame is pointless).
-            if (!conn.closing() && offset == 0 && !packet->long_header &&
-                packet->level == QuicEncryptionLevel::Application &&
-                conn.detects_stateless_reset(packet_data, packet->packet_len)) {
-                conn.begin_draining(QuicCloseInfo{
-                        .source = QuicCloseSource::StatelessReset,
-                        .frame_kind = QuicCloseFrameKind::Transport,
-                        .error_code = static_cast<std::uint64_t>(QuicErrorCode::NoError),
-                        .frame_type = 0,
-                });
-                return aggregate;
-            }
-#if FIBER_ENABLE_QLOG
-            if (QuicQlogTrace *qlog = conn.qlog()) {
-                (void) qlog->emit_packet_dropped(datagram.received_at, packet->type, packet->packet_len,
-                                                 QuicQlogPacketDropTrigger::PayloadDecryptError);
-            }
-#endif
-            if (has_good_packet) {
-                return aggregate;
-            }
-            return std::unexpected(decoded.error());
         }
 
         if (conn.role() == QuicConnectionRole::Client && packet->type == QuicPacketType::Initial) {

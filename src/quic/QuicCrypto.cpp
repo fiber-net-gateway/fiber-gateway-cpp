@@ -218,6 +218,37 @@ packet_number_offset(const QuicPacketHeader &packet, const std::uint8_t *datagra
     return static_cast<std::size_t>(packet.protected_pn - packet.packet_data) + packet.pn_len;
 }
 
+struct CachedRetryAead {
+    EVP_AEAD_CTX ctx{};
+    bool ready = false;
+
+    explicit CachedRetryAead(const QuicVersionSpec &spec) noexcept {
+        EVP_AEAD_CTX_zero(&ctx);
+        ready = EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_128_gcm(), spec.retry_key.data(), spec.retry_key.size(),
+                                  EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr) != 0;
+    }
+
+    ~CachedRetryAead() {
+        if (ready) {
+            EVP_AEAD_CTX_cleanup(&ctx);
+        }
+    }
+};
+
+[[nodiscard]] const EVP_AEAD_CTX *cached_retry_aead_ctx(const QuicVersionSpec &version) noexcept {
+    if (version.version == kQuicVersion1 && version.retry_key.data() == kQuicV1Spec.retry_key.data() &&
+        version.retry_key.size() == kQuicV1Spec.retry_key.size()) {
+        static const CachedRetryAead kV1(kQuicV1Spec);
+        return kV1.ready ? &kV1.ctx : nullptr;
+    }
+    if (version.version == kQuicVersion2 && version.retry_key.data() == kQuicV2Spec.retry_key.data() &&
+        version.retry_key.size() == kQuicV2Spec.retry_key.size()) {
+        static const CachedRetryAead kV2(kQuicV2Spec);
+        return kV2.ready ? &kV2.ctx : nullptr;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 common::IoResult<QuicInitialSecrets> quic_derive_initial_secrets(const QuicVersionSpec &version,
@@ -241,6 +272,52 @@ common::IoResult<QuicInitialSecrets> quic_derive_initial_secrets(const QuicVersi
         return std::unexpected(expanded.error());
     }
     return secrets;
+}
+
+common::IoResult<void>
+quic_derive_initial_key_from_secret(const QuicVersionSpec &version,
+                                    const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
+                                    bool server_secret, QuicProtectionKeySlot &out) noexcept {
+    std::array<std::uint8_t, kQuicInitialSecretLength> directional_secret{};
+    const char *label = server_secret ? kServerInitialLabel : kClientInitialLabel;
+    auto expanded = hkdf_expand_label(EVP_sha256(), directional_secret.data(), directional_secret.size(),
+                                      initial_secret.data(), initial_secret.size(), label, nullptr, 0);
+    if (!expanded) {
+        OPENSSL_cleanse(directional_secret.data(), directional_secret.size());
+        out.reset();
+        return std::unexpected(expanded.error());
+    }
+    auto derived = derive_packet_protection_keys(out.view(), directional_secret, version);
+    OPENSSL_cleanse(directional_secret.data(), directional_secret.size());
+    if (!derived) {
+        out.reset();
+        return std::unexpected(derived.error());
+    }
+    return {};
+}
+
+common::IoResult<void>
+quic_derive_initial_key_slot(const QuicVersionSpec &version, const QuicConnectionId &destination_cid,
+                             bool server_secret, QuicProtectionKeySlot &out,
+                             std::array<std::uint8_t, kQuicInitialSecretLength> *initial_secret_out) noexcept {
+    if (destination_cid.empty()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    std::array<std::uint8_t, kQuicInitialSecretLength> initial_secret{};
+    std::size_t secret_len = 0;
+    if (!HKDF_extract(initial_secret.data(), &secret_len, EVP_sha256(), destination_cid.data(), destination_cid.size(),
+                      version.initial_salt.data(), version.initial_salt.size()) ||
+        secret_len != initial_secret.size()) {
+        OPENSSL_cleanse(initial_secret.data(), initial_secret.size());
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    auto derived = quic_derive_initial_key_from_secret(version, initial_secret, server_secret, out);
+    if (derived && initial_secret_out != nullptr) {
+        *initial_secret_out = initial_secret;
+    }
+    OPENSSL_cleanse(initial_secret.data(), initial_secret.size());
+    return derived;
 }
 
 common::IoResult<void> quic_init_initial_crypto(QuicHandshakeCrypto &crypto, QuicConnectionRole role,
@@ -291,7 +368,7 @@ common::IoResult<void> quic_create_retry_integrity_tag(const QuicVersionSpec &ve
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    std::uint8_t pseudo_packet[1 + kMaxConnectionIdLength + 1500]{};
+    std::uint8_t pseudo_packet[1 + kMaxConnectionIdLength + 1500];
     if (retry_packet_len > sizeof(pseudo_packet) - 1 - original_dcid.size()) {
         return std::unexpected(common::IoErr::MessageTooLarge);
     }
@@ -306,17 +383,22 @@ common::IoResult<void> quic_create_retry_integrity_tag(const QuicVersionSpec &ve
         offset += retry_packet_len;
     }
 
-    EVP_AEAD_CTX ctx;
-    EVP_AEAD_CTX_zero(&ctx);
-    if (!EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_128_gcm(), version.retry_key.data(), version.retry_key.size(),
-                           EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
     std::size_t out_len = tag_len;
-    const int ok = EVP_AEAD_CTX_seal(&ctx, tag_out, &out_len, tag_len, version.retry_nonce.data(),
-                                     version.retry_nonce.size(), nullptr, 0, pseudo_packet, offset);
-    EVP_AEAD_CTX_cleanup(&ctx);
+    int ok = 0;
+    if (const EVP_AEAD_CTX *cached = cached_retry_aead_ctx(version); cached != nullptr) {
+        ok = EVP_AEAD_CTX_seal(cached, tag_out, &out_len, tag_len, version.retry_nonce.data(),
+                               version.retry_nonce.size(), nullptr, 0, pseudo_packet, offset);
+    } else {
+        EVP_AEAD_CTX ctx;
+        EVP_AEAD_CTX_zero(&ctx);
+        if (!EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_128_gcm(), version.retry_key.data(), version.retry_key.size(),
+                               EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        ok = EVP_AEAD_CTX_seal(&ctx, tag_out, &out_len, tag_len, version.retry_nonce.data(), version.retry_nonce.size(),
+                               nullptr, 0, pseudo_packet, offset);
+        EVP_AEAD_CTX_cleanup(&ctx);
+    }
     if (!ok || out_len != tag_len) {
         return std::unexpected(common::IoErr::Invalid);
     }
