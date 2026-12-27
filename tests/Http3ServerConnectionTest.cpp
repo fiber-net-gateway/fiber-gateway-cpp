@@ -2205,3 +2205,64 @@ TEST(Http3ServerConnectionTest, ServerAdvertisesDefaultHeaderLimitAndRejectsOver
         group.join();
     });
 }
+
+namespace {
+void check_server_connection_destroyed_before_attach(bool wait_for_gate_park) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    fiber::http::Http3ServerOptions http_options{};
+    auto handler = std::make_shared<const fiber::http::HttpHandler>(
+            [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; });
+
+    std::promise<void> closed_promise;
+    auto closed_future = closed_promise.get_future();
+    static const fiber::http::Http3ServerConnection::Ops ops{
+            [](void *owner, fiber::http::Http3ServerConnection &) noexcept {
+                static_cast<std::promise<void> *>(owner)->set_value();
+            }};
+
+    fiber::http::Http3ServerConnection *raw_conn = nullptr;
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        raw_conn = fiber::http::Http3ServerConnection::create(endpoint.get(), quic_options, handler, http_options,
+                                                              &closed_promise, ops);
+        EXPECT_NE(raw_conn, nullptr);
+        if (raw_conn == nullptr) {
+            closed_promise.set_value();
+            co_return;
+        }
+        auto lease = fiber::quic::QuicConnection::Lease::adopt(&raw_conn->quic());
+        raw_conn->start();
+        if (wait_for_gate_park) {
+            co_await fiber::async::sleep(10ms);
+        }
+        // Drop the last lease without close()/mark_closed(), mirroring a failed
+        // CID registration in QuicUdpEndpoint::create_connection().
+        lease.reset();
+    });
+
+    const auto status = closed_future.wait_for(300ms);
+    EXPECT_EQ(status, std::future_status::ready);
+    if (status != std::future_status::ready && raw_conn != nullptr) {
+        // Recover so the test process exits cleanly instead of hanging on teardown.
+        fiber::async::spawn(group.at(0), [raw_conn]() -> fiber::async::DetachedTask {
+            raw_conn->close();
+            co_return;
+        });
+        ASSERT_EQ(closed_future.wait_for(2s), std::future_status::ready);
+    }
+
+    group.stop();
+    group.join();
+}
+} // namespace
+
+TEST(Http3ServerConnectionTest, DestroyConnectionBeforeAttachCancelsQueuedStart) {
+    check_server_connection_destroyed_before_attach(false);
+}
+
+TEST(Http3ServerConnectionTest, DestroyConnectionWhileStartParkedInGateCancelsCleanly) {
+    check_server_connection_destroyed_before_attach(true);
+}

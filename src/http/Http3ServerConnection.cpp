@@ -168,7 +168,12 @@ void Http3ServerConnection::destroy_connection(void *owner, quic::QuicConnection
     auto *self = static_cast<Http3ServerConnection *>(owner);
     FIBER_ASSERT(!self->cleanup_started_);
     self->cleanup_started_ = true;
+    if (self->state_ != Http3ConnectionState::Closing && self->state_ != Http3ConnectionState::Closed) {
+        self->state_ = Http3ConnectionState::Closing;
+    }
     self->cancel_idle_timer();
+    self->local_stream_gate_.cancel_all(common::IoErr::Canceled);
+    self->control_.stop(self->close_error_);
     async::spawn(quic.loop(), [self]() -> async::DetachedTask {
         co_await self->join_protocol_tasks();
         self->ops_.on_closed(self->owner_, *self);
