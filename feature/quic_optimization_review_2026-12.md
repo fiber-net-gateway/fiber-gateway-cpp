@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/quic/`（26 个头文件）与 `src/quic/`（34 个源文件），共 25,956 行代码，及直接交互的 `src/net/detail/DatagramFd.cpp`、`src/common/mem/IoBuf*.cpp`、`src/common/json/JsonEncode.cpp`
 - **审查方式**：基于当前代码库从零进行的一阶源码审查与编译期结构体布局实测（未参考历史审计报告）
 - **审查维度**：正确性与安全、成员变量生命周期与所有权、CPU 热路径性能、内存占用与布局
-- **状态更新**：2026-12-26（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项、3.3 全部 3 项、3.5 全部 5 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
+- **状态更新**：2026-12-27（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项、3.3 全部 3 项、3.5 全部 5 项、3.6 全部 3 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
 
 ---
 
@@ -37,7 +37,7 @@
 | **P0**（已全部修复） | 协议 / `noexcept` | `recv_max_stream_data_frame` 复活已退役对端双向流（`193fe309`）；`drop_ack_ranges()` 为死代码致 `ack_ranges` 永久饱和在 32（`ba964509`）；单一 `reset_packet_number_` 致迁移后 `in_flight` 永久泄漏（`ba964509`）；`handle_peer_stateless_reset` 触发 Stateless Reset 反射（`ba964509`）；`version_information` 反转 `owner` 校验（`ba964509`）；`finish_handshake` 提前置 `result_taken_`（`ba964509`）；`noexcept` 中调用抛异常的 `make_unique`/`std::vector`/`std::thread`（`1984080c`） |
 | **P1** | CPU 热路径 | `qlog_frames[64]` 8.5 KiB 栈清零与 `flush_connection` / `DatagramFd` 批清零及空转第二轮已落地（`f2d3605c`）；`handle_ack_range` 已随 `QuicSentPacketRing` 升级为 O(1)/O(log N)（`27a1ab41`）；`QuicStreamSendQueue::mark_acked`/`mark_failed` 与 `QuicDataReassembler::insert` 退化已全部优化（`97291428`）；3.5 收发包 `IoBuf` 复用/单 STREAM 零 CAS/内联 Varint/1-RTT 原地加密/流查表与合并发送/单协程读已全部落地（`d7da2807`）；每包/批内 64× Timer 二叉堆 `cancel+post_at` 抖动（`validation` 定时器已去重，`ca735b9c`）；`dcid_tree_` 红黑树 + 无种子 FNV-1a Hash-Flooding DoS |
 | **P1** | 生命周期与内存滞留 | 非 TLS 告警关闭时 `QuicTlsSession::engine_` (~64–72 KiB) / `post_buf_` 滞留至析构（`handshake_`/`initial_token` 已于 `cac88222` 落地）；`original_dcid_index` 握手后永不注销；`QuicUdpEndpoint::close()` 对象池滞留已解决（`QuicCryptoBlockPool` 移除 `cac88222`，`output_frame_pool_` Slab 化并 `trim_empty()` `27a1ab41`）；每次 QLog 异步关闭分配 16 KiB `Chunk` 仅作 close 哨兵 |
-| **P2** | CPU 深度优化 | Varint 内联编解码、单遍帧编码、`QuicPacketHeader`/`QuicInputFrame` 出参零拷贝、1-RTT 原地加密与 `QuicStream::read()` 单协程帧已全部落地（§3.5，`d7da2807`）；`QuicPacer` x87 `long double` + 7 次除法；`QuicCongestion` `w_est` 归零/RTT 冻结/Newton 过冲；未认证 Initial 预分配连接；`QuicToken`/Retry/HMAC 每次重建密钥上下文；`read_buffer_` 64 KiB 缓存组冲突 & 缺 `UDP_GRO`；QLog 阻塞 `::open()` 与 `json::Generator` 虚调用 |
+| **P2** | CPU 深度优化 | Varint 内联编解码、单遍帧编码、`QuicPacketHeader`/`QuicInputFrame` 出参零拷贝、1-RTT 原地加密与 `QuicStream::read()` 单协程帧已全部落地（§3.5，`d7da2807`）；`QuicPacer` 128 位整数与批内 pacing、`QuicCongestion` `w_est`/RTT/`cubic_time`/ACK 缓存、`QuicLossRecovery` PTO 封顶与 RFC 9002 门控已全部落地（§3.6，`b396c785`）；未认证 Initial 预分配连接；`QuicToken`/Retry/HMAC 每次重建密钥上下文；`read_buffer_` 64 KiB 缓存组冲突 & 缺 `UDP_GRO`；QLog 阻塞 `::open()` 与 `json::Generator` 虚调用 |
 | **P2** | 内存瘦身 | `QuicConnection` 9,776 B 已降至 7,520 B（`cac88222`, `27a1ab41`），剩余可进一步压缩至 ~4,600–5,200 B；`QuicSentPacket` 64 B 环缓冲 + 128 B `QuicOutputFrame` Slab 池已落地（`27a1ab41`）；`QuicStream` 368 B → ~312 B + `QuicStreamTable` 滞回缩容；`QuicUdpEndpoint` 按角色/容量瘦身；`QuicQlogTrace` 8,920 B → ~120 B |
 
 ---
@@ -345,22 +345,20 @@
 
 ---
 
-### 3.6 Pacer、CUBIC 拥塞控制与 Loss Recovery 算法/数值优化
-1. **`QuicPacer` x87 `long double`、除法防溢出与批内 32× 重复计算**（`src/quic/QuicPacer.cpp:14-99, 117-159`；`src/quic/QuicSendScheduler.cpp:286-302`）
-   - `pacing_rate()` 用 `long double` 在 x86_64 触发遗留 x87 FPU 指令；`saturating_mul()` 用运行时 64 位除法检查溢出；`refill_budget()` 单次执行多达 7 次 64 位除法；且 `flush_connection()` 在批内每发 1 个 datagram 重复调 `quic_pacer_check()`（`now`/`window`/`rtt`/`mtu` 批内不变）。
-   - **优化**：用 `__uint128_t` 替代 `long double` 与手动拆段，用 `__builtin_mul_overflow` 替代除法防溢出；批内仅在开始时计算一次速率/容量，逐包只比较 `budget_bytes >= mtu`。
-2. **`QuicCongestion` 数值截断/过冲缺陷与每包冗余计算**（`src/quic/QuicCongestion.cpp:86-88, 123-165, 213-258`；`src/quic/QuicAckHandler.cpp:221`）
-   - `handle_ack_range()` 对每个确认包都调用 `quic_oldest_sent_time()` 扫描 3 个空间，而该函数仅在 `now < cg.recovery_start` 时才用到（几乎永不触发）。
-   - 拥塞避免阶段每确认一包做 5 次 64 位除法重复算同一 `w_cubic`。
-   - **`w_est` 截断归零**：`mtu * packet_len * 9 / 17 / cg.window` 在 `cwnd > 762 KB`（1200 B MTU）或 `> 1.15 MB`（1472 B MTU）时整除为 `0`，TCP 友好区完全冻结。
-   - **`cubic_time` 过冲**：固定初值 `x = 5000` + 最多 10 次 Newton 迭代（22 次除法），在高 BDP（`w_max - window >= 30 MB`）下发散过冲近 2×，且大损失下 `static_cast<int64_t>(w_max - window) * cc` 存在有符号溢出风险。
-   - **RTT EWMA 冻结**：`avg_rtt += (adjusted / 8) - (avg_rtt / 8)` 两侧分别整除截断，落入同一 8ms 桶即停止收敛，`rttvar` 无法衰减到 3ms 以下。
-   - **优化**：惰性计算 `oldest_sent_time`；按 ACK 帧批量/缓存 `w_cubic` 与 `cubic_cc`；为 `w_est` 保留定点数余数；用 `std::cbrt` 或 `1ULL << (std::bit_width(v) / 3)` + 3 次迭代替代 `cubic_time`；RTT 改用微秒或 8×/4× 定点存储。
-3. **`QuicLossRecovery` 循环内陈旧阈值与 `pto_backoff` 有符号溢出 UB**（`src/quic/QuicLossRecovery.cpp:33-47, 199-215, 359-401`）
-   - `quic_detect_lost` 仅在循环外算一次 `packet_threshold`，随 `front` 推进后遗漏同批丢包，引发额外的 0 延迟 timer 周期；
-   - `pto_backoff` 饱和到 `INT64_MAX` 后与 `pto_anchor` 相加触发有符号溢出 UB，回卷为负并被钳制为 `0`，引发无限 0 延迟 PTO 自旋；
-   - `quic_loss_detection_timer` 在 `has_lost` 已为 `true` 时仍对后续空间计算被丢弃的 PTO，且未按 RFC 9002 §6.2.1 门控握手确认前的 Application PTO。
-   - **优化**：循环内更新 `packet_threshold`；`pto_backoff` 用 O(1) 移位并封顶（如 24h）；提取 `loss_threshold` 到循环外，`has_lost` 为真时跳过 PTO 计算。
+### 3.6 Pacer、CUBIC 拥塞控制与 Loss Recovery 算法/数值优化 —— **[已全部落地，commit `b396c785`]**
+1. **`QuicPacer` x87 `long double`、除法防溢出与批内 32× 重复计算**（`include/fiber/quic/QuicPacer.h`、`src/quic/QuicPacer.cpp`、`src/quic/QuicSendScheduler.cpp`） —— **[已落地，commit `b396c785`]**
+   - `pacing_rate()`、`refill_budget()` 与等待时间计算已全部切换至 `unsigned __int128`（消除 x87 `long double` 与 7 次拆段除法，含满额早退与 64 位定长除数快路径），`saturating_mul()` 改为 `__builtin_mul_overflow`；
+   - 新增 `quic_pacer_prepare_batch()` / `quic_pacer_batch_ready()` / `quic_pacer_batch_decision()`，`QuicSendScheduler::flush_connection()` 每批仅算一次速率/容量与补给，逐包仅内联比较 `budget_bytes >= mtu`，仅在因 pacing 退出时计算 deadline。
+2. **`QuicCongestion` 数值截断/过冲缺陷与每包冗余计算**（`include/fiber/quic/QuicCongestion.h`、`src/quic/QuicCongestion.cpp`、`src/quic/QuicAckHandler.cpp`、`tests/quic_kat/gen_cubic_kat.py`、`tests/QuicCubicVectors.h`） —— **[已落地，commit `b396c785`]**
+   - `handle_ack_range()` 已改为仅在 `now < cg.recovery_start` 时惰性调用 `quic_oldest_sent_time()`；
+   - 新增 `QuicCubicAckCache`（按 `mtu` 校验失效）在单 ACK 帧内缓存 `w_cubic`，并将 `cubic_cc()` 简化为单次除法；
+   - `QuicCongestionState` 在尾部 padding 零开销新增 Q32 定点余数 `w_est_frac`，消除大窗口下 `w_est` 整除归零冻结；
+   - `quic_congestion_cubic_time()` 改用 `unsigned __int128` 与 `1 << ((bit_width(v) + 2) / 3)` 单调收敛整数立方根（64 位快路径 + 128 位兜底），消除高 BDP 过冲与有符号溢出，同步重生成 KAT 向量（10 GiB 扫描最大误差 `1.002 ms`）；
+   - `QuicRttState` 新增 `avg_rtt_rem_us` / `rttvar_rem_us`，`quic_rtt_sample()` 在微秒域执行方向感知舍入 EWMA 并保留 `ack_delay` 微秒精度，消除 8 ms 桶冻结与 `rttvar` 无法衰减至 3 ms 以下的缺陷。
+3. **`QuicLossRecovery` 循环内陈旧阈值与 `pto_backoff` 有符号溢出 UB**（`src/quic/QuicLossRecovery.cpp`） —— **[已落地，commit `b396c785`]**
+   - `quic_detect_lost()` 在循环内按当前 `front->packet_number` 更新 `packet_threshold` 并采用防溢出时间比较；
+   - `pto_backoff()` 改用 O(1) 位移并将上限封顶为 24 小时（`kMaxPtoBackoff`），新增防溢出 `compute_remaining_wait()` 消除 `anchor + INT64_MAX` 回卷导致的 0 延迟 PTO 自旋；
+   - `quic_loss_detection_timer()` 已将 `loss_threshold` 提取到循环外，并在 `has_lost` 为真时跳过后续空间 PTO 及 `client_handshake_quiescent` 计算；在 `quic_loss_detection_timer()` 与 `quic_queue_pto_probe_frames()` 中按 RFC 9002 §6.2.1 门控握手确认前的 Application 空间 PTO。
 
 ---
 
@@ -439,5 +437,5 @@
 | 阶段 | 目标 | 推荐落地项 | 预期收益 |
 | --- | --- | --- | --- |
 | **Phase 1：止血修复（P0）**<br>**[已完成，`469e82b6..ba964509`]** | 消除内存安全、并发竞态、死锁与协议违例 | 1.1（ACK 间隙分裂越界+错序）、1.2（`mark_failed` UAF）、1.3（`MAX_STREAM_DATA` 复活流）、1.4（流退役漏调与 0 字节 EOF）、1.5（`detach` 孤立协程与 `WriteAwaiter` 摘链）、1.6（`start()` 读死锁）、1.7（`build_send_datagram` 漏回滚）、1.8（QLog 并发 `close(fd)` 与 chunk 泄漏）、1.9（路径定时器饿死）、1.10（包内路径失效与迁移 CID 退役）、1.11（`noexcept` 抛异常与 bind 失败泄漏）、1.12a–f（`drop_ack_ranges` 激活、分空间 `reset_packet_number`、Stateless Reset 反射、`version_information`、`finish_handshake`、3×PTO） | 彻底消除已知内存越界/UAF/死锁/流控泄漏风险 |
-| **Phase 2：高性价比 CPU 速赢（P1）** | 最小改动获得最大吞吐与尾延迟提升 | 去掉 `qlog_frames[64]` 8.5 KiB 栈清零、`flush_connection` 与 `DatagramFd` 栈清零消除 + 去掉空转第二轮 + 单包走 `try_send_packet`（已全部落地，`f2d3605c`）；`handle_ack_range` O(1)/O(log N) 查找（已随 §4.2 落地，`27a1ab41`）；Timer 批内合并 + `idle`/`keepalive` 惰性时间戳 + `loss` 去重（`validation` 去重已落地，`ca735b9c`）；`mark_acked` 早停（已随 §3.3 落地，`97291428`）；`recv_stream_frame` 消除三重哈希查找、`encode_stream_frame` 改 `uncommit` 零 CAS + 多段合并、单 STREAM 帧 RX 移动零 CAS、内联 Varint 编解码与单协程读（已全部随 §3.5 落地，`d7da2807`）；`QuicPacer` `__uint128_t` 与 `QuicCongestion` 数值修复；关闭/断开立即释放 `tls_.engine_`/`original_dcid_index`（`initial_token`/`handshake_` 已落地，`cac88222`） | 显著降低每包 CPU 周期、L1d 抖动与高并发尾延迟 |
+| **Phase 2：高性价比 CPU 速赢（P1）** | 最小改动获得最大吞吐与尾延迟提升 | 去掉 `qlog_frames[64]` 8.5 KiB 栈清零、`flush_connection` 与 `DatagramFd` 栈清零消除 + 去掉空转第二轮 + 单包走 `try_send_packet`（已全部落地，`f2d3605c`）；`handle_ack_range` O(1)/O(log N) 查找（已随 §4.2 落地，`27a1ab41`）；Timer 批内合并 + `idle`/`keepalive` 惰性时间戳 + `loss` 去重（`validation` 去重已落地，`ca735b9c`）；`mark_acked` 早停（已随 §3.3 落地，`97291428`）；`recv_stream_frame` 消除三重哈希查找、`encode_stream_frame` 改 `uncommit` 零 CAS + 多段合并、单 STREAM 帧 RX 移动零 CAS、内联 Varint 编解码与单协程读（已全部随 §3.5 落地，`d7da2807`）；`QuicPacer` `__uint128_t`/批内 pacing、`QuicCongestion` 数值修复与 `QuicLossRecovery` PTO 封顶/门控（已全部随 §3.6 落地，`b396c785`）；关闭/断开立即释放 `tls_.engine_`/`original_dcid_index`（`initial_token`/`handshake_` 已落地，`cac88222`） | 显著降低每包 CPU 周期、L1d 抖动与高并发尾延迟 |
 | **Phase 3：架构级性能与内存瘦身（P2）** | 支撑高并发、高 BDP 与抗 DoS 生产部署 | 引入 64 B `QuicSentPacket` 连续环缓冲 + 128 B `QuicOutputFrame` Slab 池替代 176 B 在途节点（已落地，`27a1ab41`）；RX 复用可追踪 `IoBuf` + 1-RTT 原地加密（已随 §3.5 落地，`d7da2807`）；`dcid_tree_` 改随机种子侵入式哈希表 + `reset_token` 双向链表；Initial 预验签后再建连；缓存 Token/Retry/HMAC 密钥上下文；`QuicConnection` 剩余字段瘦身（Initial/Handshake 空间与握手状态已合并外置至非池化 `QuicHandshakeState`）；`QuicStream` 瘦身与 `QuicStreamTable` 缩容；`UDP_GRO` 支持与 `read_buffer_` 步长错位；QLog 异步 `::open()` + 直写 JSON 格式化器 + `QuicQlogTrace` 缩至 ~120 B | 连接常驻内存降 ~40–50%，大 BDP ACK 降为 O(1)/O(log N)，显著提升抗洪水与吞吐上限 |
