@@ -293,6 +293,9 @@ void *operator new[](std::size_t size) { return operator new(size); }
 
 void *operator new(std::size_t size, const std::nothrow_t & /*unused*/) noexcept {
     ++g_thread_allocations;
+    if (fiber::test::consume_nothrow_alloc_attempt()) {
+        return nullptr;
+    }
     return std::malloc(size ? size : 1);
 }
 
@@ -316,6 +319,9 @@ void *operator new[](std::size_t size, std::align_val_t alignment) { return oper
 
 void *operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t & /*unused*/) noexcept {
     ++g_thread_allocations;
+    if (fiber::test::consume_nothrow_alloc_attempt()) {
+        return nullptr;
+    }
     void *ptr = nullptr;
     if (::posix_memalign(&ptr, static_cast<std::size_t>(alignment), size ? size : 1) != 0) {
         return nullptr;

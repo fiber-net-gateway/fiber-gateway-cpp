@@ -37,6 +37,21 @@
 
 #include "LoopTestSupport.h"
 #include "QuicTestTlsCertificate.h"
+#include "support/AllocFailure.h"
+
+namespace fiber::http {
+
+struct Http3EndpointTestAccess {
+    static common::IoResult<void> on_start(Http3Endpoint &endpoint, Server &server) noexcept {
+        return endpoint.on_start(server);
+    }
+    static EndpointWorker *create_worker(Http3Endpoint &endpoint, event::EventLoop &loop, std::size_t index) noexcept {
+        return endpoint.create_worker(loop, index);
+    }
+    static void on_stop(Http3Endpoint &endpoint) noexcept { endpoint.on_stop(); }
+};
+
+} // namespace fiber::http
 
 namespace {
 
@@ -1902,6 +1917,108 @@ TEST(Http3EndpointTest, ExposesConnectionAndTlsInfoForHttp3Requests) {
     EXPECT_EQ(observed[0].alpn, "h3");
     EXPECT_FALSE(observed[0].session_resumed);
     EXPECT_EQ(observed[0].scheme, "https");
+}
+
+TEST(Http3EndpointTest, OnStartAndCreateWorkerDoNotUseThrowingAllocation) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(2);
+    // Large capture forces std::function heap storage, so copying HttpHandler
+    // inside on_start() would invoke throwing operator new.
+    std::array<std::uint64_t, 16> large_capture{};
+    large_capture.fill(0x5a5a5a5a5a5a5a5aULL);
+    fiber::http::HttpHandler big_handler = [large_capture](fiber::http::HttpExchange &exchange) {
+        return write_text(exchange, large_capture[0] == 0 ? 500 : 200, "ok");
+    };
+
+    Server server(group.at(0), fiber::http::HttpHandler{}, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .handler = std::move(big_handler),
+    });
+
+    fiber::common::IoResult<void> started{};
+    std::array<fiber::http::EndpointWorker *, 2> workers{nullptr, nullptr};
+    {
+        fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+        started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+        if (started) {
+            workers[0] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(0), 0);
+            workers[1] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(1), 1);
+        }
+    }
+
+    EXPECT_TRUE(started.has_value());
+    EXPECT_NE(workers[0], nullptr);
+    EXPECT_NE(workers[1], nullptr);
+    EXPECT_EQ(endpoint.shard_count(), 2U);
+    EXPECT_NE(endpoint.local_addr().port(), 0);
+
+    for (auto *worker: workers) {
+        delete worker;
+    }
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
+}
+
+TEST(Http3EndpointTest, OnStartHandlesNothrowAllocationOomCleanly) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(2);
+    Server server(
+            group.at(0), [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); }, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+    });
+
+    bool succeeded = false;
+    std::size_t oom_failures = 0;
+    fiber::common::IoErr unexpected_error = fiber::common::IoErr::None;
+    for (std::size_t allow = 0; allow < 64; ++allow) {
+        fiber::common::IoResult<void> started{};
+        {
+            fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+            fiber::test::ScopedNothrowAllocFailure limit_nothrow_alloc(allow);
+            started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+        }
+        if (started.has_value()) {
+            succeeded = true;
+            break;
+        }
+        if (started.error() != fiber::common::IoErr::NoMem) {
+            unexpected_error = started.error();
+            break;
+        }
+        ++oom_failures;
+    }
+
+    EXPECT_EQ(unexpected_error, fiber::common::IoErr::None);
+    EXPECT_GT(oom_failures, 0U);
+    ASSERT_TRUE(succeeded);
+
+    std::array<fiber::http::EndpointWorker *, 2> workers{nullptr, nullptr};
+    {
+        fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+        workers[0] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(0), 0);
+        workers[1] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(1), 1);
+    }
+    EXPECT_NE(workers[0], nullptr);
+    EXPECT_NE(workers[1], nullptr);
+    EXPECT_EQ(endpoint.shard_count(), 2U);
+
+    for (auto *worker: workers) {
+        delete worker;
+    }
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
 }
 
 } // namespace

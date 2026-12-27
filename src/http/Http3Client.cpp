@@ -1,11 +1,9 @@
 #include <fiber/http/Http3Client.h>
 
-#include <utility>
-
 namespace fiber::http {
 
 Http3Client::Http3Client(quic::QuicUdpEndpoint &endpoint, Options options) noexcept :
-    endpoint_(endpoint), options_(options), alpn_({"h3"}) {
+    endpoint_(endpoint), options_(options) {
     if (options_.local_settings.max_field_section_size == 0) {
         options_.local_settings.max_field_section_size = options_.max_header_list_size;
     }

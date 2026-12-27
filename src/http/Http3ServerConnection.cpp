@@ -8,9 +8,10 @@
 namespace fiber::http {
 Http3ServerConnection::Http3ServerConnection(quic::QuicUdpEndpoint &endpoint,
                                              const quic::QuicConnection::Options &quic_options,
-                                             std::shared_ptr<const HttpHandler> handler,
+                                             const HttpHandler &handler,
+                                             std::shared_ptr<const HttpHandler> handler_owner,
                                              const Http3ServerOptions &options, void *owner, const Ops &ops) noexcept :
-    handler_(std::move(handler)), options_(options), owner_(owner), ops_(ops),
+    handler_(&handler), handler_owner_(std::move(handler_owner)), options_(options), owner_(owner), ops_(ops),
     quic_(endpoint, make_quic_options(quic_options, this)), local_stream_gate_(quic_),
     control_(quic_, local_stream_gate_, make_settings(options), this, control_ops()) {}
 Http3ServerConnection::~Http3ServerConnection() {
@@ -20,13 +21,24 @@ Http3ServerConnection::~Http3ServerConnection() {
 }
 Http3ServerConnection *Http3ServerConnection::create(quic::QuicUdpEndpoint &endpoint,
                                                      const quic::QuicConnection::Options &quic_options,
+                                                     const HttpHandler &handler, const Http3ServerOptions &options,
+                                                     void *owner, const Ops &ops) noexcept {
+    if (ops.on_closed == nullptr || quic_options.role != quic::QuicConnectionRole::Server) {
+        return nullptr;
+    }
+    return new (std::nothrow) Http3ServerConnection(endpoint, quic_options, handler, {}, options, owner, ops);
+}
+Http3ServerConnection *Http3ServerConnection::create(quic::QuicUdpEndpoint &endpoint,
+                                                     const quic::QuicConnection::Options &quic_options,
                                                      std::shared_ptr<const HttpHandler> handler,
                                                      const Http3ServerOptions &options, void *owner,
                                                      const Ops &ops) noexcept {
     if (!handler || ops.on_closed == nullptr || quic_options.role != quic::QuicConnectionRole::Server) {
         return nullptr;
     }
-    return new (std::nothrow) Http3ServerConnection(endpoint, quic_options, std::move(handler), options, owner, ops);
+    const HttpHandler &handler_ref = *handler;
+    return new (std::nothrow)
+            Http3ServerConnection(endpoint, quic_options, handler_ref, std::move(handler), options, owner, ops);
 }
 quic::QuicConnection::Options Http3ServerConnection::make_quic_options(const quic::QuicConnection::Options &base,
                                                                        Http3ServerConnection *owner) noexcept {
@@ -62,7 +74,10 @@ const Http3ControlStreams::Ops &Http3ServerConnection::control_ops() noexcept {
 quic::QuicStream::Lease Http3ServerConnection::create_peer_stream(void *owner, std::uint64_t id) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);
     if (quic::QuicStream::is_bidirectional_stream_id(id)) {
-        return ServerHttp3Request::create(id, self, self.options_, self.handler_);
+        if (self.handler_owner_) {
+            return ServerHttp3Request::create(id, self, self.options_, self.handler_owner_);
+        }
+        return ServerHttp3Request::create(id, self, self.options_, *self.handler_);
     }
     return Http3ControlStreams::create_stream();
 }

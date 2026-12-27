@@ -1,6 +1,5 @@
 #include <fiber/http/endpoint/Http3Endpoint.h>
 
-#include <algorithm>
 #include <new>
 #include <utility>
 
@@ -17,9 +16,8 @@ namespace fiber::http {
 // and init() (startup thread, before the loop ever sees the socket).
 class Http3EndpointWorker final : public EndpointWorker {
 public:
-    Http3EndpointWorker(event::EventLoop &loop, std::shared_ptr<const HttpHandler> handler,
-                        const Http3ServerOptions &options) noexcept :
-        loop_(loop), handler_(std::move(handler)), options_(&options), endpoint_(loop) {}
+    Http3EndpointWorker(event::EventLoop &loop, const HttpHandler &handler, const Http3ServerOptions &options) noexcept
+        : loop_(loop), handler_(&handler), options_(&options), endpoint_(loop) {}
 
     ~Http3EndpointWorker() override {
         // Either wait_stopped() already closed it on this loop, or the endpoint
@@ -124,7 +122,7 @@ private:
         }
         live_.add();
         Http3ServerConnection *connection =
-                Http3ServerConnection::create(endpoint, options, handler_, *options_, this, connection_ops());
+                Http3ServerConnection::create(endpoint, options, *handler_, *options_, this, connection_ops());
         if (connection == nullptr) {
             live_.done();
             return {};
@@ -149,7 +147,7 @@ private:
     Http3Endpoint *owner_ = nullptr;
     std::size_t index_ = 0;
     event::EventLoop &loop_;
-    std::shared_ptr<const HttpHandler> handler_;
+    const HttpHandler *handler_;
     const Http3ServerOptions *options_;
     event::EventLoop::NotifyEntry start_entry_{};
     quic::QuicUdpEndpoint endpoint_;
@@ -161,7 +159,9 @@ private:
 Http3Endpoint::Http3Endpoint(Options options) noexcept : options_(std::move(options)) { serve_gate_.add(); }
 
 Http3Endpoint::~Http3Endpoint() {
-    FIBER_ASSERT(std::all_of(workers_.begin(), workers_.end(), [](auto *worker) { return worker == nullptr; }));
+    for (std::size_t index = 0; index < worker_count_; ++index) {
+        FIBER_ASSERT(workers_[index] == nullptr);
+    }
     if (!gate_opened_) {
         serve_gate_.done();
     }
@@ -171,19 +171,20 @@ common::IoResult<void> Http3Endpoint::on_start(Server &server) noexcept {
     if (!options_.tls.enabled()) {
         return std::unexpected(common::IoErr::Invalid); // HTTP/3 is TLS-only
     }
-    FIBER_ASSERT(std::all_of(workers_.begin(), workers_.end(), [](auto *worker) { return worker == nullptr; }));
-    workers_.clear();
-    pending_workers_.clear();
+    for (std::size_t index = 0; index < worker_count_; ++index) {
+        FIBER_ASSERT(workers_[index] == nullptr);
+    }
+    workers_.reset();
+    pending_workers_.reset();
+    worker_count_ = 0;
+    claimed_worker_count_ = 0;
+    handler_ = nullptr;
     if (gate_opened_) {
         serve_gate_.add();
         gate_opened_ = false;
     }
 
-    const HttpHandler &handler = options_.handler ? options_.handler : server.default_handler();
-    handler_ = std::make_shared<const HttpHandler>(handler);
-    if (!handler_) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
+    handler_ = options_.handler ? &options_.handler : &server.default_handler();
     tls_param_ = make_http3_server_tls_param(options_.tls);
 
     net::SocketAddress addr = options_.address;
@@ -196,18 +197,26 @@ common::IoResult<void> Http3Endpoint::on_start(Server &server) noexcept {
 
     const std::size_t count = server.worker_count();
     const bool reuse_port = count > 1;
-    pending_workers_.reserve(count);
+    if (count == 0) {
+        return {};
+    }
+
+    std::unique_ptr<std::unique_ptr<Http3EndpointWorker>[]> pending(
+            new (std::nothrow) std::unique_ptr<Http3EndpointWorker>[count]);
+    std::unique_ptr<Http3EndpointWorker *[]> workers(new (std::nothrow) Http3EndpointWorker *[count] {});
+    if (!pending || !workers) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+
     for (std::size_t index = 0; index < count; ++index) {
         auto worker = std::unique_ptr<Http3EndpointWorker>(
-                new (std::nothrow) Http3EndpointWorker(server.worker_loop(index), handler_, options_.http3));
+                new (std::nothrow) Http3EndpointWorker(server.worker_loop(index), *handler_, options_.http3));
         if (!worker) {
-            pending_workers_.clear();
             return std::unexpected(common::IoErr::NoMem);
         }
 
         auto initialized = worker->init(addr, reuse_port, tls_param_);
         if (!initialized) {
-            pending_workers_.clear();
             return std::unexpected(initialized.error());
         }
         if (index == 0) {
@@ -215,18 +224,23 @@ common::IoResult<void> Http3Endpoint::on_start(Server &server) noexcept {
             local_addr_ = worker->local_addr();
             addr = local_addr_;
         }
-        pending_workers_.push_back(std::move(worker));
+        pending[index] = std::move(worker);
     }
+
+    pending_workers_ = std::move(pending);
+    workers_ = std::move(workers);
+    worker_count_ = count;
     return {};
 }
 
 EndpointWorker *Http3Endpoint::create_worker(event::EventLoop &loop, std::size_t index) noexcept {
-    if (index >= pending_workers_.size() || !pending_workers_[index]) {
+    if (index >= worker_count_ || !pending_workers_ || !pending_workers_[index]) {
         return nullptr;
     }
     FIBER_ASSERT(&pending_workers_[index]->loop() == &loop);
     Http3EndpointWorker *worker = pending_workers_[index].release();
-    workers_.push_back(worker);
+    workers_[index] = worker;
+    ++claimed_worker_count_;
     worker->attach(*this, index);
     return worker;
 }
@@ -237,8 +251,10 @@ async::Task<void> Http3Endpoint::on_serve() noexcept {
     if (gate_opened_) {
         co_return;
     }
-    for (Http3EndpointWorker *worker: workers_) {
-        worker->post_start();
+    for (std::size_t index = 0; index < worker_count_; ++index) {
+        if (workers_[index] != nullptr) {
+            workers_[index]->post_start();
+        }
     }
 
     co_await serve_gate_.join();
@@ -249,7 +265,7 @@ void Http3Endpoint::on_stop() noexcept {
     if (gate_opened_) {
         return;
     }
-    pending_workers_.clear();
+    pending_workers_.reset();
     gate_opened_ = true;
     serve_gate_.done();
 }

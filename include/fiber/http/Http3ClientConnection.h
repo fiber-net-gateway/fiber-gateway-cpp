@@ -6,8 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
 
 #include "../async/LocalWaitGroup.h"
@@ -93,8 +93,9 @@ class Http3ClientConnection : public common::NonCopyable, public common::NonMova
 public:
     // On the endpoint's loop (asserted). Allocates the QUIC identity from the
     // endpoint and builds the QUIC connection in place; nothing is registered
-    // or sent until connect(). Never fails: an identity allocation failure
-    // (endpoint not initialized) is reported by connect() as phase Quic /
+    // or sent until connect(). Never fails: a name copy OOM is reported by
+    // connect() as phase ClientInit / IoErr::NoMem, and an identity allocation
+    // failure (endpoint not initialized) as phase Quic /
     // QuicConnectPhase::Connection.
     Http3ClientConnection(Http3Client &client, const Http3ClientConnectOptions &options) noexcept;
     // Never connected, or closed and detached from the endpoint, with no
@@ -166,6 +167,14 @@ private:
     static void on_new_token(void * /*owner*/, quic::QuicConnection & /*unused*/, const std::uint8_t * /*token*/,
                              std::size_t /*token_len*/) noexcept;
     [[nodiscard]] static const Http3ControlStreams::Ops &control_ops() noexcept;
+    [[nodiscard]] bool init_names(std::string_view server_name, std::string_view verify_name) noexcept;
+    [[nodiscard]] std::string_view server_name() const noexcept {
+        return server_name_len_ == 0 ? std::string_view{} : std::string_view{name_storage_.get(), server_name_len_};
+    }
+    [[nodiscard]] std::string_view verify_name() const noexcept {
+        return verify_name_len_ == 0 ? std::string_view{}
+                                     : std::string_view{name_storage_.get() + server_name_len_, verify_name_len_};
+    }
     [[nodiscard]] quic::QuicClientCacheKey cache_key() const noexcept;
     [[nodiscard]] std::size_t max_header_field_size() const noexcept { return max_header_field_size_; }
     [[nodiscard]] std::size_t max_header_list_size() const noexcept { return max_header_list_size_; }
@@ -192,15 +201,19 @@ private:
     void detach_client_requests(Http3ErrorCode /*error*/) noexcept;
 
     Http3Client &client_;
-    // Session cache identity. The address is the dial target, not the
-    // (migratable) QUIC path.
-    const std::string server_name_;
-    const std::string verify_name_;
+    // Session cache identity stored in one nothrow-allocated buffer. The
+    // address is the dial target, not the (migratable) QUIC path.
+    std::unique_ptr<char[]> name_storage_{};
+    std::uint32_t server_name_len_ = 0;
+    std::uint32_t verify_name_len_ = 0;
     const net::SocketAddress remote_addr_;
     const std::chrono::milliseconds handshake_timeout_;
     const bool allow_insecure_;
     const tls::TlsKeylogCallback keylog_ = nullptr;
     void *const keylog_ctx_ = nullptr;
+    // Set by the constructor when copying server_name/verify_name fails (OOM);
+    // surfaced by connect() as ClientInit.
+    common::IoErr init_error_ = common::IoErr::None;
     // Set by the constructor when the endpoint could not allocate an identity;
     // surfaced by connect().
     common::IoErr identity_error_ = common::IoErr::None;

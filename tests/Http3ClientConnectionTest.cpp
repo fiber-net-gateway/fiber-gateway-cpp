@@ -2,8 +2,10 @@
 #include <fiber/http/ClientHttp3Exchange.h>
 
 #include <cstddef>
+#include <optional>
 #include <tuple>
 #include "Http3ConnectionTestSupport.h"
+#include "support/AllocFailure.h"
 
 namespace {
 
@@ -1174,6 +1176,144 @@ TEST(Http3ClientConnectionTest, WaitClosedResolvesWhenStartupFails) {
     });
     ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
     fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, Http3ClientCtorDoesNotUseThrowingAllocation) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+    std::size_t alpn_count = 0;
+    std::string_view first_alpn{};
+    {
+        fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+        fiber::http::Http3Client client(endpoint.get(), {});
+        const auto alpn = client.alpn();
+        alpn_count = alpn.size();
+        if (!alpn.empty()) {
+            first_alpn = alpn[0];
+        }
+    }
+    EXPECT_EQ(alpn_count, 1U);
+    EXPECT_EQ(first_alpn, "h3");
+
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, Http3ClientConnectionCtorDoesNotUseThrowingAllocation) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    fiber::http::Http3Client client(endpoint.get(), {});
+
+    const std::string long_server_name(128, 's');
+    const std::string long_verify_name(128, 'v');
+    fiber::http::Http3ClientConnectOptions connect_options{};
+    connect_options.remote_addr = {fiber::net::IpAddress::loopback_v4(), 443};
+    connect_options.server_name = long_server_name;
+    connect_options.verify_name = long_verify_name;
+
+    auto quic_options = fiber::test::quic_options();
+    quic_options.role = fiber::quic::QuicConnectionRole::Client;
+    quic_options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    quic_options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+
+    std::string observed_public_server_name;
+    std::string observed_public_verify_name;
+    std::string observed_test_server_name;
+    std::string observed_test_verify_name;
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        std::optional<fiber::http::Http3ClientConnection> public_conn;
+        std::optional<fiber::http::Http3ClientConnectionTestAccess> test_conn;
+        {
+            fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+            public_conn.emplace(client, connect_options);
+            test_conn.emplace(client, quic_options, connect_options);
+        }
+        const auto public_key = fiber::http::Http3ClientConnectionTestAccess::cache_key(*public_conn);
+        const auto test_key = fiber::http::Http3ClientConnectionTestAccess::cache_key(test_conn->connection);
+        observed_public_server_name.assign(public_key.server_name);
+        observed_public_verify_name.assign(public_key.verify_name);
+        observed_test_server_name.assign(test_key.server_name);
+        observed_test_verify_name.assign(test_key.verify_name);
+        public_conn.reset();
+        test_conn.reset();
+        done.set_value();
+        co_return;
+    });
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(observed_public_server_name, long_server_name);
+    EXPECT_EQ(observed_public_verify_name, long_verify_name);
+    EXPECT_EQ(observed_test_server_name, long_server_name);
+    EXPECT_EQ(observed_test_verify_name, long_verify_name);
+
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, Http3ClientConnectionCtorHandlesNameAllocationOom) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    ASSERT_TRUE(endpoint.init(endpoint_options).has_value());
+    fiber::http::Http3Client client(endpoint, {});
+
+    const std::string long_server_name(128, 's');
+    const std::string long_verify_name(128, 'v');
+    fiber::http::Http3ClientConnectOptions connect_options{};
+    connect_options.remote_addr = {fiber::net::IpAddress::loopback_v4(), 443};
+    connect_options.server_name = long_server_name;
+    connect_options.verify_name = long_verify_name;
+
+    fiber::http::Http3ClientConnectResult connect_result{};
+    bool endpoint_started = false;
+    bool key_empty = false;
+    fiber::http::Http3ConnectionState final_state = fiber::http::Http3ConnectionState::Prepared;
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        endpoint_started = endpoint.start().has_value();
+        std::optional<fiber::http::Http3ClientConnection> conn;
+        {
+            fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+            fiber::test::ScopedNothrowAllocFailure no_nothrow_alloc(0);
+            conn.emplace(client, connect_options);
+        }
+        const auto key = fiber::http::Http3ClientConnectionTestAccess::cache_key(*conn);
+        key_empty = key.server_name.empty() && key.verify_name.empty();
+        connect_result = co_await conn->connect();
+        final_state = conn->state();
+        conn.reset();
+        co_await endpoint.shutdown();
+        done.set_value();
+        co_return;
+    });
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(endpoint_started);
+    EXPECT_TRUE(key_empty);
+    ASSERT_FALSE(connect_result.has_value());
+    EXPECT_EQ(connect_result.error().phase, fiber::http::Http3ClientConnectPhase::ClientInit);
+    EXPECT_EQ(connect_result.error().io_error, fiber::common::IoErr::NoMem);
+    EXPECT_EQ(final_state, fiber::http::Http3ConnectionState::Closed);
+
     group.stop();
     group.join();
 }

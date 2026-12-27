@@ -13,7 +13,11 @@ public:
     struct Ops {
         void (*on_closed)(void *, Http3ServerConnection &) noexcept = nullptr;
     };
-    // The endpoint, Options and Ops outlive the connection. The handler is shared.
+    // The endpoint, Options and Ops outlive the connection.
+    static Http3ServerConnection *create(quic::QuicUdpEndpoint & /*endpoint*/,
+                                         const quic::QuicConnection::Options & /*quic_options*/,
+                                         const HttpHandler & /*handler*/, const Http3ServerOptions & /*options*/,
+                                         void * /*owner*/, const Ops & /*ops*/) noexcept;
     static Http3ServerConnection *create(quic::QuicUdpEndpoint & /*endpoint*/,
                                          const quic::QuicConnection::Options & /*quic_options*/,
                                          std::shared_ptr<const HttpHandler> /*handler*/,
@@ -44,8 +48,8 @@ public:
 
 private:
     Http3ServerConnection(quic::QuicUdpEndpoint & /*endpoint*/, const quic::QuicConnection::Options & /*quic_options*/,
-                          std::shared_ptr<const HttpHandler> /*handler*/, const Http3ServerOptions & /*options*/,
-                          void * /*owner*/, const Ops & /*ops*/) noexcept;
+                          const HttpHandler & /*handler*/, std::shared_ptr<const HttpHandler> /*handler_owner*/,
+                          const Http3ServerOptions & /*options*/, void * /*owner*/, const Ops & /*ops*/) noexcept;
     ~Http3ServerConnection();
     static quic::QuicConnection::Options make_quic_options(const quic::QuicConnection::Options & /*base*/,
                                                            Http3ServerConnection * /*owner*/) noexcept;
@@ -62,7 +66,8 @@ private:
     async::DetachedTask run_start() noexcept;
     async::DetachedTask run_graceful_shutdown() noexcept;
     async::Task<void> join_protocol_tasks() noexcept;
-    std::shared_ptr<const HttpHandler> handler_;
+    const HttpHandler *handler_ = nullptr;
+    std::shared_ptr<const HttpHandler> handler_owner_{};
     const Http3ServerOptions &options_;
     void *owner_;
     const Ops &ops_;

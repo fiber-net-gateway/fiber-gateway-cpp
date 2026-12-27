@@ -62,6 +62,9 @@ struct Http3ClientConnectionTestAccess {
     static void close(Http3ClientConnection &connection, Http3ErrorCode error = Http3ErrorCode::NoError) noexcept {
         connection.close(error);
     }
+    static quic::QuicClientCacheKey cache_key(const Http3ClientConnection &connection) noexcept {
+        return connection.cache_key();
+    }
 
     Http3ClientConnection connection;
 };
