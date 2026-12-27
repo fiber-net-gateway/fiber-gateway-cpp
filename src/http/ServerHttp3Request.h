@@ -93,8 +93,8 @@ private:
     [[nodiscard]] common::IoResult<mem::IoBufChain>
     fail_read_body(Http3ErrorCode error, common::IoErr reason = common::IoErr::Invalid) noexcept;
     [[nodiscard]] common::IoResult<void> take_body_payload(mem::IoBufChain &out, std::size_t bytes) noexcept;
-    async::Task<common::IoResult<void>> write_data_frame_header(std::size_t payload_len,
-                                                                std::chrono::milliseconds timeout) noexcept;
+    async::Task<common::IoResult<void>>
+    write_data_frame_header(std::size_t payload_len, std::chrono::steady_clock::time_point deadline) noexcept;
 
     // Set when the read loop starts; the request's stream lease keeps the
     // connection alive for as long as the loop runs.

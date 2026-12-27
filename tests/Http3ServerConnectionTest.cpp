@@ -2510,3 +2510,117 @@ TEST(Http3ServerConnectionTest, ServerReadBodyRejectsForbiddenHeadersInTrailers)
         }
     });
 }
+
+namespace {
+void check_server_write_deadline_under_slow_flow_control(bool test_send_header) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    ServerRequestContext ctx;
+    struct WriteDeadlineResult {
+        fiber::common::IoErr error = fiber::common::IoErr::None;
+        std::chrono::milliseconds elapsed{0};
+    };
+    auto result_promise = std::make_shared<std::promise<WriteDeadlineResult>>();
+    auto result_future = result_promise->get_future();
+    ctx.handler = [result_promise, test_send_header](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        WriteDeadlineResult res{};
+        if (test_send_header) {
+            fiber::http::HttpHeaders headers(exchange.pool());
+            const std::string big_value(128, 'v');
+            headers.set("x-pad", big_value);
+            const auto started = std::chrono::steady_clock::now();
+            auto sent = co_await exchange.send_header(
+                    {
+                            .kind = fiber::http::OutgoingHeaderKind::Final,
+                            .status_code = 200,
+                            .headers = &headers,
+                            .body = fiber::http::HttpBodySpec::ContentLength(0),
+                            .end_stream = true,
+                    },
+                    200ms);
+            res.elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+            res.error = sent ? fiber::common::IoErr::None : sent.error();
+            result_promise->set_value(res);
+            co_return;
+        }
+
+        auto head = co_await exchange.send_header(
+                {
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 200,
+                        .body = fiber::http::HttpBodySpec::ContentLength(128),
+                        .end_stream = false,
+                },
+                1s);
+        if (!head) {
+            res.error = head.error();
+            result_promise->set_value(res);
+            co_return;
+        }
+
+        const std::string payload(128, 'p');
+        const auto started = std::chrono::steady_clock::now();
+        auto written = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(payload.data()),
+                                                   payload.size(), true, 200ms);
+        res.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        res.error = written ? fiber::common::IoErr::None : written.error();
+        result_promise->set_value(res);
+        co_return;
+    };
+
+    ServerFixture fixture(endpoint.get(), quic_options, ctx.options, ctx.handler);
+    auto &h3 = fixture.connection();
+    auto &quic = h3.quic();
+    const std::uint64_t initial_credit = test_send_header ? 8U : 16U;
+    auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3, initial_credit);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::vector<std::uint8_t> request = headers_frame({
+            {":method", "GET"},
+            {":scheme", "https"},
+            {":authority", "example.com"},
+            {":path", "/slow-write"},
+    });
+
+    std::promise<void> credit_done;
+    auto credit_future = credit_done.get_future();
+    fiber::async::spawn(group.at(0), [&quic, &request, &credit_done, initial_credit]() -> fiber::async::DetachedTask {
+        feed_stream(quic, 0, request, true, 0);
+        std::uint64_t credit = initial_credit;
+        for (int i = 0; i < 3; ++i) {
+            co_await fiber::async::sleep(120ms);
+            if (quic.closing() || quic.find_stream(0) == nullptr) {
+                break;
+            }
+            credit += 4;
+            (void) quic.recv_max_stream_data_frame({.id = 0, .limit = credit});
+        }
+        credit_done.set_value();
+    });
+
+    ASSERT_EQ(result_future.wait_for(2s), std::future_status::ready);
+    const WriteDeadlineResult res = result_future.get();
+    EXPECT_EQ(res.error, fiber::common::IoErr::TimedOut);
+    EXPECT_GE(res.elapsed, 180ms);
+    EXPECT_LT(res.elapsed, 310ms);
+
+    ASSERT_EQ(credit_future.wait_for(2s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+} // namespace
+
+TEST(Http3ServerConnectionTest, ServerSendHeaderDeadlineCapsSlowFlowControl) {
+    ::fiber::test::run_in_loop(
+            [&](::fiber::mem::IoBufNodePool &) { check_server_write_deadline_under_slow_flow_control(true); });
+}
+
+TEST(Http3ServerConnectionTest, ServerWriteAllDeadlineCapsSlowFlowControl) {
+    ::fiber::test::run_in_loop(
+            [&](::fiber::mem::IoBufNodePool &) { check_server_write_deadline_under_slow_flow_control(false); });
+}

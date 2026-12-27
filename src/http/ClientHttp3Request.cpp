@@ -56,10 +56,15 @@ TimePoint deadline_after(std::chrono::milliseconds timeout) noexcept {
     if (timeout == std::chrono::milliseconds::max()) {
         return TimePoint::max();
     }
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
+    const TimePoint now = event::EventLoop::current().now();
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return now;
     }
-    return event::EventLoop::current().now() + timeout;
+    const auto max_delta = std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::max() - now);
+    if (timeout >= max_delta) {
+        return TimePoint::max();
+    }
+    return now + timeout;
 }
 
 std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
@@ -70,7 +75,7 @@ std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
     if (now >= deadline) {
         return std::chrono::milliseconds::zero();
     }
-    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
 }
 
 [[nodiscard]] std::uint64_t error_value(Http3ErrorCode error) noexcept { return static_cast<std::uint64_t>(error); }
@@ -825,7 +830,7 @@ async::Task<common::IoResult<void>> ClientHttp3Request::read_more_input(std::chr
 }
 
 async::Task<common::IoResult<void>> ClientHttp3Request::skip_frame_payload(std::uint64_t payload_length,
-                                                                           std::chrono::milliseconds timeout) noexcept {
+                                                                           TimePoint deadline) noexcept {
     std::uint64_t remaining = payload_length;
     while (remaining != 0) {
         const std::uint64_t available = inbound_buf_.readable_bytes();
@@ -833,7 +838,7 @@ async::Task<common::IoResult<void>> ClientHttp3Request::skip_frame_payload(std::
             if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
                 co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return read;
             }
@@ -869,7 +874,7 @@ common::IoErr ClientHttp3Request::begin_header_block(bool trailer) noexcept {
 }
 
 async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool trailer, std::uint64_t payload_length,
-                                                                           std::chrono::milliseconds timeout) noexcept {
+                                                                           TimePoint deadline) noexcept {
     common::IoErr err = begin_header_block(trailer);
     if (err != common::IoErr::None) {
         co_return std::unexpected(err);
@@ -886,7 +891,7 @@ async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool 
                 err = fail_response(Http3ErrorCode::RequestIncomplete);
                 break;
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return read;
             }
@@ -1188,6 +1193,7 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
         co_return std::unexpected(common::IoErr::Invalid);
     }
 
+    const TimePoint deadline = deadline_after(timeout);
     for (;;) {
         if (recv_state_ == RecvState::WaitFin) {
             if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
@@ -1202,7 +1208,7 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                 }
                 co_return static_cast<const Http3ResponseHead *>(nullptr);
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return std::unexpected(read.error());
             }
@@ -1224,7 +1230,7 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                 }
                 co_return static_cast<const Http3ResponseHead *>(nullptr);
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return std::unexpected(read.error());
             }
@@ -1237,7 +1243,7 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
         const Http3FrameHeader header = current_frame_;
         if (header.type == static_cast<std::uint64_t>(Http3FrameType::Headers)) {
             const bool trailer = final_head_received_;
-            auto parsed = co_await parse_header_block(trailer, header.length, timeout);
+            auto parsed = co_await parse_header_block(trailer, header.length, deadline);
             if (!parsed) {
                 stream_.close(error_value(response_parse_error_));
                 co_return std::unexpected(parsed.error());
@@ -1275,7 +1281,7 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                                           ? Http3ErrorCode::IdError
                                           : Http3ErrorCode::FrameUnexpected));
         }
-        auto skipped = co_await skip_frame_payload(header.length, timeout);
+        auto skipped = co_await skip_frame_payload(header.length, deadline);
         if (!skipped) {
             co_return std::unexpected(skipped.error());
         }
@@ -1303,6 +1309,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
         co_return out;
     }
 
+    const TimePoint deadline = deadline_after(timeout);
     for (;;) {
         if (recv_state_ == RecvState::DataPayload) {
             const std::size_t available = inbound_buf_.readable_bytes();
@@ -1346,7 +1353,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
             if (inbound_buf_.complete()) {
                 co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return std::unexpected(read.error());
             }
@@ -1358,7 +1365,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                 co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
             }
             if (!inbound_buf_.complete()) {
-                auto read = co_await read_more_input(timeout);
+                auto read = co_await read_more_input(remaining_timeout(deadline));
                 if (!read) {
                     co_return std::unexpected(read.error());
                 }
@@ -1385,7 +1392,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                 out.mark_complete();
                 co_return out;
             }
-            auto read = co_await read_more_input(timeout);
+            auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
                 co_return std::unexpected(read.error());
             }
@@ -1408,7 +1415,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
             if (trailer_received_) {
                 co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
             }
-            auto parsed = co_await parse_header_block(true, header.length, timeout);
+            auto parsed = co_await parse_header_block(true, header.length, deadline);
             if (!parsed) {
                 stream_.close(error_value(response_parse_error_));
                 co_return std::unexpected(parsed.error());
@@ -1431,7 +1438,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                                           ? Http3ErrorCode::IdError
                                           : Http3ErrorCode::FrameUnexpected));
         }
-        auto skipped = co_await skip_frame_payload(header.length, timeout);
+        auto skipped = co_await skip_frame_payload(header.length, deadline);
         if (!skipped) {
             co_return std::unexpected(skipped.error());
         }

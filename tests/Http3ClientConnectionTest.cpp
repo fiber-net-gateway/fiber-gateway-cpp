@@ -588,6 +588,113 @@ TEST(Http3ClientConnectionTest, ClientClosesConnectionOnResponseStreamConnection
     }
 }
 
+TEST(Http3ClientConnectionTest, ReadHeaderDeadlineCapsSlowTrickledInput) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/slow-header",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        // Unknown frame type 0x21 with length 4, trickled 1 byte every 120ms (< 200ms timeout).
+        std::vector<std::uint8_t> init;
+        append_varint(init, 0x21ULL);
+        append_varint(init, 4);
+        init.push_back(0x41);
+        feed_stream(h3.quic(), exchange.stream_id(), init, false, 0);
+
+        fiber::async::WaitGroup feeder;
+        feeder.add();
+        const std::uint64_t stream_id = exchange.stream_id();
+        std::uint64_t next_offset = init.size();
+        fiber::async::spawn(fiber::event::EventLoop::current(),
+                            [&h3, &feeder, stream_id, next_offset]() mutable -> fiber::async::DetachedTask {
+                                for (int i = 0; i < 3; ++i) {
+                                    co_await fiber::async::sleep(120ms);
+                                    if (h3.quic().closing() || h3.quic().find_stream(stream_id) == nullptr) {
+                                        break;
+                                    }
+                                    feed_stream(h3.quic(), stream_id, {0x41}, false, next_offset);
+                                    ++next_offset;
+                                }
+                                feeder.done();
+                            });
+
+        const auto started = std::chrono::steady_clock::now();
+        auto head = co_await exchange.read_header(200ms);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+
+        EXPECT_FALSE(head);
+        if (!head) {
+            EXPECT_EQ(head.error(), fiber::common::IoErr::TimedOut);
+        }
+        EXPECT_GE(elapsed, 180ms);
+        EXPECT_LT(elapsed, 310ms);
+
+        co_await feeder.join();
+    });
+}
+
+TEST(Http3ClientConnectionTest, ReadBodyDeadlineCapsSlowTrickledInput) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/slow-body",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        std::vector<std::uint8_t> init = headers_frame({{":status", "200"}});
+        append_varint(init, 0x21ULL);
+        append_varint(init, 4);
+        init.push_back(0x41);
+        feed_stream(h3.quic(), exchange.stream_id(), init, false, 0);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (!head || *head == nullptr) {
+            co_return;
+        }
+
+        fiber::async::WaitGroup feeder;
+        feeder.add();
+        const std::uint64_t stream_id = exchange.stream_id();
+        std::uint64_t next_offset = init.size();
+        fiber::async::spawn(fiber::event::EventLoop::current(),
+                            [&h3, &feeder, stream_id, next_offset]() mutable -> fiber::async::DetachedTask {
+                                for (int i = 0; i < 3; ++i) {
+                                    co_await fiber::async::sleep(120ms);
+                                    if (h3.quic().closing() || h3.quic().find_stream(stream_id) == nullptr) {
+                                        break;
+                                    }
+                                    feed_stream(h3.quic(), stream_id, {0x41}, false, next_offset);
+                                    ++next_offset;
+                                }
+                                feeder.done();
+                            });
+
+        const auto started = std::chrono::steady_clock::now();
+        auto body = co_await exchange.read_body(1024, 200ms);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+
+        EXPECT_FALSE(body);
+        if (!body) {
+            EXPECT_EQ(body.error(), fiber::common::IoErr::TimedOut);
+        }
+        EXPECT_GE(elapsed, 180ms);
+        EXPECT_LT(elapsed, 310ms);
+
+        co_await feeder.join();
+    });
+}
+
 } // namespace
 
 TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {

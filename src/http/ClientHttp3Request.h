@@ -81,9 +81,9 @@ private:
                                                                 std::chrono::milliseconds timeout) noexcept;
     async::Task<common::IoResult<void>> read_more_input(std::chrono::milliseconds timeout) noexcept;
     async::Task<common::IoResult<void>> skip_frame_payload(std::uint64_t payload_length,
-                                                           std::chrono::milliseconds timeout) noexcept;
+                                                           std::chrono::steady_clock::time_point deadline) noexcept;
     async::Task<common::IoResult<void>> parse_header_block(bool trailer, std::uint64_t payload_length,
-                                                           std::chrono::milliseconds timeout) noexcept;
+                                                           std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] Http3ParseStatus parse_frame_header_once() noexcept;
     [[nodiscard]] common::IoErr begin_header_block(bool trailer) noexcept;
     [[nodiscard]] common::IoErr complete_header_block() noexcept;
