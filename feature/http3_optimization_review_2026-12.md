@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1、1.2 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -47,7 +47,7 @@
 | 优先级 | 类别 | 核心问题摘要 |
 | --- | --- | --- |
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁 |
-| **P0** | 协议安全 / 合规 | `ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）；连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
+| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
 | **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
@@ -92,9 +92,12 @@
 
 ---
 
-### 1.2 `ServerHttp3Request` 全程未校验 `Content-Length` 与实际请求体字节数一致
+### 1.2 `ServerHttp3Request` 全程未校验 `Content-Length` 与实际请求体字节数一致 —— **[已修复，commit `18e2e8a2`]**
 - **类别**：协议安全（RFC 9114 §4.1.2）/ 请求走私与截断风险
-- **位置**：`src/http/ServerHttp3Request.cpp:832-847, 899-901, 1220-1370`
+- **位置**：`src/http/ServerHttp3Request.h:115`、`src/http/ServerHttp3Request.cpp:1174-1378`
+- **修复与验证**：
+  - 在 `ServerHttp3Request` 新增 `request_body_received_` 计数：在 `begin_body_frame()` 收到 `DATA` 帧头时即刻拦截 `header.length > expected - request_body_received_` 的超长请求体；收到 Trailers `HEADERS` 帧时校验 `request_body_received_ == expected`；在 `read_body()` 的 `FrameHeader`/`DataPayload`/`WaitFin` 所有 FIN 路径累加并精确校验 `request_body_received_ == expected`，不匹配时以 `H3_MESSAGE_ERROR` 关闭流并返回 `IoErr::Invalid`。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 新增 5 项回归用例：`ServerReadBodyRejectsBodyExceedingContentLength`、`ServerReadBodyRejectsMultiFrameBodyExceedingContentLength`、`ServerReadBodyRejectsTruncatedBodyWithFin`、`ServerReadBodyRejectsZeroBodyWhenContentLengthNonZero`、`ServerReadBodyRejectsTruncatedBodyBeforeTrailers`（修复前 5/5 确定性复现失败，修复后全部通过）。
 - **问题分析**：
   - `HeaderBlockParser::handle_content_length()` 解析 `content-length` 后仅设置了 `exchange.request_body_spec_ = HttpBodySpec::ContentLength(length)`；
   - 随后的 `ServerHttp3Request::read_body()` **没有任何 `request_body_received_` 计数，也从未将收到的 `DATA` 帧总长度与 `request_body_spec_.content_length()` 比对**；
