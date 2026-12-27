@@ -59,6 +59,31 @@ struct QuicUdpEndpointTestAccess {
                                                                std::uint8_t out[kStatelessResetTokenLength]) noexcept {
         return endpoint.create_stateless_reset_token(cid, out);
     }
+    static std::size_t dcid_bucket_count(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.dcid_bucket_count_;
+    }
+    static std::size_t reset_token_bucket_count(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.reset_token_bucket_count_;
+    }
+    static common::IoResult<void> register_connection_id(QuicUdpEndpoint &endpoint, QuicConnection &connection,
+                                                         QuicConnectionIdIndex &index,
+                                                         const QuicConnectionId &cid) noexcept {
+        return endpoint.register_connection_id(connection, index, cid);
+    }
+    static void unregister_connection_id(QuicUdpEndpoint &endpoint, QuicConnectionIdIndex &index) noexcept {
+        endpoint.unregister_connection_id(index);
+    }
+    static void register_stateless_reset_token(QuicUdpEndpoint &endpoint, QuicConnection &connection,
+                                               QuicRemoteConnectionIdSlot &slot) noexcept {
+        endpoint.register_stateless_reset_token(connection, slot);
+    }
+    static void unregister_stateless_reset_token(QuicUdpEndpoint &endpoint, QuicRemoteConnectionIdSlot &slot) noexcept {
+        endpoint.unregister_stateless_reset_token(slot);
+    }
+    static bool handle_peer_stateless_reset(QuicUdpEndpoint &endpoint, const std::uint8_t *packet_data,
+                                            std::size_t packet_len) noexcept {
+        return endpoint.handle_peer_stateless_reset(packet_data, packet_len);
+    }
 };
 
 } // namespace fiber::quic
@@ -5239,4 +5264,133 @@ TEST(QuicUdpEndpointTest, GroCoalescedTrainSplitsIntoIndividualQuicDatagrams) {
     close_endpoint_on_loop(group, endpoint);
     group.stop();
     group.join();
+}
+
+TEST(QuicUdpEndpointTest, DcidHashTableRehashesAndPreservesLookupAndUnlink) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto ep_opts = make_endpoint_options();
+    ep_opts.max_connections = 512;
+    ASSERT_TRUE(endpoint.init(ep_opts, make_server_options()));
+
+    const std::size_t initial_buckets = fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint);
+    EXPECT_LE(initial_buckets, 256U);
+    EXPECT_GT(initial_buckets, 0U);
+
+    fiber::quic::QuicConnection conn(endpoint, fiber::test::quic_options());
+
+    constexpr std::size_t kCidCount = 320;
+    auto indexes = std::make_unique<fiber::quic::QuicConnectionIdIndex[]>(kCidCount);
+    std::array<fiber::quic::QuicConnectionId, kCidCount> cids{};
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        std::array<std::uint8_t, 8> raw{};
+        raw[0] = static_cast<std::uint8_t>(i & 0xffU);
+        raw[1] = static_cast<std::uint8_t>((i >> 8U) & 0xffU);
+        raw[2] = 0x5aU;
+        raw[7] = static_cast<std::uint8_t>(i ^ 0xa5U);
+        auto cid = fiber::quic::QuicConnectionId::from_bytes(raw.data(), raw.size());
+        ASSERT_TRUE(cid.has_value());
+        cids[i] = *cid;
+        ASSERT_TRUE(
+                fiber::quic::QuicUdpEndpointTestAccess::register_connection_id(endpoint, conn, indexes[i], cids[i]));
+    }
+
+    EXPECT_GT(fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint), initial_buckets);
+    EXPECT_GE(fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint), 512U);
+
+    // Duplicate registration is rejected cleanly after rehash.
+    fiber::quic::QuicConnectionIdIndex dup{};
+    auto dup_res = fiber::quic::QuicUdpEndpointTestAccess::register_connection_id(endpoint, conn, dup, cids[42]);
+    EXPECT_FALSE(dup_res.has_value());
+    EXPECT_EQ(dup_res.error(), fiber::common::IoErr::Already);
+
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        EXPECT_EQ(endpoint.find_connection(cids[i]), &conn);
+    }
+
+    // Unlink odd entries in O(1); even entries must still resolve.
+    for (std::size_t i = 1; i < kCidCount; i += 2) {
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_connection_id(endpoint, indexes[i]);
+    }
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        if ((i % 2U) == 0U) {
+            EXPECT_EQ(endpoint.find_connection(cids[i]), &conn);
+        } else {
+            EXPECT_EQ(endpoint.find_connection(cids[i]), nullptr);
+        }
+    }
+    for (std::size_t i = 0; i < kCidCount; i += 2) {
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_connection_id(endpoint, indexes[i]);
+    }
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, ResetTokenHashTableRehashesDetectsAndUnregistersInO1) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        auto &loop = fiber::event::EventLoop::current();
+        fiber::quic::QuicUdpEndpoint endpoint(loop);
+        auto ep_opts = make_endpoint_options();
+        ep_opts.max_connections = 512;
+        ASSERT_TRUE(endpoint.init(ep_opts, make_server_options()));
+
+        const std::size_t initial_buckets = fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint);
+        EXPECT_LE(initial_buckets, 256U);
+        EXPECT_GT(initial_buckets, 0U);
+
+        // Attach a live client connection so handle_peer_stateless_reset observes attached_to_endpoint().
+        auto client_id = endpoint.allocate_client_identity();
+        ASSERT_TRUE(client_id.has_value());
+        fiber::quic::QuicConnection::Options opts = fiber::test::quic_options();
+        opts.role = fiber::quic::QuicConnectionRole::Client;
+        opts.local_connection_id = client_id->local_connection_id;
+        opts.remote_connection_id = client_id->original_destination_connection_id;
+        opts.original_destination_connection_id = client_id->original_destination_connection_id;
+        opts.initial_destination_connection_id = client_id->original_destination_connection_id;
+        auto lease = create_heap_connection(nullptr, endpoint, opts);
+        ASSERT_TRUE(lease);
+        fiber::quic::QuicConnection *conn = lease.get();
+        ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, std::move(lease)));
+        ASSERT_TRUE(conn->mark_established().has_value());
+
+        constexpr std::size_t kTokenCount = 300;
+        auto slots = std::make_unique<fiber::quic::QuicRemoteConnectionIdSlot[]>(kTokenCount);
+        for (std::size_t i = 0; i < kTokenCount; ++i) {
+            slots[i].in_use = true;
+            slots[i].has_stateless_reset_token = true;
+            slots[i].sequence_number = i + 1;
+            for (std::size_t b = 0; b < fiber::quic::kStatelessResetTokenLength; ++b) {
+                slots[i].stateless_reset_token[b] =
+                        static_cast<std::uint8_t>(((i * 17U) ^ ((i >> 8U) * 131U) ^ (b * 31U)) & 0xffU);
+            }
+            slots[i].stateless_reset_token[0] = static_cast<std::uint8_t>(i & 0xffU);
+            slots[i].stateless_reset_token[1] = static_cast<std::uint8_t>((i >> 8U) & 0xffU);
+            fiber::quic::QuicUdpEndpointTestAccess::register_stateless_reset_token(endpoint, *conn, slots[i]);
+        }
+
+        EXPECT_GT(fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint), initial_buckets);
+        EXPECT_GE(fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint), 512U);
+
+        // Unregister slot 10 and verify it no longer matches.
+        std::array<std::uint8_t, 48> reset_pkt{};
+        reset_pkt[0] = fiber::quic::kPacketFlagFixed;
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - fiber::quic::kStatelessResetTokenLength,
+                    slots[10].stateless_reset_token, fiber::quic::kStatelessResetTokenLength);
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_stateless_reset_token(endpoint, slots[10]);
+        EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::handle_peer_stateless_reset(endpoint, reset_pkt.data(),
+                                                                                         reset_pkt.size()));
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Established);
+
+        // Matching a remaining token after rehash drains the connection.
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - fiber::quic::kStatelessResetTokenLength,
+                    slots[250].stateless_reset_token, fiber::quic::kStatelessResetTokenLength);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::handle_peer_stateless_reset(endpoint, reset_pkt.data(),
+                                                                                        reset_pkt.size()));
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Draining);
+
+        for (std::size_t i = 0; i < kTokenCount; ++i) {
+            fiber::quic::QuicUdpEndpointTestAccess::unregister_stateless_reset_token(endpoint, slots[i]);
+        }
+        EXPECT_TRUE(endpoint.remove_connection(client_id->local_connection_id).has_value());
+        endpoint.close();
+    });
 }

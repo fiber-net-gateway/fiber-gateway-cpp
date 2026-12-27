@@ -581,6 +581,19 @@ common::IoResult<void> quic_decode_packet(QuicConnection &connection, std::uint8
         // RFC 9001 §6.3 — inspect key_phase after HP removal to pick the AEAD epoch.
         const bool wire_key_phase = (packet.flags & kPacketFlagKeyPhase) != 0;
         read_epoch = connection.app_crypto().select_read_epoch(wire_key_phase, packet.packet_number);
+        if (read_epoch == QuicReadKeyEpoch::Next && !connection.app_crypto().next_read().ready()) {
+            // Gate lazy materialization behind handshake_confirmed so unconfirmed
+            // connections never allocate/derive next-epoch keys on forged flips.
+            // Once materialized, next_read_key_ stays cached for the generation so
+            // repeated forged flips cannot amplify HKDF/AEAD setup cost.
+            if (!connection.handshake_confirmed() || !connection.app_crypto().next_read_secret_ready()) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            auto materialized = quic_ensure_next_read_key(connection.app_crypto(), connection.version_spec());
+            if (!materialized) {
+                return std::unexpected(materialized.error());
+            }
+        }
         aead_keys = connection.app_crypto().read(read_epoch);
         if (!aead_keys.ready()) {
             return std::unexpected(common::IoErr::Invalid);

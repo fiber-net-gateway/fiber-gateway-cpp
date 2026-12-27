@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "quic/QuicCrypto.h"
+#include "quic/QuicPacketCodec.h"
 #include "quic/QuicTransportCodec.h"
 
 #include "QuicTestLoop.h"
@@ -400,8 +401,8 @@ TEST(QuicCryptoTest, DiscardedInitialKeysCannotReplaceApplicationState) {
 }
 
 TEST(QuicCryptoTest, ConnectionKeepsHandshakeStateOutOfLineAndApplicationInline) {
-    EXPECT_LT(sizeof(fiber::quic::QuicApplicationCrypto), 2550U);
-    EXPECT_LT(sizeof(fiber::quic::QuicConnection), 8U * 1024U);
+    EXPECT_LT(sizeof(fiber::quic::QuicApplicationCrypto), 1920U);
+    EXPECT_LT(sizeof(fiber::quic::QuicConnection), 6200U);
     EXPECT_LE(sizeof(fiber::quic::QuicHeaderProtectionKeys), 256U);
     EXPECT_LE(sizeof(fiber::quic::QuicPacketProtectionKeys), 600U);
 }
@@ -576,4 +577,130 @@ TEST(QuicCryptoTest, V2LabelsApplyToTrafficSecretsAndKeyUpdate) {
     ASSERT_TRUE(crypto.promote_keys(fiber::quic::kQuicV2Spec).has_value());
     EXPECT_EQ(vec_from_bytes(crypto.write_secret().data(), crypto.write_secret().size()),
               hex("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88"));
+}
+
+TEST(QuicCryptoTest, AdvanceNextReadSecretPreservesForwardSecrecyWithoutAllocatingNextKey) {
+    const auto secret = hex("9ac72ae2655b796a2e76aeee5ac549a70bc028b7b5ee39ed6add81c59e5a5f06");
+    ASSERT_EQ(secret.size(), 32U);
+
+    fiber::quic::QuicApplicationCrypto crypto{};
+    ASSERT_TRUE(fiber::quic::quic_set_application_secret(crypto, false, fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
+                                                         secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(fiber::quic::quic_set_application_secret(crypto, true, fiber::quic::QuicCryptoSuite::Aes128GcmSha256,
+                                                         secret.data(), secret.size(), fiber::quic::kQuicV1Spec));
+
+    // Advance read secret eagerly for RFC 9001 §6.5 forward secrecy without
+    // allocating the 592 B next-epoch AEAD key slot.
+    ASSERT_TRUE(fiber::quic::quic_advance_next_read_secret(crypto, fiber::quic::kQuicV1Spec));
+    EXPECT_TRUE(crypto.next_read_secret_ready());
+    EXPECT_TRUE(crypto.next_keys_ready());
+    EXPECT_FALSE(crypto.has_next_read_storage());
+    EXPECT_FALSE(crypto.next_read().ready());
+    EXPECT_NE(vec_from_bytes(crypto.read_secret().data(), crypto.read_secret().size()), secret);
+
+    const auto next_secret = vec_from_bytes(crypto.read_secret().data(), crypto.read_secret().size());
+    const auto old_read_iv = crypto.read().packet->iv;
+
+    // Local TX-initiated key promotion derives the new read key on the stack
+    // without allocating next_read_key_.
+    ASSERT_TRUE(crypto.promote_keys(fiber::quic::kQuicV1Spec));
+    EXPECT_FALSE(crypto.has_next_read_storage());
+    EXPECT_FALSE(crypto.next_read_secret_ready());
+    EXPECT_TRUE(crypto.has_previous_read_storage());
+    EXPECT_EQ(crypto.previous_read().packet->iv, old_read_iv);
+    EXPECT_EQ(vec_from_bytes(crypto.write_secret().data(), crypto.write_secret().size()), next_secret);
+    EXPECT_EQ(crypto.read().packet->iv, crypto.write().packet->iv);
+    EXPECT_NE(crypto.read().packet->iv, old_read_iv);
+}
+
+TEST(QuicCryptoTest, LazyNextReadKeyGatedByHandshakeConfirmedAndCachedPerGeneration) {
+    const auto secret = hex("9ac72ae2655b796a2e76aeee5ac549a70bc028b7b5ee39ed6add81c59e5a5f06");
+    ASSERT_EQ(secret.size(), 32U);
+
+    // Sender and receiver start with identical Application keys.
+    fiber::quic::QuicConnection sender(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    fiber::quic::QuicConnection receiver(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    for (auto *conn: {&sender, &receiver}) {
+        ASSERT_TRUE(conn->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false,
+                                                    fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(),
+                                                    secret.size()));
+        ASSERT_TRUE(conn->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true,
+                                                    fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(),
+                                                    secret.size()));
+        ASSERT_TRUE(fiber::quic::quic_advance_next_read_secret(conn->app_crypto(), fiber::quic::kQuicV1Spec));
+    }
+
+    // Build a forged short-header packet whose protected header flips key_phase
+    // (encode with sender after key promotion, then corrupt the AEAD tag).
+    ASSERT_TRUE(sender.app_crypto().promote_keys(fiber::quic::kQuicV1Spec));
+    sender.app_crypto().epoch().phase = true;
+
+    const auto dcid = cid_from_hex("8394c8f03e515708");
+    const std::array<std::uint8_t, 1> ping_payload{0x01};
+    auto encode_flipped_packet = [&](std::array<std::uint8_t, 128> &wire, bool corrupt_tag) -> std::size_t {
+        std::array<std::uint8_t, 64> pt{};
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = fiber::quic::QuicEncryptionLevel::Application;
+        spec.dcid = dcid;
+        spec.payload = ping_payload.data();
+        spec.payload_len = ping_payload.size();
+        spec.payload_frame_count = 1;
+        spec.payload_ack_eliciting = true;
+        // Keep the AEAD tag beyond the 16-byte header-protection sample so
+        // corrupting the trailing tag byte does not disturb header unprotection.
+        spec.min_packet_len = 64;
+        auto encoded = fiber::quic::quic_encode_packet(sender, spec, {.data = pt.data(), .capacity = pt.size()},
+                                                       wire.data(), wire.size());
+        EXPECT_TRUE(encoded.has_value());
+        if (!encoded) {
+            return 0;
+        }
+        if (corrupt_tag) {
+            wire[encoded->packet_len - 1] ^= 0x80U;
+        }
+        return encoded->packet_len;
+    };
+
+    // 1. Before confirm_handshake(): forged key_phase flip is rejected without
+    // allocating next_read_key_.
+    std::array<std::uint8_t, 128> pkt1{};
+    const std::size_t pkt1_len = encode_flipped_packet(pkt1, /*corrupt_tag=*/true);
+    ASSERT_GT(pkt1_len, 0U);
+    EXPECT_FALSE(receiver.handshake_confirmed());
+    EXPECT_FALSE(receiver.app_crypto().has_next_read_storage());
+    auto dec1 = fiber::quic::quic_decode_packet(receiver, pkt1.data(), pkt1_len, dcid.size());
+    EXPECT_FALSE(dec1.has_value());
+    EXPECT_FALSE(receiver.app_crypto().has_next_read_storage());
+
+    // 2. After confirm_handshake(): first forged key_phase flip materializes
+    // next_read_key_ lazily and caches it; a second forged packet reuses the
+    // exact same cached slot without re-deriving or re-allocating.
+    receiver.confirm_handshake();
+    std::array<std::uint8_t, 128> pkt2{};
+    const std::size_t pkt2_len = encode_flipped_packet(pkt2, /*corrupt_tag=*/true);
+    ASSERT_GT(pkt2_len, 0U);
+    auto dec2 = fiber::quic::quic_decode_packet(receiver, pkt2.data(), pkt2_len, dcid.size());
+    EXPECT_FALSE(dec2.has_value());
+    EXPECT_TRUE(receiver.app_crypto().has_next_read_storage());
+    EXPECT_TRUE(receiver.app_crypto().next_read().ready());
+    const auto *cached_ptr = receiver.app_crypto().next_read().packet;
+    ASSERT_NE(cached_ptr, nullptr);
+
+    std::array<std::uint8_t, 128> pkt3{};
+    const std::size_t pkt3_len = encode_flipped_packet(pkt3, /*corrupt_tag=*/true);
+    ASSERT_GT(pkt3_len, 0U);
+    auto dec3 = fiber::quic::quic_decode_packet(receiver, pkt3.data(), pkt3_len, dcid.size());
+    EXPECT_FALSE(dec3.has_value());
+    EXPECT_EQ(receiver.app_crypto().next_read().packet, cached_ptr);
+
+    // 3. A valid peer key-update packet decrypts with the cached next_read_key_,
+    // and promotion consumes and frees next_read_key_.
+    std::array<std::uint8_t, 128> pkt4{};
+    const std::size_t pkt4_len = encode_flipped_packet(pkt4, /*corrupt_tag=*/false);
+    ASSERT_GT(pkt4_len, 0U);
+    auto dec4 = fiber::quic::quic_decode_packet(receiver, pkt4.data(), pkt4_len, dcid.size());
+    ASSERT_TRUE(dec4.has_value());
+    EXPECT_EQ(dec4->read_epoch, fiber::quic::QuicReadKeyEpoch::Next);
+    ASSERT_TRUE(receiver.app_crypto().promote_keys(fiber::quic::kQuicV1Spec));
+    EXPECT_FALSE(receiver.app_crypto().has_next_read_storage());
 }

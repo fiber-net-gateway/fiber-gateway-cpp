@@ -12,7 +12,6 @@
 #include "../async/LocalWaitGroup.h"
 #include "../async/Task.h"
 #include "../common/IntrusiveList.h"
-#include "../common/IntrusiveRbTree.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -55,7 +54,7 @@ inline constexpr std::size_t kQuicStatelessResetMaxPacket = 1200;
 // Per-endpoint stateless-reset rate-limit capacity: resets permitted per second.
 inline constexpr std::size_t kQuicStatelessResetRateLimitCapacity = 8;
 inline constexpr std::size_t kQuicStatelessPeerBucketCount = 256;
-inline constexpr std::size_t kQuicStatelessResetTokenBucketCount = 2048;
+inline constexpr std::size_t kQuicInitialHashBucketCap = 256;
 
 struct QuicUdpReceiveResult {
     QuicConnection *connection = nullptr;
@@ -97,7 +96,7 @@ public:
 
     struct EndpointOptions {
         net::SocketAddress bind_addr{};
-        std::size_t max_connections = 1024;
+        std::size_t max_connections = 16U * 1024U;
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
@@ -247,13 +246,6 @@ private:
     friend class QuicSendScheduler;
     friend class QuicConnection;
 
-    struct QuicConnectionDcidLess {
-        [[nodiscard]] bool operator()(const QuicConnectionIdIndex *left,
-                                      const QuicConnectionIdIndex *right) const noexcept;
-    };
-
-    using DcidTree = common::IntrusiveRbTree<QuicConnectionIdIndex, offsetof(QuicConnectionIdIndex, cid_hook),
-                                             QuicConnectionDcidLess>;
     // QuicConnection is not standard-layout, but it is non-polymorphic, which
     // is what container_of actually needs.
 #pragma GCC diagnostic push
@@ -308,13 +300,20 @@ private:
         bool needs_reschedule = false;
     };
 
-    [[nodiscard]] static std::uint64_t
-    hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) noexcept;
-    [[nodiscard]] static std::uint64_t hash_stateless_peer(const net::SocketAddress &peer) noexcept;
-    [[nodiscard]] static int compare_dcid_key(const QuicConnectionId &left, const QuicConnectionId &right) noexcept;
-    [[nodiscard]] static QuicConnectionIdIndex *index_from_dcid_hook(common::IntrusiveRbTreeHook *hook) noexcept;
+    [[nodiscard]] std::uint64_t hash_dcid(const QuicConnectionId &cid) const noexcept;
+    [[nodiscard]] std::uint64_t
+    hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) const noexcept;
+    [[nodiscard]] std::uint64_t hash_stateless_peer(const net::SocketAddress &peer) const noexcept;
+    [[nodiscard]] static QuicConnectionIdIndex *index_from_dcid_hook(common::IntrusiveListHook *hook) noexcept;
     [[nodiscard]] static const QuicConnectionIdIndex *
-    index_from_dcid_hook(const common::IntrusiveRbTreeHook *hook) noexcept;
+    index_from_dcid_hook(const common::IntrusiveListHook *hook) noexcept;
+    [[nodiscard]] static QuicStatelessResetTokenIndex *
+    index_from_reset_token_hook(common::IntrusiveListHook *hook) noexcept;
+    [[nodiscard]] static QuicRemoteConnectionIdSlot *
+    slot_from_reset_token_index(QuicStatelessResetTokenIndex *index) noexcept;
+    void maybe_grow_dcid_buckets() noexcept;
+    void maybe_grow_reset_token_buckets() noexcept;
+    void release_routing_tables() noexcept;
 
     [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
     void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
@@ -380,9 +379,9 @@ private:
     [[nodiscard]] static common::IoResult<QuicStreamFrameEncodeStatus>
     encode_stream_frame_into_payload(QuicConnection &connection, QuicOutputFrame &frame, std::uint8_t *dst,
                                      std::size_t available) noexcept;
-    void commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
+    [[nodiscard]] bool commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
     void rollback_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
-    void finish_send_batch(QuicConnection &connection) noexcept;
+    void finish_send_batch(QuicConnection &connection, bool sent_ack_eliciting = false, bool sent_any = false) noexcept;
     [[nodiscard]] bool connection_has_send_work(const QuicConnection &connection) const noexcept;
     void handle_receive_result(QuicConnection &connection, const QuicPacketProcessResult &result) noexcept;
     [[nodiscard]] static bool should_delay_ack(const QuicConnection &connection, const QuicPacketNumberSpace &space,
@@ -408,8 +407,15 @@ private:
     mem::IoBufStorageBudget recv_storage_budget_{};
     QuicOutputFramePool output_frame_pool_{};
     QuicSendScheduler send_scheduler_;
-    DcidTree dcid_tree_{};
-    std::array<QuicStatelessResetTokenIndex *, kQuicStatelessResetTokenBucketCount> reset_token_buckets_{};
+    std::array<std::uint64_t, 2> hash_seed_{};
+    std::unique_ptr<common::IntrusiveListHook[]> dcid_buckets_{};
+    std::size_t dcid_bucket_count_ = 0;
+    std::size_t dcid_max_buckets_ = 0;
+    std::size_t dcid_count_ = 0;
+    std::unique_ptr<common::IntrusiveListHook[]> reset_token_buckets_{};
+    std::size_t reset_token_bucket_count_ = 0;
+    std::size_t reset_token_max_buckets_ = 0;
+    std::size_t reset_token_count_ = 0;
     ConnectionList connections_{};
     // Every connection ever attached: a lease-owned one from attach until its
     // destructor runs, a caller-owned one from attach until it detaches.

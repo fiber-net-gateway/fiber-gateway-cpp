@@ -67,16 +67,26 @@ quic_set_packet_protection_secret(QuicPacketProtectionKeyView keys, QuicCryptoSu
                                                                  std::size_t secret_len,
                                                                  const QuicVersionSpec &version) noexcept;
 
-// Pre-derive the next-generation Application read key from the current read
-// secret per RFC 9001 §6.1 / §9.5. Application header-protection state is
-// shared across every epoch because RFC 9001 §5.4.3 does not rotate HP keys.
+// Advance the Application read secret in place (RFC 9001 §6.5 forward secrecy)
+// without eagerly allocating or initializing the next-epoch AEAD context.
+[[nodiscard]] common::IoResult<void> quic_advance_next_read_secret(QuicApplicationCrypto &crypto,
+                                                                   const QuicVersionSpec &version) noexcept;
+
+// Lazily materialize and cache the next-epoch Application read AEAD context
+// from the already-advanced read secret. Idempotent once cached.
+[[nodiscard]] common::IoResult<void> quic_ensure_next_read_key(QuicApplicationCrypto &crypto,
+                                                               const QuicVersionSpec &version) noexcept;
+
+// Advance the read secret and materialize the next-generation Application read
+// key in one call. Application header-protection state is shared across every
+// epoch because RFC 9001 §5.4.3 does not rotate HP keys.
 [[nodiscard]] common::IoResult<void> quic_derive_next_read_key(QuicApplicationCrypto &crypto,
                                                                const QuicVersionSpec &version) noexcept;
 
 // Promote Application read/write keys to the next generation: derives the next
 // write key on the fly from the current write secret, moves the old read key
-// into on-demand previous_read storage, and installs the pre-derived next read
-// key as current.
+// into on-demand previous_read storage, and installs the cached (or lazily
+// derived) next read key as current.
 [[nodiscard]] common::IoResult<void> quic_promote_application_keys(QuicApplicationCrypto &crypto,
                                                                    const QuicVersionSpec &version) noexcept;
 

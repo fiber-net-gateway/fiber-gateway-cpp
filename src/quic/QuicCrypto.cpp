@@ -469,6 +469,46 @@ common::IoResult<void> quic_set_application_secret(QuicApplicationCrypto &crypto
 
 namespace {
 
+[[nodiscard]] common::IoResult<void> derive_aead_key_from_secret(QuicCryptoSuite suite,
+                                                                 std::span<const std::uint8_t> secret,
+                                                                 QuicPacketProtectionKeys &out,
+                                                                 const QuicVersionSpec &version) noexcept {
+    const SuiteSpec spec = suite_spec(suite);
+    if (spec.aead == nullptr || spec.digest == nullptr || secret.size() != spec.secret_len) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    out.reset();
+    out.suite = suite;
+
+    std::array<std::uint8_t, kQuicMaxKeyLength> packet_key{};
+    auto derived = hkdf_expand_label(spec.digest, packet_key.data(), spec.key_len, secret.data(), secret.size(),
+                                     version.key_label, nullptr, 0);
+    if (!derived) {
+        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        out.reset();
+        return std::unexpected(derived.error());
+    }
+    derived = hkdf_expand_label(spec.digest, out.iv.data(), out.iv.size(), secret.data(), secret.size(),
+                                version.iv_label, nullptr, 0);
+    if (!derived) {
+        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        out.reset();
+        return std::unexpected(derived.error());
+    }
+
+    if (!EVP_AEAD_CTX_init(&out.aead, spec.aead, packet_key.data(), spec.key_len, EVP_AEAD_DEFAULT_TAG_LENGTH,
+                           nullptr)) {
+        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+        out.reset();
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    OPENSSL_cleanse(packet_key.data(), packet_key.size());
+    out.aead_initialized = true;
+    out.ready = true;
+    return {};
+}
+
 [[nodiscard]] common::IoResult<void>
 derive_next_aead_key(QuicCryptoSuite suite, std::span<const std::uint8_t> current_secret,
                      QuicPacketProtectionKeys &next, std::array<std::uint8_t, kQuicMaxSecretLength> &next_secret,
@@ -479,78 +519,88 @@ derive_next_aead_key(QuicCryptoSuite suite, std::span<const std::uint8_t> curren
     }
 
     next.reset();
-    next.suite = suite;
     next_secret_len = 0;
 
     auto derived = hkdf_expand_label(spec.digest, next_secret.data(), spec.secret_len, current_secret.data(),
                                      current_secret.size(), version.ku_label, nullptr, 0);
     if (!derived) {
         OPENSSL_cleanse(next_secret.data(), next_secret.size());
-        next.reset();
         return std::unexpected(derived.error());
     }
-    std::array<std::uint8_t, kQuicMaxKeyLength> packet_key{};
-    derived = hkdf_expand_label(spec.digest, packet_key.data(), spec.key_len, next_secret.data(), spec.secret_len,
-                                version.key_label, nullptr, 0);
-    if (!derived) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
+    auto key_ready = derive_aead_key_from_secret(suite, {next_secret.data(), spec.secret_len}, next, version);
+    if (!key_ready) {
         OPENSSL_cleanse(next_secret.data(), next_secret.size());
-        next.reset();
-        return std::unexpected(derived.error());
+        return std::unexpected(key_ready.error());
     }
-    derived = hkdf_expand_label(spec.digest, next.iv.data(), next.iv.size(), next_secret.data(), spec.secret_len,
-                                version.iv_label, nullptr, 0);
-    if (!derived) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
-        OPENSSL_cleanse(next_secret.data(), next_secret.size());
-        next.reset();
-        return std::unexpected(derived.error());
-    }
-
-    if (!EVP_AEAD_CTX_init(&next.aead, spec.aead, packet_key.data(), spec.key_len, EVP_AEAD_DEFAULT_TAG_LENGTH,
-                           nullptr)) {
-        OPENSSL_cleanse(packet_key.data(), packet_key.size());
-        OPENSSL_cleanse(next_secret.data(), next_secret.size());
-        next.reset();
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    OPENSSL_cleanse(packet_key.data(), packet_key.size());
-    next.aead_initialized = true;
-    next.ready = true;
     next_secret_len = spec.secret_len;
     return {};
 }
 
 } // namespace
 
-common::IoResult<void> quic_derive_next_read_key(QuicApplicationCrypto &crypto,
-                                                 const QuicVersionSpec &version) noexcept {
+common::IoResult<void> quic_advance_next_read_secret(QuicApplicationCrypto &crypto,
+                                                     const QuicVersionSpec &version) noexcept {
+    if (crypto.next_read_secret_ready()) {
+        return {};
+    }
     auto current_read = crypto.read();
-    auto next_read = crypto.next_read();
     const auto read_secret = crypto.read_secret();
-    if (!current_read.ready() || !next_read || read_secret.empty()) {
+    if (!current_read.ready() || read_secret.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    const SuiteSpec spec = suite_spec(current_read.packet->suite);
+    if (spec.digest == nullptr || read_secret.size() != spec.secret_len) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
     std::array<std::uint8_t, kQuicMaxSecretLength> next_secret{};
-    std::size_t next_secret_len = 0;
-    auto derived = derive_next_aead_key(current_read.packet->suite, read_secret, *next_read.packet, next_secret,
-                                        next_secret_len, version);
+    auto derived = hkdf_expand_label(spec.digest, next_secret.data(), spec.secret_len, read_secret.data(),
+                                     read_secret.size(), version.ku_label, nullptr, 0);
     if (!derived) {
-        next_read.packet->reset();
+        OPENSSL_cleanse(next_secret.data(), next_secret.size());
         return std::unexpected(derived.error());
     }
-    crypto.set_read_secret(next_secret.data(), next_secret_len);
+    crypto.set_next_read_secret(next_secret.data(), spec.secret_len);
     OPENSSL_cleanse(next_secret.data(), next_secret.size());
     return {};
+}
+
+common::IoResult<void> quic_ensure_next_read_key(QuicApplicationCrypto &crypto,
+                                                 const QuicVersionSpec &version) noexcept {
+    if (crypto.next_read().ready()) {
+        return {};
+    }
+    auto current_read = crypto.read();
+    if (!current_read.ready() || !crypto.next_read_secret_ready()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    QuicPacketProtectionKeys *slot = crypto.ensure_next_read_storage();
+    if (slot == nullptr) {
+        return std::unexpected(common::IoErr::NoMem);
+    }
+    auto derived = derive_aead_key_from_secret(current_read.packet->suite, crypto.read_secret(), *slot, version);
+    if (!derived) {
+        crypto.discard_next_read();
+        return std::unexpected(derived.error());
+    }
+    return {};
+}
+
+common::IoResult<void> quic_derive_next_read_key(QuicApplicationCrypto &crypto,
+                                                 const QuicVersionSpec &version) noexcept {
+    auto advanced = quic_advance_next_read_secret(crypto, version);
+    if (!advanced) {
+        return std::unexpected(advanced.error());
+    }
+    return quic_ensure_next_read_key(crypto, version);
 }
 
 common::IoResult<void> quic_promote_application_keys(QuicApplicationCrypto &crypto,
                                                      const QuicVersionSpec &version) noexcept {
     auto current_read = crypto.read();
     auto current_write = crypto.write();
-    auto next_read = crypto.next_read();
     const auto write_secret = crypto.write_secret();
-    if (!current_read.ready() || !current_write.ready() || !next_read.ready() || write_secret.empty()) {
+    if (!current_read.ready() || !current_write.ready() || !crypto.next_keys_ready() || write_secret.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -562,7 +612,21 @@ common::IoResult<void> quic_promote_application_keys(QuicApplicationCrypto &cryp
     if (!derived) {
         return std::unexpected(derived.error());
     }
-    auto committed = crypto.commit_promotion(std::move(new_write_key), new_write_secret.data(), new_write_secret_len);
+
+    QuicPacketProtectionKeys new_read_key{};
+    if (auto next_read = crypto.next_read(); next_read.ready()) {
+        new_read_key = std::move(*next_read.packet);
+    } else {
+        auto read_derived =
+                derive_aead_key_from_secret(current_read.packet->suite, crypto.read_secret(), new_read_key, version);
+        if (!read_derived) {
+            OPENSSL_cleanse(new_write_secret.data(), new_write_secret.size());
+            return std::unexpected(read_derived.error());
+        }
+    }
+
+    auto committed = crypto.commit_promotion(std::move(new_read_key), std::move(new_write_key), new_write_secret.data(),
+                                             new_write_secret_len);
     OPENSSL_cleanse(new_write_secret.data(), new_write_secret.size());
     return committed;
 }

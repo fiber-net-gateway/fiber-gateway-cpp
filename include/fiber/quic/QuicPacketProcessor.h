@@ -40,6 +40,7 @@ struct QuicPacketProcessResult {
     bool rebound = false;
     bool handshake_confirmed = false;
     bool path_validated = false;
+    bool processed_ack = false;
 };
 
 struct QuicReceiveApplyResult {

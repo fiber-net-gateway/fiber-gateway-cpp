@@ -1060,3 +1060,66 @@ TEST(QuicStatelessResetTest, UndecryptableShortHeaderWithoutMatchingTokenIsDropp
         EXPECT_EQ(conn.close_source(), fiber::quic::QuicCloseSource::None);
     });
 }
+
+// Unified lifecycle timer: extending idle_deadline_ lazily on activity does not
+// close prematurely when the original armed deadline fires; it re-arms for the
+// remaining duration and closes once the extended deadline elapses.
+TEST(QuicConnectionShutdownTest, LazyIdleDeadlineExtendsWithoutPrematureClose) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &) -> fiber::async::Task<void> {
+        ShutdownCallbackState state{};
+        auto options = established_server_options(state);
+        options.transport.max_idle_timeout = std::chrono::milliseconds(40);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        mark_established_with_app_keys(conn);
+
+        conn.arm_idle_timer();
+        EXPECT_TRUE(conn.idle_timer_armed());
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(20));
+        // Activity refreshes idle_deadline_ lazily (now + 40ms) without re-inserting
+        // the earlier heap entry.
+        conn.arm_idle_timer();
+
+        // Sleep past the initial 40ms deadline (total ~45ms), but before the
+        // extended deadline (~60ms): on_lifecycle_timer must re-arm rather than close.
+        co_await fiber::async::sleep(std::chrono::milliseconds(25));
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Established);
+        EXPECT_TRUE(conn.idle_timer_armed());
+
+        // Sleep past the extended deadline: connection closes cleanly.
+        co_await fiber::async::sleep(std::chrono::milliseconds(30));
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Closed);
+        EXPECT_FALSE(conn.idle_timer_armed());
+        co_return;
+    });
+}
+
+// Unified lifecycle timer: when both idle_deadline_ and GracefulClosing
+// close_deadline_ are active, the earlier deadline fires first and transitions
+// GracefulClosing -> Closing without misrouting as an idle timeout.
+TEST(QuicConnectionShutdownTest, LifecycleTimerMultiplexesCloseAndIdleDeadlines) {
+    ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &) -> fiber::async::Task<void> {
+        ShutdownCallbackState state{};
+        auto options = established_server_options(state);
+        options.transport.max_idle_timeout = std::chrono::milliseconds(150);
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        mark_established_with_app_keys(conn);
+
+        auto *stream = open_peer_stream(conn, 0);
+        EXPECT_NE(stream, nullptr);
+        if (stream == nullptr) {
+            co_return;
+        }
+
+        conn.arm_idle_timer();
+        conn.shutdown(fiber::quic::QuicErrorCode::NoError, /*frame_type=*/0, std::chrono::milliseconds(15));
+        EXPECT_TRUE(conn.idle_timer_armed());
+        EXPECT_TRUE(conn.close_timer_armed());
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::GracefulClosing);
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(40));
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Closing);
+        EXPECT_FALSE(conn.shutting_down());
+        co_return;
+    });
+}

@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
-#include "../common/IntrusiveRbTree.h"
+#include "../common/Assert.h"
+#include "../common/IntrusiveList.h"
 #include "../common/IoError.h"
 #include "QuicFrame.h"
 
@@ -37,31 +39,56 @@ inline constexpr std::size_t kQuicRemoteConnectionIdSlotCount = 8;
 
 class QuicConnectionId {
 public:
+    QuicConnectionId() noexcept = default;
+
     [[nodiscard]] bool empty() const noexcept { return length_ == 0; }
     [[nodiscard]] const std::uint8_t *data() const noexcept { return bytes_.data(); }
     [[nodiscard]] std::size_t size() const noexcept { return length_; }
-    [[nodiscard]] std::uint64_t hash() const noexcept { return hash_; }
-    void clear() noexcept {
-        length_ = 0;
-        hash_ = kFnvOffset * kFnvPrime;
+    void clear() noexcept { length_ = 0; }
+
+    [[nodiscard]] bool equals(const QuicConnectionId &other) const noexcept {
+        if (length_ != other.length_) {
+            return false;
+        }
+        if (length_ == kQuicConnectionIdLength) [[likely]] {
+            std::uint64_t lhs = 0;
+            std::uint64_t rhs = 0;
+            std::memcpy(&lhs, bytes_.data(), sizeof(lhs));
+            std::memcpy(&rhs, other.bytes_.data(), sizeof(rhs));
+            return lhs == rhs;
+        }
+        return length_ == 0 || std::memcmp(bytes_.data(), other.bytes_.data(), length_) == 0;
     }
 
-    static common::IoResult<QuicConnectionId> from_bytes(const std::uint8_t *data, std::size_t len) noexcept;
+    [[nodiscard]] friend bool operator==(const QuicConnectionId &lhs, const QuicConnectionId &rhs) noexcept {
+        return lhs.equals(rhs);
+    }
+
+    [[nodiscard]] static common::IoResult<QuicConnectionId> from_bytes(const std::uint8_t *data,
+                                                                       std::size_t len) noexcept {
+        if (len > kMaxConnectionIdLength || (len > 0 && data == nullptr)) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        QuicConnectionId out(NoInit{});
+        out.length_ = static_cast<std::uint8_t>(len);
+        if (len > 0) {
+            std::memcpy(out.bytes_.data(), data, len);
+        }
+        return out;
+    }
 
 private:
-    static constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
-    static constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+    struct NoInit {};
+    explicit QuicConnectionId(NoInit /*unused*/) noexcept {}
 
     std::array<std::uint8_t, kMaxConnectionIdLength> bytes_{};
     std::uint8_t length_ = 0;
-    // Include the length, including for the default empty CID.
-    std::uint64_t hash_ = kFnvOffset * kFnvPrime;
 };
 
 struct QuicConnectionIdIndex {
+    common::IntrusiveListHook cid_hook{};
     QuicConnection *connection = nullptr;
     QuicConnectionId cid_key{};
-    common::IntrusiveRbTreeHook cid_hook{};
 };
 
 struct QuicLocalConnectionIdSlot {
@@ -72,11 +99,15 @@ struct QuicLocalConnectionIdSlot {
 };
 
 struct QuicStatelessResetTokenIndex {
+    common::IntrusiveListHook hook{};
     QuicConnection *connection = nullptr;
-    const std::uint8_t *token = nullptr;
-    QuicStatelessResetTokenIndex *next = nullptr;
     std::uint64_t token_hash = 0;
-    bool linked = false;
+
+    void reset() noexcept {
+        FIBER_ASSERT(!hook.linked());
+        connection = nullptr;
+        token_hash = 0;
+    }
 };
 
 // Peer-issued Connection ID held in the connection's remote-CID pool. Created
@@ -89,13 +120,23 @@ struct QuicStatelessResetTokenIndex {
 // until the peer retires it via retire_prior_to (whereupon the slot is wiped
 // and becomes available for a future NEW_CONNECTION_ID).
 struct QuicRemoteConnectionIdSlot {
-    QuicConnectionId cid{};
-    std::uint64_t sequence_number = 0;
-    std::uint8_t stateless_reset_token[kStatelessResetTokenLength]{};
     QuicStatelessResetTokenIndex reset_token_index{};
+    std::uint64_t sequence_number = 0;
+    QuicConnectionId cid{};
+    std::uint8_t stateless_reset_token[kStatelessResetTokenLength]{};
     bool in_use = false;
     bool used = false;
     bool has_stateless_reset_token = false;
+
+    void reset() noexcept {
+        reset_token_index.reset();
+        sequence_number = 0;
+        cid.clear();
+        std::memset(stateless_reset_token, 0, sizeof(stateless_reset_token));
+        in_use = false;
+        used = false;
+        has_stateless_reset_token = false;
+    }
 };
 
 } // namespace fiber::quic

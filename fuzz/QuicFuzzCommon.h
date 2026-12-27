@@ -81,6 +81,7 @@ struct QuicUdpEndpointTestAccess {
                              Sink &&sink) {
         static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> buffer{};
         std::size_t sent = 0;
+        bool sent_ack_eliciting = false;
         for (; sent < max_datagrams; ++sent) {
             QuicSendBuildState state{};
             state.congestion = connection.congestion();
@@ -100,10 +101,12 @@ struct QuicUdpEndpointTestAccess {
             if (datagram.length == 0 || datagram.length > buffer.size()) {
                 __builtin_abort();
             }
-            endpoint.commit_send_datagram(connection, datagram);
+            if (endpoint.commit_send_datagram(connection, datagram)) {
+                sent_ack_eliciting = true;
+            }
             sink(datagram);
         }
-        endpoint.finish_send_batch(connection);
+        endpoint.finish_send_batch(connection, sent_ack_eliciting, sent != 0);
         return sent;
     }
 

@@ -381,12 +381,13 @@ struct QuicKeyEpochState {
 };
 
 // Inline 1-RTT Application crypto state owned directly by QuicConnection.
-// Current read/write keys and the pre-derived next read key stay inline for
-// zero-allocation steady state and constant-time peer key-update reception;
-// previous_read_key_ is allocated only during the 3*PTO transition window
-// after a key update and freed when discarded. Write keys rotate on the fly
-// from write_secret_ on promotion; read_secret_ is overwritten in place when
-// deriving next_read_key_ to preserve forward secrecy (RFC 9001 §6.5).
+// Current read/write keys stay inline for zero-allocation steady-state packet
+// protection; next_read_key_ and previous_read_key_ are allocated lazily on
+// demand when a key update (or flipped key_phase) is actually observed and
+// freed once no longer needed. Write keys rotate on the fly from
+// write_secret_ on promotion; read_secret_ is advanced in place via
+// quic_advance_next_read_secret() to preserve forward secrecy (RFC 9001 §6.5)
+// without eagerly materializing the 592 B next-epoch AEAD context.
 struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMovable {
     QuicApplicationCrypto() noexcept = default;
     ~QuicApplicationCrypto();
@@ -394,11 +395,15 @@ struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMov
     void reset() noexcept;
     void discard_previous_read() noexcept;
     [[nodiscard]] common::IoResult<void> promote_keys(const QuicVersionSpec &version) noexcept;
-    [[nodiscard]] common::IoResult<void> commit_promotion(QuicPacketProtectionKeys &&new_write_key,
+    [[nodiscard]] common::IoResult<void> commit_promotion(QuicPacketProtectionKeys &&new_read_key,
+                                                          QuicPacketProtectionKeys &&new_write_key,
                                                           const std::uint8_t *new_write_secret,
                                                           std::size_t new_write_secret_len) noexcept;
     void set_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    void set_next_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
     void set_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    [[nodiscard]] QuicPacketProtectionKeys *ensure_next_read_storage() noexcept;
+    void discard_next_read() noexcept;
 
     [[nodiscard]] std::span<const std::uint8_t> read_secret() const noexcept {
         return {read_secret_.data(), read_secret_len_};
@@ -416,12 +421,17 @@ struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMov
 
     [[nodiscard]] bool read_ready() const noexcept { return read_key_.ready && read_header_.ready; }
     [[nodiscard]] bool write_ready() const noexcept { return write_key_.ready && write_header_.ready; }
+    [[nodiscard]] bool next_read_secret_ready() const noexcept {
+        return next_read_secret_ready_ && read_secret_len_ != 0;
+    }
     [[nodiscard]] bool next_keys_ready() const noexcept {
-        return next_read_key_.ready && read_header_.ready && write_secret_len_ != 0;
+        return read_header_.ready && write_secret_len_ != 0 &&
+               (next_read_secret_ready() || (next_read_key_ != nullptr && next_read_key_->ready));
     }
     [[nodiscard]] bool previous_keys_ready() const noexcept {
         return previous_read_key_ != nullptr && previous_read_key_->ready && read_header_.ready;
     }
+    [[nodiscard]] bool has_next_read_storage() const noexcept { return next_read_key_ != nullptr; }
     [[nodiscard]] bool has_previous_read_storage() const noexcept { return previous_read_key_ != nullptr; }
 
     [[nodiscard]] QuicKeyEpochState &epoch() noexcept { return epoch_; }
@@ -429,16 +439,17 @@ struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMov
 
 private:
     QuicPacketProtectionKeys read_key_{};
-    QuicPacketProtectionKeys next_read_key_{};
     QuicPacketProtectionKeys write_key_{};
     QuicHeaderProtectionKeys read_header_{};
     QuicHeaderProtectionKeys write_header_{};
     std::array<std::uint8_t, kQuicMaxSecretLength> read_secret_{};
     std::array<std::uint8_t, kQuicMaxSecretLength> write_secret_{};
+    std::unique_ptr<QuicPacketProtectionKeys> next_read_key_{};
     std::unique_ptr<QuicPacketProtectionKeys> previous_read_key_{};
     QuicKeyEpochState epoch_{};
     std::uint8_t read_secret_len_ = 0;
     std::uint8_t write_secret_len_ = 0;
+    bool next_read_secret_ready_ = false;
 };
 
 // Handshake-only connection state: holds Initial/Handshake/0-RTT keys,
@@ -953,9 +964,15 @@ public:
     // deferring the idle timeout to the application, and warns that doing it for
     // a connection unlikely to be used again wastes both endpoints' resources.
     [[nodiscard]] std::chrono::milliseconds keepalive_delay() const noexcept;
-    [[nodiscard]] bool idle_timer_armed() const noexcept { return idle_timer_entry_.is_in_heap(); }
-    [[nodiscard]] bool close_timer_armed() const noexcept { return close_timer_entry_.is_in_heap(); }
-    [[nodiscard]] bool keepalive_timer_armed() const noexcept { return keepalive_timer_entry_.is_in_heap(); }
+    [[nodiscard]] bool idle_timer_armed() const noexcept {
+        return idle_deadline_ != std::chrono::steady_clock::time_point{};
+    }
+    [[nodiscard]] bool close_timer_armed() const noexcept {
+        return close_deadline_ != std::chrono::steady_clock::time_point{};
+    }
+    [[nodiscard]] bool keepalive_timer_armed() const noexcept {
+        return keepalive_deadline_ != std::chrono::steady_clock::time_point{};
+    }
     [[nodiscard]] bool ack_timer_armed() const noexcept { return ack_timer_entry_.is_in_heap(); }
     [[nodiscard]] bool pacing_timer_armed() const noexcept { return pacing_timer_entry_.is_in_heap(); }
     [[nodiscard]] bool idle_send_timer_set() const noexcept { return idle_send_timer_set_; }
@@ -1246,10 +1263,12 @@ private:
     void commit_recv_data_delta(std::uint64_t delta) noexcept;
     void consume_recv_data(std::uint64_t delta) noexcept;
     void maybe_extend_recv_data_flow_control() noexcept;
+    void sync_lifecycle_timer() noexcept;
+    void cancel_lifecycle_timer() noexcept;
     static void on_loss_detection_timer(QuicConnection *connection) noexcept;
+    static void on_lifecycle_timer(QuicConnection *connection) noexcept;
     static void on_key_update_discard_timer(QuicConnection *connection) noexcept;
     static void on_idle_timer(QuicConnection *connection) noexcept;
-    static void on_close_timer(QuicConnection *connection) noexcept;
     static void on_keepalive_timer(QuicConnection *connection) noexcept;
     static void on_ack_timer(QuicConnection *connection) noexcept;
     static void on_pacing_timer(QuicConnection *connection) noexcept;
@@ -1288,12 +1307,14 @@ private:
     QuicCongestionState congestion_{};
     QuicRttState rtt_{};
     event::EventLoop::TimerEntry loss_timer_entry_{};
-    event::EventLoop::TimerEntry key_update_discard_timer_entry_{};
-    event::EventLoop::TimerEntry idle_timer_entry_{};
-    event::EventLoop::TimerEntry close_timer_entry_{};
-    event::EventLoop::TimerEntry keepalive_timer_entry_{};
+    event::EventLoop::TimerEntry lifecycle_timer_entry_{};
     event::EventLoop::TimerEntry ack_timer_entry_{};
     event::EventLoop::TimerEntry pacing_timer_entry_{};
+    std::chrono::steady_clock::time_point loss_armed_deadline_{};
+    std::chrono::steady_clock::time_point lifecycle_armed_deadline_{};
+    std::chrono::steady_clock::time_point idle_deadline_{};
+    std::chrono::steady_clock::time_point keepalive_deadline_{};
+    std::chrono::steady_clock::time_point close_deadline_{};
     QuicPacerState pacer_{};
     QuicApplicationCrypto app_crypto_{};
     QuicStreamTable streams_{};

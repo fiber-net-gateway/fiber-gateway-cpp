@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <expected>
@@ -22,10 +23,23 @@ namespace fiber::quic {
 
 namespace {
 
-inline constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
-inline constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
 inline constexpr std::size_t kQuicStatelessResponseBufferSize = 1500;
 inline constexpr std::uint8_t kLongReservedBitsMask = 0x0c;
+
+[[nodiscard]] std::uint64_t quic_hash_mix(std::uint64_t a, std::uint64_t b) noexcept {
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    return static_cast<std::uint64_t>(prod) ^ static_cast<std::uint64_t>(prod >> 64U);
+}
+
+[[nodiscard]] std::size_t compute_max_hash_buckets(std::size_t max_connections, std::size_t per_connection) noexcept {
+    constexpr std::size_t kMinBuckets = 16;
+    constexpr std::size_t kMaxBuckets = std::size_t{1} << 22U;
+    std::size_t target = 0;
+    if (__builtin_mul_overflow(max_connections, per_connection, &target) || target >= kMaxBuckets) {
+        return kMaxBuckets;
+    }
+    return std::bit_ceil(std::max(target, kMinBuckets));
+}
 inline constexpr const char kInvalidAddressValidationTokenReason[] = "invalid address validation token";
 inline constexpr const char kExpiredAddressValidationTokenReason[] = "expired address validation token";
 inline constexpr QuicEncryptionLevel kSendLevels[] = {
@@ -599,6 +613,10 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
         }
         endpoint_options_.stateless_reset_secret_set = true;
     }
+    if (RAND_bytes(reinterpret_cast<unsigned char *>(hash_seed_.data()), sizeof(hash_seed_)) != 1) {
+        reset_init_state();
+        return std::unexpected(common::IoErr::Invalid);
+    }
     init_stateless_reset_hmac();
     started_ = false;
     closing_ = false;
@@ -623,14 +641,31 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     recv_pending_count_ = 0;
     recv_pending_offset_ = 0;
     stateless_rate_ = {};
-    reset_token_buckets_.fill(nullptr);
+
+    dcid_max_buckets_ = compute_max_hash_buckets(endpoint_options_.max_connections, 4);
+    dcid_bucket_count_ = std::min(dcid_max_buckets_, kQuicInitialHashBucketCap);
+    dcid_count_ = 0;
+    dcid_buckets_.reset(new (std::nothrow) common::IntrusiveListHook[dcid_bucket_count_]);
+
+    reset_token_max_buckets_ = compute_max_hash_buckets(endpoint_options_.max_connections, 8);
+    reset_token_bucket_count_ = std::min(reset_token_max_buckets_, kQuicInitialHashBucketCap);
+    reset_token_count_ = 0;
+    reset_token_buckets_.reset(new (std::nothrow) common::IntrusiveListHook[reset_token_bucket_count_]);
 
     recv_slot_capacity_ = endpoint_options_.recv_buffer_slot_size;
     recv_slot_stride_ = compute_recv_slot_stride(recv_slot_capacity_);
     read_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicUdpRecvBatchSize * recv_slot_stride_]);
     send_plaintext_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicUdpPlaintextBufferSize]);
     send_buffer_.reset(new (std::nothrow) std::uint8_t[kQuicSendBufferSize]);
-    if (!read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
+    if (!dcid_buckets_ || !reset_token_buckets_ || !read_buffer_ || !send_plaintext_buffer_ || !send_buffer_) {
+        if (!dcid_buckets_) {
+            dcid_bucket_count_ = 0;
+            dcid_max_buckets_ = 0;
+        }
+        if (!reset_token_buckets_) {
+            reset_token_bucket_count_ = 0;
+            reset_token_max_buckets_ = 0;
+        }
         reset_init_state();
         return std::unexpected(common::IoErr::NoMem);
     }
@@ -719,7 +754,7 @@ void QuicUdpEndpoint::reset_init_state() noexcept {
     rejected_connection_count_ = 0;
     rate_limited_stateless_response_count_ = 0;
     stateless_rate_ = {};
-    reset_token_buckets_.fill(nullptr);
+    release_routing_tables();
     initialized_ = false;
     server_admission_enabled_ = false;
     udp_gro_enabled_ = false;
@@ -795,10 +830,7 @@ void QuicUdpEndpoint::close() noexcept {
         return;
     }
     stop_io();
-
-    for (QuicStatelessResetTokenIndex *bucket: reset_token_buckets_) {
-        FIBER_ASSERT(bucket == nullptr);
-    }
+    release_routing_tables();
 
     active_connection_count_ = 0;
     stateless_rate_ = {};
@@ -1364,91 +1396,194 @@ void QuicUdpEndpoint::on_io_pump(QuicUdpEndpoint *endpoint) noexcept {
     endpoint->drive_io();
 }
 
-bool QuicUdpEndpoint::QuicConnectionDcidLess::operator()(const QuicConnectionIdIndex *left,
-                                                         const QuicConnectionIdIndex *right) const noexcept {
-    return compare_dcid_key(left->cid_key, right->cid_key) < 0;
+std::uint64_t QuicUdpEndpoint::hash_dcid(const QuicConnectionId &cid) const noexcept {
+    constexpr std::uint64_t kLenSalt = 0x9e3779b97f4a7c15ULL;
+    const std::size_t len = cid.size();
+    const std::uint8_t *data = cid.data();
+    const std::uint64_t seed0 = hash_seed_[0] ^ (static_cast<std::uint64_t>(len) * kLenSalt);
+    const std::uint64_t seed1 = hash_seed_[1];
+
+    if (len == kQuicConnectionIdLength) [[likely]] {
+        std::uint64_t word = 0;
+        std::memcpy(&word, data, sizeof(word));
+        return quic_hash_mix(word ^ seed0, seed1);
+    }
+    if (len == 0) {
+        return quic_hash_mix(seed0, seed1);
+    }
+    if (len < 8) {
+        std::uint64_t word = 0;
+        if (len >= 4) {
+            std::uint32_t lo = 0;
+            std::uint32_t hi = 0;
+            std::memcpy(&lo, data, sizeof(lo));
+            std::memcpy(&hi, data + len - 4, sizeof(hi));
+            word = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << 32U);
+        } else {
+            word = static_cast<std::uint64_t>(data[0]) | (static_cast<std::uint64_t>(data[len >> 1U]) << 8U) |
+                   (static_cast<std::uint64_t>(data[len - 1]) << 16U);
+        }
+        return quic_hash_mix(word ^ seed0, seed1);
+    }
+    if (len <= 16) {
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+        std::memcpy(&lo, data, sizeof(lo));
+        std::memcpy(&hi, data + len - 8, sizeof(hi));
+        return quic_hash_mix(lo ^ seed0, hi ^ seed1);
+    }
+    std::uint64_t lo = 0;
+    std::uint64_t mid = 0;
+    std::uint32_t tail = 0;
+    std::memcpy(&lo, data, sizeof(lo));
+    std::memcpy(&mid, data + 8, sizeof(mid));
+    std::memcpy(&tail, data + len - 4, sizeof(tail));
+    const std::uint64_t acc = quic_hash_mix(lo ^ seed0, mid ^ seed1);
+    return quic_hash_mix(acc ^ static_cast<std::uint64_t>(tail), seed1 ^ kLenSalt);
 }
 
 std::uint64_t
-QuicUdpEndpoint::hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) noexcept {
-    std::uint64_t hash = kFnvOffset;
-    for (std::size_t i = 0; i < kStatelessResetTokenLength; ++i) {
-        hash ^= token[i];
-        hash *= kFnvPrime;
-    }
-    return hash;
+QuicUdpEndpoint::hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) const noexcept {
+    static_assert(kStatelessResetTokenLength == 16);
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+    std::memcpy(&lo, token, sizeof(lo));
+    std::memcpy(&hi, token + sizeof(lo), sizeof(hi));
+    return quic_hash_mix(lo ^ hash_seed_[0], hi ^ hash_seed_[1]);
 }
 
-std::uint64_t QuicUdpEndpoint::hash_stateless_peer(const net::SocketAddress &peer) noexcept {
+std::uint64_t QuicUdpEndpoint::hash_stateless_peer(const net::SocketAddress &peer) const noexcept {
     const net::IpAddress &ip = peer.ip();
-    std::uint64_t hash = kFnvOffset;
-    hash ^= ip.is_v4() ? 4U : 6U;
-    hash *= kFnvPrime;
-
-    // IPv4 is limited per address. IPv6 is limited per /64 so temporary
-    // interface identifiers cannot trivially bypass the peer ceiling.
-    const std::size_t len = ip.is_v4() ? net::IpAddress::kV4Size : net::IpAddress::kV6Size / 2;
     const std::uint8_t *bytes = ip.data();
-    for (std::size_t i = 0; i < len; ++i) {
-        hash ^= bytes[i];
-        hash *= kFnvPrime;
+    if (ip.is_v4()) {
+        std::uint32_t v4 = 0;
+        std::memcpy(&v4, bytes, sizeof(v4));
+        return quic_hash_mix(static_cast<std::uint64_t>(v4) ^ hash_seed_[0] ^ 4U, hash_seed_[1]);
     }
-    return hash;
+    // IPv6 is limited per /64 so temporary interface identifiers cannot
+    // trivially bypass the peer ceiling.
+    std::uint64_t v6_prefix = 0;
+    std::memcpy(&v6_prefix, bytes, sizeof(v6_prefix));
+    return quic_hash_mix(v6_prefix ^ hash_seed_[0] ^ 6U, hash_seed_[1]);
 }
 
-int QuicUdpEndpoint::compare_dcid_key(const QuicConnectionId &left, const QuicConnectionId &right) noexcept {
-    if (left.hash() != right.hash()) {
-        return left.hash() < right.hash() ? -1 : 1;
-    }
-    const std::size_t common_len = std::min(left.size(), right.size());
-    if (common_len != 0) {
-        const int cmp = std::memcmp(left.data(), right.data(), common_len);
-        if (cmp != 0) {
-            return cmp < 0 ? -1 : 1;
-        }
-    }
-    if (left.size() == right.size()) {
-        return 0;
-    }
-    return left.size() < right.size() ? -1 : 1;
-}
-
-QuicConnectionIdIndex *QuicUdpEndpoint::index_from_dcid_hook(common::IntrusiveRbTreeHook *hook) noexcept {
-    if (hook == nullptr || !hook->linked()) {
-        return nullptr;
-    }
+QuicConnectionIdIndex *QuicUdpEndpoint::index_from_dcid_hook(common::IntrusiveListHook *hook) noexcept {
+    FIBER_ASSERT(hook != nullptr);
     return reinterpret_cast<QuicConnectionIdIndex *>(reinterpret_cast<std::uint8_t *>(hook) -
                                                      offsetof(QuicConnectionIdIndex, cid_hook));
 }
 
-const QuicConnectionIdIndex *QuicUdpEndpoint::index_from_dcid_hook(const common::IntrusiveRbTreeHook *hook) noexcept {
-    if (hook == nullptr || !hook->linked()) {
-        return nullptr;
-    }
+const QuicConnectionIdIndex *QuicUdpEndpoint::index_from_dcid_hook(const common::IntrusiveListHook *hook) noexcept {
+    FIBER_ASSERT(hook != nullptr);
     return reinterpret_cast<const QuicConnectionIdIndex *>(reinterpret_cast<const std::uint8_t *>(hook) -
                                                            offsetof(QuicConnectionIdIndex, cid_hook));
 }
 
+QuicStatelessResetTokenIndex *QuicUdpEndpoint::index_from_reset_token_hook(common::IntrusiveListHook *hook) noexcept {
+    FIBER_ASSERT(hook != nullptr);
+    return reinterpret_cast<QuicStatelessResetTokenIndex *>(reinterpret_cast<std::uint8_t *>(hook) -
+                                                            offsetof(QuicStatelessResetTokenIndex, hook));
+}
+
+QuicRemoteConnectionIdSlot *QuicUdpEndpoint::slot_from_reset_token_index(QuicStatelessResetTokenIndex *index) noexcept {
+    FIBER_ASSERT(index != nullptr);
+    return reinterpret_cast<QuicRemoteConnectionIdSlot *>(reinterpret_cast<std::uint8_t *>(index) -
+                                                          offsetof(QuicRemoteConnectionIdSlot, reset_token_index));
+}
+
+void QuicUdpEndpoint::maybe_grow_dcid_buckets() noexcept {
+    if (dcid_bucket_count_ >= dcid_max_buckets_ || dcid_bucket_count_ == 0 || !dcid_buckets_) {
+        return;
+    }
+    const std::size_t new_count = std::min(dcid_bucket_count_ * 2U, dcid_max_buckets_);
+    std::unique_ptr<common::IntrusiveListHook[]> fresh(new (std::nothrow) common::IntrusiveListHook[new_count]);
+    if (!fresh) {
+        return;
+    }
+    const std::size_t new_mask = new_count - 1U;
+    for (std::size_t i = 0; i < dcid_bucket_count_; ++i) {
+        common::IntrusiveListHook &old_anchor = dcid_buckets_[i];
+        while (old_anchor.next != &old_anchor) {
+            common::IntrusiveListHook *hook = old_anchor.next;
+            hook->unlink_self();
+            QuicConnectionIdIndex *node = index_from_dcid_hook(hook);
+            const std::size_t target = static_cast<std::size_t>(hash_dcid(node->cid_key)) & new_mask;
+            hook->insert_after(fresh[target]);
+        }
+    }
+    dcid_buckets_ = std::move(fresh);
+    dcid_bucket_count_ = new_count;
+}
+
+void QuicUdpEndpoint::maybe_grow_reset_token_buckets() noexcept {
+    if (reset_token_bucket_count_ >= reset_token_max_buckets_ || reset_token_bucket_count_ == 0 ||
+        !reset_token_buckets_) {
+        return;
+    }
+    const std::size_t new_count = std::min(reset_token_bucket_count_ * 2U, reset_token_max_buckets_);
+    std::unique_ptr<common::IntrusiveListHook[]> fresh(new (std::nothrow) common::IntrusiveListHook[new_count]);
+    if (!fresh) {
+        return;
+    }
+    const std::size_t new_mask = new_count - 1U;
+    for (std::size_t i = 0; i < reset_token_bucket_count_; ++i) {
+        common::IntrusiveListHook &old_anchor = reset_token_buckets_[i];
+        while (old_anchor.next != &old_anchor) {
+            common::IntrusiveListHook *hook = old_anchor.next;
+            hook->unlink_self();
+            QuicStatelessResetTokenIndex *node = index_from_reset_token_hook(hook);
+            const std::size_t target = static_cast<std::size_t>(node->token_hash) & new_mask;
+            hook->insert_after(fresh[target]);
+        }
+    }
+    reset_token_buckets_ = std::move(fresh);
+    reset_token_bucket_count_ = new_count;
+}
+
+void QuicUdpEndpoint::release_routing_tables() noexcept {
+    FIBER_ASSERT(dcid_count_ == 0);
+    FIBER_ASSERT(reset_token_count_ == 0);
+    for (std::size_t i = 0; i < dcid_bucket_count_; ++i) {
+        FIBER_ASSERT(!dcid_buckets_[i].linked());
+    }
+    for (std::size_t i = 0; i < reset_token_bucket_count_; ++i) {
+        FIBER_ASSERT(!reset_token_buckets_[i].linked());
+    }
+    dcid_buckets_.reset();
+    dcid_bucket_count_ = 0;
+    dcid_max_buckets_ = 0;
+    reset_token_buckets_.reset();
+    reset_token_bucket_count_ = 0;
+    reset_token_max_buckets_ = 0;
+    OPENSSL_cleanse(hash_seed_.data(), sizeof(hash_seed_));
+}
+
 QuicConnection *QuicUdpEndpoint::find_connection(const QuicConnectionId &dcid) noexcept {
-    QuicConnectionIdIndex *node = dcid_tree_.root();
-    while (node != nullptr) {
-        const int cmp = compare_dcid_key(dcid, node->cid_key);
-        if (cmp == 0) {
+    if (dcid_count_ == 0 || !dcid_buckets_) {
+        return nullptr;
+    }
+    const std::size_t bucket = static_cast<std::size_t>(hash_dcid(dcid)) & (dcid_bucket_count_ - 1U);
+    common::IntrusiveListHook &anchor = dcid_buckets_[bucket];
+    for (common::IntrusiveListHook *hook = anchor.next; hook != &anchor; hook = hook->next) {
+        QuicConnectionIdIndex *node = index_from_dcid_hook(hook);
+        if (node->cid_key.equals(dcid)) {
             return node->connection;
         }
-        node = cmp < 0 ? index_from_dcid_hook(node->cid_hook.left) : index_from_dcid_hook(node->cid_hook.right);
     }
     return nullptr;
 }
 
 const QuicConnection *QuicUdpEndpoint::find_connection(const QuicConnectionId &dcid) const noexcept {
-    const QuicConnectionIdIndex *node = dcid_tree_.root();
-    while (node != nullptr) {
-        const int cmp = compare_dcid_key(dcid, node->cid_key);
-        if (cmp == 0) {
+    if (dcid_count_ == 0 || !dcid_buckets_) {
+        return nullptr;
+    }
+    const std::size_t bucket = static_cast<std::size_t>(hash_dcid(dcid)) & (dcid_bucket_count_ - 1U);
+    const common::IntrusiveListHook &anchor = dcid_buckets_[bucket];
+    for (const common::IntrusiveListHook *hook = anchor.next; hook != &anchor; hook = hook->next) {
+        const QuicConnectionIdIndex *node = index_from_dcid_hook(hook);
+        if (node->cid_key.equals(dcid)) {
             return node->connection;
         }
-        node = cmp < 0 ? index_from_dcid_hook(node->cid_hook.left) : index_from_dcid_hook(node->cid_hook.right);
     }
     return nullptr;
 }
@@ -1516,74 +1651,85 @@ common::IoResult<void> QuicUdpEndpoint::register_connection_id(QuicConnection &c
     if (index.cid_hook.linked()) {
         return std::unexpected(common::IoErr::Already);
     }
-    if (find_connection(cid) != nullptr) {
-        return std::unexpected(common::IoErr::Already);
+    if (!dcid_buckets_ || dcid_bucket_count_ == 0) {
+        return std::unexpected(common::IoErr::BadFd);
+    }
+    if (dcid_count_ >= dcid_bucket_count_ && dcid_bucket_count_ < dcid_max_buckets_) {
+        maybe_grow_dcid_buckets();
+    }
+
+    const std::size_t bucket = static_cast<std::size_t>(hash_dcid(cid)) & (dcid_bucket_count_ - 1U);
+    common::IntrusiveListHook &anchor = dcid_buckets_[bucket];
+    for (common::IntrusiveListHook *hook = anchor.next; hook != &anchor; hook = hook->next) {
+        if (index_from_dcid_hook(hook)->cid_key.equals(cid)) {
+            return std::unexpected(common::IoErr::Already);
+        }
     }
 
     index.connection = &connection;
     index.cid_key = cid;
-    dcid_tree_.insert(index);
+    index.cid_hook.insert_after(anchor);
+    ++dcid_count_;
     return {};
 }
 
 void QuicUdpEndpoint::unregister_connection_id(QuicConnectionIdIndex &index) noexcept {
     if (index.cid_hook.linked()) {
-        dcid_tree_.erase(index);
+        index.cid_hook.unlink_self();
+        FIBER_ASSERT(dcid_count_ > 0);
+        --dcid_count_;
     }
     index.connection = nullptr;
-    index.cid_key = {};
+    index.cid_key.clear();
 }
 
 void QuicUdpEndpoint::register_stateless_reset_token(QuicConnection &connection,
                                                      QuicRemoteConnectionIdSlot &slot) noexcept {
     QuicStatelessResetTokenIndex &index = slot.reset_token_index;
-    if (index.linked || !slot.in_use || !slot.has_stateless_reset_token) {
+    if (index.hook.linked() || !slot.in_use || !slot.has_stateless_reset_token || !reset_token_buckets_ ||
+        reset_token_bucket_count_ == 0) {
         return;
+    }
+    if (reset_token_count_ >= reset_token_bucket_count_ && reset_token_bucket_count_ < reset_token_max_buckets_) {
+        maybe_grow_reset_token_buckets();
     }
 
     index.connection = &connection;
-    index.token = slot.stateless_reset_token;
     index.token_hash = hash_stateless_reset_token(slot.stateless_reset_token);
-    const std::size_t bucket = index.token_hash % reset_token_buckets_.size();
-    index.next = reset_token_buckets_[bucket];
-    index.linked = true;
-    reset_token_buckets_[bucket] = &index;
+    const std::size_t bucket = static_cast<std::size_t>(index.token_hash) & (reset_token_bucket_count_ - 1U);
+    index.hook.insert_after(reset_token_buckets_[bucket]);
+    ++reset_token_count_;
 }
 
 void QuicUdpEndpoint::unregister_stateless_reset_token(QuicRemoteConnectionIdSlot &slot) noexcept {
     QuicStatelessResetTokenIndex &index = slot.reset_token_index;
-    if (!index.linked) {
-        index = {};
-        return;
+    if (index.hook.linked()) {
+        index.hook.unlink_self();
+        FIBER_ASSERT(reset_token_count_ > 0);
+        --reset_token_count_;
     }
-
-    const std::size_t bucket = index.token_hash % reset_token_buckets_.size();
-    QuicStatelessResetTokenIndex **cursor = &reset_token_buckets_[bucket];
-    while (*cursor != nullptr && *cursor != &index) {
-        cursor = &(*cursor)->next;
-    }
-    FIBER_ASSERT(*cursor == &index);
-    if (*cursor == &index) {
-        *cursor = index.next;
-    }
-    index = {};
+    index.reset();
 }
 
 bool QuicUdpEndpoint::handle_peer_stateless_reset(const std::uint8_t *packet_data, std::size_t packet_len) noexcept {
-    if (packet_data == nullptr || packet_len <= kStatelessResetTokenLength) {
+    if (reset_token_count_ == 0 || !reset_token_buckets_ || packet_data == nullptr ||
+        packet_len <= kStatelessResetTokenLength) {
         return false;
     }
 
     const std::uint8_t *token = packet_data + packet_len - kStatelessResetTokenLength;
     const std::uint64_t hash = hash_stateless_reset_token(token);
-    QuicStatelessResetTokenIndex *index = reset_token_buckets_[hash % reset_token_buckets_.size()];
+    common::IntrusiveListHook &anchor =
+            reset_token_buckets_[static_cast<std::size_t>(hash) & (reset_token_bucket_count_ - 1U)];
     bool matched = false;
-    while (index != nullptr) {
-        QuicStatelessResetTokenIndex *next = index->next;
-        std::uint8_t diff = 0;
-        if (index->token_hash == hash && index->token != nullptr) {
+    for (common::IntrusiveListHook *hook = anchor.next; hook != &anchor;) {
+        common::IntrusiveListHook *next = hook->next;
+        QuicStatelessResetTokenIndex *index = index_from_reset_token_hook(hook);
+        if (index->token_hash == hash) {
+            const QuicRemoteConnectionIdSlot *slot = slot_from_reset_token_index(index);
+            std::uint8_t diff = 0;
             for (std::size_t i = 0; i < kStatelessResetTokenLength; ++i) {
-                diff |= static_cast<std::uint8_t>(token[i] ^ index->token[i]);
+                diff |= static_cast<std::uint8_t>(token[i] ^ slot->stateless_reset_token[i]);
             }
             QuicConnection *connection = index->connection;
             if (diff == 0 && connection != nullptr && connection->attached_to_endpoint()) {
@@ -1598,7 +1744,7 @@ bool QuicUdpEndpoint::handle_peer_stateless_reset(const std::uint8_t *packet_dat
                 }
             }
         }
-        index = next;
+        hook = next;
     }
     return matched;
 }
@@ -1818,7 +1964,7 @@ QuicUdpEndpoint::retire_local_connection_id_and_resend(QuicConnection &connectio
     if (slot == nullptr) {
         return false;
     }
-    if (compare_dcid_key(slot->endpoint_index.cid_key, packet_dcid) == 0) {
+    if (slot->endpoint_index.cid_key.equals(packet_dcid)) {
         connection.close(QuicErrorCode::ProtocolViolation,
                          static_cast<std::uint64_t>(QuicFrameType::RetireConnectionId));
         return true;
@@ -1962,7 +2108,7 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
             ++rejected_connection_count_;
             return std::unexpected(generated.error());
         }
-        if (compare_dcid_key(*generated, packet.dcid) != 0 && find_connection(*generated) == nullptr) {
+        if (!generated->equals(packet.dcid) && find_connection(*generated) == nullptr) {
             local_connection_id = *generated;
             generated_unique_cid = true;
             break;
@@ -2191,7 +2337,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
                     ++dropped_datagram_count_;
                     return std::unexpected(generated.error());
                 }
-                if (compare_dcid_key(*generated, packet.dcid) != 0 && compare_dcid_key(*generated, packet.scid) != 0 &&
+                if (!generated->equals(packet.dcid) && !generated->equals(packet.scid) &&
                     find_connection(*generated) == nullptr) {
                     retry_scid = *generated;
                     generated_unique_cid = true;
@@ -2396,7 +2542,10 @@ void QuicUdpEndpoint::handle_receive_result(QuicConnection &connection,
         connection.arm_close_timer();
     } else {
         connection.on_packet_processed();
-        connection.arm_loss_detection_timer();
+        if (result.processed_ack || result.handshake_confirmed || result.path_validated ||
+            connection.has_handshake_state()) {
+            connection.arm_loss_detection_timer();
+        }
         connection.paths().arm_validation_timer();
     }
 
@@ -2992,7 +3141,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
     return QuicBuildSendResult{QuicBuildSendStatus::Encoded};
 }
 
-void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept {
+bool QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept {
     bool sent_ack_eliciting = false;
     const std::uint64_t path_seqnum = datagram.path != nullptr ? datagram.path->seqnum : kQuicNoPathSeqnum;
     const bool ecn_validation_probe = datagram.spec.ecn != net::UdpEcn::Unspecified && datagram.path != nullptr &&
@@ -3102,16 +3251,7 @@ void QuicUdpEndpoint::commit_send_datagram(QuicConnection &connection, QuicSendD
     if (datagram.path != nullptr) {
         connection.record_path_sent(*datagram.path, datagram.length);
     }
-    if (sent_ack_eliciting) {
-        connection.on_ack_eliciting_packet_sent();
-        connection.arm_loss_detection_timer();
-    }
-#if FIBER_ENABLE_QLOG
-    if (QuicQlogTrace *qlog = connection.qlog()) {
-        (void) qlog->maybe_emit_recovery_metrics(connection.loop().now(), connection.rtt(), connection.congestion(),
-                                                 connection.pacer(), connection.pto_count());
-    }
-#endif
+    return sent_ack_eliciting;
 }
 
 void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept {
@@ -3125,7 +3265,21 @@ void QuicUdpEndpoint::rollback_send_datagram(QuicConnection &connection, QuicSen
     datagram.length = 0;
 }
 
-void QuicUdpEndpoint::finish_send_batch(QuicConnection &connection) noexcept {
+void QuicUdpEndpoint::finish_send_batch(QuicConnection &connection, bool sent_ack_eliciting, bool sent_any) noexcept {
+    if (sent_ack_eliciting) {
+        connection.on_ack_eliciting_packet_sent();
+        connection.arm_loss_detection_timer();
+    }
+#if FIBER_ENABLE_QLOG
+    if (sent_any) {
+        if (QuicQlogTrace *qlog = connection.qlog()) {
+            (void) qlog->maybe_emit_recovery_metrics(connection.loop().now(), connection.rtt(), connection.congestion(),
+                                                     connection.pacer(), connection.pto_count());
+        }
+    }
+#else
+    (void) sent_any;
+#endif
     const QuicTime now = quic_time_ms(loop_.now());
     quic_congestion_on_idle(connection.congestion(), !connection_has_send_work(connection), now);
 }

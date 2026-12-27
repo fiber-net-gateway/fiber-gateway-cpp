@@ -11,24 +11,27 @@ namespace {
 using fiber::quic::QuicConnectionId;
 
 static_assert(std::is_trivially_copyable_v<QuicConnectionId>);
+static_assert(sizeof(QuicConnectionId) == fiber::quic::kMaxConnectionIdLength + 1);
 static_assert(std::is_standard_layout_v<fiber::quic::QuicConnectionIdIndex>);
+static_assert(std::is_standard_layout_v<fiber::quic::QuicStatelessResetTokenIndex>);
+static_assert(std::is_standard_layout_v<fiber::quic::QuicRemoteConnectionIdSlot>);
 
-TEST(QuicConnectionIdTest, EmptyConstructionAndResetHaveTheSameHash) {
+TEST(QuicConnectionIdTest, EmptyConstructionAndResetAreEqual) {
     const QuicConnectionId empty{};
     const auto parsed = QuicConnectionId::from_bytes(nullptr, 0);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_TRUE(parsed->empty());
-    EXPECT_EQ(parsed->hash(), empty.hash());
+    EXPECT_EQ(*parsed, empty);
 
     const std::array<std::uint8_t, 1> bytes{0x42};
     auto populated = QuicConnectionId::from_bytes(bytes.data(), bytes.size());
     ASSERT_TRUE(populated.has_value());
-    *populated = {};
+    populated->clear();
     EXPECT_TRUE(populated->empty());
-    EXPECT_EQ(populated->hash(), empty.hash());
+    EXPECT_EQ(*populated, empty);
 }
 
-TEST(QuicConnectionIdTest, CopiesOwnTheirBytesAndPreserveTheHash) {
+TEST(QuicConnectionIdTest, CopiesOwnTheirBytesAndCompareEqual) {
     std::array<std::uint8_t, fiber::quic::kMaxConnectionIdLength> bytes{};
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         bytes[i] = static_cast<std::uint8_t>(i + 1);
@@ -45,14 +48,14 @@ TEST(QuicConnectionIdTest, CopiesOwnTheirBytesAndPreserveTheHash) {
     EXPECT_EQ(first->size(), bytes.size());
     EXPECT_EQ(first->data()[0], 1);
     EXPECT_EQ(first->data()[bytes.size() - 1], bytes.size());
-    EXPECT_EQ(first->hash(), second->hash());
-    EXPECT_EQ(copy.hash(), first->hash());
-    EXPECT_EQ(assigned.hash(), first->hash());
+    EXPECT_EQ(*first, *second);
+    EXPECT_EQ(copy, *first);
+    EXPECT_EQ(assigned, *first);
     EXPECT_EQ(std::memcmp(copy.data(), first->data(), first->size()), 0);
     EXPECT_EQ(std::memcmp(assigned.data(), first->data(), first->size()), 0);
 }
 
-TEST(QuicConnectionIdTest, HashIncludesLengthAndEmbeddedZeros) {
+TEST(QuicConnectionIdTest, EqualityIncludesLengthAndEmbeddedZeros) {
     const std::array<std::uint8_t, 3> bytes{1, 0, 2};
     const auto prefix = QuicConnectionId::from_bytes(bytes.data(), 1);
     const auto with_zero = QuicConnectionId::from_bytes(bytes.data(), 2);
@@ -60,9 +63,20 @@ TEST(QuicConnectionIdTest, HashIncludesLengthAndEmbeddedZeros) {
     ASSERT_TRUE(prefix.has_value());
     ASSERT_TRUE(with_zero.has_value());
     ASSERT_TRUE(full.has_value());
-    EXPECT_NE(prefix->hash(), with_zero->hash());
-    EXPECT_NE(with_zero->hash(), full->hash());
-    EXPECT_NE(prefix->hash(), full->hash());
+    EXPECT_FALSE(*prefix == *with_zero);
+    EXPECT_FALSE(*with_zero == *full);
+    EXPECT_FALSE(*prefix == *full);
+
+    const std::array<std::uint8_t, 8> eight_a{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::array<std::uint8_t, 8> eight_b{1, 2, 3, 4, 5, 6, 7, 9};
+    const auto cid_a = QuicConnectionId::from_bytes(eight_a.data(), eight_a.size());
+    const auto cid_a2 = QuicConnectionId::from_bytes(eight_a.data(), eight_a.size());
+    const auto cid_b = QuicConnectionId::from_bytes(eight_b.data(), eight_b.size());
+    ASSERT_TRUE(cid_a.has_value());
+    ASSERT_TRUE(cid_a2.has_value());
+    ASSERT_TRUE(cid_b.has_value());
+    EXPECT_EQ(*cid_a, *cid_a2);
+    EXPECT_FALSE(*cid_a == *cid_b);
 }
 
 TEST(QuicConnectionIdTest, RejectsInvalidBytes) {

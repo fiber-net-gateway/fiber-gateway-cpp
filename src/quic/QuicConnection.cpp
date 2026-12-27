@@ -251,7 +251,7 @@ QuicApplicationCrypto::~QuicApplicationCrypto() { reset(); }
 
 void QuicApplicationCrypto::reset() noexcept {
     read_key_.reset();
-    next_read_key_.reset();
+    discard_next_read();
     write_key_.reset();
     read_header_.reset();
     write_header_.reset();
@@ -260,22 +260,33 @@ void QuicApplicationCrypto::reset() noexcept {
     OPENSSL_cleanse(write_secret_.data(), write_secret_.size());
     read_secret_len_ = 0;
     write_secret_len_ = 0;
+    next_read_secret_ready_ = false;
     epoch_ = {};
 }
 
 void QuicApplicationCrypto::discard_previous_read() noexcept {
-    previous_read_key_.reset();
+    previous_read_key_ = nullptr;
     epoch_.previous_discard_deadline = {};
+}
+
+void QuicApplicationCrypto::discard_next_read() noexcept { next_read_key_ = nullptr; }
+
+QuicPacketProtectionKeys *QuicApplicationCrypto::ensure_next_read_storage() noexcept {
+    if (!next_read_key_) {
+        next_read_key_.reset(new (std::nothrow) QuicPacketProtectionKeys());
+    }
+    return next_read_key_.get();
 }
 
 common::IoResult<void> QuicApplicationCrypto::promote_keys(const QuicVersionSpec &version) noexcept {
     return quic_promote_application_keys(*this, version);
 }
 
-common::IoResult<void> QuicApplicationCrypto::commit_promotion(QuicPacketProtectionKeys &&new_write_key,
+common::IoResult<void> QuicApplicationCrypto::commit_promotion(QuicPacketProtectionKeys &&new_read_key,
+                                                               QuicPacketProtectionKeys &&new_write_key,
                                                                const std::uint8_t *new_write_secret,
                                                                std::size_t new_write_secret_len) noexcept {
-    if (!read_key_.ready || !next_read_key_.ready || !new_write_key.ready || new_write_secret == nullptr ||
+    if (!read_key_.ready || !new_read_key.ready || !new_write_key.ready || new_write_secret == nullptr ||
         new_write_secret_len == 0 || new_write_secret_len > kQuicMaxSecretLength) {
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -286,7 +297,9 @@ common::IoResult<void> QuicApplicationCrypto::commit_promotion(QuicPacketProtect
         }
     }
     *previous_read_key_ = std::move(read_key_);
-    read_key_ = std::move(next_read_key_);
+    read_key_ = std::move(new_read_key);
+    next_read_key_ = nullptr;
+    next_read_secret_ready_ = false;
 
     write_key_ = std::move(new_write_key);
     OPENSSL_cleanse(write_secret_.data(), write_secret_.size());
@@ -302,6 +315,19 @@ void QuicApplicationCrypto::set_read_secret(const std::uint8_t *secret, std::siz
         std::memcpy(read_secret_.data(), secret, secret_len);
     }
     read_secret_len_ = static_cast<std::uint8_t>(secret_len);
+    next_read_secret_ready_ = false;
+    next_read_key_ = nullptr;
+}
+
+void QuicApplicationCrypto::set_next_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
+    FIBER_ASSERT(secret != nullptr && secret_len <= kQuicMaxSecretLength);
+    OPENSSL_cleanse(read_secret_.data(), read_secret_.size());
+    if (secret_len != 0) {
+        std::memcpy(read_secret_.data(), secret, secret_len);
+    }
+    read_secret_len_ = static_cast<std::uint8_t>(secret_len);
+    next_read_secret_ready_ = secret_len != 0;
+    next_read_key_ = nullptr;
 }
 
 void QuicApplicationCrypto::set_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept {
@@ -322,7 +348,9 @@ QuicPacketProtectionKeyView QuicApplicationCrypto::write() noexcept {
 }
 
 QuicPacketProtectionKeyView QuicApplicationCrypto::next_read() noexcept {
-    return {.packet = &next_read_key_, .header = &read_header_};
+    return next_read_key_ != nullptr
+                   ? QuicPacketProtectionKeyView{.packet = next_read_key_.get(), .header = &read_header_}
+                   : QuicPacketProtectionKeyView{};
 }
 
 QuicPacketProtectionKeyView QuicApplicationCrypto::previous_read() noexcept {
@@ -536,15 +564,12 @@ QuicConnection::~QuicConnection() {
         cancel_all_timers_quiesced();
     }
     FIBER_ASSERT(!loss_timer_entry_.is_in_heap());
-    FIBER_ASSERT(!key_update_discard_timer_entry_.is_in_heap());
-    FIBER_ASSERT(!idle_timer_entry_.is_in_heap());
-    FIBER_ASSERT(!close_timer_entry_.is_in_heap());
-    FIBER_ASSERT(!keepalive_timer_entry_.is_in_heap());
+    FIBER_ASSERT(!lifecycle_timer_entry_.is_in_heap());
     FIBER_ASSERT(!ack_timer_entry_.is_in_heap());
     FIBER_ASSERT(!pacing_timer_entry_.is_in_heap());
     FIBER_ASSERT(!path_manager_.validation_timer_armed());
     for (const QuicRemoteConnectionIdSlot &slot: remote_cids_) {
-        FIBER_ASSERT(!slot.reset_token_index.linked);
+        FIBER_ASSERT(!slot.reset_token_index.hook.linked());
     }
     FIBER_ASSERT(!closed_.has_waiters());
 #if FIBER_ENABLE_QLOG
@@ -1091,11 +1116,8 @@ void QuicConnection::enter_graceful_closing(QuicCloseInfo info, std::chrono::mil
 
     const std::chrono::milliseconds delay = grace.count() > 0 ? grace : graceful_shutdown_grace_;
     if (delay.count() > 0 && active_timer_loop() != nullptr) {
-        if (close_timer_entry_.is_in_heap()) {
-            loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
-        }
-        loop_.post_at<QuicConnection, &QuicConnection::close_timer_entry_, &QuicConnection::on_close_timer>(
-                loop_.now() + delay, *this);
+        close_deadline_ = loop_.now() + delay;
+        sync_lifecycle_timer();
     }
     dispatch_state_change();
 }
@@ -1116,9 +1138,7 @@ void QuicConnection::enter_closing(QuicCloseInfo info, bool immediate) noexcept 
         return;
     }
 
-    if (active_timer_loop() != nullptr && close_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
-    }
+    close_deadline_ = {};
     cancel_ack_timer();
 
     close_info_ = info;
@@ -1150,9 +1170,7 @@ void QuicConnection::enter_draining(QuicCloseInfo info) noexcept {
     if (state_ == QuicConnectionState::Closed || state_ == QuicConnectionState::Draining) {
         return;
     }
-    if (active_timer_loop() != nullptr && close_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
-    }
+    close_deadline_ = {};
     cancel_ack_timer();
 
     close_info_ = info;
@@ -1284,44 +1302,50 @@ void QuicConnection::arm_idle_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (idle_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::idle_timer_entry_>(*this);
-    }
-
     const std::chrono::milliseconds timeout = effective_idle_timeout();
     if (timeout.count() <= 0 || state_ == QuicConnectionState::Closed) {
+        if (idle_deadline_ != std::chrono::steady_clock::time_point{}) {
+            idle_deadline_ = {};
+            sync_lifecycle_timer();
+        }
         return;
     }
 
-    loop_.post_at<QuicConnection, &QuicConnection::idle_timer_entry_, &QuicConnection::on_idle_timer>(
-            loop_.now() + timeout, *this);
+    idle_deadline_ = loop_.now() + timeout;
+    // Lazy re-arm: avoid touching the timer heap on every packet when the
+    // deadline moves forward; on_lifecycle_timer re-arms if activity moved it.
+    if (!lifecycle_timer_entry_.is_in_heap() || idle_deadline_ < lifecycle_armed_deadline_) {
+        sync_lifecycle_timer();
+    }
 }
 
 void QuicConnection::cancel_idle_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (idle_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::idle_timer_entry_>(*this);
-    }
     idle_send_timer_set_ = false;
+    if (idle_deadline_ != std::chrono::steady_clock::time_point{}) {
+        idle_deadline_ = {};
+        sync_lifecycle_timer();
+    }
 }
 
 void QuicConnection::arm_close_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (close_timer_entry_.is_in_heap()) {
+    if (close_deadline_ != std::chrono::steady_clock::time_point{}) {
         return;
     }
     if (state_ == QuicConnectionState::Closed) {
         return;
     }
 
-    cancel_idle_timer();
+    idle_deadline_ = {};
+    idle_send_timer_set_ = false;
+    keepalive_deadline_ = {};
+    app_crypto_.epoch().previous_discard_deadline = {};
     cancel_loss_detection_timer();
-    cancel_key_update_discard_timer();
-    cancel_keepalive_timer();
     cancel_pacing_timer();
     path_manager_.cancel_validation_timer();
 
@@ -1331,33 +1355,28 @@ void QuicConnection::arm_close_timer() noexcept {
         pto = QuicTime{1};
     }
 
-    loop_.post_at<QuicConnection, &QuicConnection::close_timer_entry_, &QuicConnection::on_close_timer>(
-            loop_.now() + pto * 3, *this);
+    close_deadline_ = loop_.now() + pto * 3;
+    sync_lifecycle_timer();
 }
 
 void QuicConnection::arm_close_timer_immediate() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    // Fast-close path: cancel any existing close timer and schedule one for "now"
-    // so on_close_timer fires on the next event-loop iteration, after this turn's
-    // pending sends have flushed. Mirrors nginx's rc == NGX_ERROR path.
-    if (close_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
-    }
     if (state_ == QuicConnectionState::Closed) {
         return;
     }
 
-    cancel_idle_timer();
+    idle_deadline_ = {};
+    idle_send_timer_set_ = false;
+    keepalive_deadline_ = {};
+    app_crypto_.epoch().previous_discard_deadline = {};
     cancel_loss_detection_timer();
-    cancel_key_update_discard_timer();
-    cancel_keepalive_timer();
     cancel_pacing_timer();
     path_manager_.cancel_validation_timer();
 
-    loop_.post_at<QuicConnection, &QuicConnection::close_timer_entry_, &QuicConnection::on_close_timer>(loop_.now(),
-                                                                                                        *this);
+    close_deadline_ = loop_.now();
+    sync_lifecycle_timer();
 }
 
 common::IoResult<void> QuicConnection::prepare_application_packet_encryption() noexcept {
@@ -1393,7 +1412,7 @@ common::IoResult<void> QuicConnection::prepare_application_packet_encryption() n
         epoch.next_update_not_before = {};
         epoch.current_write_acked = false;
         epoch.pending_key_update = false;
-        auto derived = quic_derive_next_read_key(app_crypto_, version_spec());
+        auto derived = quic_advance_next_read_secret(app_crypto_, version_spec());
         if (!derived) {
             close(QuicErrorCode::InternalError);
             return std::unexpected(derived.error());
@@ -1474,7 +1493,7 @@ common::IoResult<void> QuicConnection::apply_peer_key_update(std::uint64_t packe
     epoch.previous_discard_deadline = {};
     epoch.next_update_not_before = {};
     epoch.current_write_acked = false;
-    auto derived = quic_derive_next_read_key(app_crypto_, version_spec());
+    auto derived = quic_advance_next_read_secret(app_crypto_, version_spec());
     if (!derived) {
         close(QuicErrorCode::InternalError);
         return std::unexpected(derived.error());
@@ -1523,8 +1542,9 @@ void QuicConnection::cancel_close_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (close_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
+    if (close_deadline_ != std::chrono::steady_clock::time_point{}) {
+        close_deadline_ = {};
+        sync_lifecycle_timer();
     }
 }
 
@@ -1557,28 +1577,36 @@ void QuicConnection::arm_keepalive_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (keepalive_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::keepalive_timer_entry_>(*this);
-    }
     if (state_ != QuicConnectionState::Established || !app_crypto_.write_ready()) {
+        if (keepalive_deadline_ != std::chrono::steady_clock::time_point{}) {
+            keepalive_deadline_ = {};
+            sync_lifecycle_timer();
+        }
         return;
     }
 
     const std::chrono::milliseconds delay = keepalive_delay();
     if (delay.count() <= 0) {
+        if (keepalive_deadline_ != std::chrono::steady_clock::time_point{}) {
+            keepalive_deadline_ = {};
+            sync_lifecycle_timer();
+        }
         return;
     }
 
-    loop_.post_at<QuicConnection, &QuicConnection::keepalive_timer_entry_, &QuicConnection::on_keepalive_timer>(
-            loop_.now() + delay, *this);
+    keepalive_deadline_ = loop_.now() + delay;
+    if (!lifecycle_timer_entry_.is_in_heap() || keepalive_deadline_ < lifecycle_armed_deadline_) {
+        sync_lifecycle_timer();
+    }
 }
 
 void QuicConnection::cancel_keepalive_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (keepalive_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::keepalive_timer_entry_>(*this);
+    if (keepalive_deadline_ != std::chrono::steady_clock::time_point{}) {
+        keepalive_deadline_ = {};
+        sync_lifecycle_timer();
     }
 }
 
@@ -1651,28 +1679,35 @@ void QuicConnection::arm_loss_detection_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
+    if (closing()) {
+        cancel_loss_detection_timer();
+        return;
+    }
+
+    const auto loop_now = loop_.now();
+    const QuicTime now = quic_time_ms(loop_now);
+    const QuicLossDetectionTimer timer = quic_loss_detection_timer(*this, now, pto_count_);
+    if (timer.mode == QuicLossTimerMode::None) {
+        cancel_loss_detection_timer();
+        return;
+    }
+
+    const auto deadline = loop_now + timer.delay;
+    if (loss_timer_entry_.is_in_heap() && loss_timer_mode_ == timer.mode && loss_armed_deadline_ == deadline) {
+        return;
+    }
     if (loss_timer_entry_.is_in_heap()) {
         loop_.cancel<QuicConnection, &QuicConnection::loss_timer_entry_>(*this);
     }
 
-    if (closing()) {
-        loss_timer_mode_ = QuicLossTimerMode::None;
-        return;
-    }
-
-    const QuicTime now = quic_time_ms(loop_.now());
-    const QuicLossDetectionTimer timer = quic_loss_detection_timer(*this, now, pto_count_);
     loss_timer_mode_ = timer.mode;
-    if (timer.mode == QuicLossTimerMode::None) {
-        return;
-    }
-
+    loss_armed_deadline_ = deadline;
     loop_.post_at<QuicConnection, &QuicConnection::loss_timer_entry_, &QuicConnection::on_loss_detection_timer>(
-            loop_.now() + timer.delay, *this);
+            deadline, *this);
 #if FIBER_ENABLE_QLOG
     if (qlog_ != nullptr) {
         qlog_->set_last_loss_timer_level(timer.level);
-        (void) qlog_->emit_loss_timer_updated(loop_.now(), QuicQlogLossTimerEvent::Set, timer.mode, timer.level,
+        (void) qlog_->emit_loss_timer_updated(loop_now, QuicQlogLossTimerEvent::Set, timer.mode, timer.level,
                                               timer.delay);
     }
 #endif
@@ -1693,6 +1728,7 @@ void QuicConnection::cancel_loss_detection_timer() noexcept {
     }
 #endif
     loss_timer_mode_ = QuicLossTimerMode::None;
+    loss_armed_deadline_ = {};
 #if FIBER_ENABLE_QLOG
     if (was_armed && qlog_ != nullptr) {
         (void) qlog_->emit_loss_timer_updated(loop_.now(), QuicQlogLossTimerEvent::Cancelled, QuicLossTimerMode::None,
@@ -1701,15 +1737,73 @@ void QuicConnection::cancel_loss_detection_timer() noexcept {
 #endif
 }
 
+void QuicConnection::sync_lifecycle_timer() noexcept {
+    if (active_timer_loop() == nullptr) {
+        return;
+    }
+    constexpr std::chrono::steady_clock::time_point kUnset{};
+    if (state_ == QuicConnectionState::Closed) {
+        if (lifecycle_timer_entry_.is_in_heap()) {
+            loop_.cancel<QuicConnection, &QuicConnection::lifecycle_timer_entry_>(*this);
+        }
+        lifecycle_armed_deadline_ = kUnset;
+        return;
+    }
+
+    std::chrono::steady_clock::time_point earliest = kUnset;
+    auto consider = [&](std::chrono::steady_clock::time_point candidate) noexcept {
+        if (candidate == kUnset) {
+            return;
+        }
+        if (earliest == kUnset || candidate < earliest) {
+            earliest = candidate;
+        }
+    };
+    consider(close_deadline_);
+    consider(app_crypto_.epoch().previous_discard_deadline);
+    consider(idle_deadline_);
+    consider(keepalive_deadline_);
+
+    if (earliest == kUnset) {
+        if (lifecycle_timer_entry_.is_in_heap()) {
+            loop_.cancel<QuicConnection, &QuicConnection::lifecycle_timer_entry_>(*this);
+        }
+        lifecycle_armed_deadline_ = kUnset;
+        return;
+    }
+
+    if (lifecycle_timer_entry_.is_in_heap() && earliest == lifecycle_armed_deadline_) {
+        return;
+    }
+    if (lifecycle_timer_entry_.is_in_heap()) {
+        loop_.cancel<QuicConnection, &QuicConnection::lifecycle_timer_entry_>(*this);
+    }
+    lifecycle_armed_deadline_ = earliest;
+    loop_.post_at<QuicConnection, &QuicConnection::lifecycle_timer_entry_, &QuicConnection::on_lifecycle_timer>(
+            earliest, *this);
+}
+
+void QuicConnection::cancel_lifecycle_timer() noexcept {
+    if (active_timer_loop() == nullptr) {
+        return;
+    }
+    if (lifecycle_timer_entry_.is_in_heap()) {
+        loop_.cancel<QuicConnection, &QuicConnection::lifecycle_timer_entry_>(*this);
+    }
+    lifecycle_armed_deadline_ = {};
+    idle_deadline_ = {};
+    keepalive_deadline_ = {};
+    close_deadline_ = {};
+    app_crypto_.epoch().previous_discard_deadline = {};
+    idle_send_timer_set_ = false;
+}
 
 void QuicConnection::arm_key_update_discard_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (key_update_discard_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::key_update_discard_timer_entry_>(*this);
-    }
     if (closing() || !app_crypto_.previous_keys_ready()) {
+        cancel_key_update_discard_timer();
         return;
     }
     // RFC 9001 §6.5: retain old keys for at least three times the PTO so that
@@ -1718,18 +1812,17 @@ void QuicConnection::arm_key_update_discard_timer() noexcept {
                                   true, state_ == QuicConnectionState::Established);
     const QuicTime delay = pto * 3;
     app_crypto_.epoch().previous_discard_deadline = loop_.now() + delay;
-    loop_.post_at<QuicConnection, &QuicConnection::key_update_discard_timer_entry_,
-                  &QuicConnection::on_key_update_discard_timer>(app_crypto_.epoch().previous_discard_deadline, *this);
+    sync_lifecycle_timer();
 }
 
 void QuicConnection::cancel_key_update_discard_timer() noexcept {
     if (active_timer_loop() == nullptr) {
         return;
     }
-    if (key_update_discard_timer_entry_.is_in_heap()) {
-        loop_.cancel<QuicConnection, &QuicConnection::key_update_discard_timer_entry_>(*this);
+    if (app_crypto_.epoch().previous_discard_deadline != std::chrono::steady_clock::time_point{}) {
+        app_crypto_.epoch().previous_discard_deadline = {};
+        sync_lifecycle_timer();
     }
-    app_crypto_.epoch().previous_discard_deadline = {};
 }
 
 void QuicConnection::cancel_all_timers() noexcept {
@@ -1737,10 +1830,7 @@ void QuicConnection::cancel_all_timers() noexcept {
         return;
     }
     cancel_loss_detection_timer();
-    cancel_key_update_discard_timer();
-    cancel_idle_timer();
-    cancel_close_timer();
-    cancel_keepalive_timer();
+    cancel_lifecycle_timer();
     cancel_ack_timer();
     cancel_pacing_timer();
     path_manager_.cancel_validation_timer();
@@ -1749,15 +1839,75 @@ void QuicConnection::cancel_all_timers() noexcept {
 void QuicConnection::cancel_all_timers_quiesced() noexcept {
     FIBER_ASSERT(loop_.group() != nullptr && !loop_.group()->running());
     loop_.cancel_quiesced<QuicConnection, &QuicConnection::loss_timer_entry_>(*this);
-    loop_.cancel_quiesced<QuicConnection, &QuicConnection::key_update_discard_timer_entry_>(*this);
-    loop_.cancel_quiesced<QuicConnection, &QuicConnection::idle_timer_entry_>(*this);
-    loop_.cancel_quiesced<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
-    loop_.cancel_quiesced<QuicConnection, &QuicConnection::keepalive_timer_entry_>(*this);
+    loop_.cancel_quiesced<QuicConnection, &QuicConnection::lifecycle_timer_entry_>(*this);
     loop_.cancel_quiesced<QuicConnection, &QuicConnection::ack_timer_entry_>(*this);
     loop_.cancel_quiesced<QuicConnection, &QuicConnection::pacing_timer_entry_>(*this);
     path_manager_.cancel_validation_timer_quiesced();
     loss_timer_mode_ = QuicLossTimerMode::None;
+    loss_armed_deadline_ = {};
+    lifecycle_armed_deadline_ = {};
+    idle_deadline_ = {};
+    keepalive_deadline_ = {};
+    close_deadline_ = {};
+    app_crypto_.epoch().previous_discard_deadline = {};
     idle_send_timer_set_ = false;
+}
+
+void QuicConnection::on_lifecycle_timer(QuicConnection *connection) noexcept {
+    if (connection == nullptr || connection->state_ == QuicConnectionState::Closed) {
+        return;
+    }
+    FIBER_ASSERT(connection->loop_.in_loop());
+    if (!connection->loop_.in_loop()) {
+        return;
+    }
+
+    constexpr std::chrono::steady_clock::time_point kUnset{};
+    connection->lifecycle_armed_deadline_ = kUnset;
+    const auto now = connection->loop_.now();
+
+    Lease pin = connection->lease();
+
+    if (connection->close_deadline_ != kUnset && now >= connection->close_deadline_) {
+        connection->close_deadline_ = kUnset;
+        switch (connection->state_) {
+            case QuicConnectionState::GracefulClosing:
+                connection->enter_closing(connection->close_info_);
+                break;
+            case QuicConnectionState::Closing:
+            case QuicConnectionState::Draining:
+                connection->enter_closed();
+                return;
+            default:
+                break;
+        }
+        if (connection->state_ == QuicConnectionState::Closed) {
+            return;
+        }
+    }
+
+    if (connection->app_crypto_.epoch().previous_discard_deadline != kUnset &&
+        now >= connection->app_crypto_.epoch().previous_discard_deadline) {
+        on_key_update_discard_timer(connection);
+    }
+
+    if (!connection->terminal_closing() && connection->idle_deadline_ != kUnset && now >= connection->idle_deadline_) {
+        connection->idle_deadline_ = kUnset;
+        connection->idle_send_timer_set_ = false;
+        on_idle_timer(connection);
+        return;
+    }
+
+    if (connection->state_ == QuicConnectionState::Established && connection->keepalive_deadline_ != kUnset &&
+        now >= connection->keepalive_deadline_) {
+        connection->keepalive_deadline_ = kUnset;
+        on_keepalive_timer(connection);
+        if (connection->state_ == QuicConnectionState::Closed) {
+            return;
+        }
+    }
+
+    connection->sync_lifecycle_timer();
 }
 
 void QuicConnection::on_key_update_discard_timer(QuicConnection *connection) noexcept {
@@ -1839,28 +1989,6 @@ void QuicConnection::on_idle_timer(QuicConnection *connection) noexcept {
     connection->enter_closed();
 }
 
-void QuicConnection::on_close_timer(QuicConnection *connection) noexcept {
-    if (connection == nullptr || connection->state_ == QuicConnectionState::Closed) {
-        return;
-    }
-    FIBER_ASSERT(connection->loop_.in_loop());
-    if (!connection->loop_.in_loop()) {
-        return;
-    }
-
-    switch (connection->state_) {
-        case QuicConnectionState::GracefulClosing:
-            connection->enter_closing(connection->close_info_);
-            return;
-        case QuicConnectionState::Closing:
-        case QuicConnectionState::Draining:
-            connection->enter_closed();
-            return;
-        default:
-            return;
-    }
-}
-
 void QuicConnection::on_keepalive_timer(QuicConnection *connection) noexcept {
     if (connection == nullptr || connection->state_ != QuicConnectionState::Established ||
         !connection->app_crypto_.write_ready()) {
@@ -1892,6 +2020,7 @@ void QuicConnection::on_loss_detection_timer(QuicConnection *connection) noexcep
         return;
     }
     FIBER_ASSERT(connection->loop_.in_loop());
+    connection->loss_armed_deadline_ = {};
     if (!connection->loop_.in_loop()) {
         connection->loss_timer_mode_ = QuicLossTimerMode::None;
         return;
@@ -3585,7 +3714,7 @@ common::IoResult<bool> QuicConnection::retire_remote_connection_id(QuicRemoteCon
 
     const std::uint64_t seq = slot.sequence_number;
     endpoint_.unregister_stateless_reset_token(slot);
-    slot = QuicRemoteConnectionIdSlot{};
+    slot.reset();
 #if FIBER_ENABLE_QLOG
     if (qlog_ != nullptr) {
         if (rotated_to != nullptr) {

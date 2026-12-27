@@ -277,15 +277,14 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
             }
             discard_packet_number_space(conn, QuicEncryptionLevel::Handshake);
         }
-        // RFC 9001 §9.5 / nginx ngx_event_quic_ssl.c — pre-derive the next
-        // generation application read key so the connection can immediately
-        // authenticate a peer-initiated key update without deriving on the fly
-        // (which would also leak a timing side channel). Write keys rotate on
-        // demand during promotion.
+        // RFC 9001 §6.5 — advance the read secret in place for forward secrecy
+        // without eagerly allocating the 592 B next-epoch AEAD context; RX
+        // materializes and caches next_read_key_ lazily on the first flipped
+        // key_phase packet, and TX rotates on demand during promotion.
         if (conn.app_crypto().read_ready() && conn.app_crypto().write_ready()) {
-            auto derived = quic_derive_next_read_key(conn.app_crypto(), conn.version_spec());
-            if (!derived) {
-                return std::unexpected(derived.error());
+            auto advanced = quic_advance_next_read_secret(conn.app_crypto(), conn.version_spec());
+            if (!advanced) {
+                return std::unexpected(advanced.error());
             }
         }
         if (conn.role() == QuicConnectionRole::Server) {
@@ -462,6 +461,7 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                 if (!acked) {
                     return std::unexpected(acked.error());
                 }
+                result.processed_ack = true;
                 result.send_output = result.send_output || acked->unblocked || acked->lost_frames || acked->force_send;
                 break;
             }
@@ -1170,6 +1170,7 @@ quic_process_datagram(QuicConnection &conn, const QuicReceivedDatagram &datagram
         aggregate.rebound = aggregate.rebound || processed->rebound;
         aggregate.handshake_confirmed = aggregate.handshake_confirmed || processed->handshake_confirmed;
         aggregate.path_validated = aggregate.path_validated || processed->path_validated;
+        aggregate.processed_ack = aggregate.processed_ack || processed->processed_ack;
         if (processed->validated_path != nullptr) {
             aggregate.validated_path = processed->validated_path;
             aggregate.validated_path_seqnum = processed->validated_path_seqnum;

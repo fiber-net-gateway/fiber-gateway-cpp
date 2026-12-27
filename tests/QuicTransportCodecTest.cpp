@@ -213,19 +213,17 @@ std::vector<std::uint8_t> long_header_with(std::uint8_t first_byte, std::uint32_
 
 } // namespace
 
-TEST(QuicTransportCodecTest, ParsedShortHeaderCidHasCachedHash) {
+TEST(QuicTransportCodecTest, ParsedShortHeaderCidMatchesWireBytes) {
     const std::array<std::uint8_t, 6> datagram{fiber::quic::kPacketFlagFixed, 1, 2, 3, 4, 0x7a};
     const auto expected = cid_from({1, 2, 3, 4});
     auto packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 4);
     ASSERT_TRUE(packet.has_value());
-    EXPECT_EQ(packet->dcid.size(), expected.size());
-    EXPECT_EQ(std::memcmp(packet->dcid.data(), expected.data(), expected.size()), 0);
-    EXPECT_EQ(packet->dcid.hash(), expected.hash());
+    EXPECT_EQ(packet->dcid, expected);
     EXPECT_EQ(packet->protected_pn, datagram.data() + 5);
     EXPECT_EQ(packet->ciphertext_len, 1U);
 }
 
-TEST(QuicTransportCodecTest, ParsedLongHeaderCidsHaveCachedHashes) {
+TEST(QuicTransportCodecTest, ParsedLongHeaderCidsMatchWireBytes) {
     const auto datagram = long_header_with(fiber::quic::kPacketFlagLong | fiber::quic::kPacketFlagFixed |
                                                    fiber::quic::kLongPacketTypeHandshake,
                                            fiber::quic::kQuicVersion1, {0x05, 0, 0, 0, 0, 0});
@@ -233,10 +231,8 @@ TEST(QuicTransportCodecTest, ParsedLongHeaderCidsHaveCachedHashes) {
     const auto scid = cid_from({0x11, 0x22});
     auto packet = fiber::quic::quic_parse_packet_header(datagram.data(), datagram.size(), 0);
     ASSERT_TRUE(packet.has_value());
-    EXPECT_EQ(packet->dcid.size(), dcid.size());
-    EXPECT_EQ(std::memcmp(packet->dcid.data(), dcid.data(), dcid.size()), 0);
-    EXPECT_EQ(packet->dcid.hash(), dcid.hash());
-    EXPECT_EQ(packet->scid.hash(), scid.hash());
+    EXPECT_EQ(packet->dcid, dcid);
+    EXPECT_EQ(packet->scid, scid);
     EXPECT_EQ(packet->packet_len, datagram.size());
 }
 

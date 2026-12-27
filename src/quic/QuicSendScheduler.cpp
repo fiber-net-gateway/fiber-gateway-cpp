@@ -397,16 +397,19 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             FIBER_ASSERT(sent_count <= datagram_count);
         }
 
+        bool sent_ack_eliciting = false;
         for (std::size_t i = 0; i < sent_count; ++i) {
             if (datagrams_[i].pacing_controlled) {
                 quic_pacer_on_datagram_sent(connection.pacer_, datagrams_[i].length);
             }
-            endpoint_.commit_send_datagram(connection, datagrams_[i]);
+            if (endpoint_.commit_send_datagram(connection, datagrams_[i])) {
+                sent_ack_eliciting = true;
+            }
         }
         for (std::size_t i = datagram_count; i > sent_count; --i) {
             endpoint_.rollback_send_datagram(connection, datagrams_[i - 1]);
         }
-        endpoint_.finish_send_batch(connection);
+        endpoint_.finish_send_batch(connection, sent_ack_eliciting, sent_count != 0);
         result.packets_sent += datagram_packet_count(datagrams_.data(), sent_count);
 
         if (send_error != common::IoErr::None) {
