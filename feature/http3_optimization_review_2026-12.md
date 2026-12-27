@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1–1.6 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1–1.7 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -48,7 +48,7 @@
 | --- | --- | --- |
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
 | **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；~~服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头~~**[已修复，`6935eece`]** |
-| **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
+| **P0** | 超时 / 异常安全 | ~~`ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时~~**[已修复，`7c8fbf4c`]**；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
 | **P2** | CPU 深度优化 | `ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB |
@@ -196,11 +196,15 @@
 
 ---
 
-### 1.7 读写循环 `timeout` 未换算为总截止时间（deadline），慢速对端可无限绕过超时
+### 1.7 读写循环 `timeout` 未换算为总截止时间（deadline），慢速对端可无限绕过超时 —— **[已修复，commit `7c8fbf4c`]**
 - **类别**：正确性 / 安全（Slowloris 超时绕过）
 - **位置**：
-  - `src/http/ClientHttp3Request.cpp:868, 915, 1194, 1213, 1226, 1255, 1307, 1317, 1338, 1363, 1383`
-  - `src/http/ServerHttp3Request.cpp:1473, 1554, 1612`
+  - `src/http/ClientHttp3Request.h:83-86`、`src/http/ClientHttp3Request.cpp:54-75, 845-935, 1185-1410`
+  - `src/http/ServerHttp3Request.h:96-97`、`src/http/ServerHttp3Request.cpp:1505-1840`
+- **修复与验证**：
+  - `ClientHttp3Request::read_header()` 与 `read_body()` 在入口处计算一次 `TimePoint deadline = deadline_after(timeout)`，所有 `read_more_input()` 统一传递 `remaining_timeout(deadline)`，`parse_header_block()` 与 `skip_frame_payload()` 签名改为透传 `TimePoint deadline`；同时 `ClientHttp3Request` 的 `deadline_after()`/`remaining_timeout()` 补齐 `TimePoint::max()` 溢出保护与 `ceil<milliseconds>` 取整（与 `ServerHttp3Request` 对齐）；
+  - `ServerHttp3Request::send_header()`、`write_all()`、`write()`（`IoBufChain` 与 `const uint8_t *` 两重载）及 `write_data_frame_header()` 统一在入口计算总 `deadline` 并在循环与帧头+载荷阶段共享 `remaining_timeout(deadline)`。
+  - 已在 `tests/Http3ClientConnectionTest.cpp` 与 `tests/Http3ServerConnectionTest.cpp` 新增 4 项回归用例：`ReadHeaderDeadlineCapsSlowTrickledInput`、`ReadBodyDeadlineCapsSlowTrickledInput`、`ServerSendHeaderDeadlineCapsSlowFlowControl`、`ServerWriteAllDeadlineCapsSlowFlowControl`（修复前 200 ms 超时均被拖长至 ~560 ms，修复后均在 ~200 ms 精准超时）。
 - **问题分析**：
   - `ClientHttp3Request.cpp:54-71` 虽然定义了 `deadline_after()` 与 `remaining_timeout()` 并在写路径中使用，但 **`read_header()`、`read_body()`、`parse_header_block()`、`skip_frame_payload()` 全部漏用了 deadline**，每轮循环均把原始 `timeout` 原样传给 `read_more_input(timeout)`。
   - `ServerHttp3Request.cpp` 在 `send_header()`（L1473）、`write_all()`（L1554）和 `write_data_frame_header()`（L1612）中同样在 `while` 循环里反复传原始 `timeout`。
