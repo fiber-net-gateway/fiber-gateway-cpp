@@ -1317,7 +1317,22 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                 if (response_content_length_seen_ && response_body_received_ > expected_content_length_) {
                     co_return std::unexpected(fail_response(Http3ErrorCode::MessageError));
                 }
-                if (out.readable_bytes() == max_bytes) {
+                // take_prefix transfers the QUIC FIN only when this read consumed all buffered input.
+                // It completes the HTTP body with this DATA chunk only when the DATA frame also ended.
+                if (out.complete()) {
+                    if (frame_payload_remaining_ != 0) {
+                        co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
+                    }
+                    auto finished = finish_response();
+                    if (!finished) {
+                        co_return std::unexpected(finished.error());
+                    }
+                    co_return out;
+                }
+                if (frame_payload_remaining_ == 0) {
+                    recv_state_ = RecvState::FrameHeader;
+                }
+                if (out.readable_bytes() != 0) {
                     co_return out;
                 }
             }

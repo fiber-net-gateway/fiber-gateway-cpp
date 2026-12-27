@@ -346,6 +346,147 @@ TEST(Http3ClientConnectionTest, CompletedResponseSurvivesUploadTimeout) {
     });
 }
 
+TEST(Http3ClientConnectionTest, ReadBodyReturnsStreamingChunkBeforeMaxBytesOrFin) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/stream",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto part1 = headers_frame({{":status", "200"}});
+        append_frame(part1, data_frame("event-1\n"));
+        std::uint64_t offset = 0;
+        feed_stream(h3.quic(), exchange.stream_id(), part1, false, offset);
+        offset += part1.size();
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (!head || *head == nullptr) {
+            co_return;
+        }
+        EXPECT_EQ((*head)->status_code, 200);
+
+        auto chunk1 = co_await exchange.read_body(static_cast<std::size_t>(64 * 1024), 100ms);
+        EXPECT_TRUE(chunk1);
+        if (!chunk1) {
+            co_return;
+        }
+        EXPECT_FALSE(chunk1->complete());
+        auto bytes1 = chain_to_bytes(std::move(*chunk1));
+        EXPECT_EQ(std::string(bytes1.begin(), bytes1.end()), "event-1\n");
+
+        auto part2 = data_frame("");
+        append_frame(part2, data_frame("event-2\n"));
+        feed_stream(h3.quic(), exchange.stream_id(), part2, false, offset);
+        offset += part2.size();
+
+        auto chunk2 = co_await exchange.read_body(static_cast<std::size_t>(64 * 1024), 100ms);
+        EXPECT_TRUE(chunk2);
+        if (!chunk2) {
+            co_return;
+        }
+        EXPECT_FALSE(chunk2->complete());
+        auto bytes2 = chain_to_bytes(std::move(*chunk2));
+        EXPECT_EQ(std::string(bytes2.begin(), bytes2.end()), "event-2\n");
+
+        auto part3 = data_frame("event-3\n");
+        feed_stream(h3.quic(), exchange.stream_id(), part3, true, offset);
+
+        auto chunk3 = co_await exchange.read_body(static_cast<std::size_t>(64 * 1024), 100ms);
+        EXPECT_TRUE(chunk3);
+        if (!chunk3) {
+            co_return;
+        }
+        EXPECT_TRUE(chunk3->complete());
+        auto bytes3 = chain_to_bytes(std::move(*chunk3));
+        EXPECT_EQ(std::string(bytes3.begin(), bytes3.end()), "event-3\n");
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+}
+
+TEST(Http3ClientConnectionTest, ReadBodyReturnsPartialDataFrameChunkWithoutWaitingForFrameEnd) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/partial-frame",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto full = headers_frame({{":status", "200"}});
+        auto frame = data_frame("hello-streaming-body");
+        // Feed HEADERS + DATA frame header + only the first 5 payload bytes ("hello").
+        const std::size_t first_payload_cut = frame.size() - 15;
+        std::vector<std::uint8_t> part1 = full;
+        part1.insert(part1.end(), frame.begin(), frame.begin() + static_cast<std::ptrdiff_t>(first_payload_cut));
+        std::vector<std::uint8_t> part2(frame.begin() + static_cast<std::ptrdiff_t>(first_payload_cut), frame.end());
+
+        feed_stream(h3.quic(), exchange.stream_id(), part1, false, 0);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (!head || *head == nullptr) {
+            co_return;
+        }
+        EXPECT_EQ((*head)->status_code, 200);
+
+        auto chunk1 = co_await exchange.read_body(static_cast<std::size_t>(64 * 1024), 100ms);
+        EXPECT_TRUE(chunk1);
+        if (!chunk1) {
+            co_return;
+        }
+        EXPECT_FALSE(chunk1->complete());
+        auto bytes1 = chain_to_bytes(std::move(*chunk1));
+        EXPECT_EQ(std::string(bytes1.begin(), bytes1.end()), "hello");
+
+        feed_stream(h3.quic(), exchange.stream_id(), part2, true, part1.size());
+
+        auto chunk2 = co_await exchange.read_body(static_cast<std::size_t>(64 * 1024), 100ms);
+        EXPECT_TRUE(chunk2);
+        if (!chunk2) {
+            co_return;
+        }
+        EXPECT_TRUE(chunk2->complete());
+        auto bytes2 = chain_to_bytes(std::move(*chunk2));
+        EXPECT_EQ(std::string(bytes2.begin(), bytes2.end()), "-streaming-body");
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+}
+
+TEST(Http3ClientConnectionTest, ReadBodyExactMaxBytesFinCompletesResponse) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        EXPECT_TRUE(co_await exchange.send_request_header(upload_head(), true, 1s));
+        feed_bad_gateway(h3, exchange.stream_id());
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (!head || *head == nullptr) {
+            co_return;
+        }
+        EXPECT_EQ((*head)->status_code, 502);
+
+        auto body = co_await exchange.read_body(11, 1s);
+        EXPECT_TRUE(body);
+        if (!body) {
+            co_return;
+        }
+        EXPECT_TRUE(body->complete());
+        auto bytes = chain_to_bytes(std::move(*body));
+        EXPECT_EQ(std::string(bytes.begin(), bytes.end()), "bad gateway");
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+}
+
 } // namespace
 
 TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {
