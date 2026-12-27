@@ -140,9 +140,9 @@ quic::QuicClientCacheKey Http3ClientConnection::cache_key() const noexcept {
     return quic::QuicClientCacheKey{
             .server_name = server_name_,
             .verify_name = verify_name_,
-            .remote_addr = remote_addr_,
             .credential = client_.tls_credential(),
             .trust_store = client_.trust_store(),
+            .remote_addr = remote_addr_,
             .version = quic_.version(),
     };
 }

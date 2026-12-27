@@ -272,16 +272,17 @@ private:
 
     struct QuicStatelessPeerBucket {
         std::uint64_t peer_hash = 0;
+        // 0 is reserved as the unoccupied sentinel.
         std::uint64_t epoch = 0;
         std::array<std::uint16_t, kStatelessResponseKindCount> used{};
-        bool occupied = false;
     };
+    static_assert(sizeof(QuicStatelessPeerBucket) == 24);
 
     struct QuicStatelessRateState {
+        // 0 is reserved as the uninitialized sentinel.
         std::uint64_t global_epoch = 0;
         std::array<std::uint32_t, kStatelessResponseKindCount> global_used{};
         std::array<QuicStatelessPeerBucket, kQuicStatelessPeerBucketCount> peers{};
-        bool global_initialized = false;
     };
 
     struct QuicInitialValidation {
@@ -432,11 +433,12 @@ private:
     std::size_t compatible_version_switch_count_ = 0;
     std::size_t rejected_connection_count_ = 0;
     std::size_t rate_limited_stateless_response_count_ = 0;
-    // Fixed-memory per-kind limiter. The endpoint-wide ceiling remains
-    // effective when an attacker rotates spoofed source addresses; the
-    // direct-mapped peer table adds a tighter per-IP ceiling without allowing
-    // network traffic to drive dynamic allocation.
-    QuicStatelessRateState stateless_rate_{};
+    // Server-only fixed-memory per-kind limiter (allocated at server init, null
+    // on client endpoints). The endpoint-wide ceiling remains effective when an
+    // attacker rotates spoofed source addresses; the direct-mapped peer table
+    // adds a tighter per-IP ceiling without allowing network traffic to drive
+    // dynamic allocation.
+    std::unique_ptr<QuicStatelessRateState> stateless_rate_{};
     event::EventLoop::DeferEntry io_pump_entry_{};
     bool initialized_ = false;
     bool server_admission_enabled_ = false;

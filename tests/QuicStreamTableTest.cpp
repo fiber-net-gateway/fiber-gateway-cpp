@@ -212,3 +212,106 @@ TEST(QuicStreamTableTest, ClearEmptiesTableBeforeDestroyCallbackRuns) {
         EXPECT_TRUE(table.empty());
     });
 }
+
+TEST(QuicStreamTest, CompactLayoutSizes) {
+    static_assert(sizeof(fiber::quic::QuicStreamRecvQueue) == 144);
+    static_assert(sizeof(fiber::quic::QuicStreamSendQueue) == 80);
+    static_assert(sizeof(fiber::quic::QuicStream) == 320);
+}
+
+TEST(QuicStreamTableTest, ShrinksWithHysteresisAndKeepsRemainingStreamsReachable) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamTable table;
+        ASSERT_TRUE(table.init(1));
+
+        constexpr std::size_t kTotal = 100;
+        std::array<fiber::quic::QuicStream *, kTotal> ptrs{};
+        for (std::size_t i = 0; i < kTotal; ++i) {
+            auto lease = make_stream(i * 4U, pool);
+            ptrs[i] = lease.get();
+            ASSERT_TRUE(table.insert(std::move(lease)));
+        }
+        EXPECT_EQ(table.bucket_count(), 256U);
+
+        // Erase down to 33 streams (33 * 8 > 256): hysteresis prevents shrinking yet.
+        for (std::size_t i = 33; i < kTotal; ++i) {
+            auto erased = table.erase(i * 4U);
+            EXPECT_EQ(erased.get(), ptrs[i]);
+        }
+        EXPECT_EQ(table.size(), 33U);
+        EXPECT_EQ(table.bucket_count(), 256U);
+
+        // Erasing one more hits 32 * 8 <= 256 -> shrinks to 128.
+        EXPECT_EQ(table.erase(32ULL * 4ULL).get(), ptrs[32]);
+        EXPECT_EQ(table.size(), 32U);
+        EXPECT_EQ(table.bucket_count(), 128U);
+        for (std::size_t i = 0; i < 32; ++i) {
+            EXPECT_EQ(table.find(i * 4U), ptrs[i]);
+        }
+
+        // Erase remaining streams down to 0 -> shrinks all the way back to kMinBucketCount (8).
+        for (std::size_t i = 0; i < 32; ++i) {
+            EXPECT_EQ(table.erase(i * 4U).get(), ptrs[i]);
+        }
+        EXPECT_TRUE(table.empty());
+        EXPECT_EQ(table.bucket_count(), 8U);
+    });
+}
+
+TEST(QuicStreamTableTest, ForEachSupportsEarlyStopAndEraseIfRemovesSinglePass) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamTable table;
+        ASSERT_TRUE(table.init(4));
+
+        // Insert colliding streams plus additional streams so clusters wrap around.
+        const auto colliding = find_colliding_stream_ids(8U);
+        for (std::uint64_t id: colliding) {
+            ASSERT_TRUE(table.insert(make_stream(id, pool)));
+        }
+        for (std::uint64_t i = 1; i <= 60; ++i) {
+            const std::uint64_t id = 1000000ULL + (i * 4U);
+            ASSERT_TRUE(table.insert(make_stream(id, pool)));
+        }
+        EXPECT_GE(table.bucket_count(), 128U);
+
+        // Early stop on bool-returning callback.
+        std::size_t visited = 0;
+        table.for_each([&](fiber::quic::QuicStream &) noexcept {
+            ++visited;
+            return visited < 5U;
+        });
+        EXPECT_EQ(visited, 5U);
+
+        // Const early stop overload.
+        const auto &const_table = table;
+        std::size_t const_visited = 0;
+        const_table.for_each([&](const fiber::quic::QuicStream &) noexcept {
+            ++const_visited;
+            return const_visited < 3U;
+        });
+        EXPECT_EQ(const_visited, 3U);
+
+        // Single-pass erase_if visits every stream once, erases matching ones, and shrinks once.
+        const std::size_t total_before = table.size();
+        std::size_t predicate_calls = 0;
+        std::size_t erased_count = 0;
+        table.erase_if(
+                [&](const fiber::quic::QuicStream &stream) noexcept {
+                    ++predicate_calls;
+                    return stream.stream_id() >= 1000000ULL || stream.stream_id() == colliding[0] ||
+                           stream.stream_id() == colliding[1];
+                },
+                [&](fiber::quic::QuicStream::Lease lease) noexcept {
+                    ASSERT_TRUE(lease);
+                    ++erased_count;
+                });
+
+        EXPECT_EQ(predicate_calls, total_before);
+        EXPECT_EQ(erased_count, total_before - 1U);
+        EXPECT_EQ(table.size(), 1U);
+        EXPECT_EQ(table.bucket_count(), 8U);
+        EXPECT_NE(table.find(colliding[2]), nullptr);
+        EXPECT_EQ(table.find(colliding[0]), nullptr);
+        EXPECT_EQ(table.find(colliding[1]), nullptr);
+    });
+}

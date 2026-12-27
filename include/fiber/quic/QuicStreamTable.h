@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
+#include "../common/Assert.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -35,19 +37,79 @@ public:
 
     template<typename Fn>
     void for_each(Fn &&fn) noexcept {
-        for (std::size_t i = 0; i < bucket_count_; ++i) {
+        std::size_t remaining = size_;
+        for (std::size_t i = 0; i < bucket_count_ && remaining > 0; ++i) {
             if (buckets_[i].stream) {
-                fn(*buckets_[i].stream);
+                --remaining;
+                if constexpr (std::is_convertible_v<std::invoke_result_t<Fn &, QuicStream &>, bool>) {
+                    if (!fn(*buckets_[i].stream)) {
+                        break;
+                    }
+                } else {
+                    fn(*buckets_[i].stream);
+                }
             }
         }
     }
 
     template<typename Fn>
     void for_each(Fn &&fn) const noexcept {
-        for (std::size_t i = 0; i < bucket_count_; ++i) {
+        std::size_t remaining = size_;
+        for (std::size_t i = 0; i < bucket_count_ && remaining > 0; ++i) {
             if (buckets_[i].stream) {
-                fn(*buckets_[i].stream);
+                --remaining;
+                if constexpr (std::is_convertible_v<std::invoke_result_t<Fn &, const QuicStream &>, bool>) {
+                    if (!fn(*buckets_[i].stream)) {
+                        break;
+                    }
+                } else {
+                    fn(*buckets_[i].stream);
+                }
             }
+        }
+    }
+
+    // Single-pass filtered erase. `on_erased` receives ownership of each removed
+    // stream after the table invariants are restored, and must not insert into,
+    // erase from, or clear this table. Shrinks once at the end if warranted.
+    template<typename Pred, typename OnErased>
+    void erase_if(Pred &&pred, OnErased &&on_erased) noexcept {
+        if (size_ == 0 || bucket_count_ == 0) {
+            return;
+        }
+        std::size_t start = 0;
+        while (start < bucket_count_ && buckets_[start].stream != nullptr) {
+            ++start;
+        }
+        FIBER_ASSERT(start < bucket_count_);
+
+        const std::size_t m = mask();
+        const Bucket *expected_buckets = buckets_.get();
+        (void) expected_buckets;
+        std::size_t remaining = size_;
+        bool erased_any = false;
+        for (std::size_t step = 0; step < bucket_count_ && remaining > 0;) {
+            const std::size_t idx = (start + 1U + step) & m;
+            QuicStream *stream = buckets_[idx].stream;
+            if (stream == nullptr) {
+                ++step;
+                continue;
+            }
+            --remaining;
+            if (!pred(*stream)) {
+                ++step;
+                continue;
+            }
+            erase_at_no_shrink(idx);
+            erased_any = true;
+            on_erased(QuicStream::Lease::adopt(stream));
+            FIBER_ASSERT(buckets_.get() == expected_buckets);
+            if (buckets_[idx].stream == nullptr) {
+                ++step;
+            }
+        }
+        if (erased_any) {
+            maybe_shrink();
         }
     }
 
@@ -68,7 +130,9 @@ private:
     [[nodiscard]] bool rehash(std::size_t new_bucket_count) noexcept;
     [[nodiscard]] static std::size_t find_insert_slot(const Bucket *buckets, std::size_t bucket_count,
                                                       std::uint64_t stream_id) noexcept;
+    void erase_at_no_shrink(std::size_t index) noexcept;
     void erase_at(std::size_t index) noexcept;
+    void maybe_shrink() noexcept;
 
     std::unique_ptr<Bucket[]> buckets_{};
     std::size_t bucket_count_ = 0;

@@ -94,7 +94,7 @@ bool QuicStreamRecvQueue::ReadAwaiter::should_resume() const noexcept {
 QuicStreamRecvQueue::QuicStreamRecvQueue(mem::IoBufNodePool &pool) noexcept : QuicStreamRecvQueue(pool, Options{}) {}
 
 QuicStreamRecvQueue::QuicStreamRecvQueue(mem::IoBufNodePool &pool, Options options) noexcept :
-    reassembler_(pool, reassembler_options(options)), low_water_(std::min(options.low_water, options.buffer_limit)),
+    low_water_(std::min(options.low_water, options.buffer_limit)), reassembler_(pool, reassembler_options(options)),
     max_stream_data_(options.max_stream_data) {}
 
 void QuicStreamRecvQueue::init(mem::IoBufNodePool &pool) noexcept { init(pool, Options{}); }

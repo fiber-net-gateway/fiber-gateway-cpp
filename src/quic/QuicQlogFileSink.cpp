@@ -201,9 +201,27 @@ void QuicQlogFileSink::destroy_thunk(void *ctx) noexcept { delete static_cast<Qu
 
 QuicQlogAsyncWriter::QuicQlogAsyncWriter() noexcept : QuicQlogAsyncWriter(Options{}) {}
 
-QuicQlogAsyncWriter::QuicQlogAsyncWriter(Options options) noexcept : max_queued_chunks_(options.max_queued_chunks) {}
+QuicQlogAsyncWriter::QuicQlogAsyncWriter(Options options) noexcept :
+    max_queued_chunks_(options.max_queued_chunks),
+    max_staging_chunks_(options.max_staging_chunks != 0 ? options.max_staging_chunks : options.max_queued_chunks),
+    max_cached_chunks_(options.max_cached_chunks) {}
 
 QuicQlogAsyncWriter::~QuicQlogAsyncWriter() { stop(); }
+
+std::size_t QuicQlogAsyncWriter::staged_chunks() const noexcept {
+    std::scoped_lock<std::mutex> lock(mu_);
+    return staged_chunks_;
+}
+
+std::size_t QuicQlogAsyncWriter::queued_chunks() const noexcept {
+    std::scoped_lock<std::mutex> lock(mu_);
+    return queued_chunks_;
+}
+
+std::size_t QuicQlogAsyncWriter::cached_chunks() const noexcept {
+    std::scoped_lock<std::mutex> lock(mu_);
+    return free_chunk_count_;
+}
 
 bool QuicQlogAsyncWriter::start() noexcept {
     std::scoped_lock<std::mutex> lock(mu_);
@@ -246,6 +264,34 @@ QuicQlogAsyncWriter::OpNode *QuicQlogAsyncWriter::acquire_op_locked() noexcept {
         return op;
     }
     return nullptr;
+}
+
+QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::pop_cached_chunk_locked() noexcept {
+    if (free_head_ == nullptr) {
+        return nullptr;
+    }
+    Chunk *chunk = free_head_;
+    free_head_ = chunk_from_op(chunk->op.next);
+    --free_chunk_count_;
+    chunk->op = OpNode{};
+    chunk->op.kind = OpKind::WriteChunk;
+    chunk->len = 0;
+    chunk->close_after_write = false;
+    return chunk;
+}
+
+bool QuicQlogAsyncWriter::try_cache_chunk_locked(Chunk *chunk) noexcept {
+    if (stopping_ || worker_exited_ || free_chunk_count_ >= max_cached_chunks_) {
+        return false;
+    }
+    chunk->op = OpNode{};
+    chunk->op.kind = OpKind::WriteChunk;
+    chunk->len = 0;
+    chunk->close_after_write = false;
+    chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+    free_head_ = chunk;
+    ++free_chunk_count_;
+    return true;
 }
 
 QuicQlogAsyncWriter::Stream *QuicQlogAsyncWriter::submit_open(const char *path, std::size_t path_len) noexcept {
@@ -316,31 +362,22 @@ QuicQlogAsyncWriter::Stream *QuicQlogAsyncWriter::submit_open(const char *path, 
 QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::acquire_chunk() noexcept {
     {
         std::scoped_lock<std::mutex> lock(mu_);
-        if (stopping_ || worker_exited_) {
+        if (stopping_ || worker_exited_ || max_queued_chunks_ == 0 || staged_chunks_ >= max_staging_chunks_) {
             dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
-        if (free_head_ != nullptr) {
-            Chunk *chunk = free_head_;
-            free_head_ = chunk_from_op(chunk->op.next);
-            chunk->op = OpNode{};
-            chunk->op.kind = OpKind::WriteChunk;
-            chunk->len = 0;
-            chunk->close_after_write = false;
-            chunk->ephemeral = false;
+        ++staged_chunks_;
+        if (Chunk *chunk = pop_cached_chunk_locked(); chunk != nullptr) {
             return chunk;
         }
-        if (allocated_chunks_ >= max_queued_chunks_) {
-            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
-        }
-        ++allocated_chunks_;
     }
 
     auto *chunk = new (std::nothrow) Chunk;
     if (chunk == nullptr) {
         std::scoped_lock<std::mutex> lock(mu_);
-        --allocated_chunks_;
+        if (staged_chunks_ > 0) {
+            --staged_chunks_;
+        }
         dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
@@ -348,7 +385,6 @@ QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::acquire_chunk() noexcept {
     chunk->op.kind = OpKind::WriteChunk;
     chunk->len = 0;
     chunk->close_after_write = false;
-    chunk->ephemeral = false;
     return chunk;
 }
 
@@ -364,22 +400,21 @@ void QuicQlogAsyncWriter::submit_chunk_impl(Stream *stream, int fd, Chunk *chunk
     bool destroy_chunk = false;
     {
         std::scoped_lock<std::mutex> lock(mu_);
+        if (staged_chunks_ > 0) {
+            --staged_chunks_;
+        }
         if (stopping_ || worker_exited_ || (stream == nullptr && fd < 0) || chunk->len == 0) {
-            if (chunk->ephemeral || stopping_ || worker_exited_) {
-                if (!chunk->ephemeral && allocated_chunks_ > 0) {
-                    --allocated_chunks_;
-                }
-                destroy_chunk = true;
-            } else {
-                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
-                free_head_ = chunk;
-            }
+            destroy_chunk = !try_cache_chunk_locked(chunk);
+        } else if (queued_chunks_ >= max_queued_chunks_) {
+            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+            destroy_chunk = !try_cache_chunk_locked(chunk);
         } else {
             chunk->op.kind = OpKind::WriteChunk;
             chunk->op.stream = stream;
             chunk->op.fd = fd;
             chunk->op.arg.active_counter = nullptr;
             chunk->close_after_write = false;
+            ++queued_chunks_;
             enqueue_op_locked(&chunk->op, notify);
         }
     }
@@ -404,38 +439,36 @@ QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::submit_and_acquire_chunk(Stream
     Chunk *replacement = nullptr;
     {
         std::scoped_lock<std::mutex> lock(mu_);
+        if (staged_chunks_ > 0) {
+            --staged_chunks_;
+        }
+        bool queue_backpressured = false;
         if (stopping_ || worker_exited_ || (stream == nullptr && fd < 0) || chunk->len == 0) {
-            if (chunk->ephemeral || stopping_ || worker_exited_) {
-                if (!chunk->ephemeral && allocated_chunks_ > 0) {
-                    --allocated_chunks_;
-                }
-                destroy_submitted = true;
-            } else {
-                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
-                free_head_ = chunk;
-            }
+            destroy_submitted = !try_cache_chunk_locked(chunk);
+        } else if (queued_chunks_ >= max_queued_chunks_) {
+            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+            destroy_submitted = !try_cache_chunk_locked(chunk);
+            queue_backpressured = true;
         } else {
             chunk->op.kind = OpKind::WriteChunk;
             chunk->op.stream = stream;
             chunk->op.fd = fd;
             chunk->op.arg.active_counter = nullptr;
             chunk->close_after_write = false;
+            ++queued_chunks_;
             enqueue_op_locked(&chunk->op, notify);
         }
 
-        if (!stopping_ && !worker_exited_ && free_head_ != nullptr) {
-            replacement = free_head_;
-            free_head_ = chunk_from_op(replacement->op.next);
-            replacement->op = OpNode{};
-            replacement->op.kind = OpKind::WriteChunk;
-            replacement->len = 0;
-            replacement->close_after_write = false;
-            replacement->ephemeral = false;
-        } else if (!stopping_ && !worker_exited_ && allocated_chunks_ < max_queued_chunks_) {
-            ++allocated_chunks_;
-            need_alloc = true;
-        } else {
-            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+        if (!queue_backpressured) {
+            if (!stopping_ && !worker_exited_ && max_queued_chunks_ > 0 && staged_chunks_ < max_staging_chunks_) {
+                ++staged_chunks_;
+                replacement = pop_cached_chunk_locked();
+                if (replacement == nullptr) {
+                    need_alloc = true;
+                }
+            } else {
+                dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -452,7 +485,9 @@ QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::submit_and_acquire_chunk(Stream
     replacement = new (std::nothrow) Chunk;
     if (replacement == nullptr) {
         std::scoped_lock<std::mutex> lock(mu_);
-        --allocated_chunks_;
+        if (staged_chunks_ > 0) {
+            --staged_chunks_;
+        }
         dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
@@ -460,7 +495,6 @@ QuicQlogAsyncWriter::Chunk *QuicQlogAsyncWriter::submit_and_acquire_chunk(Stream
     replacement->op.kind = OpKind::WriteChunk;
     replacement->len = 0;
     replacement->close_after_write = false;
-    replacement->ephemeral = false;
     return replacement;
 }
 
@@ -483,24 +517,33 @@ void QuicQlogAsyncWriter::submit_close_impl(Stream *stream, int fd, Chunk *chunk
     }
 
     // Fused path: chunk has pending bytes -> carry the close flag directly on
-    // the chunk so zero extra OpNode allocation is needed.
+    // the chunk so zero extra OpNode allocation is needed (unless the queued
+    // I/O backlog is saturated, in which case we drop the trailing chunk and
+    // fall through to a 32 B CloseStream/CloseFd OpNode).
     if (chunk != nullptr && chunk->len > 0) {
         bool notify = false;
         bool run_inline = false;
+        bool destroy_dropped_chunk = false;
+        bool dropped_for_close_node = false;
         {
             std::scoped_lock<std::mutex> lock(mu_);
+            if (staged_chunks_ > 0) {
+                --staged_chunks_;
+            }
             if (worker_exited_) {
                 run_inline = true;
-                if (!chunk->ephemeral && allocated_chunks_ > 0) {
-                    --allocated_chunks_;
-                }
-            } else {
+            } else if (queued_chunks_ < max_queued_chunks_) {
                 chunk->op.kind = OpKind::WriteChunk;
                 chunk->op.stream = stream;
                 chunk->op.fd = fd;
                 chunk->op.arg.active_counter = active_counter;
                 chunk->close_after_write = true;
+                ++queued_chunks_;
                 enqueue_op_locked(&chunk->op, notify);
+            } else {
+                dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+                destroy_dropped_chunk = !try_cache_chunk_locked(chunk);
+                dropped_for_close_node = true;
             }
         }
         if (run_inline) {
@@ -519,10 +562,16 @@ void QuicQlogAsyncWriter::submit_close_impl(Stream *stream, int fd, Chunk *chunk
             delete chunk;
             return;
         }
-        if (notify) {
-            cv_.notify_one();
+        if (destroy_dropped_chunk) {
+            delete chunk;
         }
-        return;
+        if (!dropped_for_close_node) {
+            if (notify) {
+                cv_.notify_one();
+            }
+            return;
+        }
+        chunk = nullptr;
     }
 
     // No buffered bytes to write: recycle any empty chunk and enqueue a 32 B
@@ -534,15 +583,10 @@ void QuicQlogAsyncWriter::submit_close_impl(Stream *stream, int fd, Chunk *chunk
     {
         std::scoped_lock<std::mutex> lock(mu_);
         if (chunk != nullptr) {
-            if (chunk->ephemeral || stopping_ || worker_exited_) {
-                if (!chunk->ephemeral && allocated_chunks_ > 0) {
-                    --allocated_chunks_;
-                }
-                destroy_empty_chunk = true;
-            } else {
-                chunk->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
-                free_head_ = chunk;
+            if (staged_chunks_ > 0) {
+                --staged_chunks_;
             }
+            destroy_empty_chunk = !try_cache_chunk_locked(chunk);
         }
 
         if (worker_exited_) {
@@ -658,7 +702,9 @@ void QuicQlogAsyncWriter::stop() noexcept {
         free_head_ = chunk_from_op(chunk->op.next);
         delete chunk;
     }
-    allocated_chunks_ = 0;
+    free_chunk_count_ = 0;
+    staged_chunks_ = 0;
+    queued_chunks_ = 0;
     while (free_op_head_ != nullptr) {
         OpNode *op = free_op_head_;
         free_op_head_ = op->next;
@@ -687,15 +733,13 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
 
         Chunk *recycled_chunks_head = nullptr;
         Chunk *recycled_chunks_tail = nullptr;
+        std::size_t recycled_chunks_count = 0;
+        std::size_t finished_queued_chunks = 0;
         OpNode *recycled_ops_head = nullptr;
         OpNode *recycled_ops_tail = nullptr;
         std::size_t recycled_ops_count = 0;
 
         auto recycle_chunk = [&](Chunk *chunk) noexcept {
-            if (chunk->ephemeral) {
-                delete chunk;
-                return;
-            }
             chunk->op = OpNode{};
             chunk->op.kind = OpKind::WriteChunk;
             chunk->len = 0;
@@ -706,6 +750,7 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
                 recycled_chunks_head = chunk;
             }
             recycled_chunks_tail = chunk;
+            ++recycled_chunks_count;
         };
 
         auto recycle_op = [&](OpNode *op) noexcept {
@@ -810,6 +855,7 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
                         }
                     }
 
+                    finished_queued_chunks += static_cast<std::size_t>(run_count);
                     for (int i = 0; i < run_count; ++i) {
                         recycle_chunk(run[i]);
                     }
@@ -845,10 +891,30 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
             }
         }
 
+        Chunk *excess_chunks_head = nullptr;
         lock.lock();
-        if (recycled_chunks_tail != nullptr) {
-            recycled_chunks_tail->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
-            free_head_ = recycled_chunks_head;
+        FIBER_ASSERT(queued_chunks_ >= finished_queued_chunks);
+        queued_chunks_ -= finished_queued_chunks;
+        if (recycled_chunks_head != nullptr) {
+            const std::size_t can_cache = (!stopping_ && free_chunk_count_ < max_cached_chunks_)
+                                                  ? (max_cached_chunks_ - free_chunk_count_)
+                                                  : 0;
+            if (can_cache == 0) {
+                excess_chunks_head = recycled_chunks_head;
+            } else if (recycled_chunks_count <= can_cache) {
+                recycled_chunks_tail->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+                free_head_ = recycled_chunks_head;
+                free_chunk_count_ += recycled_chunks_count;
+            } else {
+                Chunk *keep_tail = recycled_chunks_head;
+                for (std::size_t i = 1; i < can_cache; ++i) {
+                    keep_tail = chunk_from_op(keep_tail->op.next);
+                }
+                excess_chunks_head = chunk_from_op(keep_tail->op.next);
+                keep_tail->op.next = free_head_ != nullptr ? &free_head_->op : nullptr;
+                free_head_ = recycled_chunks_head;
+                free_chunk_count_ += can_cache;
+            }
         }
         while (recycled_ops_head != nullptr) {
             OpNode *op = recycled_ops_head;
@@ -864,6 +930,15 @@ void QuicQlogAsyncWriter::writer_loop() noexcept {
         writing_batch_ = false;
         if (pending_head_ == nullptr) {
             drain_cv_.notify_all();
+        }
+        if (excess_chunks_head != nullptr) {
+            lock.unlock();
+            while (excess_chunks_head != nullptr) {
+                Chunk *chunk = excess_chunks_head;
+                excess_chunks_head = chunk_from_op(chunk->op.next);
+                delete chunk;
+            }
+            lock.lock();
         }
     }
 }
@@ -1037,6 +1112,8 @@ QuicQlogDirectoryFactory::QuicQlogDirectoryFactory(Options options) noexcept :
     if (options_.async_writer && !options_.directory.empty() && options_.sample_rate != 0) {
         auto *writer = new (std::nothrow) QuicQlogAsyncWriter(QuicQlogAsyncWriter::Options{
                 .max_queued_chunks = options_.async_max_queued_chunks,
+                .max_staging_chunks = options_.async_max_queued_chunks > 0 ? options_.max_active_traces : 0,
+                .max_cached_chunks = options_.async_max_cached_chunks,
         });
         if (writer != nullptr && writer->start()) {
             async_writer_.reset(writer);

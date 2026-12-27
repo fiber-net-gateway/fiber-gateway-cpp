@@ -64,7 +64,7 @@ public:
     [[nodiscard]] std::size_t buffered_bytes() const noexcept { return ready_bytes_ + inflight_bytes_; }
     [[nodiscard]] std::size_t active_extent_count() const noexcept { return active_extent_count_; }
     [[nodiscard]] std::uint64_t total_appended_bytes() const noexcept { return total_appended_bytes_; }
-    [[nodiscard]] std::uint64_t final_size() const noexcept { return final_size_; }
+    [[nodiscard]] std::uint64_t final_size() const noexcept { return has_final_size() ? total_appended_bytes_ : 0; }
     [[nodiscard]] std::uint64_t reset_error_code() const noexcept { return reset_error_code_; }
     [[nodiscard]] bool empty() const noexcept {
         return buffered_bytes() == 0 && (reset_sent_ || !fin_appended_ || fin_acked_);
@@ -96,10 +96,9 @@ private:
     std::size_t buffer_limit_ = 0;
     std::size_t ready_bytes_ = 0;
     std::size_t inflight_bytes_ = 0;
-    std::size_t active_extent_count_ = 0;
     std::uint64_t total_appended_bytes_ = 0;
-    std::uint64_t final_size_ = 0;
     std::uint64_t reset_error_code_ = 0;
+    std::uint32_t active_extent_count_ = 0;
     bool fin_appended_ = false;
     bool fin_inflight_ = false;
     bool fin_acked_ = false;

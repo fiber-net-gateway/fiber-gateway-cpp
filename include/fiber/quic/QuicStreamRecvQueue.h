@@ -98,14 +98,18 @@ private:
     void notify_read_waiter(common::IoErr result = common::IoErr::None) noexcept;
     void cancel_read_waiter(ReadAwaiter *awaiter) noexcept;
 
-    QuicDataReassembler reassembler_{};
+    // Keep a scalar before `reassembler_` so QuicStreamRecvQueue's empty
+    // NonCopyable/NonMovable bases do not collide at offset 0 with
+    // QuicDataReassembler's identical bases (which would otherwise insert 8 B
+    // of padding in the Itanium ABI).
     std::size_t low_water_ = 0;
+    QuicDataReassembler reassembler_{};
     std::uint64_t max_stream_data_ = 0;
     std::uint64_t received_end_offset_ = 0;
     std::uint64_t reset_error_code_ = 0;
     std::uint64_t stop_error_code_ = 0;
-    common::IoErr stop_terminal_ = common::IoErr::Canceled;
     ReadAwaiter *read_waiter_ = nullptr;
+    common::IoErr stop_terminal_ = common::IoErr::Canceled;
     bool has_final_size_ = false;
     bool fin_received_ = false;
     bool reset_received_ = false;

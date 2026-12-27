@@ -194,7 +194,6 @@ private:
     void sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept;
     void retain() noexcept;
     void release() noexcept;
-    void sync_recv_state_from_queue() noexcept;
     [[nodiscard]] std::uint64_t stream_data_available() const noexcept;
     [[nodiscard]] std::size_t write_available() const noexcept;
     [[nodiscard]] bool blocked_by_connection_window() const noexcept;
@@ -205,25 +204,26 @@ private:
     void notify_write_waiter(common::IoErr result = common::IoErr::None) noexcept;
     void cancel_write_waiter(WriteAwaiter *awaiter) noexcept;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    void sync_recv_state_from_queue() noexcept;
     void transition_qlog_send_state(std::uint8_t next_state) noexcept;
+#else
+    void sync_recv_state_from_queue() noexcept {}
 #endif
 
     std::uint64_t stream_id_ = kQuicUnassignedStreamId;
     QuicConnection *conn_ = nullptr;
     QuicStreamRecvQueue recv_queue_;
     QuicStreamSendQueue send_queue_;
-    QuicStreamRecvState recv_state_ = QuicStreamRecvState::Open;
-#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
-    std::uint8_t qlog_send_state_ = 0;
-#endif
     std::uint64_t max_stream_data_ = 0;
     std::uint64_t conn_recv_consumed_offset_ = 0;
     WriteAwaiter *write_waiter_ = nullptr;
     std::uint64_t last_stream_data_blocked_limit_ = 0;
-    std::uint32_t ref_count_ = 1;
-    common::IoErr terminal_error_ = common::IoErr::None;
     SendAbortedCallback send_aborted_callback_ = nullptr;
     void *send_aborted_callback_ctx_ = nullptr;
+    void *destroy_owner_ = nullptr;
+    DestroyCallback on_destroy_ = nullptr;
+    std::uint32_t ref_count_ = 1;
+    common::IoErr terminal_error_ = common::IoErr::None;
     bool attached_to_connection_ = false;
     bool local_initiated_ = false;
     QuicStreamEarlyDataMode early_data_mode_ = QuicStreamEarlyDataMode::OneRttOnly;
@@ -232,8 +232,10 @@ private:
     bool send_aborted_ = false;
     bool stream_send_pending_ = false;
     bool stream_data_blocked_reported_ = false;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    QuicStreamRecvState qlog_recv_state_ = QuicStreamRecvState::Open;
+    std::uint8_t qlog_send_state_ = 0;
+#endif
 
     friend class QuicConnection;
     friend class QuicUdpEndpoint;

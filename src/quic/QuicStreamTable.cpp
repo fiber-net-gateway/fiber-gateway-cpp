@@ -249,7 +249,7 @@ std::size_t QuicStreamTable::find_insert_slot(const Bucket *buckets, std::size_t
     return bucket_count;
 }
 
-void QuicStreamTable::erase_at(std::size_t index) noexcept {
+void QuicStreamTable::erase_at_no_shrink(std::size_t index) noexcept {
     std::size_t hole = index;
     std::size_t current = (hole + 1U) & mask();
 
@@ -264,6 +264,22 @@ void QuicStreamTable::erase_at(std::size_t index) noexcept {
 
     buckets_[hole] = Bucket{};
     --size_;
+}
+
+void QuicStreamTable::erase_at(std::size_t index) noexcept {
+    erase_at_no_shrink(index);
+    maybe_shrink();
+}
+
+void QuicStreamTable::maybe_shrink() noexcept {
+    if (bucket_count_ <= kMinBucketCount || size_ * 8U > bucket_count_) {
+        return;
+    }
+    std::size_t target = bucket_count_;
+    while (target > kMinBucketCount && size_ * 8U <= target) {
+        target >>= 1U;
+    }
+    (void) rehash(target);
 }
 
 } // namespace fiber::quic

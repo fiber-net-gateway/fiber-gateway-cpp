@@ -3420,17 +3420,19 @@ void QuicConnection::on_early_data_rejected() noexcept {
     }
     ring.maybe_shrink();
 
-    for (;;) {
-        QuicStream *early_stream = nullptr;
-        streams_.for_each([&early_stream](QuicStream &stream) noexcept {
-            if (early_stream == nullptr && stream.created_during_early_data()) {
-                early_stream = &stream;
-            }
-        });
-        if (early_stream == nullptr) {
-            break;
-        }
-        retire_stream(*early_stream);
+    bool retired_any = false;
+    streams_.erase_if([](const QuicStream &stream) noexcept { return stream.created_during_early_data(); },
+                      [this, &retired_any](QuicStream::Lease lease) noexcept {
+                          retired_any = true;
+                          const std::uint64_t stream_id = lease->stream_id();
+                          if (is_peer_stream(stream_id)) {
+                              on_peer_stream_retired(stream_id);
+                          }
+                          lease->detach_from_connection();
+                      });
+    if (retired_any) {
+        dispatch_capacity_change();
+        maybe_finish_graceful_close();
     }
 
     if (handshake_ != nullptr) {

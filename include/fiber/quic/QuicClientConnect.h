@@ -26,9 +26,9 @@ namespace fiber::quic {
 struct QuicClientCacheKey {
     std::string_view server_name{};
     std::string_view verify_name{};
-    net::SocketAddress remote_addr{};
     const net::TlsCredential *credential = nullptr;
     const net::TrustStore *trust_store = nullptr;
+    net::SocketAddress remote_addr{};
     // Tickets and tokens never cross QUIC versions (RFC 9369 §5): the cache
     // identity includes the version the material was issued under.
     std::uint32_t version = kQuicVersion1;

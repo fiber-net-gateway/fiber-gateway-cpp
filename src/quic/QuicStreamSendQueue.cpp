@@ -63,7 +63,6 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append(const mem::IoBuf &
 
     if (fin) {
         fin_appended_ = true;
-        final_size_ = total_appended_bytes_;
     }
     return 0;
 }
@@ -117,7 +116,6 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append(mem::IoBuf &&buf, 
 
     if (fin) {
         fin_appended_ = true;
-        final_size_ = total_appended_bytes_;
     }
 
     return bytes;
@@ -180,7 +178,6 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append_bytes(const void *
 
     if (fin) {
         fin_appended_ = true;
-        final_size_ = total_appended_bytes_;
     }
 
     return len;
@@ -276,7 +273,6 @@ common::IoResult<std::size_t> QuicStreamSendQueue::try_append_chain(mem::IoBufCh
 
     if (append_fin) {
         fin_appended_ = true;
-        final_size_ = total_appended_bytes_;
         chain.clear_complete();
     }
 
@@ -304,7 +300,7 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
             return result;
         }
 
-        const std::uint64_t offset = final_size_;
+        const std::uint64_t offset = total_appended_bytes_;
         std::size_t base_hdr = 1 + quic_varint_len(stream_id) + quic_varint_len(0);
         if (offset > 0) {
             base_hdr += quic_varint_len(offset);
@@ -424,8 +420,8 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
         }
     }
 
-    const bool encode_fin =
-            fin_appended_ && !fin_inflight_ && start_offset <= final_size_ && actual_data == final_size_ - start_offset;
+    const bool encode_fin = fin_appended_ && !fin_inflight_ && start_offset <= total_appended_bytes_ &&
+                            actual_data == total_appended_bytes_ - start_offset;
 
     QuicWriteCursor wc(dst, capacity);
     std::uint8_t type_byte = 0x08;
@@ -634,16 +630,15 @@ common::IoResult<void> QuicStreamSendQueue::mark_failed(std::size_t offset, std:
 
 common::IoResult<std::uint64_t> QuicStreamSendQueue::reset(std::uint64_t error_code) noexcept {
     if (reset_sent_) {
-        return final_size_;
+        return total_appended_bytes_;
     }
 
-    final_size_ = total_appended_bytes_;
     reset_error_code_ = error_code;
     reset_sent_ = true;
     fin_inflight_ = false;
     fin_acked_ = false;
     clear_extents();
-    return final_size_;
+    return total_appended_bytes_;
 }
 
 std::size_t QuicStreamSendQueue::buffer_available() const noexcept {

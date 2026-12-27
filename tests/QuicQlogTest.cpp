@@ -1363,4 +1363,140 @@ TEST(QuicQlogFileSinkTest, AsyncDefaultAvoidsOdcidCollisionAndCoalescesWritevChu
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+TEST(QuicQlogFileSinkTest, AsyncWriterDecouplesStagingFromQueuedQuotaAndBoundsIdleCache) {
+    const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("fiber_quic_qlog_quota_cache_" + std::to_string(unique_tag));
+    ASSERT_TRUE(std::filesystem::create_directories(temp_dir));
+
+    // 1. Decoupled staging quota lets 8 active sinks stage concurrently even when max_queued_chunks == 2,
+    //    and bounds retained free chunks after a burst to max_cached_chunks == 3.
+    {
+        const std::filesystem::path file_path = temp_dir / "burst.sqlog";
+        const int fd = ::open(file_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_GE(fd, 0);
+
+        fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
+                .max_queued_chunks = 2,
+                .max_staging_chunks = 8,
+                .max_cached_chunks = 3,
+        });
+        ASSERT_TRUE(writer.start());
+
+        std::array<fiber::quic::QuicQlogAsyncWriter::Chunk *, 8> staged{};
+        for (auto *&chunk: staged) {
+            chunk = writer.acquire_chunk();
+            ASSERT_NE(chunk, nullptr);
+        }
+        EXPECT_EQ(writer.staged_chunks(), 8U);
+        EXPECT_EQ(writer.queued_chunks(), 0U);
+        // 9th staging acquisition exceeds max_staging_chunks.
+        EXPECT_EQ(writer.acquire_chunk(), nullptr);
+        EXPECT_EQ(writer.dropped_chunks(), 1U);
+
+        // Recycle all 8 staging chunks (empty) -> cache must stay bounded at 3.
+        for (auto *chunk: staged) {
+            writer.submit_chunk(fd, chunk);
+        }
+        EXPECT_EQ(writer.staged_chunks(), 0U);
+        EXPECT_LE(writer.cached_chunks(), 3U);
+
+        // Close FD cleanly via writer.
+        std::atomic<std::size_t> active{1};
+        writer.submit_close(fd, nullptr, &active);
+        writer.drain();
+        EXPECT_EQ(active.load(std::memory_order_acquire), 0U);
+        EXPECT_EQ(writer.queued_chunks(), 0U);
+        EXPECT_LE(writer.cached_chunks(), 3U);
+        writer.stop();
+    }
+
+    // 2. Peak burst of 32 queued chunks trims idle cache down to max_cached_chunks == 4 after drain.
+    {
+        const std::filesystem::path file_path = temp_dir / "peak_trim.sqlog";
+        const int fd = ::open(file_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_GE(fd, 0);
+
+        fiber::quic::QuicQlogAsyncWriter writer(fiber::quic::QuicQlogAsyncWriter::Options{
+                .max_queued_chunks = 64,
+                .max_staging_chunks = 32,
+                .max_cached_chunks = 4,
+        });
+        ASSERT_TRUE(writer.start());
+
+        std::array<fiber::quic::QuicQlogAsyncWriter::Chunk *, 32> burst{};
+        for (auto *&chunk: burst) {
+            chunk = writer.acquire_chunk();
+            ASSERT_NE(chunk, nullptr);
+            chunk->data[0] = 'x';
+            chunk->len = 1;
+        }
+        for (auto *chunk: burst) {
+            writer.submit_chunk(fd, chunk);
+        }
+        writer.drain();
+        EXPECT_EQ(writer.written_chunks(), 32U);
+        EXPECT_EQ(writer.staged_chunks(), 0U);
+        EXPECT_EQ(writer.queued_chunks(), 0U);
+        EXPECT_LE(writer.cached_chunks(), 4U);
+
+        std::atomic<std::size_t> active{1};
+        writer.submit_close(fd, nullptr, &active);
+        writer.drain();
+        EXPECT_EQ(active.load(std::memory_order_acquire), 0U);
+        writer.stop();
+    }
+
+    // 3. QuicQlogDirectoryFactory decouples max_active_traces staging from async_max_queued_chunks.
+    {
+        QuicQlogDirectoryFactory factory(QuicQlogDirectoryFactory::Options{
+                .directory = temp_dir.string(),
+                .sample_rate = 1,
+                .max_active_traces = 8,
+                .max_bytes_per_trace = std::size_t{64} * 1024,
+                .async_writer = true,
+                .async_max_queued_chunks = 2,
+                .async_max_cached_chunks = 3,
+        });
+
+        const SocketAddress remote(IpAddress::loopback_v4(), 4433);
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::array<std::unique_ptr<QuicQlogTrace>, 8> traces{};
+            for (std::uint8_t i = 0; i < 8; ++i) {
+                const QuicConnectionId odcid = make_cid({0x10, 0x20, 0x30, i});
+                QuicQlogSink sink = factory.open_connection(QuicConnectionRole::Server, odcid, remote, kQuicVersion1);
+                ASSERT_TRUE(sink.valid());
+                traces[i] = std::make_unique<QuicQlogTrace>(sink, QuicQlogTraceInit{
+                                                                          .role = QuicConnectionRole::Server,
+                                                                          .odcid = odcid,
+                                                                          .reference_time = t0,
+                                                                  });
+            }
+            for (std::size_t i = 0; i < traces.size(); ++i) {
+                EXPECT_TRUE(traces[i]->emit_packet_dropped(t0 + std::chrono::milliseconds(i + 1), QuicPacketType::Short,
+                                                           1200, QuicQlogPacketDropTrigger::Unknown));
+                EXPECT_EQ(traces[i]->dropped_events(), 0U);
+            }
+            EXPECT_EQ(factory.async_dropped_chunks(), 0U);
+            EXPECT_EQ(factory.async_dropped_records(), 0U);
+            // Close in pairs with drain() so the 2-chunk queued I/O backlog never overflows on teardown.
+            for (std::size_t i = 0; i < traces.size(); ++i) {
+                traces[i].reset();
+                if ((i % 2U) == 1U) {
+                    factory.drain();
+                }
+            }
+        }
+        factory.drain();
+        EXPECT_EQ(factory.active_traces(), 0U);
+        EXPECT_EQ(factory.opened_traces(), 8U);
+        EXPECT_EQ(factory.async_dropped_chunks(), 0U);
+        EXPECT_EQ(factory.async_dropped_records(), 0U);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
 } // namespace

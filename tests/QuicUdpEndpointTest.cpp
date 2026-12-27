@@ -27,6 +27,7 @@
 #include <fiber/net/IpAddress.h>
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/UdpSocket.h>
+#include <fiber/quic/QuicClientConnect.h>
 #include <fiber/quic/QuicToken.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include "http/Http3ControlStreamEncoder.h"
@@ -83,6 +84,13 @@ struct QuicUdpEndpointTestAccess {
     static bool handle_peer_stateless_reset(QuicUdpEndpoint &endpoint, const std::uint8_t *packet_data,
                                             std::size_t packet_len) noexcept {
         return endpoint.handle_peer_stateless_reset(packet_data, packet_len);
+    }
+    static bool has_stateless_rate(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.stateless_rate_ != nullptr;
+    }
+    static bool allow_stateless_reset(QuicUdpEndpoint &endpoint, const net::SocketAddress &peer,
+                                      std::chrono::steady_clock::time_point now) noexcept {
+        return endpoint.allow_stateless_response(QuicUdpEndpoint::QuicStatelessResponseKind::StatelessReset, peer, now);
     }
 };
 
@@ -5393,4 +5401,45 @@ TEST(QuicUdpEndpointTest, ResetTokenHashTableRehashesDetectsAndUnregistersInO1) 
         EXPECT_TRUE(endpoint.remove_connection(client_id->local_connection_id).has_value());
         endpoint.close();
     });
+}
+
+TEST(QuicUdpEndpointTest, CompactHeaderCacheKeyAndServerOnlyStatelessRateState) {
+    static_assert(sizeof(fiber::quic::QuicPacketHeader) == 144);
+    static_assert(sizeof(fiber::quic::QuicClientCacheKey) == 80);
+    EXPECT_LE(sizeof(fiber::quic::QuicUdpEndpoint), std::size_t{40960});
+
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+
+    // Client-only endpoint does not allocate server stateless rate limiter state.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+    endpoint.close();
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+
+    // Server endpoint allocates stateless_rate_ and enforces limits even at epoch 0.
+    auto server_opts = make_server_options();
+    server_opts.stateless_response_limits.stateless_reset = {.endpoint_per_second = 4, .peer_per_second = 2};
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_opts));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+
+    const fiber::net::SocketAddress peer_a(fiber::net::IpAddress::loopback_v4(), 50001);
+    const fiber::net::SocketAddress peer_b(fiber::net::IpAddress::v4({127, 0, 0, 2}), 50002);
+    const auto epoch_zero = std::chrono::steady_clock::time_point{};
+
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+
+    // A second peer can still consume remaining endpoint quota in epoch 0.
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+
+    // Advancing to the next second resets both global and per-peer buckets.
+    const auto epoch_one = epoch_zero + std::chrono::seconds(1);
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_one));
+
+    endpoint.close();
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
 }

@@ -640,7 +640,14 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
     recv_pending_index_ = 0;
     recv_pending_count_ = 0;
     recv_pending_offset_ = 0;
-    stateless_rate_ = {};
+    stateless_rate_.reset();
+    if (server_admission_enabled_) {
+        stateless_rate_.reset(new (std::nothrow) QuicStatelessRateState{});
+        if (!stateless_rate_) {
+            reset_init_state();
+            return std::unexpected(common::IoErr::NoMem);
+        }
+    }
 
     dcid_max_buckets_ = compute_max_hash_buckets(endpoint_options_.max_connections, 4);
     dcid_bucket_count_ = std::min(dcid_max_buckets_, kQuicInitialHashBucketCap);
@@ -753,7 +760,7 @@ void QuicUdpEndpoint::reset_init_state() noexcept {
     compatible_version_switch_count_ = 0;
     rejected_connection_count_ = 0;
     rate_limited_stateless_response_count_ = 0;
-    stateless_rate_ = {};
+    stateless_rate_.reset();
     release_routing_tables();
     initialized_ = false;
     server_admission_enabled_ = false;
@@ -833,7 +840,7 @@ void QuicUdpEndpoint::close() noexcept {
     release_routing_tables();
 
     active_connection_count_ = 0;
-    stateless_rate_ = {};
+    stateless_rate_.reset();
     read_ready_ = false;
     write_ready_ = false;
     write_blocked_ = false;
@@ -1809,23 +1816,28 @@ bool QuicUdpEndpoint::allow_stateless_response(QuicStatelessResponseKind kind, c
         return true;
     }
 
+    FIBER_ASSERT(stateless_rate_ != nullptr);
+    QuicStatelessRateState &rate = *stateless_rate_;
+
     const auto epoch_count = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
-    const std::uint64_t epoch = static_cast<std::uint64_t>(epoch_count);
-    if (!stateless_rate_.global_initialized || stateless_rate_.global_epoch != epoch) {
-        stateless_rate_.global_epoch = epoch;
-        stateless_rate_.global_used = {};
-        stateless_rate_.global_initialized = true;
+    // Reserve 0 as the unoccupied/uninitialized sentinel without colliding with second 0.
+    std::uint64_t epoch = static_cast<std::uint64_t>(epoch_count) ^ (1ULL << 63U);
+    if (epoch == 0) {
+        epoch = 1ULL;
+    }
+    if (rate.global_epoch != epoch) {
+        rate.global_epoch = epoch;
+        rate.global_used = {};
     }
 
     QuicStatelessPeerBucket *peer_bucket = nullptr;
     if (limit.peer_per_second != 0) {
         const std::uint64_t peer_hash = hash_stateless_peer(peer);
-        QuicStatelessPeerBucket &bucket = stateless_rate_.peers[peer_hash % kQuicStatelessPeerBucketCount];
-        if (!bucket.occupied || bucket.peer_hash != peer_hash || bucket.epoch != epoch) {
+        QuicStatelessPeerBucket &bucket = rate.peers[peer_hash % kQuicStatelessPeerBucketCount];
+        if (bucket.epoch != epoch || bucket.peer_hash != peer_hash) {
             bucket = {};
             bucket.peer_hash = peer_hash;
             bucket.epoch = epoch;
-            bucket.occupied = true;
         }
         if (bucket.used[kind_index] >= limit.peer_per_second) {
             return false;
@@ -1833,7 +1845,7 @@ bool QuicUdpEndpoint::allow_stateless_response(QuicStatelessResponseKind kind, c
         peer_bucket = &bucket;
     }
 
-    if (limit.endpoint_per_second != 0 && stateless_rate_.global_used[kind_index] >= limit.endpoint_per_second) {
+    if (limit.endpoint_per_second != 0 && rate.global_used[kind_index] >= limit.endpoint_per_second) {
         return false;
     }
 
@@ -1841,7 +1853,7 @@ bool QuicUdpEndpoint::allow_stateless_response(QuicStatelessResponseKind kind, c
         ++peer_bucket->used[kind_index];
     }
     if (limit.endpoint_per_second != 0) {
-        ++stateless_rate_.global_used[kind_index];
+        ++rate.global_used[kind_index];
     }
     return true;
 }

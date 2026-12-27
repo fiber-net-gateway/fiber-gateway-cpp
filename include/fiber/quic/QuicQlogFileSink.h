@@ -29,6 +29,7 @@ inline constexpr std::size_t kQuicQlogAsyncChunkSize = 16ULL * 1024ULL;
 inline constexpr std::size_t kQuicQlogDefaultMaxActiveTraces = 64;
 inline constexpr std::size_t kQuicQlogDefaultMaxBytesPerTrace = 64ULL * 1024ULL * 1024ULL;
 inline constexpr std::size_t kQuicQlogDefaultAsyncMaxQueuedChunks = 512;
+inline constexpr std::size_t kQuicQlogDefaultAsyncMaxCachedChunks = 64;
 
 // Single-connection buffered POSIX file sink for QLog JSON-SEQ records.
 // Enforces a hard per-trace byte limit so runaway connections cannot exhaust disk.
@@ -71,7 +72,15 @@ private:
 class QuicQlogAsyncWriter : public common::NonCopyable, public common::NonMovable {
 public:
     struct Options {
+        // Maximum chunks queued/in-flight for background disk I/O.
+        // 0 disables chunk allocation so records drop immediately under backpressure.
         std::size_t max_queued_chunks = kQuicQlogDefaultAsyncMaxQueuedChunks;
+        // Maximum active per-sink staging chunks, decoupled from the queued I/O
+        // backlog. When 0, defaults to max_queued_chunks.
+        std::size_t max_staging_chunks = 0;
+        // Maximum idle chunks retained in the freelist after traffic peaks.
+        // 0 disables idle caching (completed chunks are freed immediately).
+        std::size_t max_cached_chunks = kQuicQlogDefaultAsyncMaxCachedChunks;
     };
 
     // Opaque per-trace descriptor whose file descriptor is opened and closed
@@ -107,8 +116,7 @@ public:
         OpNode op{};
         std::uint32_t len = 0;
         bool close_after_write = false;
-        bool ephemeral = false;
-        std::uint8_t pad_[2]{};
+        std::uint8_t pad_[3]{};
         // Intentionally uninitialized to avoid zero-filling 16 KiB on allocation.
         std::array<char, kChunkDataCapacity> data;
     };
@@ -143,6 +151,9 @@ public:
         return dropped_records_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] std::uint64_t write_errors() const noexcept { return write_errors_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::size_t staged_chunks() const noexcept;
+    [[nodiscard]] std::size_t queued_chunks() const noexcept;
+    [[nodiscard]] std::size_t cached_chunks() const noexcept;
 
 private:
     static void *worker_entry(void *ctx) noexcept;
@@ -151,21 +162,27 @@ private:
     void writev_all_fd(int fd, iovec *iovs, int iov_count) noexcept;
     void enqueue_op_locked(OpNode *op, bool &notify) noexcept;
     [[nodiscard]] OpNode *acquire_op_locked() noexcept;
+    [[nodiscard]] Chunk *pop_cached_chunk_locked() noexcept;
+    [[nodiscard]] bool try_cache_chunk_locked(Chunk *chunk) noexcept;
     void submit_chunk_impl(Stream *stream, int fd, Chunk *chunk) noexcept;
     void submit_close_impl(Stream *stream, int fd, Chunk *chunk, std::atomic<std::size_t> *active_counter) noexcept;
 
     static constexpr std::size_t kMaxCachedOpNodes = 256;
 
     std::size_t max_queued_chunks_ = kQuicQlogDefaultAsyncMaxQueuedChunks;
-    std::mutex mu_{};
+    std::size_t max_staging_chunks_ = kQuicQlogDefaultAsyncMaxQueuedChunks;
+    std::size_t max_cached_chunks_ = kQuicQlogDefaultAsyncMaxCachedChunks;
+    mutable std::mutex mu_{};
     std::condition_variable cv_{};
     std::condition_variable drain_cv_{};
     Chunk *free_head_ = nullptr;
+    std::size_t free_chunk_count_ = 0;
     OpNode *free_op_head_ = nullptr;
     std::size_t free_op_count_ = 0;
     OpNode *pending_head_ = nullptr;
     OpNode *pending_tail_ = nullptr;
-    std::size_t allocated_chunks_ = 0;
+    std::size_t staged_chunks_ = 0;
+    std::size_t queued_chunks_ = 0;
     bool writing_batch_ = false;
     bool stopping_ = false;
     bool worker_exited_ = true;
@@ -226,6 +243,7 @@ public:
         // Offload open/writev/close to a background QuicQlogAsyncWriter thread by default.
         bool async_writer = true;
         std::size_t async_max_queued_chunks = kQuicQlogDefaultAsyncMaxQueuedChunks;
+        std::size_t async_max_cached_chunks = kQuicQlogDefaultAsyncMaxCachedChunks;
     };
 
     explicit QuicQlogDirectoryFactory(Options options) noexcept;
