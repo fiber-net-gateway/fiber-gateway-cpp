@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/quic/`（26 个头文件）与 `src/quic/`（34 个源文件），共 25,956 行代码，及直接交互的 `src/net/detail/DatagramFd.cpp`、`src/common/mem/IoBuf*.cpp`、`src/common/json/JsonEncode.cpp`
 - **审查方式**：基于当前代码库从零进行的一阶源码审查与编译期结构体布局实测（未参考历史审计报告）
 - **审查维度**：正确性与安全、成员变量生命周期与所有权、CPU 热路径性能、内存占用与布局
-- **状态更新**：2026-12-27（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项、3.3 全部 3 项、3.5 全部 5 项、3.6 全部 3 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
+- **状态更新**：2026-12-27（P0 1.1–1.12f、2.2 全部 7 项、3.1 全部 3 项、3.3 全部 3 项、3.5 全部 5 项、3.6 全部 3 项、3.7 全部 4 项与 4.2 全部重构已修复/落地；其余 P1/P2 部分重构与优化已落地，下文逐项标注 commit）
 
 ---
 
@@ -24,9 +24,9 @@
 | `QuicOutputFrame` / `QuicSentPacket` | **176 B** → **128 B** / **64 B**（`27a1ab41`） | 8 | `QuicFrameType` 降至 `uint8_t`、剥离已发包字段、4 KiB 页对齐 31 帧 Slab 池；在途跟踪改为 64 B `QuicSentPacket` + 2^N 64 B 对齐连续环缓冲 `QuicSentPacketRing`（32 B 内联） |
 | `QuicPacketHeader` / `QuicInputFrame` | **176 B** / **96 B** → **88 B**（`27a1ab41`） | 8 | `QuicInputFrame` 随 `QuicFrameType` 收窄省 8 B；3.5 已改为引用出参 + `NoInit` 按活跃字段写入 + 1-RTT 原地加密（`d7da2807`），消除收发热路径大值拷贝与整块 union 清零 |
 | `QuicUdpEndpoint` | **26,856 B** → **27,048 B**（`socket_` 已内联，`QuicCryptoBlockPool` 已移除） | 8 | `reset_token_buckets_[2048]` (16,384 B) + `stateless_rate_` (8,224 B) + `recv_slots_[16]` (1,408 B) + 内联 `net::UdpSocket`；另含 **1.125 MiB 堆收发缓冲**（`read_buffer_` 1 MiB + `send_buffer_` 64 KiB + `send_plaintext_buffer_` 64 KiB） |
-| `QuicQlogTrace` | **8,920 B** | 8 | `FixedRecordSink` (8,216 B) + `json::Generator` (584 B)，跨事件完全无状态 |
+| `QuicQlogTrace` | **8,920 B** → **≤256 B**（`27e30626`） | 8 | 已移除每连接 `FixedRecordSink` (8,216 B) 与 `json::Generator` (584 B)，改为借用 `thread_local` 8 KiB 缓冲的直写 JSON 格式化器 |
 | `QuicQlogFrameSummary` | **136 B** → **64 B**（`f2d3605c`） | 8 | 已改 `union Payload` 压至 64 B，TX/RX 改为按需借用 `thread_local` 暂存区的 `QuicQlogFrameCollector`，零热路径栈清零 |
-| `QuicQlogAsyncWriter::Chunk` | **16,424 B** | 8 | 超出 16 KiB 仅 40 B，2^N 分配器向上取整至 20–32 KiB |
+| `QuicQlogAsyncWriter::Chunk` | **16,424 B** → **16,384 B**（`27e30626`） | 8 | 嵌入 32 B `OpNode` 头并收窄数据区至 `16384 - kChunkHeaderSize`（`static_assert(sizeof == 16384)`），消除 2^N 分配器 32 KiB 向上取整浪费与 16 KiB 零初始化 |
 
 ### 全局问题优先级总览
 
@@ -36,9 +36,9 @@
 | **P0**（已全部修复） | 生命周期 / 死锁 | `QuicStream::try_read`/`read`/`reset` 漏调 `try_release_stream` 导致流泄漏与 `MAX_STREAMS` 耗尽（`1e1ff4d5`）；`detach_from_connection` 孤立等待协程且 `WriteAwaiter` 无法摘链（`a4fbf293`）；`QuicUdpEndpoint::start()` 忽略 `io_pump_again_` 致读死锁（`1a9c1229`）；`QuicPathManager::arm_validation_timer` 每包推迟到期定时器致路径验证/PMTUD 饿死（`ca735b9c`） |
 | **P0**（已全部修复） | 协议 / `noexcept` | `recv_max_stream_data_frame` 复活已退役对端双向流（`193fe309`）；`drop_ack_ranges()` 为死代码致 `ack_ranges` 永久饱和在 32（`ba964509`）；单一 `reset_packet_number_` 致迁移后 `in_flight` 永久泄漏（`ba964509`）；`handle_peer_stateless_reset` 触发 Stateless Reset 反射（`ba964509`）；`version_information` 反转 `owner` 校验（`ba964509`）；`finish_handshake` 提前置 `result_taken_`（`ba964509`）；`noexcept` 中调用抛异常的 `make_unique`/`std::vector`/`std::thread`（`1984080c`） |
 | **P1** | CPU 热路径 | `qlog_frames[64]` 8.5 KiB 栈清零与 `flush_connection` / `DatagramFd` 批清零及空转第二轮已落地（`f2d3605c`）；`handle_ack_range` 已随 `QuicSentPacketRing` 升级为 O(1)/O(log N)（`27a1ab41`）；`QuicStreamSendQueue::mark_acked`/`mark_failed` 与 `QuicDataReassembler::insert` 退化已全部优化（`97291428`）；3.5 收发包 `IoBuf` 复用/单 STREAM 零 CAS/内联 Varint/1-RTT 原地加密/流查表与合并发送/单协程读已全部落地（`d7da2807`）；每包/批内 64× Timer 二叉堆 `cancel+post_at` 抖动（`validation` 定时器已去重，`ca735b9c`）；`dcid_tree_` 红黑树 + 无种子 FNV-1a Hash-Flooding DoS |
-| **P1** | 生命周期与内存滞留 | 非 TLS 告警关闭时 `QuicTlsSession::engine_` (~64–72 KiB) / `post_buf_` 滞留至析构（`handshake_`/`initial_token` 已于 `cac88222` 落地）；`original_dcid_index` 握手后永不注销；`QuicUdpEndpoint::close()` 对象池滞留已解决（`QuicCryptoBlockPool` 移除 `cac88222`，`output_frame_pool_` Slab 化并 `trim_empty()` `27a1ab41`）；每次 QLog 异步关闭分配 16 KiB `Chunk` 仅作 close 哨兵 |
-| **P2** | CPU 深度优化 | Varint 内联编解码、单遍帧编码、`QuicPacketHeader`/`QuicInputFrame` 出参零拷贝、1-RTT 原地加密与 `QuicStream::read()` 单协程帧已全部落地（§3.5，`d7da2807`）；`QuicPacer` 128 位整数与批内 pacing、`QuicCongestion` `w_est`/RTT/`cubic_time`/ACK 缓存、`QuicLossRecovery` PTO 封顶与 RFC 9002 门控已全部落地（§3.6，`b396c785`）；未认证 Initial 预分配连接；`QuicToken`/Retry/HMAC 每次重建密钥上下文；`read_buffer_` 64 KiB 缓存组冲突 & 缺 `UDP_GRO`；QLog 阻塞 `::open()` 与 `json::Generator` 虚调用 |
-| **P2** | 内存瘦身 | `QuicConnection` 9,776 B 已降至 7,520 B（`cac88222`, `27a1ab41`），剩余可进一步压缩至 ~4,600–5,200 B；`QuicSentPacket` 64 B 环缓冲 + 128 B `QuicOutputFrame` Slab 池已落地（`27a1ab41`）；`QuicStream` 368 B → ~312 B + `QuicStreamTable` 滞回缩容；`QuicUdpEndpoint` 按角色/容量瘦身；`QuicQlogTrace` 8,920 B → ~120 B |
+| **P1** | 生命周期与内存滞留 | 非 TLS 告警关闭时 `QuicTlsSession::engine_` (~64–72 KiB) / `post_buf_` 滞留至析构（`handshake_`/`initial_token` 已于 `cac88222` 落地）；`original_dcid_index` 握手后永不注销；`QuicUdpEndpoint::close()` 对象池滞留已解决（`QuicCryptoBlockPool` 移除 `cac88222`，`output_frame_pool_` Slab 化并 `trim_empty()` `27a1ab41`）；QLog 异步关闭 16 KiB `Chunk` 哨兵已替换为 32 B `OpNode` 并合并 `flush+close`（`27e30626`） |
+| **P2** | CPU 深度优化 | Varint 内联编解码、单遍帧编码、`QuicPacketHeader`/`QuicInputFrame` 出参零拷贝、1-RTT 原地加密与 `QuicStream::read()` 单协程帧已全部落地（§3.5，`d7da2807`）；`QuicPacer` 128 位整数与批内 pacing、`QuicCongestion` `w_est`/RTT/`cubic_time`/ACK 缓存、`QuicLossRecovery` PTO 封顶与 RFC 9002 门控已全部落地（§3.6，`b396c785`）；未认证 Initial 预验签后再建连、`QuicToken`/Retry/HMAC 上下文复用、接收槽步长错位与 Linux `UDP_GRO`、QLog 异步 `::open()`/直写 JSON/批写 `writev` 已全部落地（§3.7，`27e30626`） |
+| **P2** | 内存瘦身 | `QuicConnection` 9,776 B 已降至 7,520 B（`cac88222`, `27a1ab41`），剩余可进一步压缩至 ~4,600–5,200 B；`QuicSentPacket` 64 B 环缓冲 + 128 B `QuicOutputFrame` Slab 池已落地（`27a1ab41`）；`QuicQlogTrace` 8,920 B → ≤256 B 且 `Chunk` 精准对齐 16,384 B（`27e30626`）；`QuicStream` 368 B → ~312 B + `QuicStreamTable` 滞回缩容；`QuicUdpEndpoint` 按角色/容量瘦身 |
 
 ---
 
@@ -362,22 +362,21 @@
 
 ---
 
-### 3.7 加解密上下文复用、抗 Initial 洪水、UDP 收发缓存冲突与 QLog 性能
-1. **未缓存的静态密钥 `EVP_AEAD_CTX` / `HMAC_CTX` 与多余 SHA-1**（`src/quic/QuicToken.cpp:15-38, 66-118`；`src/quic/QuicCrypto.cpp:286-341`；`src/quic/QuicUdpEndpoint.cpp:1326-1352`）
-   - `QuicToken` 每次加/解密都初始化并清理一次 AES-256-GCM `EVP_AEAD_CTX`（且 `validate_initial_address` 在限速之前执行），并用 SHA-1 哈希 6–18 B 的 IP/Port（本身已在 GCM 加密内，零增益反膨胀 13 B）；`quic_create_retry_integrity_tag` 对 RFC 常量 `retry_key` 每次重建 `EVP_AEAD_CTX` 并清零 1.5 KiB 栈；`create_stateless_reset_token` 每次调用 one-shot `HMAC()` 重算 ipad/opad。
-   - **优化**：在 `QuicUdpEndpoint` 预初始化 `address_validation_key` 的 `EVP_AEAD_CTX` 与 `stateless_reset_secret` 的 keyed `HMAC` 状态；全局静态缓存 v1/v2 两个只读 Retry `EVP_AEAD_CTX`；Token 改直接编码原始 IP(+Port) 去掉 SHA-1。
-2. **未认证 Initial 包先建连后验签（默认 `retry = false` 下的 DoS 放大）**（`src/quic/QuicUdpEndpoint.cpp:1663-1743, 1946-1989`）
-   - 每个伪造 >=1200 B Initial 包都会走完 `RAND_bytes` → 分配 `QuicConnection` + 应用包装 → 插入 2 个路由节点 → 分配 `QuicHandshakeState` 并派生双向密钥 → 堆分配 `IoBuf` → AEAD 失败再全部销毁。
-   - **优化**：建连前先在栈上仅派生客户端读 Initial 密钥，借 `send_plaintext_buffer_` 完成解密与帧语法预检，通过后再构造 `QuicConnection` 并移交读密钥；`encode_invalid_token_close_packet` 直接向栈缓冲写静态 reason 字符串，去掉 `IoBuf` 堆分配。
-3. **`read_buffer_` 64 KiB 2^N 步长导致 L1d 组冲突 + 缺少 `UDP_GRO`**（`include/fiber/quic/QuicUdpEndpoint.h:35-39`；`src/quic/QuicUdpEndpoint.cpp:530-540`）
-   - 16×65,536 B = 1 MiB 按精确 64 KiB 步长切片，全部 16 个槽位映射到 32–48 KiB L1d 缓存的**完全相同 cache set**，批量 `recvmmsg` 引发严重 L1d/L2 冲突淘汰；而当前未支持 `UDP_GRO`，普通 1,200–1,500 B 互联网报文白白浪费 ~98% 内存。
-   - **优化**：槽位步长加 64 B 错位打破 2^N 组冲突；支持配置单槽容量，并实现 Linux `UDP_GRO` 让 64 KiB 槽位真正承载 40+ 个聚合包。
-4. **QLog 开启期的阻塞 I/O、虚调用与跨核锁争用**（`src/quic/QuicQlog.cpp:514-577, 675-974`；`src/quic/QuicQlogFileSink.cpp:254-267, 463-474, 569-586`）
-   - **EventLoop 线程阻塞 `::open()`**：即使 `async_writer = true`（且当前默认是同步阻塞的 `false`！），建连时仍在 EventLoop 线程同步 `::open(O_CREAT|O_TRUNC)`，且同 ODCID 会截断覆盖已有文件。
-   - **每次正常关闭分配 16 KiB `Chunk`**：`QuicQlogTrace::close()` 先 `flush()` 置空 `current_chunk_`，再 `destroy()` -> `submit_close(fd, nullptr)` 每次都 `new Chunk{}`（16,424 B + 16 KiB `memset`）只为传一个关闭信号。
-   - **JSON 序列化重开销**：经由 `json::Generator` 虚接口输出，单个 `packet_sent` 产生 **~110+ 次虚调用** 并逐字节扫描常量 ASCII 键转义；`QuicTime` 本身是整数毫秒，却先 ×1000 再 /1000.0 转 `double` 走 Ryu 浮点格式化。
-   - **跨核争用 & 双锁**：`seen_connections_.fetch_add(1)` 在每条新连接上跨核打爆共享缓存行；切块先 `submit_chunk` 再 `acquire_chunk` 连续加锁两次，后台写未用 `writev()` 合并同 fd 连续块。
-   - **优化**：默认开启 `async_writer` 并将 `::open()` 下沉到异步写线程（文件名附带单调序号防碰撞）；拆分 32 B `OpNode` 处理 close 哨兵并合并 `flush+close`；将 `QuicQlogTrace` 改为直接内联 buffer JSON 写入器（整数定点时间 + 整数 RTT）；采样计数改 `thread_local` + `alignas(64)` 分离只读/可变原子；新增 `submit_and_acquire_chunk()` 与 `writev()` 批写；修复 `kQuicQlogFramesTailReserve`（160 B < 最坏 `AckEcn` 286 B）导致的整条事件丢弃。
+### 3.7 加解密上下文复用、抗 Initial 洪水、UDP 收发缓存冲突与 QLog 性能 —— **[已全部落地，commit `27e30626`]**
+1. **未缓存的静态密钥 `EVP_AEAD_CTX` / `HMAC_CTX` 与多余 SHA-1**（`include/fiber/quic/QuicToken.h`、`src/quic/QuicToken.cpp`、`src/quic/QuicCrypto.h/.cpp`、`include/fiber/quic/QuicUdpEndpoint.h`、`src/quic/QuicUdpEndpoint.cpp`） —— **[已落地，commit `27e30626`]**
+   - 新增可复用 `QuicAddressTokenCodec` 并在 `QuicUdpEndpoint` 预初始化 `address_validation_key` 的 AES-256-GCM `EVP_AEAD_CTX`；Token 明文改直接编码原始 IPv4/IPv6（及 Retry 端口）并去掉 SHA-1（IPv4 NewToken 缩减 15 B）；
+   - `QuicUdpEndpoint` 预计算 `stateless_reset_secret` 的 keyed `SHA256_CTX`（`ipad`/`opad`），`create_stateless_reset_token()` 零堆分配直接复用，并在 `reset_init_state()` / `close()` / 析构中 `OPENSSL_cleanse`；
+   - `quic_create_retry_integrity_tag()` 对 v1/v2 RFC 常量 `retry_key` 全局静态缓存只读 `EVP_AEAD_CTX`，并移除 1.5 KiB `pseudo_packet` 栈零初始化。
+2. **未认证 Initial 包先建连后验签（默认 `retry = false` 下的 DoS 放大）**（`src/quic/QuicCrypto.h/.cpp`、`src/quic/QuicTransportCodec.h/.cpp`、`include/fiber/quic/QuicConnection.h`、`src/quic/QuicConnection.cpp`、`include/fiber/quic/QuicPacketProcessor.h`、`src/quic/QuicPacketProcessor.cpp`、`src/quic/QuicUdpEndpoint.cpp`） —— **[已落地，commit `27e30626`]**
+   - 新增单向 `quic_derive_initial_key_slot()` / `quic_derive_initial_key_from_secret()` 与可移动 `QuicProtectionKeySlot`；服务端在调用 `create_connection()` 前先于栈上仅派生客户端读 Initial 密钥，借 `send_plaintext_buffer_` 完成去包头保护、AEAD 验签与全帧语法预检，伪造/畸形 Initial 零分配直接丢弃；通过后再建连并经 `install_preverified_initial_crypto()` 移交读密钥（复用 `initial_secret` 仅派生服务端写密钥）及 `QuicPreDecodedInitial`；
+   - `encode_invalid_token_close_packet()` 直接向栈缓冲编码 `CONNECTION_CLOSE` 帧并仅派生服务端写密钥，消除 `IoBuf` 堆分配。
+3. **`read_buffer_` 64 KiB 2^N 步长导致 L1d 组冲突 + 缺少 `UDP_GRO`**（`CMakeLists.txt`、`cmake/CompilerChecks.cmake`、`include/fiber/net/UdpPacket.h`、`include/fiber/net/UdpSocket.h`、`include/fiber/net/detail/DatagramFd.h`、`src/net/UdpSocket.cpp`、`src/net/detail/DatagramFd.cpp`、`include/fiber/quic/QuicUdpEndpoint.h`、`src/quic/QuicUdpEndpoint.cpp`） —— **[已落地，commit `27e30626`]**
+   - 接收槽步长按奇数倍 64 B 对齐（64 KiB 槽步长 65,600 B）打破 L1d/L2 2^N 组冲突，并在 `EndpointOptions` 新增可配置 `recv_buffer_slot_size` 与 `enable_udp_gro`；
+   - 新增 `FIBER_ENABLE_UDP_GRO` / `FIBER_HAVE_UDP_GRO` 检测、`UdpBindOptions::recv_gro`、`UdpSocket::set_recv_gro()`、`UdpPacketRecvResult::gro_segment_size` 与 `SOL_UDP`/`UDP_GRO` cmsg 解析；`QuicUdpEndpoint` 在 64 KiB 槽位下自动启用 `UDP_GRO` 并在 `pump_receive()` 与 `recv_once()` 中按预算安全切分聚合包。
+4. **QLog 开启期的阻塞 I/O、虚调用与跨核锁争用**（`include/fiber/quic/QuicQlog.h`、`src/quic/QuicQlog.cpp`、`include/fiber/quic/QuicQlogFileSink.h`、`src/quic/QuicQlogFileSink.cpp`） —— **[已落地，commit `27e30626`]**
+   - `QuicQlogDirectoryFactory::Options::async_writer` 默认改为 `true`，新增 `QuicQlogAsyncWriter::Stream` + `submit_open()` 将 `::open()` 下沉至后台写线程，文件名附带单调序号（`<odcid>_<seq>_<role>.sqlog`）防 ODCID 碰撞覆盖；
+   - 引入 32 B `OpNode`（含空闲池）处理 `OpenStream`/`CloseStream`/`CloseFd` 哨兵，`Chunk` 嵌入 `OpNode` 精准对齐 16,384 B 且跳过数据区零初始化；`QuicQlogSinkOps` 新增 `close_and_destroy` 合并 `flush+close`；新增单锁 `submit_and_acquire_chunk()` 与同目标连续块 `writev()` 批写；
+   - `QuicQlogTrace` 移除 `FixedRecordSink` 与 `json::Generator` 虚调用，改用借用 `thread_local` 8 KiB 缓冲的内联 `QlogJsonWriter`（整数定点相对时间 + 整数 RTT + 常量键直拷 + 调用方字符串转义），对象压至 ≤256 B；将 `kQuicQlogFramesTailReserve` 提升至 320 B 修复最坏 `AckEcn`（286 B）事件丢弃；采样计数改每线程缓存并 `alignas(64)` 隔离只读配置与原子计数。
 
 ---
 
@@ -425,10 +424,10 @@
    - `stateless_rate_`（8,224 B）仅服务端使用：客户端端点完全不分配；同时 `QuicStatelessPeerBucket` 用 `epoch == 0` 哨兵去掉 `bool occupied` 消除 7 B padding（32 B → 24 B，省 2 KiB）。
    - `reset_token_buckets_`（16,384 B）与新 DCID 哈希桶数组按 `max_connections` 动态定容，小客户端不再浪费 16 KiB，大服务端也不再桶过载。
    - `QuicPacketHeader`（176 B → 168 B）与 `QuicClientCacheKey`（88 B → 80 B）重排字段消除内部 padding。
-4. **`QuicQlogTrace` 与 `QuicQlogAsyncWriter` 内存优化**：
-   - 移除每连接 `FixedRecordSink`（8,216 B）与 `json::Generator`（584 B），改用单一 `thread_local` 8 KiB 未初始化缓冲，**`QuicQlogTrace` 从 8,920 B 降至 ~120 B（74× 缩减）**。
-   - `QuicQlogAsyncWriter::Chunk` 数据区设为 `kQuicQlogAsyncChunkSize - kChunkHeaderBytes` 使 `static_assert(sizeof(Chunk) == 16384)`，消除 2^N 分配器向上取整至 32 KiB 带来的高达 ~8 MiB 碎片浪费；移除 `Chunk::data`/`QuicQlogFileSink::buf_`/`char path[PATH_MAX]` 的无意义整块零初始化。
-   - 解耦活跃暂存块与排队块配额（修复空闲连接占满 `allocated_chunks_` 饿死活跃连接，同时移除只写不读的 `pending_count_` 冗余字段或用其控制队列背压），并限制 `free_head_` 峰值后滞留上限。
+4. **`QuicQlogTrace` 与 `QuicQlogAsyncWriter` 内存优化** —— **[部分落地，commit `27e30626`]**
+   - **[已落地，`27e30626`]** 移除每连接 `FixedRecordSink`（8,216 B）与 `json::Generator`（584 B），改用单一 `thread_local` 8 KiB 未初始化缓冲，`QuicQlogTrace` 从 8,920 B 降至 ≤256 B；
+   - **[已落地，`27e30626`]** `QuicQlogAsyncWriter::Chunk` 嵌入 32 B `OpNode` 且数据区收窄至 `kQuicQlogAsyncChunkSize - kChunkHeaderSize`（`static_assert(sizeof(Chunk) == 16384)`），消除 2^N 分配器向上取整至 32 KiB 碎片浪费；移除 `Chunk::data`/`QuicQlogFileSink::buf_`/`char path[PATH_MAX]` 整块零初始化与只写不读的 `pending_count_`；
+   - 待后续落地：解耦活跃暂存块与排队块配额，并限制 `free_head_` 峰值后滞留上限。
 
 ---
 
@@ -438,4 +437,4 @@
 | --- | --- | --- | --- |
 | **Phase 1：止血修复（P0）**<br>**[已完成，`469e82b6..ba964509`]** | 消除内存安全、并发竞态、死锁与协议违例 | 1.1（ACK 间隙分裂越界+错序）、1.2（`mark_failed` UAF）、1.3（`MAX_STREAM_DATA` 复活流）、1.4（流退役漏调与 0 字节 EOF）、1.5（`detach` 孤立协程与 `WriteAwaiter` 摘链）、1.6（`start()` 读死锁）、1.7（`build_send_datagram` 漏回滚）、1.8（QLog 并发 `close(fd)` 与 chunk 泄漏）、1.9（路径定时器饿死）、1.10（包内路径失效与迁移 CID 退役）、1.11（`noexcept` 抛异常与 bind 失败泄漏）、1.12a–f（`drop_ack_ranges` 激活、分空间 `reset_packet_number`、Stateless Reset 反射、`version_information`、`finish_handshake`、3×PTO） | 彻底消除已知内存越界/UAF/死锁/流控泄漏风险 |
 | **Phase 2：高性价比 CPU 速赢（P1）** | 最小改动获得最大吞吐与尾延迟提升 | 去掉 `qlog_frames[64]` 8.5 KiB 栈清零、`flush_connection` 与 `DatagramFd` 栈清零消除 + 去掉空转第二轮 + 单包走 `try_send_packet`（已全部落地，`f2d3605c`）；`handle_ack_range` O(1)/O(log N) 查找（已随 §4.2 落地，`27a1ab41`）；Timer 批内合并 + `idle`/`keepalive` 惰性时间戳 + `loss` 去重（`validation` 去重已落地，`ca735b9c`）；`mark_acked` 早停（已随 §3.3 落地，`97291428`）；`recv_stream_frame` 消除三重哈希查找、`encode_stream_frame` 改 `uncommit` 零 CAS + 多段合并、单 STREAM 帧 RX 移动零 CAS、内联 Varint 编解码与单协程读（已全部随 §3.5 落地，`d7da2807`）；`QuicPacer` `__uint128_t`/批内 pacing、`QuicCongestion` 数值修复与 `QuicLossRecovery` PTO 封顶/门控（已全部随 §3.6 落地，`b396c785`）；关闭/断开立即释放 `tls_.engine_`/`original_dcid_index`（`initial_token`/`handshake_` 已落地，`cac88222`） | 显著降低每包 CPU 周期、L1d 抖动与高并发尾延迟 |
-| **Phase 3：架构级性能与内存瘦身（P2）** | 支撑高并发、高 BDP 与抗 DoS 生产部署 | 引入 64 B `QuicSentPacket` 连续环缓冲 + 128 B `QuicOutputFrame` Slab 池替代 176 B 在途节点（已落地，`27a1ab41`）；RX 复用可追踪 `IoBuf` + 1-RTT 原地加密（已随 §3.5 落地，`d7da2807`）；`dcid_tree_` 改随机种子侵入式哈希表 + `reset_token` 双向链表；Initial 预验签后再建连；缓存 Token/Retry/HMAC 密钥上下文；`QuicConnection` 剩余字段瘦身（Initial/Handshake 空间与握手状态已合并外置至非池化 `QuicHandshakeState`）；`QuicStream` 瘦身与 `QuicStreamTable` 缩容；`UDP_GRO` 支持与 `read_buffer_` 步长错位；QLog 异步 `::open()` + 直写 JSON 格式化器 + `QuicQlogTrace` 缩至 ~120 B | 连接常驻内存降 ~40–50%，大 BDP ACK 降为 O(1)/O(log N)，显著提升抗洪水与吞吐上限 |
+| **Phase 3：架构级性能与内存瘦身（P2）** | 支撑高并发、高 BDP 与抗 DoS 生产部署 | 引入 64 B `QuicSentPacket` 连续环缓冲 + 128 B `QuicOutputFrame` Slab 池替代 176 B 在途节点（已落地，`27a1ab41`）；RX 复用可追踪 `IoBuf` + 1-RTT 原地加密（已随 §3.5 落地，`d7da2807`）；Initial 预验签后再建连、缓存 Token/Retry/HMAC 密钥上下文、`UDP_GRO` 支持与 `read_buffer_` 步长错位、QLog 异步 `::open()`/直写 JSON/`QuicQlogTrace` 缩至 ≤256 B 与 16,384 B `Chunk` 对齐（已全部随 §3.7 落地，`27e30626`）；`dcid_tree_` 改随机种子侵入式哈希表 + `reset_token` 双向链表；`QuicConnection` 剩余字段瘦身（Initial/Handshake 空间与握手状态已合并外置至非池化 `QuicHandshakeState`）；`QuicStream` 瘦身与 `QuicStreamTable` 缩容 | 连接常驻内存降 ~40–50%，大 BDP ACK 降为 O(1)/O(log N)，显著提升抗洪水与吞吐上限 |
