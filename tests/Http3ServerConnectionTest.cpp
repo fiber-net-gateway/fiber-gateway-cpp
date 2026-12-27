@@ -2266,3 +2266,115 @@ TEST(Http3ServerConnectionTest, DestroyConnectionBeforeAttachCancelsQueuedStart)
 TEST(Http3ServerConnectionTest, DestroyConnectionWhileStartParkedInGateCancelsCleanly) {
     check_server_connection_destroyed_before_attach(true);
 }
+
+namespace {
+void check_server_connection_error_on_request_stream(const std::vector<std::uint8_t> &request,
+                                                     fiber::http::Http3ErrorCode expected_error,
+                                                     bool read_body_in_handler = false) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    ServerRequestContext ctx;
+    auto handler_called = std::make_shared<std::atomic<bool>>(false);
+    auto body_done = std::make_shared<std::promise<fiber::common::IoErr>>();
+    auto body_future = body_done->get_future();
+    ctx.handler = [handler_called, body_done,
+                   read_body_in_handler](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        handler_called->store(true);
+        if (read_body_in_handler) {
+            auto chunk = co_await exchange.read_body(64, 1s);
+            body_done->set_value(chunk ? fiber::common::IoErr::None : chunk.error());
+        }
+        co_return;
+    };
+
+    ServerFixture fixture(endpoint.get(), quic_options, ctx.options, ctx.handler);
+    auto &h3 = fixture.connection();
+    auto &quic = h3.quic();
+    auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> fed;
+    auto fed_future = fed.get_future();
+    fiber::async::spawn(group.at(0), [&quic, &request, &fed]() -> fiber::async::DetachedTask {
+        feed_stream(quic, 0, request, true, 0);
+        co_await fiber::async::sleep(20ms);
+        fed.set_value();
+    });
+
+    ASSERT_EQ(fed_future.wait_for(2s), std::future_status::ready);
+    if (read_body_in_handler) {
+        ASSERT_EQ(body_future.wait_for(2s), std::future_status::ready);
+        EXPECT_NE(body_future.get(), fiber::common::IoErr::None);
+    } else {
+        EXPECT_FALSE(handler_called->load());
+    }
+    EXPECT_TRUE(h3.closing());
+    EXPECT_EQ(h3.close_error(), expected_error);
+
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+} // namespace
+
+TEST(Http3ServerConnectionTest, ServerClosesConnectionOnHttp2ReservedFramesOnRequestStream) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        for (const std::uint64_t reserved_type: {0x02ULL, 0x06ULL, 0x08ULL, 0x09ULL}) {
+            SCOPED_TRACE(reserved_type);
+            std::vector<std::uint8_t> request;
+            append_varint(request, reserved_type);
+            append_varint(request, 0);
+            append_frame(request, headers_frame({
+                                          {":method", "GET"},
+                                          {":scheme", "https"},
+                                          {":authority", "example.com"},
+                                          {":path", "/reserved"},
+                                  }));
+            check_server_connection_error_on_request_stream(request, fiber::http::Http3ErrorCode::FrameUnexpected);
+        }
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerClosesConnectionOnRequestStreamConnectionErrors) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        {
+            SCOPED_TRACE("SETTINGS on request stream");
+            std::vector<std::uint8_t> request;
+            append_varint(request, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Settings));
+            append_varint(request, 0);
+            check_server_connection_error_on_request_stream(request, fiber::http::Http3ErrorCode::FrameUnexpected);
+        }
+        {
+            SCOPED_TRACE("DATA before HEADERS on request stream");
+            std::vector<std::uint8_t> request = data_frame("early");
+            check_server_connection_error_on_request_stream(request, fiber::http::Http3ErrorCode::FrameUnexpected);
+        }
+        {
+            SCOPED_TRACE("Malformed QPACK HEADERS on request stream");
+            std::vector<std::uint8_t> request;
+            append_varint(request, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Headers));
+            append_varint(request, 2);
+            // Non-zero Required Insert Count violates static-only QPACK.
+            request.push_back(0x01);
+            request.push_back(0x00);
+            check_server_connection_error_on_request_stream(request,
+                                                            fiber::http::Http3ErrorCode::QpackDecompressionFailed);
+        }
+        {
+            SCOPED_TRACE("HTTP/2 reserved frame during body read");
+            std::vector<std::uint8_t> request = headers_frame({
+                    {":method", "POST"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/body-reserved"},
+            });
+            append_varint(request, 0x06ULL);
+            append_varint(request, 0);
+            check_server_connection_error_on_request_stream(request, fiber::http::Http3ErrorCode::FrameUnexpected,
+                                                            true);
+        }
+    });
+}

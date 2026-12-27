@@ -2,14 +2,6 @@
 
 namespace fiber::http {
 
-namespace {
-
-[[nodiscard]] bool is_http2_only_frame_type(std::uint64_t type) noexcept {
-    return type == 0x02U || type == 0x06U || type == 0x08U || type == 0x09U;
-}
-
-} // namespace
-
 Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3ControlStreamEvent &event) noexcept {
     event = {};
 
@@ -31,7 +23,7 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
                 }
                 first_frame_ = false;
 
-                if (is_http2_only_frame_type(header_.type) ||
+                if (is_http2_reserved_frame_type(header_.type) ||
                     header_.type == static_cast<std::uint64_t>(Http3FrameType::Data) ||
                     header_.type == static_cast<std::uint64_t>(Http3FrameType::Headers) ||
                     header_.type == static_cast<std::uint64_t>(Http3FrameType::PushPromise)) {

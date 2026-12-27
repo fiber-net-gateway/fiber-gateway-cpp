@@ -190,6 +190,9 @@ bool equals_ascii_ci(std::string_view left, std::string_view right) noexcept {
 }
 
 bool is_forbidden_request_stream_frame(std::uint64_t type) noexcept {
+    if (is_http2_reserved_frame_type(type)) {
+        return true;
+    }
     switch (static_cast<Http3FrameType>(type)) {
         case Http3FrameType::CancelPush:
         case Http3FrameType::Settings:
@@ -947,6 +950,9 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
     auto parsed = co_await parse_request_header();
     if (!parsed) {
         stream_.close(error_value(request_parse_error_));
+        if (conn_ != nullptr && is_http3_connection_error(request_parse_error_)) {
+            conn_->close(request_parse_error_);
+        }
         co_return;
     }
     if (exchange_.request_body_spec_.is_stream() && inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
@@ -1028,6 +1034,9 @@ common::IoResult<mem::IoBufChain> ServerHttp3Request::fail_read_body(Http3ErrorC
                                                                      common::IoErr reason) noexcept {
     const common::IoErr err = fail_request(error, reason);
     stream_.close(error_value(error));
+    if (conn_ != nullptr && is_http3_connection_error(error)) {
+        conn_->close(error);
+    }
     return std::unexpected(err);
 }
 

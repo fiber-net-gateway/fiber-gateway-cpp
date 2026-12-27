@@ -487,6 +487,107 @@ TEST(Http3ClientConnectionTest, ReadBodyExactMaxBytesFinCompletesResponse) {
     });
 }
 
+TEST(Http3ClientConnectionTest, ClientClosesConnectionOnHttp2ReservedFramesOnResponseStream) {
+    for (const std::uint64_t reserved_type: {0x02ULL, 0x06ULL, 0x08ULL, 0x09ULL}) {
+        SCOPED_TRACE(reserved_type);
+        check_client_request([reserved_type](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+            fiber::mem::BufPool pool;
+            auto exchange = h3.open_exchange(pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/reserved",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+            std::vector<std::uint8_t> response;
+            append_varint(response, reserved_type);
+            append_varint(response, 0);
+            append_frame(response, headers_frame({{":status", "200"}}));
+            feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+            auto head = co_await exchange.read_header(1s);
+            EXPECT_FALSE(head);
+            EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closing);
+            EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::FrameUnexpected);
+        });
+    }
+}
+
+TEST(Http3ClientConnectionTest, ClientClosesConnectionOnResponseStreamConnectionErrors) {
+    auto run_header_case = [](const char *label, const std::vector<std::uint8_t> &response,
+                              fiber::http::Http3ErrorCode expected_error) {
+        SCOPED_TRACE(label);
+        check_client_request(
+                [&response, expected_error](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+                    fiber::mem::BufPool pool;
+                    auto exchange = h3.open_exchange(pool);
+                    fiber::http::Http3RequestHead req{
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/err",
+                    };
+                    EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+                    feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+                    auto head = co_await exchange.read_header(1s);
+                    EXPECT_FALSE(head);
+                    EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closing);
+                    EXPECT_EQ(h3.close_error(), expected_error);
+                });
+    };
+
+    {
+        std::vector<std::uint8_t> response;
+        append_varint(response, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Settings));
+        append_varint(response, 0);
+        run_header_case("SETTINGS on response stream", response, fiber::http::Http3ErrorCode::FrameUnexpected);
+    }
+    {
+        std::vector<std::uint8_t> response;
+        append_varint(response, static_cast<std::uint64_t>(fiber::http::Http3FrameType::PushPromise));
+        append_varint(response, 0);
+        run_header_case("PUSH_PROMISE on response stream", response, fiber::http::Http3ErrorCode::IdError);
+    }
+    {
+        std::vector<std::uint8_t> response;
+        append_varint(response, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Headers));
+        append_varint(response, 2);
+        response.push_back(0x01);
+        response.push_back(0x00);
+        run_header_case("Malformed QPACK on response stream", response,
+                        fiber::http::Http3ErrorCode::QpackDecompressionFailed);
+    }
+    {
+        SCOPED_TRACE("HTTP/2 reserved frame during client read_body");
+        check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+            fiber::mem::BufPool pool;
+            auto exchange = h3.open_exchange(pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/body-reserved",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+            std::vector<std::uint8_t> response = headers_frame({{":status", "200"}});
+            append_varint(response, 0x08ULL);
+            append_varint(response, 0);
+            feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+            auto head = co_await exchange.read_header(1s);
+            EXPECT_TRUE(head && *head != nullptr);
+            auto body = co_await exchange.read_body(1024, 1s);
+            EXPECT_FALSE(body);
+            EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closing);
+            EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::FrameUnexpected);
+        });
+    }
+}
+
 } // namespace
 
 TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {

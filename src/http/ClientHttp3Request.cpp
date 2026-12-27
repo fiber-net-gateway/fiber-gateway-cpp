@@ -131,6 +131,9 @@ std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
 }
 
 [[nodiscard]] bool is_forbidden_request_stream_frame(std::uint64_t type) noexcept {
+    if (is_http2_reserved_frame_type(type)) {
+        return true;
+    }
     switch (static_cast<Http3FrameType>(type)) {
         case Http3FrameType::CancelPush:
         case Http3FrameType::Settings:
@@ -1444,6 +1447,9 @@ common::IoErr ClientHttp3Request::fail_response(Http3ErrorCode error, common::Io
     }
     finish_observation();
     stream_.close(error_value(error));
+    if (conn_ != nullptr && is_http3_connection_error(error)) {
+        conn_->close(error);
+    }
     return terminal_error_;
 }
 
