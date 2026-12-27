@@ -194,8 +194,8 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
 [[nodiscard]] common::IoResult<void> handle_ack_range(QuicConnection &connection, QuicPacketNumberSpace &space,
                                                       std::uint64_t min_packet_number, std::uint64_t max_packet_number,
                                                       QuicTime now, QuicLossAckStat &stat, QuicAckProcessResult &result,
-                                                      QuicAckedEcnStats &ecn_stats,
-                                                      std::uint32_t &cursor_abs) noexcept {
+                                                      QuicAckedEcnStats &ecn_stats, std::uint32_t &cursor_abs,
+                                                      QuicCubicAckCache &cubic_cache) noexcept {
     bool found = false;
     std::uint64_t max_acked_largest = kUnsetPacketNumber;
     QuicSentPacketRing &ring = space.sent_packets;
@@ -240,16 +240,18 @@ void validate_ecn_feedback(QuicConnection &connection, QuicPacketNumberSpace &sp
                     const QuicSentPacket pkt = slot;
                     if (pkt.packet_len != 0) {
                         record_acked_ecn_packet(pkt, ecn_stats);
-                        const bool unblocked = quic_congestion_on_ack(connection.congestion(),
-                                                                      QuicAckSample{.packet_len = pkt.packet_len,
-                                                                                    .packet_number = pkt.packet_number,
-                                                                                    .send_time = pkt.send_time},
-                                                                      space.reset_packet_number, now,
-                                                                      quic_oldest_sent_time(connection));
+                        QuicCongestionState &cg = connection.congestion();
+                        const QuicTime oldest_sent =
+                                now < cg.recovery_start ? quic_oldest_sent_time(connection) : QuicTime{0};
+                        const bool unblocked =
+                                quic_congestion_on_ack(cg,
+                                                       QuicAckSample{.packet_len = pkt.packet_len,
+                                                                     .packet_number = pkt.packet_number,
+                                                                     .send_time = pkt.send_time},
+                                                       space.reset_packet_number, now, oldest_sent, &cubic_cache);
                         result.unblocked = result.unblocked || unblocked;
 #if FIBER_ENABLE_QLOG
                         if (QuicQlogTrace *qlog = connection.qlog()) {
-                            const QuicCongestionState &cg = connection.congestion();
                             if (pkt.send_time > cg.recovery_start && cg.window >= cg.ssthresh) {
                                 (void) qlog->maybe_emit_congestion_state(
                                         connection.loop().now(), QuicQlogCongestionState::CongestionAvoidance, "ack");
@@ -351,9 +353,10 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
     std::uint64_t min_packet_number = frame.u.ack.largest - frame.u.ack.first_range;
     std::uint64_t max_packet_number = frame.u.ack.largest;
     QuicAckedEcnStats ecn_stats{};
+    QuicCubicAckCache cubic_cache{};
     std::uint32_t cursor_abs = space.sent_packets.tail_index();
     auto handled = handle_ack_range(connection, space, min_packet_number, max_packet_number, now, stat, result,
-                                    ecn_stats, cursor_abs);
+                                    ecn_stats, cursor_abs, cubic_cache);
     if (!handled) {
         return std::unexpected(handled.error());
     }
@@ -384,7 +387,7 @@ common::IoResult<QuicAckProcessResult> quic_handle_ack_frame(QuicConnection &con
         }
         min_packet_number = max_packet_number - *range;
         handled = handle_ack_range(connection, space, min_packet_number, max_packet_number, now, stat, result,
-                                   ecn_stats, cursor_abs);
+                                   ecn_stats, cursor_abs, cubic_cache);
         if (!handled) {
             return std::unexpected(handled.error());
         }

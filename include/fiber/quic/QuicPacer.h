@@ -34,6 +34,23 @@ struct QuicPacingDecision {
 
 void quic_pacer_reset(QuicPacerState &state) noexcept;
 
+void quic_pacer_prepare_batch(QuicPacerState &state, const QuicPacingOptions &options,
+                              const QuicCongestionState &congestion, const QuicRttState &rtt, std::size_t path_mtu,
+                              std::chrono::steady_clock::time_point now) noexcept;
+
+[[nodiscard]] inline bool quic_pacer_batch_ready(const QuicPacerState &state, const QuicPacingOptions &options,
+                                                 std::size_t path_mtu) noexcept {
+    if (!options.enabled) {
+        return true;
+    }
+    const std::size_t mtu = path_mtu != 0 ? path_mtu : 1;
+    return state.budget_bytes >= mtu;
+}
+
+[[nodiscard]] QuicPacingDecision quic_pacer_batch_decision(const QuicPacerState &state,
+                                                           const QuicPacingOptions &options, std::size_t path_mtu,
+                                                           std::chrono::steady_clock::time_point now) noexcept;
+
 [[nodiscard]] QuicPacingDecision quic_pacer_check(QuicPacerState &state, const QuicPacingOptions &options,
                                                   const QuicCongestionState &congestion, const QuicRttState &rtt,
                                                   std::size_t path_mtu,

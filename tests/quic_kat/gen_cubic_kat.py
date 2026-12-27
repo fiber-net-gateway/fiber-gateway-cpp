@@ -34,7 +34,7 @@ def tdiv(a, b):
 
 
 def cubic_cc(mtu):
-    return tdiv(tdiv(CC_SCALE, mtu), C_INT)
+    return (CC_SCALE // C_INT) // mtu
 
 
 def cubic_window(t_ms, w_max, mtu):
@@ -51,20 +51,18 @@ def cubic_window(t_ms, w_max, mtu):
 
 
 def cubic_time(w_max, window, mtu):
-    """Mirrors quic_congestion_cubic_time() (Newton iteration for cbrt)."""
+    """Mirrors quic_congestion_cubic_time() (exact integer floor cube root)."""
     if w_max <= window:
         return 0
     cc = cubic_cc(mtu)
     v = (w_max - window) * cc
-    x = 5000
-    for _ in range(10):
-        d = tdiv(tdiv(tdiv(v, x), x) - x, 3)
-        x += d
-        if abs(d) <= 100:
-            break
-    if x < 0:
-        return 0
-    return x
+    bits = v.bit_length()
+    x = 1 << ((bits + 2) // 3)
+    while True:
+        x_next = (2 * x + v // (x * x)) // 3
+        if x_next >= x:
+            return x
+        x = x_next
 
 
 def initial_window(mtu):
@@ -80,6 +78,7 @@ def enter_recovery(st, reduction_basis, now, path_mtu):
     st["ssthresh"] = tdiv(reduction_basis * BETA, 10)
     st["window"] = max(st["ssthresh"], st["mtu"] * 2)
     st["w_est"] = st["window"]
+    st["w_est_frac"] = 0
     st["k"] = now + cubic_time(st["w_max"], st["window"], st["mtu"])
     st["idle_start"] = now
 
@@ -89,7 +88,7 @@ def canonical_loss_state():
     init at t=0, 12000 bytes in flight, one 1200-byte packet lost at t=100."""
     st = {
         "in_flight": 0, "window": 0, "ssthresh": SIZE_MAX, "w_max": 0, "w_est": 0,
-        "w_prior": 0, "mtu": 1200, "recovery_start": -1, "idle_start": 0, "k": 0,
+        "w_est_frac": 0, "w_prior": 0, "mtu": 1200, "recovery_start": -1, "idle_start": 0, "k": 0,
         "idle": False,
     }
     st["window"] = initial_window(1200)
@@ -113,9 +112,12 @@ def on_ack_avoid(st, packet_len, packet_number, send_time, now, oldest_sent_time
         return "slow-start"
     w_cubic = cubic_window(now - st["k"], st["w_max"], st["mtu"])
     if st["window"] < st["w_prior"]:
-        st["w_est"] += tdiv(tdiv(st["mtu"] * packet_len * 3 * (10 - BETA), (10 + BETA)), st["window"])
+        delta_q32 = ((st["mtu"] * packet_len * 3 * (10 - BETA)) << 32) // ((10 + BETA) * st["window"])
     else:
-        st["w_est"] += tdiv(st["mtu"] * packet_len, st["window"])
+        delta_q32 = ((st["mtu"] * packet_len) << 32) // st["window"]
+    total_q32 = st["w_est_frac"] + delta_q32
+    st["w_est"] += total_q32 >> 32
+    st["w_est_frac"] = total_q32 & 0xFFFFFFFF
     if w_cubic < st["w_est"]:
         st["window"] = st["w_est"]
         return "est"
@@ -178,16 +180,10 @@ def check_k(name, w_max, window, mtu, got):
         raise AssertionError(f"{name}: model K={got} rfc K={want:.3f} tol={K_TOLERANCE_MS}")
 
 
-# Empirical bound for the converged domain, established by the sweep below:
-# for w_max <= 60 MB the Newton fixpoint lands within ~8.7 ms of the closed
-# form (the |d| <= 100 break leaves only a second-order residual). Beyond
-# ~100 MB (K > ~40 s) the fixed 10 iterations from x = 5000 no longer
-# converge and K is increasingly over-estimated — inherited verbatim from
-# nginx (src/event/quic/ngx_event_quic_ack.c, same seed/step/break), see
-# feature/quic_audit.md. The sweep below therefore stays in the converged
-# domain; the K vectors pin that domain only.
-K_TOLERANCE_MS = 12.0
-K_CONVERGED_WMAX_MAX = 6 * 10**7
+# Exact integer floor cube root converges across the entire BDP range (tested
+# up to 10 GiB windows) within 1.5 ms of the closed-form RFC 9438 value.
+K_TOLERANCE_MS = 1.5
+K_CONVERGED_WMAX_MAX = 10**10
 
 
 def sweep_k_tolerance():
@@ -239,6 +235,8 @@ def build_scenarios():
         (90000, 63000, 1500),
         (2000000, 1400000, 1200),
         (6000000, 4200000, 1200),
+        (100000000, 70000000, 1200),
+        (1000000000, 700000000, 1200),
         (7560, 12000, 1200),  # w_max < window -> 0
         (12000, 12000, 1200),  # w_max == window -> 0
     ]

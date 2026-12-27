@@ -287,10 +287,11 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
                                (initial_space == nullptr || !packet_space_has_work(*initial_space)) &&
                                (handshake_space == nullptr || !packet_space_has_work(*handshake_space));
 
+        const auto batch_now = loop_.now();
         const QuicPath *initial_path = connection.active_path();
         const std::size_t initial_mtu = initial_path != nullptr ? initial_path->mtu : kQuicCongestionMinInitialSize;
-        (void) quic_pacer_check(connection.pacer_, options_.pacing, connection.congestion(), connection.rtt(),
-                                initial_mtu, loop_.now());
+        quic_pacer_prepare_batch(connection.pacer_, options_.pacing, connection.congestion(), connection.rtt(),
+                                 initial_mtu, batch_now);
         build_state.pacer = connection.pacer_;
 
         std::size_t datagram_count = 0;
@@ -303,16 +304,13 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
 
         while (datagram_count < kQuicSendMaxDatagramsPerBatch && arena_used < kQuicSendBufferSize &&
                result.packets_sent + batch_packets < kQuicSendMaxPacketsPerConnection) {
-            const QuicPath *active_path = connection.active_path();
-            const std::size_t path_mtu = active_path != nullptr ? active_path->mtu : kQuicCongestionMinInitialSize;
-            const auto pacing = quic_pacer_check(build_state.pacer, options_.pacing, build_state.congestion,
-                                                 connection.rtt(), path_mtu, loop_.now());
-            const QuicBuildMode mode = pacing.ready ? QuicBuildMode::Normal : QuicBuildMode::PacingExemptOnly;
+            const bool pacing_ready = quic_pacer_batch_ready(build_state.pacer, options_.pacing, initial_mtu);
+            const QuicBuildMode mode = pacing_ready ? QuicBuildMode::Normal : QuicBuildMode::PacingExemptOnly;
 
             QuicSendDatagram &datagram = datagrams_[datagram_count];
             datagram.data = endpoint_.send_buffer_.get() + arena_used;
             datagram.capacity = kQuicSendBufferSize - arena_used;
-            const std::size_t min_unconstrained_capacity = std::max(path_mtu, kMinInitialDatagramSize);
+            const std::size_t min_unconstrained_capacity = std::max(initial_mtu, kMinInitialDatagramSize);
             const bool attempt_arena_limited = arena_used != 0 && (datagram.capacity < min_unconstrained_capacity ||
                                                                    connection.has_path_send_work());
 
@@ -325,10 +323,12 @@ QuicSendScheduler::FlushResult QuicSendScheduler::flush_connection(QuicConnectio
             terminal_status = built->status;
             if (built->status != QuicBuildSendStatus::Encoded) {
                 arena_limited = attempt_arena_limited;
-                if (!arena_limited && built->status == QuicBuildSendStatus::NoWork && !pacing.ready &&
+                if (!arena_limited && built->status == QuicBuildSendStatus::NoWork && !pacing_ready &&
                     endpoint_.connection_has_send_work(connection)) {
                     pacing_delayed = true;
-                    pacing_deadline = pacing.deadline;
+                    pacing_deadline =
+                            quic_pacer_batch_decision(build_state.pacer, options_.pacing, initial_mtu, batch_now)
+                                    .deadline;
                 }
                 break;
             }

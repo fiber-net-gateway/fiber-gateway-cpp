@@ -40,7 +40,7 @@ struct CubicAvoidCheckpoint {
 // clang-format off
 // Canonical loss state (init@0, 12000 B in flight, one 1200 B packet lost at
 // t=100): ssthresh = window = 7560, w_max = 12000, cg.k = 100 + kCanonicalKMs.
-inline constexpr std::int64_t kCanonicalKMs = 2102;
+inline constexpr std::int64_t kCanonicalKMs = 2099;
 
 inline constexpr std::array<CubicCurvePoint, 16> kCurveA{
         CubicCurvePoint{-3000, 0},
@@ -62,24 +62,26 @@ inline constexpr std::array<CubicCurvePoint, 16> kCurveA{
 };
 
 // Direct-constructed state: mtu = 1500, w_max = 90000, window = ssthresh = 63000.
-inline constexpr std::int64_t kCurveBEpochMs = 3657;
+inline constexpr std::int64_t kCurveBEpochMs = 3656;
 inline constexpr std::array<CubicCurvePoint, 9> kCurveB{
         CubicCurvePoint{-5000, 15000},
-        CubicCurvePoint{-3557, 62998},
+        CubicCurvePoint{-3556, 63021},
         CubicCurvePoint{-2000, 85200},
         CubicCurvePoint{-1000, 89400},
         CubicCurvePoint{0, 90000},
         CubicCurvePoint{1000, 90600},
-        CubicCurvePoint{3557, 117002},
+        CubicCurvePoint{3556, 116979},
         CubicCurvePoint{10000, 690000},
         CubicCurvePoint{50000, 75090030},
 };
 
-inline constexpr std::array<CubicKCase, 6> kKSolves{
-        CubicKCase{12000, 7560, 1200, 2102},
-        CubicKCase{90000, 63000, 1500, 3557},
-        CubicKCase{2000000, 1400000, 1200, 10773},
+inline constexpr std::array<CubicKCase, 8> kKSolves{
+        CubicKCase{12000, 7560, 1200, 2099},
+        CubicKCase{90000, 63000, 1500, 3556},
+        CubicKCase{2000000, 1400000, 1200, 10772},
         CubicKCase{6000000, 4200000, 1200, 15536},
+        CubicKCase{100000000, 70000000, 1200, 39685},
+        CubicKCase{1000000000, 700000000, 1200, 85498},
         CubicKCase{7560, 12000, 1200, 0},
         CubicKCase{12000, 12000, 1200, 0},
 };
@@ -92,26 +94,26 @@ inline constexpr std::uint32_t kTrickleAcks = 200;
 inline constexpr std::int64_t kTrickleCadenceMs = 50;
 inline constexpr std::int64_t kTrickleFirstNowMs = 200;
 inline constexpr std::array<CubicAvoidCheckpoint, 20> kTrickleRun{
-        CubicAvoidCheckpoint{10, 9103, 8489, false},
-        CubicAvoidCheckpoint{20, 10536, 9264, false},
-        CubicAvoidCheckpoint{30, 11394, 9955, false},
-        CubicAvoidCheckpoint{40, 11785, 10606, false},
-        CubicAvoidCheckpoint{50, 11933, 11245, false},
-        CubicAvoidCheckpoint{60, 12126, 12155, false},
-        CubicAvoidCheckpoint{70, 12683, 13318, false},
-        CubicAvoidCheckpoint{80, 13895, 14408, false},
-        CubicAvoidCheckpoint{90, 15979, 15380, false},
-        CubicAvoidCheckpoint{100, 19074, 16210, false},
-        CubicAvoidCheckpoint{110, 23251, 16898, false},
-        CubicAvoidCheckpoint{120, 28553, 17458, false},
-        CubicAvoidCheckpoint{130, 34546, 17915, false},
-        CubicAvoidCheckpoint{140, 40546, 18297, false},
-        CubicAvoidCheckpoint{150, 46546, 18626, false},
-        CubicAvoidCheckpoint{160, 52546, 18914, false},
-        CubicAvoidCheckpoint{170, 58546, 19170, false},
-        CubicAvoidCheckpoint{180, 64546, 19400, false},
-        CubicAvoidCheckpoint{190, 70546, 19609, false},
-        CubicAvoidCheckpoint{200, 76546, 19801, false},
+        CubicAvoidCheckpoint{10, 9112, 8492, false},
+        CubicAvoidCheckpoint{20, 10544, 9272, false},
+        CubicAvoidCheckpoint{30, 11397, 9967, false},
+        CubicAvoidCheckpoint{40, 11786, 10624, false},
+        CubicAvoidCheckpoint{50, 11934, 11266, false},
+        CubicAvoidCheckpoint{60, 12128, 12183, false},
+        CubicAvoidCheckpoint{70, 12688, 13350, false},
+        CubicAvoidCheckpoint{80, 13905, 14444, false},
+        CubicAvoidCheckpoint{90, 15996, 15421, false},
+        CubicAvoidCheckpoint{100, 19096, 16255, false},
+        CubicAvoidCheckpoint{110, 23281, 16947, false},
+        CubicAvoidCheckpoint{120, 28589, 17512, false},
+        CubicAvoidCheckpoint{130, 34583, 17973, false},
+        CubicAvoidCheckpoint{140, 40583, 18361, false},
+        CubicAvoidCheckpoint{150, 46583, 18694, false},
+        CubicAvoidCheckpoint{160, 52583, 18986, false},
+        CubicAvoidCheckpoint{170, 58583, 19247, false},
+        CubicAvoidCheckpoint{180, 64583, 19482, false},
+        CubicAvoidCheckpoint{190, 70583, 19696, false},
+        CubicAvoidCheckpoint{200, 76583, 19893, false},
 };
 
 // Saturating run: 1000 acks of 1200 B at a 10 ms cadence,
@@ -123,26 +125,26 @@ inline constexpr std::uint32_t kSaturatingAcks = 1000;
 inline constexpr std::int64_t kSaturatingCadenceMs = 10;
 inline constexpr std::int64_t kSaturatingFirstNowMs = 200;
 inline constexpr std::array<CubicAvoidCheckpoint, 20> kSaturatingRun{
-        CubicAvoidCheckpoint{50, 11556, 11556, true},
-        CubicAvoidCheckpoint{100, 16364, 16364, true},
-        CubicAvoidCheckpoint{150, 20278, 20278, true},
-        CubicAvoidCheckpoint{200, 23543, 23543, true},
-        CubicAvoidCheckpoint{250, 26404, 26404, true},
-        CubicAvoidCheckpoint{300, 28982, 28982, true},
-        CubicAvoidCheckpoint{350, 31348, 31348, true},
-        CubicAvoidCheckpoint{400, 33544, 33544, true},
-        CubicAvoidCheckpoint{450, 35601, 35601, true},
-        CubicAvoidCheckpoint{500, 37545, 37545, true},
-        CubicAvoidCheckpoint{550, 39392, 39392, true},
-        CubicAvoidCheckpoint{600, 41075, 41159, false},
-        CubicAvoidCheckpoint{650, 47836, 42781, false},
-        CubicAvoidCheckpoint{700, 59241, 44114, false},
-        CubicAvoidCheckpoint{750, 73227, 45185, false},
-        CubicAvoidCheckpoint{800, 89511, 46052, false},
-        CubicAvoidCheckpoint{850, 108081, 46760, false},
-        CubicAvoidCheckpoint{900, 128970, 47347, false},
-        CubicAvoidCheckpoint{950, 152216, 47835, false},
-        CubicAvoidCheckpoint{1000, 177855, 48251, false},
+        CubicAvoidCheckpoint{50, 11578, 11578, true},
+        CubicAvoidCheckpoint{100, 16402, 16402, true},
+        CubicAvoidCheckpoint{150, 20331, 20331, true},
+        CubicAvoidCheckpoint{200, 23613, 23613, true},
+        CubicAvoidCheckpoint{250, 26490, 26490, true},
+        CubicAvoidCheckpoint{300, 29084, 29084, true},
+        CubicAvoidCheckpoint{350, 31464, 31464, true},
+        CubicAvoidCheckpoint{400, 33676, 33676, true},
+        CubicAvoidCheckpoint{450, 35751, 35751, true},
+        CubicAvoidCheckpoint{500, 37713, 37713, true},
+        CubicAvoidCheckpoint{550, 39577, 39577, true},
+        CubicAvoidCheckpoint{600, 41249, 41357, false},
+        CubicAvoidCheckpoint{650, 47928, 43000, false},
+        CubicAvoidCheckpoint{700, 59329, 44357, false},
+        CubicAvoidCheckpoint{750, 73322, 45453, false},
+        CubicAvoidCheckpoint{800, 89618, 46343, false},
+        CubicAvoidCheckpoint{850, 108200, 47076, false},
+        CubicAvoidCheckpoint{900, 129103, 47687, false},
+        CubicAvoidCheckpoint{950, 152365, 48201, false},
+        CubicAvoidCheckpoint{1000, 178016, 48639, false},
 };
 
 // Single ack 2000 ms past the epoch anchor: the curve is far

@@ -1,13 +1,19 @@
 #include <fiber/quic/QuicCongestion.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
+#include <utility>
 
 #include <fiber/common/Assert.h>
 
 namespace fiber::quic {
 
 namespace {
+
+using Uint128 = unsigned __int128;
+
+inline constexpr std::int64_t kMaxUsSafeMs = std::numeric_limits<std::int64_t>::max() / 16000;
 
 [[nodiscard]] std::size_t initial_window() noexcept {
     return std::min<std::size_t>(10 * kQuicCongestionMinInitialSize,
@@ -18,7 +24,61 @@ namespace {
 
 [[nodiscard]] QuicTime max_time(QuicTime a, QuicTime b) noexcept { return a > b ? a : b; }
 
-[[nodiscard]] QuicTime abs_time_diff(QuicTime a, QuicTime b) noexcept { return QuicTime{abs_i64((a - b).count())}; }
+[[nodiscard]] std::int64_t cubic_cc(std::size_t mtu) noexcept {
+    constexpr std::uint64_t kScale = 10000000000ULL / kQuicCongestionCubicC;
+    const std::uint64_t denom = std::max<std::uint64_t>(mtu, 1);
+    return static_cast<std::int64_t>(std::max<std::uint64_t>(kScale / denom, 1));
+}
+
+[[nodiscard]] std::uint64_t icbrt_u64(std::uint64_t v) noexcept {
+    if (v == 0) {
+        return 0;
+    }
+    const unsigned bits = std::bit_width(v);
+    std::uint64_t x = 1ULL << ((bits + 2U) / 3U);
+    for (;;) {
+        const std::uint64_t x_next = ((2ULL * x) + (v / (x * x))) / 3ULL;
+        if (x_next >= x) {
+            return x;
+        }
+        x = x_next;
+    }
+}
+
+[[nodiscard]] std::uint64_t icbrt_u128(Uint128 v) noexcept {
+    if (v <= std::numeric_limits<std::uint64_t>::max()) {
+        return icbrt_u64(static_cast<std::uint64_t>(v));
+    }
+    const unsigned bits = 64U + std::bit_width(static_cast<std::uint64_t>(v >> 64));
+    Uint128 x = Uint128{1} << ((bits + 2U) / 3U);
+    for (;;) {
+        const Uint128 x_next = ((2U * x) + (v / (x * x))) / 3U;
+        if (x_next >= x) {
+            return static_cast<std::uint64_t>(x);
+        }
+        x = x_next;
+    }
+}
+
+[[nodiscard]] Uint128 compute_w_est_delta_q32(std::size_t mtu, std::size_t packet_len, std::size_t window,
+                                              bool below_prior) noexcept {
+    const std::uint64_t denom_window = std::max<std::uint64_t>(window, 1);
+    const Uint128 base = static_cast<Uint128>(mtu) * static_cast<Uint128>(packet_len);
+    if (below_prior) {
+        constexpr std::uint64_t kNumScale = 3ULL * (10ULL - kQuicCongestionCubicBeta);
+        constexpr std::uint64_t kDenScale = 10ULL + kQuicCongestionCubicBeta;
+        const Uint128 num = base * kNumScale;
+        const Uint128 den = static_cast<Uint128>(denom_window) * kDenScale;
+        if (num <= 0xFFFFFFFFULL && den <= std::numeric_limits<std::uint64_t>::max()) {
+            return (static_cast<std::uint64_t>(num) << 32) / static_cast<std::uint64_t>(den);
+        }
+        return (num << 32) / den;
+    }
+    if (base <= 0xFFFFFFFFULL) {
+        return (static_cast<std::uint64_t>(base) << 32) / denom_window;
+    }
+    return (base << 32) / static_cast<Uint128>(denom_window);
+}
 
 void subtract_in_flight(QuicCongestionState &cg, std::size_t packet_len) noexcept {
     FIBER_ASSERT(cg.in_flight >= packet_len);
@@ -33,6 +93,7 @@ void enter_recovery(QuicCongestionState &cg, std::size_t reduction_basis, QuicTi
     cg.ssthresh = reduction_basis * kQuicCongestionCubicBeta / 10;
     cg.window = std::max(cg.ssthresh, cg.mtu * 2);
     cg.w_est = cg.window;
+    cg.w_est_frac = 0;
     cg.k = now + quic_congestion_cubic_time(cg);
     cg.idle_start = now;
 }
@@ -46,6 +107,8 @@ void quic_rtt_init(QuicRttState &rtt) noexcept {
     rtt.min_rtt = QuicTime::max();
     rtt.rttvar = QuicTime{static_cast<std::int64_t>(kQuicCongestionInitialRttMs / 2)};
     rtt.first_rtt = QuicTime::max();
+    rtt.avg_rtt_rem_us = 0;
+    rtt.rttvar_rem_us = 0;
 }
 
 void quic_rtt_sample(QuicRttState &rtt, QuicTime now, QuicTime send_time, std::uint64_t ack_delay_raw,
@@ -59,33 +122,52 @@ void quic_rtt_sample(QuicRttState &rtt, QuicTime now, QuicTime send_time, std::u
     if (rtt.min_rtt == QuicTime::max()) {
         rtt.min_rtt = latest;
         rtt.avg_rtt = latest;
-        rtt.rttvar = latest / 2;
+        rtt.avg_rtt_rem_us = 0;
+        const std::int64_t latest_ms = latest.count();
+        rtt.rttvar = QuicTime{latest_ms / 2};
+        rtt.rttvar_rem_us = (latest_ms & 1) != 0 ? 500U : 0U;
         rtt.first_rtt = now;
         return;
     }
 
     rtt.min_rtt = std::min(rtt.min_rtt, latest);
 
-    std::uint64_t shifted = ack_delay_raw;
-    if (ack_delay_exponent < 63) {
-        shifted <<= ack_delay_exponent;
+    std::uint64_t ack_delay_us = ack_delay_raw;
+    if (ack_delay_exponent < 64) {
+        if (ack_delay_raw > (std::numeric_limits<std::uint64_t>::max() >> ack_delay_exponent)) {
+            ack_delay_us = std::numeric_limits<std::uint64_t>::max();
+        } else {
+            ack_delay_us <<= ack_delay_exponent;
+        }
     } else {
-        shifted = std::numeric_limits<std::uint64_t>::max();
+        ack_delay_us = std::numeric_limits<std::uint64_t>::max();
     }
-    QuicTime ack_delay{static_cast<std::int64_t>(std::min<std::uint64_t>(
-            shifted / 1000, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))};
     if (handshake_confirmed) {
-        ack_delay = std::min(ack_delay, max_ack_delay);
+        const std::int64_t clamped_max_ms = std::clamp<std::int64_t>(max_ack_delay.count(), 0, kMaxUsSafeMs);
+        const std::uint64_t max_ack_delay_us = static_cast<std::uint64_t>(clamped_max_ms) * 1000ULL;
+        ack_delay_us = std::min(ack_delay_us, max_ack_delay_us);
     }
 
-    QuicTime adjusted = latest;
-    if (ack_delay <= latest - rtt.min_rtt) {
-        adjusted -= ack_delay;
+    const std::int64_t latest_us = std::clamp<std::int64_t>(latest.count(), 0, kMaxUsSafeMs) * 1000;
+    const std::int64_t min_rtt_us = std::clamp<std::int64_t>(rtt.min_rtt.count(), 0, kMaxUsSafeMs) * 1000;
+    std::int64_t adjusted_us = latest_us;
+    if (latest_us >= min_rtt_us && std::cmp_less_equal(ack_delay_us, latest_us - min_rtt_us)) {
+        adjusted_us -= static_cast<std::int64_t>(ack_delay_us);
     }
 
-    const QuicTime rttvar_sample = abs_time_diff(rtt.avg_rtt, adjusted);
-    rtt.rttvar += (rttvar_sample / 4) - (rtt.rttvar / 4);
-    rtt.avg_rtt += (adjusted / 8) - (rtt.avg_rtt / 8);
+    const std::int64_t avg_rem = std::min<std::uint16_t>(rtt.avg_rtt_rem_us, 999U);
+    const std::int64_t var_rem = std::min<std::uint16_t>(rtt.rttvar_rem_us, 999U);
+    const std::int64_t avg_us = (std::clamp<std::int64_t>(rtt.avg_rtt.count(), 0, kMaxUsSafeMs) * 1000) + avg_rem;
+    const std::int64_t var_us = (std::clamp<std::int64_t>(rtt.rttvar.count(), 0, kMaxUsSafeMs) * 1000) + var_rem;
+
+    const std::int64_t var_sample_us = abs_i64(avg_us - adjusted_us);
+    const std::int64_t new_var_us = ((3 * var_us) + var_sample_us + (var_sample_us > var_us ? 3 : 0)) / 4;
+    const std::int64_t new_avg_us = ((7 * avg_us) + adjusted_us + (adjusted_us > avg_us ? 7 : 0)) / 8;
+
+    rtt.rttvar = QuicTime{new_var_us / 1000};
+    rtt.rttvar_rem_us = static_cast<std::uint16_t>(new_var_us % 1000);
+    rtt.avg_rtt = QuicTime{new_avg_us / 1000};
+    rtt.avg_rtt_rem_us = static_cast<std::uint16_t>(new_avg_us % 1000);
 }
 
 void quic_congestion_init(QuicCongestionState &cg, QuicTime now) noexcept {
@@ -121,7 +203,7 @@ void quic_congestion_on_packet_discarded(QuicCongestionState &cg, std::uint64_t 
 }
 
 bool quic_congestion_on_ack(QuicCongestionState &cg, const QuicAckSample &sample, std::uint64_t reset_packet_number,
-                            QuicTime now, QuicTime oldest_sent_time) noexcept {
+                            QuicTime now, QuicTime oldest_sent_time, QuicCubicAckCache *cubic_cache) noexcept {
     if (sample.packet_len == 0 || sample.packet_number < reset_packet_number) {
         return false;
     }
@@ -142,22 +224,42 @@ bool quic_congestion_on_ack(QuicCongestionState &cg, const QuicAckSample &sample
         return blocked && cg.in_flight < cg.window;
     }
 
-    const std::size_t w_cubic = quic_congestion_cubic_window(cg, now);
-
-    if (cg.window < cg.w_prior) {
-        cg.w_est += static_cast<std::uint64_t>(cg.mtu) * sample.packet_len * 3 * (10 - kQuicCongestionCubicBeta) /
-                    (10 + kQuicCongestionCubicBeta) / cg.window;
+    std::size_t w_cubic = 0;
+    if (cubic_cache != nullptr && cubic_cache->valid && cubic_cache->mtu == cg.mtu) {
+        w_cubic = cubic_cache->w_cubic;
     } else {
-        cg.w_est += static_cast<std::uint64_t>(cg.mtu) * sample.packet_len / cg.window;
+        w_cubic = quic_congestion_cubic_window(cg, now);
+        if (cubic_cache != nullptr) {
+            cubic_cache->mtu = cg.mtu;
+            cubic_cache->w_cubic = w_cubic;
+            cubic_cache->valid = true;
+        }
+    }
+
+    const Uint128 delta_q32 = compute_w_est_delta_q32(cg.mtu, sample.packet_len, cg.window, cg.window < cg.w_prior);
+    const Uint128 total_q32 = static_cast<Uint128>(cg.w_est_frac) + delta_q32;
+    const Uint128 whole = total_q32 >> 32;
+    if (whole >= std::numeric_limits<std::size_t>::max() - cg.w_est) {
+        cg.w_est = std::numeric_limits<std::size_t>::max();
+        cg.w_est_frac = 0;
+    } else {
+        cg.w_est += static_cast<std::size_t>(whole);
+        cg.w_est_frac = static_cast<std::uint32_t>(total_q32);
     }
 
     if (w_cubic < cg.w_est) {
         cg.window = cg.w_est;
     } else if (w_cubic > cg.window) {
-        if (w_cubic >= cg.window * 3 / 2) {
+        const std::size_t gap = w_cubic - cg.window;
+        if (gap >= cg.window / 2) {
             cg.window += cg.mtu / 2;
         } else {
-            cg.window += static_cast<std::uint64_t>(cg.mtu) * (w_cubic - cg.window) / cg.window;
+            const std::uint64_t denom = std::max<std::uint64_t>(cg.window, 1);
+            const std::uint64_t inc =
+                    cg.mtu != 0 && gap <= std::numeric_limits<std::uint64_t>::max() / cg.mtu
+                            ? (static_cast<std::uint64_t>(cg.mtu) * gap) / denom
+                            : static_cast<std::uint64_t>((static_cast<Uint128>(cg.mtu) * gap) / denom);
+            cg.window += static_cast<std::size_t>(inc);
         }
     }
 
@@ -221,16 +323,17 @@ std::size_t quic_congestion_cubic_window(QuicCongestionState &cg, QuicTime now) 
         return 0;
     }
 
-    const std::int64_t cc =
-            10000000000LL / static_cast<std::int64_t>(cg.mtu) / static_cast<std::int64_t>(kQuicCongestionCubicC);
-    std::int64_t w = (t * t * t / cc) + static_cast<std::int64_t>(cg.w_max);
-    if (w < 0) {
-        return 0;
+    const std::int64_t cc = cubic_cc(cg.mtu);
+    const std::int64_t delta = (t * t * t) / cc;
+    if (delta < 0) {
+        const std::uint64_t mag = static_cast<std::uint64_t>(-delta);
+        return mag >= cg.w_max ? 0 : static_cast<std::size_t>(cg.w_max - mag);
     }
-    if (static_cast<std::uint64_t>(w) > std::numeric_limits<std::size_t>::max()) {
+    const std::uint64_t add = static_cast<std::uint64_t>(delta);
+    if (add > std::numeric_limits<std::size_t>::max() - cg.w_max) {
         return std::numeric_limits<std::size_t>::max();
     }
-    return static_cast<std::size_t>(w);
+    return static_cast<std::size_t>(cg.w_max + add);
 }
 
 QuicTime quic_congestion_cubic_time(const QuicCongestionState &cg) noexcept {
@@ -238,23 +341,9 @@ QuicTime quic_congestion_cubic_time(const QuicCongestionState &cg) noexcept {
         return QuicTime{0};
     }
 
-    const std::int64_t cc =
-            10000000000LL / static_cast<std::int64_t>(cg.mtu) / static_cast<std::int64_t>(kQuicCongestionCubicC);
-    const std::int64_t v = static_cast<std::int64_t>(cg.w_max - cg.window) * cc;
-
-    std::int64_t x = 5000;
-    for (std::uint8_t n = 1; n <= 10; ++n) {
-        const std::int64_t d = (v / x / x - x) / 3;
-        x += d;
-        if (abs_i64(d) <= 100) {
-            break;
-        }
-    }
-
-    if (x < 0) {
-        return QuicTime{0};
-    }
-    return QuicTime{x};
+    const std::uint64_t cc = static_cast<std::uint64_t>(cubic_cc(cg.mtu));
+    const Uint128 v = static_cast<Uint128>(cg.w_max - cg.window) * cc;
+    return QuicTime{static_cast<std::int64_t>(icbrt_u128(v))};
 }
 
 QuicTime quic_loss_time_threshold(const QuicRttState &rtt) noexcept {

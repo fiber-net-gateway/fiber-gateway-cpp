@@ -167,6 +167,102 @@ TEST(QuicCongestionTest, RttSampleSubtractsAckDelayAtMinRttBoundary) {
     EXPECT_EQ(rtt.rttvar, fiber::quic::QuicTime{15});
 }
 
+TEST(QuicCongestionTest, RttEwmaConvergesWithoutBucketFreezeAndDecaysRttvarToZero) {
+    // Previously (adjusted / 8) - (avg_rtt / 8) stalled whenever avg_rtt and
+    // adjusted fell in the same 8 ms bucket, and rttvar could never decay
+    // below 3 ms.
+    fiber::quic::QuicRttState rtt{};
+    fiber::quic::quic_rtt_init(rtt);
+
+    // Start at 15 ms (rttvar = 7.5 ms), then feed steady 10 ms samples.
+    fiber::quic::quic_rtt_sample(rtt, fiber::quic::QuicTime{15}, fiber::quic::QuicTime{0}, 0, 3,
+                                 fiber::quic::QuicTime{25}, false);
+    ASSERT_EQ(rtt.avg_rtt, fiber::quic::QuicTime{15});
+    for (int i = 0; i < 120; ++i) {
+        fiber::quic::quic_rtt_sample(rtt, fiber::quic::QuicTime{100 + (i * 10)}, fiber::quic::QuicTime{90 + (i * 10)},
+                                     0, 3, fiber::quic::QuicTime{25}, true);
+    }
+    EXPECT_EQ(rtt.avg_rtt, fiber::quic::QuicTime{10});
+    EXPECT_EQ(rtt.rttvar, fiber::quic::QuicTime{0});
+
+    // Now feed steady 15 ms samples (same 8 ms bucket [8, 15] going upward).
+    for (int i = 0; i < 120; ++i) {
+        fiber::quic::quic_rtt_sample(rtt, fiber::quic::QuicTime{2000 + (i * 15)},
+                                     fiber::quic::QuicTime{1985 + (i * 15)}, 0, 3, fiber::quic::QuicTime{25}, true);
+    }
+    EXPECT_EQ(rtt.avg_rtt, fiber::quic::QuicTime{15});
+    EXPECT_EQ(rtt.rttvar, fiber::quic::QuicTime{0});
+}
+
+TEST(QuicCongestionTest, CubicWEstDoesNotFreezeAtLargeWindow) {
+    // At cwnd > 762 KB (1200 B MTU), integer mtu*len*9/17/cwnd previously
+    // truncated to 0 on every ACK, freezing the TCP-friendly estimator.
+    fiber::quic::QuicCongestionState cg{};
+    fiber::quic::quic_congestion_init(cg, fiber::quic::QuicTime{0});
+    cg.mtu = 1200;
+    cg.w_prior = std::size_t{4} * 1024 * 1024;
+    cg.w_max = std::size_t{4} * 1024 * 1024;
+    cg.ssthresh = std::size_t{2} * 1024 * 1024;
+    cg.window = std::size_t{2} * 1024 * 1024;
+    cg.w_est = cg.window;
+    cg.recovery_start = fiber::quic::QuicTime{0};
+    cg.k = fiber::quic::QuicTime{100000}; // far ahead so W_cubic stays below w_est
+
+    const std::size_t initial_w_est = cg.w_est;
+    // 100 full-MTU ACKs at 2 MiB cwnd should add ~100 * 1200 * 1200 * 9 / (17 * 2 MiB) ~= 36 bytes.
+    for (std::uint64_t pn = 1; pn <= 100; ++pn) {
+        fiber::quic::quic_congestion_on_packet_sent(cg, 1200, true, false);
+        (void) fiber::quic::quic_congestion_on_ack(cg,
+                                                   fiber::quic::QuicAckSample{.packet_len = 1200,
+                                                                              .packet_number = pn,
+                                                                              .send_time = fiber::quic::QuicTime{10}},
+                                                   0, fiber::quic::QuicTime{50}, fiber::quic::QuicTime{0});
+    }
+    EXPECT_GE(cg.w_est, initial_w_est + 35U);
+    EXPECT_LE(cg.w_est, initial_w_est + 38U);
+    EXPECT_EQ(cg.window, cg.w_est);
+}
+
+TEST(QuicCongestionTest, CubicAckCacheMatchesUncachedAndInvalidatesOnMtuChange) {
+    fiber::quic::QuicCongestionState uncached{};
+    fiber::quic::QuicCongestionState cached{};
+    canonical_post_loss(uncached);
+    canonical_post_loss(cached);
+
+    fiber::quic::QuicCubicAckCache ack_cache{};
+    const fiber::quic::QuicTime now = uncached.k + fiber::quic::QuicTime{500};
+    for (std::uint64_t pn = 1; pn <= 16; ++pn) {
+        if (pn == 9) {
+            // Simulate MTU increase between ranges within the same ACK.
+            uncached.mtu = 1400;
+            cached.mtu = 1400;
+        }
+        fiber::quic::quic_congestion_on_packet_sent(uncached, 1200, true, false);
+        fiber::quic::quic_congestion_on_packet_sent(cached, 1200, true, false);
+        const fiber::quic::QuicAckSample sample{
+                .packet_len = 1200, .packet_number = pn, .send_time = now - fiber::quic::QuicTime{50}};
+        (void) fiber::quic::quic_congestion_on_ack(uncached, sample, 0, now, fiber::quic::QuicTime{0});
+        (void) fiber::quic::quic_congestion_on_ack(cached, sample, 0, now, fiber::quic::QuicTime{0}, &ack_cache);
+        EXPECT_EQ(cached.window, uncached.window) << "pn " << pn;
+        EXPECT_EQ(cached.w_est, uncached.w_est) << "pn " << pn;
+        EXPECT_EQ(cached.w_est_frac, uncached.w_est_frac) << "pn " << pn;
+    }
+}
+
+TEST(QuicCongestionTest, CubicTimeHandlesHighBdpAndHugeDeltaWithoutOvershootOrOverflow) {
+    // 100 MB window loss (30 MB drop): exact K = cbrt(30e6 / (0.4 * 1200)) * 1000 = 39685.026 ms.
+    fiber::quic::QuicCongestionState cg{};
+    cg.mtu = 1200;
+    cg.w_max = 100000000U;
+    cg.window = 70000000U;
+    EXPECT_EQ(fiber::quic::quic_congestion_cubic_time(cg).count(), 39685);
+
+    // Extreme delta exceeding INT64_MAX / cc must not trigger signed overflow.
+    cg.w_max = std::numeric_limits<std::size_t>::max();
+    cg.window = 0;
+    EXPECT_GT(fiber::quic::quic_congestion_cubic_time(cg).count(), 0);
+}
+
 TEST(QuicCongestionTest, CubicWindowMatchesRfc9438Curve) {
     // KAT against RFC 9438 4.1: W_cubic(t) = C*(t-K)^3 + W_max with C = 0.4 in
     // byte units, t in ms. Vectors are generated and cross-checked against the
@@ -990,16 +1086,36 @@ TEST(QuicLossRecoveryTest, PtoDelayDoublesWithEachBackoffRound) {
         EXPECT_EQ(timer.delay, fiber::quic::QuicTime{997LL << count}) << "pto_count " << count;
     }
 
-    // The doubling saturates at int64 max once the next round would overflow:
-    // 997 * 2^53 still fits, every round beyond clamps.
-    const auto last_exact = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{0}, 53);
+    // Doubling caps at 24h to prevent signed-overflow UB when added to non-zero
+    // timestamps or steady_clock::now(). 997 * 2^16 = 65,339,392 ms < 86,400,000 ms;
+    // every round from 17 onward clamps at 24h.
+    constexpr auto kMaxBackoff = std::chrono::duration_cast<fiber::quic::QuicTime>(std::chrono::hours{24});
+    const auto last_exact = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{0}, 16);
     EXPECT_EQ(last_exact.mode, fiber::quic::QuicLossTimerMode::Pto);
-    EXPECT_EQ(last_exact.delay, fiber::quic::QuicTime{997LL << 53});
-    for (const std::uint32_t count: {54U, 100U, 1000U}) {
+    EXPECT_EQ(last_exact.delay, fiber::quic::QuicTime{997LL << 16});
+    for (const std::uint32_t count: {17U, 53U, 54U, 100U, 1000U}) {
         const auto clamped = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{0}, count);
         EXPECT_EQ(clamped.mode, fiber::quic::QuicLossTimerMode::Pto) << "pto_count " << count;
-        EXPECT_EQ(clamped.delay, fiber::quic::QuicTime::max()) << "pto_count " << count;
+        EXPECT_EQ(clamped.delay, kMaxBackoff) << "pto_count " << count;
     }
+
+    // With a realistic non-zero send_time and now, high pto_count must stay
+    // capped at 24h rather than overflowing anchor + backoff to a 0 ms spin.
+    auto &space = ensure_space(connection, fiber::quic::QuicEncryptionLevel::Initial);
+    fiber::quic::QuicSentPacket discarded{};
+    while (space.sent_packets.pop_front(discarded)) {
+    }
+    fiber::quic::QuicSentPacket later{};
+    later.packet_number = 1;
+    later.send_time = fiber::quic::QuicTime{1000000000LL};
+    later.set_ack_eliciting(true);
+    space.next_packet_number = 2;
+    ASSERT_TRUE(space.sent_packets.push_back(later));
+
+    const auto nonzero_clamped =
+            fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{1000000000LL}, 100U);
+    EXPECT_EQ(nonzero_clamped.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(nonzero_clamped.delay, kMaxBackoff);
 }
 
 TEST(QuicLossRecoveryTest, PtoProbesWaitForBackedOffDeadline) {
@@ -1416,4 +1532,63 @@ TEST(QuicLossRecoveryTest, EmptyHandshakeSpaceAntiDeadlockPtoRequiresClientAndUn
     connection.confirm_handshake();
     const auto confirmed = fiber::quic::quic_loss_detection_timer(connection, fiber::quic::QuicTime{5000}, 0);
     EXPECT_EQ(confirmed.mode, fiber::quic::QuicLossTimerMode::None);
+}
+
+TEST(QuicLossRecoveryTest, ApplicationPtoIsGatedUntilHandshakeConfirmed) {
+    // RFC 9002 §6.2.1 & Appendix A.8: Application Data PTO must not be armed
+    // or queued before handshake confirmation.
+    fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    auto &app = server.application_space();
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.packet_len = 1200;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.set_ack_eliciting(true);
+    app.next_packet_number = 1;
+    ASSERT_TRUE(app.sent_packets.push_back(pkt));
+
+    // Before handshake confirmation: neither timer nor probe queueing fires for Application space.
+    const auto before_confirm = fiber::quic::quic_loss_detection_timer(server, fiber::quic::QuicTime{0}, 0);
+    EXPECT_EQ(before_confirm.mode, fiber::quic::QuicLossTimerMode::None);
+
+    auto queued_before = fiber::quic::quic_queue_pto_probe_frames(server, fiber::quic::QuicTime{5000}, 0);
+    ASSERT_TRUE(queued_before.has_value());
+    EXPECT_FALSE(*queued_before);
+    EXPECT_TRUE(app.pending_frames.empty());
+
+    // Once handshake is confirmed, Application PTO arms (with max_ack_delay) and queues probes.
+    server.confirm_handshake();
+    const auto after_confirm = fiber::quic::quic_loss_detection_timer(server, fiber::quic::QuicTime{0}, 0);
+    EXPECT_EQ(after_confirm.mode, fiber::quic::QuicLossTimerMode::Pto);
+    EXPECT_EQ(after_confirm.delay, fiber::quic::QuicTime{997} + server.peer_transport().params.max_ack_delay);
+
+    auto queued_after = fiber::quic::quic_queue_pto_probe_frames(server, fiber::quic::QuicTime{5000}, 0);
+    ASSERT_TRUE(queued_after.has_value());
+    EXPECT_TRUE(*queued_after);
+    EXPECT_FALSE(app.pending_frames.empty());
+}
+
+TEST(QuicLossRecoveryTest, DetectLostRecomputesPacketThresholdAsFrontAdvances) {
+    // With next_pn = 14, largest_acked = 10, unacked packets at PN 0 and PN 4:
+    // - For PN 0: packet_threshold = (14 - 0) / 2 = 7, gap = 10 - 0 = 10 >= 7 -> lost.
+    // - For PN 4: if threshold stayed stale at 7, gap = 10 - 4 = 6 < 7 would be missed;
+    //   recomputing inside the loop gives (14 - 4) / 2 = 5, gap = 6 >= 5 -> lost in same pass!
+    fiber::quic::QuicConnection connection(fiber::test::quic_endpoint(), fiber::test::quic_options());
+    auto &space = connection.application_space();
+    for (const std::uint64_t pn: {0ULL, 4ULL}) {
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = pn;
+        pkt.packet_len = 1200;
+        pkt.send_time = fiber::quic::QuicTime{100};
+        pkt.set_ack_eliciting(true);
+        ASSERT_TRUE(space.sent_packets.push_back(pkt));
+        fiber::quic::quic_congestion_on_packet_sent(connection.congestion(), 1200, true, false);
+    }
+    space.next_packet_number = 14;
+    space.largest_acked_packet_number = 10;
+
+    auto lost = fiber::quic::quic_detect_lost(connection, fiber::quic::QuicTime{100}, nullptr);
+    ASSERT_TRUE(lost.has_value()) << static_cast<int>(lost.error());
+    EXPECT_TRUE(space.sent_packets.empty());
+    EXPECT_EQ(connection.congestion().in_flight, 0U);
 }
