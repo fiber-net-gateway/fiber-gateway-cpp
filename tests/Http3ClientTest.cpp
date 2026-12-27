@@ -893,3 +893,139 @@ TEST(Http3ClientTest, NginxInterop) {
     group.stop();
     group.join();
 }
+
+TEST(Http3ClientTest, ServerAddViewUppercaseHeaderEncodesLowercaseOnWire) {
+    fiber::test::QuicTestTlsFile cert("h3-addview-cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key("h3-addview-key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert.valid());
+    ASSERT_TRUE(key.valid());
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::net::TlsCredentialOptions credential_options{};
+    credential_options.certificate_chain = fiber::net::TlsPemSource::from_file(cert.path());
+    credential_options.private_key = fiber::net::TlsPemSource::from_file(key.path());
+    auto credential = fiber::net::TlsCredential::create(credential_options);
+    ASSERT_TRUE(credential);
+
+    fiber::http::Http3Endpoint::Options server_options{};
+    server_options.tls.configure_callback = &fiber::net::configure_tls_with_credential;
+    server_options.tls.configure_ctx = &*credential;
+    server_options.address = {fiber::net::IpAddress::loopback_v4(), 0};
+
+    fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+        fiber::http::HttpHeaders resp_headers(exchange.pool());
+        if (resp_headers.add_view("X-Custom", "1") == nullptr) {
+            co_return;
+        }
+        (void) co_await exchange.send_header({
+                .kind = fiber::http::OutgoingHeaderKind::Final,
+                .status_code = 200,
+                .headers = &resp_headers,
+                .body = fiber::http::HttpBodySpec::ContentLength(0),
+                .end_stream = true,
+        });
+    };
+
+    fiber::http::Server server(group.at(0), std::move(handler));
+    auto *server_endpoint = server.add_endpoint<fiber::http::Http3Endpoint>(std::move(server_options));
+    ASSERT_TRUE(server.start());
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask { co_await server.serve(); });
+
+    fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    ASSERT_TRUE(client_endpoint.init(endpoint_options));
+
+    struct Result {
+        fiber::common::IoErr error = fiber::common::IoErr::None;
+        int status = 0;
+        std::string custom_value;
+    };
+    std::promise<Result> promise;
+    auto future = promise.get_future();
+    const fiber::net::SocketAddress server_addr = server_endpoint->local_addr();
+    const std::string &cert_path = cert.path();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        Result res{};
+        auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+        if (!trust_store) {
+            res.error = trust_store.error();
+            promise.set_value(std::move(res));
+            co_return;
+        }
+        fiber::http::Http3Client::Options client_options{};
+        client_options.tls.trust_store = trust_store->get();
+        client_options.tls.verify_peer = true;
+        fiber::http::Http3Client client(client_endpoint, client_options);
+
+        auto started = client_endpoint.start();
+        if (!started) {
+            res.error = started.error();
+            promise.set_value(std::move(res));
+            co_return;
+        }
+        fiber::http::Http3ClientConnectOptions connect_options{};
+        connect_options.remote_addr = server_addr;
+        connect_options.server_name = "localhost";
+        connect_options.handshake_timeout = 2s;
+        std::optional<fiber::http::Http3ClientConnection> conn;
+        conn.emplace(client, connect_options);
+        auto connected = co_await conn->connect();
+        if (!connected) {
+            res.error = connected.error().io_error;
+            conn->shutdown(fiber::http::Http3ErrorCode::NoError);
+            co_await client_endpoint.shutdown();
+            co_await conn->wait_closed();
+            promise.set_value(std::move(res));
+            co_return;
+        }
+
+        {
+            fiber::mem::BufPool pool;
+            auto exchange = conn->open_exchange(pool);
+            auto sent = co_await exchange.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "localhost",
+                            .path = "/add-view-case",
+                    },
+                    true, 2s);
+            if (!sent) {
+                res.error = sent.error();
+            } else {
+                auto head = co_await exchange.read_header(2s);
+                if (!head || *head == nullptr) {
+                    res.error = head ? fiber::common::IoErr::Invalid : head.error();
+                } else {
+                    res.status = (*head)->status_code;
+                    res.custom_value = std::string((*head)->headers.get("x-custom"));
+                }
+            }
+        }
+
+        conn->shutdown(fiber::http::Http3ErrorCode::NoError);
+        co_await client_endpoint.shutdown();
+        co_await conn->wait_closed();
+        promise.set_value(std::move(res));
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    const Result res = future.get();
+    EXPECT_EQ(res.error, fiber::common::IoErr::None);
+    EXPECT_EQ(res.status, 200);
+    EXPECT_EQ(res.custom_value, "1");
+
+    std::promise<void> close_promise;
+    auto close_future = close_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        co_await server.stop_and_wait();
+        close_promise.set_value();
+        co_return;
+    });
+    close_future.get();
+    group.stop();
+    group.join();
+}

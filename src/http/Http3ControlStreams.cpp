@@ -42,9 +42,18 @@ constexpr std::size_t kHttp3ReadChunkSize = 4096;
 
 } // namespace
 
+Http3Settings Http3ControlStreams::sanitize_local_settings(Http3Settings settings) noexcept {
+    // Only the QPACK static table is implemented: advertising a dynamic table would let the
+    // peer encoder reference entries this endpoint can never decode (RFC 9204 section 3.2.3).
+    settings.qpack_max_table_capacity = 0;
+    settings.qpack_blocked_streams = 0;
+    return settings;
+}
+
 Http3ControlStreams::Http3ControlStreams(quic::QuicConnection &quic, quic::QuicLocalStreamGate &gate,
                                          Http3Settings settings, void *owner, const Ops &ops) noexcept :
-    quic_(quic), local_stream_gate_(gate), local_settings_(settings), owner_(owner), ops_(ops) {
+    quic_(quic), local_stream_gate_(gate), local_settings_(sanitize_local_settings(settings)), owner_(owner),
+    ops_(ops) {
     FIBER_ASSERT(owner_ != nullptr && ops_.on_control_event != nullptr && ops_.on_push_stream != nullptr &&
                  ops_.on_error != nullptr);
 }

@@ -1317,3 +1317,157 @@ TEST(Http3ClientConnectionTest, Http3ClientConnectionCtorHandlesNameAllocationOo
     group.stop();
     group.join();
 }
+
+TEST(Http3ClientConnectionTest, ClientIgnoresUnknownFrameAfterTrailersBeforeFin) {
+    // 1. Body + Trailers + GREASE frame + FIN via read_body -> read_header.
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/trailers-grease-body",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto response = headers_frame({{":status", "200"}});
+        append_frame(response, data_frame("hello"));
+        append_frame(response, headers_frame({{"x-trailer", "done"}}));
+        // Unknown / GREASE frame after trailers before FIN (RFC 9114 section 7.2.8).
+        append_varint(response, 0x21ULL);
+        append_varint(response, 3);
+        response.insert(response.end(), {0xaa, 0xbb, 0xcc});
+        feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (head && *head != nullptr) {
+            EXPECT_EQ((*head)->status_code, 200);
+        }
+
+        std::string body;
+        for (;;) {
+            auto chunk = co_await exchange.read_body(1024, 1s);
+            EXPECT_TRUE(chunk);
+            if (!chunk) {
+                co_return;
+            }
+            const bool done = chunk->complete();
+            auto bytes = chain_to_bytes(std::move(*chunk));
+            body.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+            if (done) {
+                break;
+            }
+        }
+        EXPECT_EQ(body, "hello");
+
+        auto trailers = co_await exchange.read_header(1s);
+        EXPECT_TRUE(trailers && *trailers != nullptr);
+        if (trailers && *trailers != nullptr) {
+            EXPECT_EQ((*trailers)->kind, fiber::http::OutgoingHeaderKind::Trailer);
+            EXPECT_EQ((*trailers)->headers.get("x-trailer"), "done");
+        }
+        auto end = co_await exchange.read_header(1s);
+        EXPECT_TRUE(end && *end == nullptr);
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+
+    // 2. Final HEADERS + Trailers + GREASE frame + FIN read strictly via read_header().
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/trailers-grease-headers",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto response = headers_frame({{":status", "200"}});
+        append_frame(response, headers_frame({{"x-trailer", "after"}}));
+        append_varint(response, 0x21ULL);
+        append_varint(response, 2);
+        response.insert(response.end(), {0x01, 0x02});
+        feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        auto trailers = co_await exchange.read_header(1s);
+        EXPECT_TRUE(trailers && *trailers != nullptr);
+        if (trailers && *trailers != nullptr) {
+            EXPECT_EQ((*trailers)->kind, fiber::http::OutgoingHeaderKind::Trailer);
+            EXPECT_EQ((*trailers)->headers.get("x-trailer"), "after");
+        }
+        auto end = co_await exchange.read_header(1s);
+        EXPECT_TRUE(end && *end == nullptr);
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+}
+
+TEST(Http3ClientConnectionTest, ClientResetsStreamWithRequestCancelledOnHeaderBlockReadTimeout) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/header-block-timeout",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        // Deliver a HEADERS frame header claiming 16 bytes of payload, with only the 2-byte QPACK prefix.
+        std::vector<std::uint8_t> partial;
+        append_varint(partial, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Headers));
+        append_varint(partial, 16);
+        partial.push_back(0x00);
+        partial.push_back(0x00);
+        feed_stream(h3.quic(), exchange.stream_id(), partial, false, 0);
+
+        auto head = co_await exchange.read_header(50ms);
+        EXPECT_FALSE(head);
+        if (!head) {
+            EXPECT_EQ(head.error(), fiber::common::IoErr::TimedOut);
+        }
+        EXPECT_NE(exchange.stream(), nullptr);
+        if (exchange.stream() != nullptr) {
+            EXPECT_TRUE(exchange.stream()->stop_sending());
+            EXPECT_EQ(exchange.stream()->stop_error_code(),
+                      static_cast<std::uint64_t>(fiber::http::Http3ErrorCode::RequestCancelled));
+            EXPECT_TRUE(exchange.stream()->send_aborted());
+        }
+    });
+}
+
+TEST(Http3ClientConnectionTest, ClientAcceptsCaseInsensitiveTeTrailersAndRejects1xxContentLength) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::HttpHeaders req_headers(pool);
+        EXPECT_NE(req_headers.add_view("TE", "Trailers"), nullptr);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/te-and-1xx-cl",
+                .headers = &req_headers,
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto response = headers_frame({{":status", "103"}, {"content-length", "0"}});
+        feed_stream(h3.quic(), exchange.stream_id(), response, false);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_FALSE(head);
+        if (!head) {
+            EXPECT_EQ(head.error(), fiber::common::IoErr::Invalid);
+        }
+        EXPECT_NE(exchange.stream(), nullptr);
+        if (exchange.stream() != nullptr) {
+            EXPECT_EQ(exchange.stream()->stop_error_code(),
+                      static_cast<std::uint64_t>(fiber::http::Http3ErrorCode::MessageError));
+        }
+    });
+}

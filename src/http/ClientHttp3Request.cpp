@@ -17,6 +17,7 @@
 #include <fiber/quic/QuicQlog.h>
 #endif
 #include "http/Http3FrameWriter.h"
+#include "http/Http3HeaderRules.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
 #include "http/Huffman.h"
 #include "http/detail/Http2HeaderDecodeUtil.h"
@@ -24,6 +25,11 @@
 namespace fiber::http {
 
 namespace {
+
+using h3_rules::account_outgoing_field;
+using h3_rules::is_forbidden_connection_header;
+using h3_rules::is_valid_header_name;
+using h3_rules::is_valid_header_value;
 
 constexpr std::size_t kHttp3ReadChunkSize = static_cast<const std::size_t>(16 * 1024);
 
@@ -81,59 +87,6 @@ std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
 [[nodiscard]] std::uint64_t error_value(Http3ErrorCode error) noexcept { return static_cast<std::uint64_t>(error); }
 
 [[nodiscard]] bool is_informational(int status) noexcept { return status >= 100 && status < 200; }
-
-[[nodiscard]] bool is_valid_header_name(std::string_view name) noexcept {
-    if (name.empty()) {
-        return false;
-    }
-    for (char ch: name) {
-        const auto c = static_cast<unsigned char>(ch);
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-            continue;
-        }
-        switch (c) {
-            case '!':
-            case '#':
-            case '$':
-            case '%':
-            case '&':
-            case '\'':
-            case '*':
-            case '+':
-            case '-':
-            case '.':
-            case '^':
-            case '_':
-            case '`':
-            case '|':
-            case '~':
-                continue;
-            default:
-                break;
-        }
-        return false;
-    }
-    return true;
-}
-
-[[nodiscard]] bool is_valid_header_value(std::string_view value) noexcept {
-    if (!value.empty() &&
-        (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' || value.back() == '\t')) {
-        return false;
-    }
-    for (char ch: value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c == 0x7fU || (c < 0x20U && c != '\t')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool is_forbidden_connection_header(std::string_view name) noexcept {
-    return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" ||
-           name == "upgrade";
-}
 
 [[nodiscard]] bool is_forbidden_request_stream_frame(std::uint64_t type) noexcept {
     if (is_http2_reserved_frame_type(type)) {
@@ -209,23 +162,6 @@ std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
             return {};
     }
     return {};
-}
-
-[[nodiscard]] bool account_outgoing_field(std::uint64_t &total, std::string_view name, std::string_view value,
-                                          std::uint64_t limit) noexcept {
-    constexpr std::uint64_t kFieldOverhead = 32;
-    const auto name_size = static_cast<std::uint64_t>(name.size());
-    const auto value_size = static_cast<std::uint64_t>(value.size());
-    if (value_size > kMaxHttp3FramePayloadLength - kFieldOverhead ||
-        name_size > kMaxHttp3FramePayloadLength - kFieldOverhead - value_size) {
-        return false;
-    }
-    const std::uint64_t size = name_size + value_size + kFieldOverhead;
-    if (total > kMaxHttp3FramePayloadLength - size) {
-        return false;
-    }
-    total += size;
-    return limit == 0 || total <= limit;
 }
 
 class BoolOperationGuard {
@@ -397,13 +333,11 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
     }
     if (head.headers != nullptr) {
         for (const auto &field: *head.headers) {
-            std::string_view name = field.lowcase_view();
-            if (name.empty()) {
-                name = field.name_view();
-            }
+            const std::string_view name = field.lowcase_view();
             const std::string_view value = field.value_view();
             if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
-                is_forbidden_connection_header(name) || (name == "te" && value != "trailers")) {
+                is_forbidden_connection_header(name) ||
+                (name == "te" && !http_header_name_equals_ci(value, "trailers"))) {
                 co_return std::unexpected(common::IoErr::Invalid);
             }
             if (!account_outgoing_field(field_section_size, name, value, peer_field_limit)) {
@@ -445,10 +379,7 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
 
     if (head.headers != nullptr) {
         for (const auto &field: *head.headers) {
-            std::string_view name = field.lowcase_view();
-            if (name.empty()) {
-                name = field.name_view();
-            }
+            const std::string_view name = field.lowcase_view();
             err = writer.encode_field(name, field.name_hash, field.value_view());
             if (err != common::IoErr::None) {
                 writer.abort();
@@ -757,10 +688,7 @@ async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const Http
             conn_->peer_settings_received() ? conn_->peer_settings().max_field_section_size : 0;
     std::uint64_t field_section_size = 0;
     for (const auto &field: headers) {
-        std::string_view name = field.lowcase_view();
-        if (name.empty()) {
-            name = field.name_view();
-        }
+        const std::string_view name = field.lowcase_view();
         const std::string_view value = field.value_view();
         if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
             is_forbidden_connection_header(name) || name == "content-length" || name == "te") {
@@ -893,6 +821,8 @@ async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool 
             }
             auto read = co_await read_more_input(remaining_timeout(deadline));
             if (!read) {
+                // Not a protocol violation: the caller resets the stream as a cancelled request.
+                response_parse_error_ = Http3ErrorCode::RequestCancelled;
                 co_return read;
             }
             continue;
@@ -942,6 +872,9 @@ common::IoErr ClientHttp3Request::complete_header_block() noexcept {
             if (current_head_->status_code == 204 && response_content_length_seen_) {
                 return fail_response(Http3ErrorCode::MessageError);
             }
+        } else if (current_content_length_seen_) {
+            // RFC 9110 section 8.6: a server MUST NOT send Content-Length in any 1xx response.
+            return fail_response(Http3ErrorCode::MessageError);
         }
     }
     pending_head_ = current_head_;
@@ -1195,29 +1128,6 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
 
     const TimePoint deadline = deadline_after(timeout);
     for (;;) {
-        if (recv_state_ == RecvState::WaitFin) {
-            if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
-                auto finished = finish_response();
-                if (!finished) {
-                    co_return std::unexpected(finished.error());
-                }
-                if (pending_head_ != nullptr) {
-                    const Http3ResponseHead *head = pending_head_;
-                    pending_head_ = nullptr;
-                    co_return head;
-                }
-                co_return static_cast<const Http3ResponseHead *>(nullptr);
-            }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
-                co_return std::unexpected(read.error());
-            }
-            if (inbound_buf_.readable_bytes() != 0) {
-                co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
-            }
-            continue;
-        }
-
         Http3ParseStatus status = parse_frame_header_once();
         if (status == Http3ParseStatus::NeedMore) {
             if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
@@ -1242,6 +1152,10 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
 
         const Http3FrameHeader header = current_frame_;
         if (header.type == static_cast<std::uint64_t>(Http3FrameType::Headers)) {
+            // RFC 9114 section 4.1: nothing but unknown frames may follow the trailer section.
+            if (trailer_received_) {
+                co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
+            }
             const bool trailer = final_head_received_;
             auto parsed = co_await parse_header_block(trailer, header.length, deadline);
             if (!parsed) {
@@ -1260,8 +1174,6 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                 if (!finished) {
                     co_return std::unexpected(finished.error());
                 }
-            } else if (trailer) {
-                recv_state_ = RecvState::WaitFin;
             }
             const Http3ResponseHead *head = pending_head_;
             pending_head_ = nullptr;
@@ -1360,25 +1272,6 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
             continue;
         }
 
-        if (recv_state_ == RecvState::WaitFin) {
-            if (inbound_buf_.readable_bytes() != 0) {
-                co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
-            }
-            if (!inbound_buf_.complete()) {
-                auto read = co_await read_more_input(remaining_timeout(deadline));
-                if (!read) {
-                    co_return std::unexpected(read.error());
-                }
-                continue;
-            }
-            auto finished = finish_response();
-            if (!finished) {
-                co_return std::unexpected(finished.error());
-            }
-            out.mark_complete();
-            co_return out;
-        }
-
         Http3ParseStatus status = parse_frame_header_once();
         if (status == Http3ParseStatus::NeedMore) {
             if (inbound_buf_.complete()) {
@@ -1429,7 +1322,7 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                 out.mark_complete();
                 co_return out;
             }
-            recv_state_ = RecvState::WaitFin;
+            // Keep parsing frames: unknown/GREASE frames may still precede the FIN (RFC 9114 section 7.2.8).
             continue;
         }
         if (is_forbidden_request_stream_frame(header.type)) {

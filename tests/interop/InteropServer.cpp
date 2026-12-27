@@ -584,7 +584,6 @@ int run_h3_server(const ServerConfig &config, interop::KeylogWriter &keylog) {
         h3_options.http3.quic_supported_version_count = config.versions.count;
     }
     h3_options.http3.retry = config.retry;
-    h3_options.http3.enable_early_data = config.enable_0rtt;
 #if FIBER_ENABLE_QLOG
     if (qlog_factory != nullptr) {
         h3_options.http3.qlog = qlog_factory->factory();

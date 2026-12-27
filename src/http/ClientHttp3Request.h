@@ -58,7 +58,6 @@ private:
     enum class RecvState : std::uint8_t {
         FrameHeader,
         DataPayload,
-        WaitFin,
         Complete,
         Error,
     };

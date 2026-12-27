@@ -16,6 +16,7 @@ public:
         Http3ErrorCode (*on_push_stream)(void *) noexcept;
         void (*on_error)(void *, Http3ErrorCode) noexcept;
     };
+    // QPACK dynamic table settings are forced to zero (static table only).
     Http3ControlStreams(quic::QuicConnection &quic, quic::QuicLocalStreamGate &gate, Http3Settings settings,
                         void *owner, const Ops &ops) noexcept;
     ~Http3ControlStreams();
@@ -42,6 +43,7 @@ private:
     };
     using PeerStreamReaderList = common::IntrusiveList<PeerStreamReader, offsetof(PeerStreamReader, link)>;
     static void destroy_stream(void * /*unused*/, quic::QuicStream &stream) noexcept;
+    static Http3Settings sanitize_local_settings(Http3Settings settings) noexcept;
     async::DetachedTask run_peer_uni_stream(quic::QuicStream::Lease stream) noexcept;
     common::IoResult<void> register_peer_stream(PeerStreamReader &reader, std::uint64_t type) noexcept;
     void unregister_peer_stream(PeerStreamReader &reader) noexcept;

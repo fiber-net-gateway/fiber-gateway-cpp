@@ -343,10 +343,7 @@ common::IoErr ServerHttp2Request::SendResponseHeaderOp::on_encode(const Http2Out
             if (field.name_len == 0) {
                 continue;
             }
-            std::string_view lowcase_name = field.lowcase_view();
-            if (lowcase_name.empty()) {
-                lowcase_name = field.name_view();
-            }
+            const std::string_view lowcase_name = field.lowcase_view();
             err = frame_encoder.encode_field(lowcase_name, field.name_hash, field.value_view());
             if (err != common::IoErr::None) {
                 frame_encoder.abort();

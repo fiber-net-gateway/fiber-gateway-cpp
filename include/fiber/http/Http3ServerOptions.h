@@ -61,7 +61,6 @@ struct Http3ServerOptions {
     bool enable_connect_protocol = false;
     bool retry = false;
     bool issue_new_token = false;
-    bool enable_early_data = false;
 };
 
 } // namespace fiber::http

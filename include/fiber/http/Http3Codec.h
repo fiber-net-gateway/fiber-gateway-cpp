@@ -108,6 +108,7 @@ private:
 
     [[nodiscard]] Http3ParseStatus parse_limited_varint(mem::IoBufChain &in, std::uint64_t &out) noexcept;
     [[nodiscard]] Http3ParseStatus fail(common::IoErr io_error = common::IoErr::Invalid) noexcept;
+    [[nodiscard]] Http3ParseStatus fail_frame() noexcept;
     [[nodiscard]] Http3ParseStatus apply_setting(std::uint64_t id, std::uint64_t value) noexcept;
     void reset_integer() noexcept;
 

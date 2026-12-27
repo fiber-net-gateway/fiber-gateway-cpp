@@ -92,3 +92,70 @@ TEST(Http3CodecTest, SettingsParserWaitsForSplitValue) {
         EXPECT_EQ(parser.settings().qpack_blocked_streams, 128U);
     });
 }
+
+TEST(Http3CodecTest, SettingsParserRejectsReservedHttp2Identifiers) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        for (std::uint64_t id = 0x02; id <= 0x05; ++id) {
+            std::vector<std::uint8_t> payload;
+            append_varint(payload, id);
+            append_varint(payload, 0);
+
+            fiber::mem::IoBufChain chain;
+            append_bytes(chain, payload, 0, payload.size());
+
+            fiber::http::Http3SettingsParser parser;
+            parser.start(payload.size());
+            EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Error) << id;
+            EXPECT_EQ(parser.error().h3_error, fiber::http::Http3ErrorCode::SettingsError) << id;
+        }
+    });
+}
+
+TEST(Http3CodecTest, SettingsParserIgnoresUnknownIdentifiers) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        std::vector<std::uint8_t> payload;
+        append_varint(payload, (0x1fU * 3U) + 0x21U); // GREASE setting identifier
+        append_varint(payload, 7);
+        append_varint(payload, static_cast<std::uint64_t>(fiber::http::Http3SettingId::MaxFieldSectionSize));
+        append_varint(payload, 4096);
+
+        fiber::mem::IoBufChain chain;
+        append_bytes(chain, payload, 0, payload.size());
+
+        fiber::http::Http3SettingsParser parser;
+        parser.start(payload.size());
+        EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Done);
+        EXPECT_EQ(parser.settings().max_field_section_size, 4096U);
+    });
+}
+
+TEST(Http3CodecTest, SettingsParserReportsFrameErrorForMissingValue) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        std::vector<std::uint8_t> payload;
+        append_varint(payload, static_cast<std::uint64_t>(fiber::http::Http3SettingId::QpackBlockedStreams));
+
+        fiber::mem::IoBufChain chain;
+        append_bytes(chain, payload, 0, payload.size());
+
+        fiber::http::Http3SettingsParser parser;
+        parser.start(payload.size());
+        EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Error);
+        EXPECT_EQ(parser.error().h3_error, fiber::http::Http3ErrorCode::FrameError);
+    });
+}
+
+TEST(Http3CodecTest, SettingsParserReportsFrameErrorForTruncatedVarint) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        std::vector<std::uint8_t> payload;
+        append_varint(payload, static_cast<std::uint64_t>(fiber::http::Http3SettingId::QpackBlockedStreams));
+        append_varint(payload, 128); // two-byte varint
+
+        fiber::mem::IoBufChain chain;
+        append_bytes(chain, payload, 0, payload.size());
+
+        fiber::http::Http3SettingsParser parser;
+        parser.start(payload.size() - 1); // frame length cuts the value varint
+        EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Error);
+        EXPECT_EQ(parser.error().h3_error, fiber::http::Http3ErrorCode::FrameError);
+    });
+}

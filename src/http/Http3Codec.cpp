@@ -205,7 +205,7 @@ Http3ParseStatus Http3SettingsParser::parse(mem::IoBufChain &in) noexcept {
             }
             case State::Value: {
                 if (remaining_ == 0 && !integer_started_) {
-                    return fail();
+                    return fail_frame();
                 }
                 std::uint64_t value = 0;
                 Http3ParseStatus status = parse_limited_varint(in, value);
@@ -246,7 +246,7 @@ void Http3SettingsParser::reset() noexcept {
 Http3ParseStatus Http3SettingsParser::parse_limited_varint(mem::IoBufChain &in, std::uint64_t &out) noexcept {
     if (!integer_started_) {
         if (remaining_ == 0) {
-            return fail();
+            return fail_frame();
         }
 
         std::uint8_t first = 0;
@@ -257,7 +257,7 @@ Http3ParseStatus Http3SettingsParser::parse_limited_varint(mem::IoBufChain &in, 
 
         integer_target_len_ = static_cast<std::uint8_t>(1U << (first >> 6U));
         if (remaining_ < static_cast<std::uint64_t>(integer_target_len_ - 1U)) {
-            return fail();
+            return fail_frame();
         }
 
         integer_value_ = first & 0x3fU;
@@ -291,7 +291,18 @@ Http3ParseStatus Http3SettingsParser::fail(common::IoErr io_error) noexcept {
     return Http3ParseStatus::Error;
 }
 
+Http3ParseStatus Http3SettingsParser::fail_frame() noexcept {
+    // RFC 9114 section 7.1: a payload that ends before its identified fields is H3_FRAME_ERROR.
+    error_ = {.h3_error = Http3ErrorCode::FrameError, .io_error = common::IoErr::Invalid};
+    state_ = State::Error;
+    return Http3ParseStatus::Error;
+}
+
 Http3ParseStatus Http3SettingsParser::apply_setting(std::uint64_t id, std::uint64_t value) noexcept {
+    // RFC 9114 section 7.2.4.1: HTTP/2 setting identifiers 0x02-0x05 are reserved.
+    if (id >= 0x02U && id <= 0x05U) {
+        return fail();
+    }
     switch (static_cast<Http3SettingId>(id)) {
         case Http3SettingId::QpackMaxTableCapacity:
             if (saw_qpack_max_table_capacity_) {

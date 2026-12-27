@@ -21,6 +21,7 @@
 #include <fiber/quic/QuicQlog.h>
 #endif
 #include "http/Http3FrameWriter.h"
+#include "http/Http3HeaderRules.h"
 #include "http/Http3QpackEncoderIoBufWriter.h"
 #include "http/Http3ServerConnection.h"
 #include "http/Huffman.h"
@@ -1493,6 +1494,31 @@ async::Task<common::IoResult<void>> ServerHttp3Request::send_header(HttpExchange
             break;
     }
 
+    // handler_started_ implies start_read_loop() attached the connection.
+    FIBER_ASSERT(conn_ != nullptr);
+    const std::uint64_t peer_field_limit = conn_->peer_max_field_section_size();
+    std::uint64_t field_section_size = 0;
+    if (header.kind != OutgoingHeaderKind::Trailer &&
+        !h3_rules::account_outgoing_field(field_section_size, ":status", "000", peer_field_limit)) {
+        co_return std::unexpected(common::IoErr::MessageTooLarge);
+    }
+    if (header.headers != nullptr) {
+        for (const auto &field: *header.headers) {
+            if (field.name_len == 0) {
+                continue;
+            }
+            const std::string_view name = field.lowcase_view();
+            const std::string_view value = field.value_view();
+            if (!h3_rules::is_valid_header_name(name) || !h3_rules::is_valid_header_value(value) ||
+                h3_rules::is_forbidden_connection_header(name) || name == "te") {
+                co_return std::unexpected(common::IoErr::Invalid);
+            }
+            if (!h3_rules::account_outgoing_field(field_section_size, name, value, peer_field_limit)) {
+                co_return std::unexpected(common::IoErr::MessageTooLarge);
+            }
+        }
+    }
+
     Http3QpackEncoderIoBufWriter writer(Http3QpackEncoder::Options{.max_string_size = max_qpack_string_size_}, 512,
                                         kHttp3FrameHeaderReserve);
 
@@ -1509,10 +1535,7 @@ async::Task<common::IoResult<void>> ServerHttp3Request::send_header(HttpExchange
             if (field.name_len == 0) {
                 continue;
             }
-            std::string_view name = field.lowcase_view();
-            if (name.empty()) {
-                name = field.name_view();
-            }
+            const std::string_view name = field.lowcase_view();
             common::IoErr err = writer.encode_field(name, field.name_hash, field.value_view());
             if (err != common::IoErr::None) {
                 writer.abort();

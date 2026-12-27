@@ -537,3 +537,28 @@ TEST(Http3ControlStreamsTest, ToleratesUniStreamClosedMidStreamHeader) {
     group.stop();
     group.join();
 }
+
+TEST(Http3ControlStreamsTest, ClampsLocalQpackDynamicTableSettingsToZero) {
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::quic::QuicConnection quic(fiber::test::quic_endpoint(), quic_options);
+    fiber::quic::QuicLocalStreamGate gate(quic);
+    fiber::http::Http3Settings local{};
+    local.qpack_max_table_capacity = 4096;
+    local.qpack_blocked_streams = 16;
+    local.max_field_section_size = 2048;
+    local.enable_connect_protocol = true;
+
+    const fiber::http::Http3ControlStreams::Ops ops{
+            .on_control_event =
+                    [](void *, const fiber::http::Http3ControlStreamEvent &) noexcept {
+                        return fiber::http::Http3ErrorCode::NoError;
+                    },
+            .on_push_stream = [](void *) noexcept { return fiber::http::Http3ErrorCode::StreamCreationError; },
+            .on_error = [](void *, fiber::http::Http3ErrorCode) noexcept {},
+    };
+    fiber::http::Http3ControlStreams control(quic, gate, local, &quic, ops);
+    EXPECT_EQ(control.local_settings().qpack_max_table_capacity, 0U);
+    EXPECT_EQ(control.local_settings().qpack_blocked_streams, 0U);
+    EXPECT_EQ(control.local_settings().max_field_section_size, 2048U);
+    EXPECT_TRUE(control.local_settings().enable_connect_protocol);
+}

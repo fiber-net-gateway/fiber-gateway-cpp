@@ -2624,3 +2624,205 @@ TEST(Http3ServerConnectionTest, ServerWriteAllDeadlineCapsSlowFlowControl) {
     ::fiber::test::run_in_loop(
             [&](::fiber::mem::IoBufNodePool &) { check_server_write_deadline_under_slow_flow_control(false); });
 }
+
+TEST(Http3ServerConnectionTest, ServerRejectsInvalidAndOversizedOutgoingResponseHeaders) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        struct Outcome {
+            fiber::common::IoErr connection_err = fiber::common::IoErr::None;
+            fiber::common::IoErr te_err = fiber::common::IoErr::None;
+            fiber::common::IoErr pseudo_err = fiber::common::IoErr::None;
+            fiber::common::IoErr oversized_err = fiber::common::IoErr::None;
+            fiber::common::IoErr valid_err = fiber::common::IoErr::None;
+        };
+
+        auto promise = std::make_shared<std::promise<Outcome>>();
+        auto future = promise->get_future();
+        ServerRequestContext ctx;
+        ctx.handler = [promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            Outcome out{};
+
+            auto try_send = [&](const fiber::http::HttpHeaders &hdrs) -> fiber::async::Task<fiber::common::IoErr> {
+                auto res = co_await exchange.send_header({
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 200,
+                        .headers = &hdrs,
+                        .body = fiber::http::HttpBodySpec::ContentLength(0),
+                        .end_stream = true,
+                });
+                co_return res ? fiber::common::IoErr::None : res.error();
+            };
+
+            {
+                fiber::http::HttpHeaders h(exchange.pool());
+                h.add_view("Connection", "close");
+                out.connection_err = co_await try_send(h);
+            }
+            {
+                fiber::http::HttpHeaders h(exchange.pool());
+                h.add_view("TE", "trailers");
+                out.te_err = co_await try_send(h);
+            }
+            {
+                fiber::http::HttpHeaders h(exchange.pool());
+                h.add_view(":custom", "1");
+                out.pseudo_err = co_await try_send(h);
+            }
+            {
+                fiber::http::HttpHeaders h(exchange.pool());
+                h.add_view("x-oversized", "0123456789abcdef0123456789abcdef");
+                out.oversized_err = co_await try_send(h);
+            }
+            {
+                fiber::http::HttpHeaders h(exchange.pool());
+                h.add_view("X-Custom", "ok");
+                out.valid_err = co_await try_send(h);
+            }
+
+            promise->set_value(out);
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), quic_options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        // Peer advertises SETTINGS_MAX_FIELD_SECTION_SIZE = 90.
+        // ":status: 200" = 7 + 3 + 32 = 42; "x-custom: ok" = 8 + 2 + 32 = 42 (total 84 <= 90).
+        // "x-oversized: <32B>" = 11 + 32 + 32 = 75 (total 117 > 90).
+        std::vector<std::uint8_t> control;
+        append_varint(control, static_cast<std::uint64_t>(fiber::http::Http3StreamType::Control));
+        append_varint(control, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Settings));
+        std::vector<std::uint8_t> payload;
+        append_varint(payload, static_cast<std::uint64_t>(fiber::http::Http3SettingId::MaxFieldSectionSize));
+        append_varint(payload, 90);
+        append_varint(control, payload.size());
+        control.insert(control.end(), payload.begin(), payload.end());
+
+        std::vector<std::uint8_t> request = headers_frame({
+                {":method", "GET"},
+                {":scheme", "https"},
+                {":authority", "example.com"},
+                {":path", "/validate-response-headers"},
+        });
+
+        std::promise<void> fed;
+        auto fed_future = fed.get_future();
+        fiber::async::spawn(group.at(0), [&quic, &control, &request, &fed]() -> fiber::async::DetachedTask {
+            feed_stream(quic, 2, control, false);
+            co_await fiber::async::sleep(10ms);
+            feed_stream(quic, 0, request, true);
+            fed.set_value();
+            co_return;
+        });
+
+        ASSERT_EQ(fed_future.wait_for(2s), std::future_status::ready);
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        const Outcome out = future.get();
+        EXPECT_EQ(out.connection_err, fiber::common::IoErr::Invalid);
+        EXPECT_EQ(out.te_err, fiber::common::IoErr::Invalid);
+        EXPECT_EQ(out.pseudo_err, fiber::common::IoErr::Invalid);
+        EXPECT_EQ(out.oversized_err, fiber::common::IoErr::MessageTooLarge);
+        EXPECT_EQ(out.valid_err, fiber::common::IoErr::None);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerValidatesClientGoawayAndMaxPushIdMonotonicity) {
+    // 1. Monotonic client GOAWAY (decreasing) and MAX_PUSH_ID (increasing) succeed.
+    {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerFixture fixture(endpoint.get(), quic_options);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        ASSERT_TRUE(start_h3_on_loop(group.at(0), quic, quic_options, h3).ok);
+
+        auto control = control_settings_stream();
+        append_control_varint_frame(control, fiber::http::Http3FrameType::Goaway, 8);
+        append_control_varint_frame(control, fiber::http::Http3FrameType::Goaway, 4);
+        append_control_varint_frame(control, fiber::http::Http3FrameType::MaxPushId, 2);
+        append_control_varint_frame(control, fiber::http::Http3FrameType::MaxPushId, 5);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&quic, &control, &done]() -> fiber::async::DetachedTask {
+            return feed_stream_then_delay(&quic, &control, 2, &done);
+        });
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::NoError);
+        EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Running);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    }
+
+    // 2. Increasing client GOAWAY push ID triggers H3_ID_ERROR.
+    {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerFixture fixture(endpoint.get(), quic_options);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        ASSERT_TRUE(start_h3_on_loop(group.at(0), quic, quic_options, h3).ok);
+
+        auto control = control_settings_stream();
+        append_control_varint_frame(control, fiber::http::Http3FrameType::Goaway, 4);
+        append_control_varint_frame(control, fiber::http::Http3FrameType::Goaway, 8);
+
+        std::promise<void> closed;
+        auto closed_future = closed.get_future();
+        fiber::async::spawn(group.at(0), [&quic, &h3, &control, &closed]() -> fiber::async::DetachedTask {
+            return feed_stream_then_wait_closed(&quic, &h3, &control, 2, &closed);
+        });
+        ASSERT_EQ(closed_future.wait_for(2s), std::future_status::ready);
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::IdError);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    }
+
+    // 3. Decreasing client MAX_PUSH_ID triggers H3_ID_ERROR.
+    {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerFixture fixture(endpoint.get(), quic_options);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        ASSERT_TRUE(start_h3_on_loop(group.at(0), quic, quic_options, h3).ok);
+
+        auto control = control_settings_stream();
+        append_control_varint_frame(control, fiber::http::Http3FrameType::MaxPushId, 8);
+        append_control_varint_frame(control, fiber::http::Http3FrameType::MaxPushId, 4);
+
+        std::promise<void> closed;
+        auto closed_future = closed.get_future();
+        fiber::async::spawn(group.at(0), [&quic, &h3, &control, &closed]() -> fiber::async::DetachedTask {
+            return feed_stream_then_wait_closed(&quic, &h3, &control, 2, &closed);
+        });
+        ASSERT_EQ(closed_future.wait_for(2s), std::future_status::ready);
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::IdError);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    }
+}

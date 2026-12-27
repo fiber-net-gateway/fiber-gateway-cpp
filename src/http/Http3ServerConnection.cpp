@@ -62,14 +62,38 @@ Http3Settings Http3ServerConnection::make_settings(const Http3ServerOptions &opt
 }
 const Http3ControlStreams::Ops &Http3ServerConnection::control_ops() noexcept {
     static const Http3ControlStreams::Ops ops{
-            .on_control_event = [](void *,
-                                   const Http3ControlStreamEvent &) noexcept { return Http3ErrorCode::NoError; },
+            .on_control_event =
+                    [](void *owner, const Http3ControlStreamEvent &event) noexcept {
+                        return static_cast<Http3ServerConnection *>(owner)->on_peer_control_event(event);
+                    },
             .on_push_stream = [](void *) noexcept { return Http3ErrorCode::StreamCreationError; },
             .on_error =
                     [](void *owner, Http3ErrorCode error) noexcept {
                         static_cast<Http3ServerConnection *>(owner)->close(error);
                     }};
     return ops;
+}
+Http3ErrorCode Http3ServerConnection::on_peer_control_event(const Http3ControlStreamEvent &event) noexcept {
+    switch (event.type) {
+        case Http3ControlStreamEventType::Goaway:
+            // A client GOAWAY carries a push ID that MUST NOT increase (RFC 9114 section 5.2).
+            if (peer_goaway_received_ && event.id > peer_goaway_push_id_) {
+                return Http3ErrorCode::IdError;
+            }
+            peer_goaway_received_ = true;
+            peer_goaway_push_id_ = event.id;
+            return Http3ErrorCode::NoError;
+        case Http3ControlStreamEventType::MaxPushId:
+            // MAX_PUSH_ID MUST NOT be reduced (RFC 9114 section 7.2.7).
+            if (peer_max_push_id_received_ && event.id < peer_max_push_id_) {
+                return Http3ErrorCode::IdError;
+            }
+            peer_max_push_id_received_ = true;
+            peer_max_push_id_ = event.id;
+            return Http3ErrorCode::NoError;
+        default:
+            return Http3ErrorCode::NoError;
+    }
 }
 quic::QuicStream::Lease Http3ServerConnection::create_peer_stream(void *owner, std::uint64_t id) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);

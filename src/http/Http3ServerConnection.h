@@ -25,6 +25,12 @@ public:
                                          const Ops & /*ops*/) noexcept;
     quic::QuicConnection &quic() noexcept { return quic_; }
     const Http3Settings &local_settings() const noexcept { return control_.local_settings(); }
+    // Peer SETTINGS_MAX_FIELD_SECTION_SIZE; 0 means unlimited or not yet received.
+    [[nodiscard]] std::uint64_t peer_max_field_section_size() const noexcept {
+        return control_.peer_settings_received() ? control_.peer_settings().max_field_section_size : 0;
+    }
+    // Validates a client GOAWAY / MAX_PUSH_ID frame (RFC 9114 sections 5.2 and 7.2.7).
+    [[nodiscard]] Http3ErrorCode on_peer_control_event(const Http3ControlStreamEvent &event) noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept { return connection_id_; }
     [[nodiscard]] std::uint64_t next_request_number() noexcept { return ++request_count_; }
     Http3ConnectionState state() const noexcept { return state_; }
@@ -81,11 +87,15 @@ private:
     std::uint64_t connection_id_ = next_http_connection_id();
     std::uint64_t request_count_ = 0;
     std::uint64_t next_rejected_request_id_ = 0;
+    std::uint64_t peer_goaway_push_id_ = 0;
+    std::uint64_t peer_max_push_id_ = 0;
     event::EventLoop::TimerEntry idle_timer_{};
     common::IntrusiveListHook worker_hook_{};
     Http3ConnectionState state_ = Http3ConnectionState::Prepared;
     Http3ErrorCode close_error_ = Http3ErrorCode::NoError;
     bool cleanup_started_ = false;
+    bool peer_goaway_received_ = false;
+    bool peer_max_push_id_received_ = false;
     friend class Http3ConnectionRegistry;
 };
 

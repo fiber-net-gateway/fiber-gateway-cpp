@@ -214,4 +214,31 @@ TEST(HttpHeadersTest, RemoveHeaderFieldDeletesOnlyThatNode) {
     EXPECT_EQ(headers.size(), 0U);
 }
 
+TEST(HttpHeadersTest, TwoArgViewAddAndSetNormalizeUppercaseName) {
+    fiber::mem::BufPool pool;
+    HttpHeaders headers(pool);
+
+    constexpr std::string_view mixed_name = "X-Custom";
+    constexpr std::string_view lower_name = "x-lower";
+    HttpHeaders::HeaderField *mixed = headers.add_view(mixed_name, "1");
+    ASSERT_NE(mixed, nullptr);
+    EXPECT_EQ(mixed->name_view(), mixed_name);
+    EXPECT_EQ(mixed->lowcase_view(), "x-custom");
+    EXPECT_NE(mixed->lowcase_name, mixed_name.data());
+    EXPECT_EQ(headers.get("x-custom", fiber::http::http_header_name_hash("x-custom")), "1");
+
+    HttpHeaders::HeaderField *replaced = headers.set_view(mixed_name, "2");
+    ASSERT_NE(replaced, nullptr);
+    EXPECT_EQ(replaced->name_view(), mixed_name);
+    EXPECT_EQ(replaced->lowcase_view(), "x-custom");
+    EXPECT_EQ(headers.get("x-custom", fiber::http::http_header_name_hash("x-custom")), "2");
+    EXPECT_EQ(headers.size(), 1U);
+
+    // Already-lowercase names keep pointing at the caller's view with zero copy.
+    HttpHeaders::HeaderField *lower = headers.add_view(lower_name, "3");
+    ASSERT_NE(lower, nullptr);
+    EXPECT_EQ(lower->lowcase_name, lower_name.data());
+    EXPECT_EQ(lower->lowcase_view(), lower_name);
+}
+
 } // namespace
