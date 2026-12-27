@@ -24,6 +24,7 @@
 #include "http/Http3QpackEncoderIoBufWriter.h"
 #include "http/Http3ServerConnection.h"
 #include "http/Huffman.h"
+#include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
 
@@ -145,11 +146,11 @@ HttpMethod parse_method(std::string_view method) noexcept {
 
 bool is_pseudo_header(std::string_view name) noexcept { return !name.empty() && name.front() == ':'; }
 
-bool is_valid_header_name_char(unsigned char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-';
-}
+bool is_valid_header_name_char(unsigned char ch) noexcept { return detail::kHttp2RegularHeaderNameTable[ch] != 0; }
 
-bool is_valid_method_char(unsigned char ch) noexcept { return (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '-'; }
+bool is_valid_method_char(unsigned char ch) noexcept {
+    return detail::kHttp2RegularHeaderNameTable[ch] != 0 || (ch >= 'A' && ch <= 'Z');
+}
 
 bool is_valid_scheme(std::string_view value) noexcept {
     if (value.empty()) {
@@ -450,10 +451,11 @@ ServerHttp3Request::HeaderBlockParser::pseudo_header_map() noexcept {
 const HeaderMap<ServerHttp3Request::HeaderBlockParser::RegularHeaderHandler> &
 ServerHttp3Request::HeaderBlockParser::regular_header_handler_map() noexcept {
     static HeaderMap<RegularHeaderHandler> handlers = []() {
-        HeaderMap<RegularHeaderHandler>::Builder builder(6);
+        HeaderMap<RegularHeaderHandler>::Builder builder(7);
         builder.insert("content-length", &HeaderBlockParser::handle_content_length);
         builder.insert("connection", &HeaderBlockParser::handle_forbidden_regular_header);
         builder.insert("keep-alive", &HeaderBlockParser::handle_forbidden_regular_header);
+        builder.insert("proxy-connection", &HeaderBlockParser::handle_forbidden_regular_header);
         builder.insert("transfer-encoding", &HeaderBlockParser::handle_forbidden_regular_header);
         builder.insert("upgrade", &HeaderBlockParser::handle_forbidden_regular_header);
         builder.insert("te", &HeaderBlockParser::handle_te);
@@ -550,6 +552,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::validate_field(std::string_
     }
 
     const std::size_t start = is_pseudo_header(name) ? 1U : 0U;
+    if (start == name.size()) {
+        return fail(Http3ErrorCode::MessageError);
+    }
     for (std::size_t i = start; i < name.size(); ++i) {
         if (!is_valid_header_name_char(static_cast<unsigned char>(name[i]))) {
             return fail(Http3ErrorCode::MessageError);
@@ -595,6 +600,13 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() n
 
     const HttpHeaders::HeaderField *host = request_.exchange_.host_header();
     if ((pseudo_seen_ & AuthoritySeen) != 0) {
+        // RFC 9114 section 4.3.1: :authority must not include deprecated userinfo for http/https (or classic CONNECT).
+        const bool forbid_userinfo = (connect && !extended_connect) ||
+                                     equals_ascii_ci(request_.exchange_.scheme_view_, "http") ||
+                                     equals_ascii_ci(request_.exchange_.scheme_view_, "https");
+        if (forbid_userinfo && authority_.contains('@')) {
+            return fail(Http3ErrorCode::MessageError);
+        }
         if (host != nullptr) {
             if (host->value_view() != authority_) {
                 return fail(Http3ErrorCode::MessageError);
@@ -805,11 +817,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::commit_field(std::string_vi
 common::IoErr ServerHttp3Request::HeaderBlockParser::commit_regular_header(std::string_view name,
                                                                            std::uint64_t name_hash,
                                                                            std::string_view value) noexcept {
-    if (target_ == HeaderBlockTarget::Request) {
-        common::IoErr err = apply_regular_header_policy(name, name_hash, value);
-        if (err != common::IoErr::None) {
-            return err;
-        }
+    common::IoErr err = apply_regular_header_policy(name, name_hash, value);
+    if (err != common::IoErr::None) {
+        return err;
     }
 
     HttpHeaders &target = target_ == HeaderBlockTarget::Trailer ? request_.exchange_.request_trailers_
@@ -898,6 +908,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_protocol(std::string
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_content_length(std::string_view value) noexcept {
+    if (target_ == HeaderBlockTarget::Trailer) {
+        return fail(Http3ErrorCode::MessageError);
+    }
     unsigned long long parsed = 0;
     const auto *first = value.data();
     const auto *last = value.data() + value.size();
@@ -922,7 +935,7 @@ ServerHttp3Request::HeaderBlockParser::handle_forbidden_regular_header(std::stri
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_te(std::string_view value) noexcept {
-    if (te_seen_ || !equals_ascii_ci(value, "trailers")) {
+    if (target_ == HeaderBlockTarget::Trailer || te_seen_ || !equals_ascii_ci(value, "trailers")) {
         return fail(Http3ErrorCode::MessageError);
     }
     te_seen_ = true;

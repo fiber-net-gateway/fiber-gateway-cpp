@@ -2378,3 +2378,135 @@ TEST(Http3ServerConnectionTest, ServerClosesConnectionOnRequestStreamConnectionE
         }
     });
 }
+
+TEST(Http3ServerConnectionTest, ServerRequestAcceptsValidTokenHeaderNamesAndMethods) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct TokenSnapshot {
+            std::string method_view;
+            std::string req_id;
+            std::string custom_tag;
+            std::string flag;
+        };
+
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        auto snapshot_promise = std::make_shared<std::promise<TokenSnapshot>>();
+        auto snapshot_future = snapshot_promise->get_future();
+        ctx.handler = [snapshot_promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            snapshot_promise->set_value(TokenSnapshot{
+                    .method_view = std::string(exchange.method_view()),
+                    .req_id = std::string(exchange.request_headers().get("x_request_id")),
+                    .custom_tag = std::string(exchange.request_headers().get("x.custom+tag")),
+                    .flag = std::string(exchange.request_headers().get("x~flag!#$%&'*^|`")),
+            });
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), quic_options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::vector<std::uint8_t> request = headers_frame({
+                {":method", "M2-SEARCH"},
+                {":scheme", "https"},
+                {":authority", "example.com"},
+                {":path", "/tokens"},
+                {"x_request_id", "req-42"},
+                {"x.custom+tag", "ok"},
+                {"x~flag!#$%&'*^|`", "val"},
+        });
+        std::promise<void> feed_done;
+        auto feed_future = feed_done.get_future();
+        fiber::async::spawn(group.at(0), [&quic, &request, &feed_done]() -> fiber::async::DetachedTask {
+            return feed_request_stream_then_wait(&quic, &request, &feed_done);
+        });
+
+        ASSERT_EQ(feed_future.wait_for(2s), std::future_status::ready);
+        const auto status = snapshot_future.wait_for(100ms);
+        EXPECT_EQ(status, std::future_status::ready);
+        if (status == std::future_status::ready) {
+            auto snapshot = snapshot_future.get();
+            EXPECT_EQ(snapshot.method_view, "M2-SEARCH");
+            EXPECT_EQ(snapshot.req_id, "req-42");
+            EXPECT_EQ(snapshot.custom_tag, "ok");
+            EXPECT_EQ(snapshot.flag, "val");
+        }
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerRequestRejectsProxyConnectionHeader) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList headers{
+                {":method", "GET"},
+                {":scheme", "https"},
+                {":authority", "example.com"},
+                {":path", "/"},
+                {"proxy-connection", "keep-alive"},
+        };
+
+        Http3RequestRunResult result = run_http3_request_headers(headers, false);
+
+        EXPECT_EQ(result.handler_status, std::future_status::timeout);
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerRequestRejectsAuthorityWithUserinfo) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        for (const std::string_view scheme: {"https", "http"}) {
+            SCOPED_TRACE(scheme);
+            HeaderList headers{
+                    {":method", "GET"},
+                    {":scheme", std::string(scheme)},
+                    {":authority", "user:pass@example.com"},
+                    {":path", "/"},
+            };
+
+            Http3RequestRunResult result = run_http3_request_headers(headers, false);
+
+            EXPECT_EQ(result.handler_status, std::future_status::timeout);
+        }
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsForbiddenHeadersInTrailers) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        const HeaderList forbidden_trailers{
+                {"connection", "close"},
+                {"proxy-connection", "keep-alive"},
+                {"transfer-encoding", "chunked"},
+                {"content-length", "5"},
+                {"te", "trailers"},
+        };
+        for (const auto &[name, value]: forbidden_trailers) {
+            SCOPED_TRACE(name);
+            HeaderList request_headers{
+                    {":method", "POST"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/trailers"},
+            };
+            std::vector<std::uint8_t> request;
+            append_frame(request, headers_frame(request_headers));
+            append_frame(request, data_frame("hello"));
+            append_frame(request, headers_frame({{name, value}}));
+
+            Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+            EXPECT_EQ(outcome.first_error, fiber::common::IoErr::None);
+            EXPECT_EQ(outcome.first_body, "hello");
+            EXPECT_FALSE(outcome.first_complete);
+            EXPECT_EQ(outcome.second_error, fiber::common::IoErr::Invalid);
+            EXPECT_FALSE(outcome.second_complete);
+            EXPECT_FALSE(outcome.trailers_complete);
+        }
+    });
+}
