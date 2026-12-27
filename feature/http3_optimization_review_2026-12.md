@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1–1.4 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1–1.5 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -47,7 +47,7 @@
 | 优先级 | 类别 | 核心问题摘要 |
 | --- | --- | --- |
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
-| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
+| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
 | **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
@@ -150,9 +150,12 @@
 
 ---
 
-### 1.5 `Http3ControlStreams` 在未收到单向流类型前遇到关闭/重置时误撕毁连接
+### 1.5 `Http3ControlStreams` 在未收到单向流类型前遇到关闭/重置时误撕毁连接 —— **[已修复，commit `db54a760`]**
 - **类别**：协议合规性（RFC 9114 §6.2）
-- **位置**：`src/http/Http3ControlStreams.cpp:165-177`
+- **位置**：`src/http/Http3ControlStreams.cpp:176-187`
+- **修复与验证**：
+  - 在 `Http3ControlStreams::run_peer_uni_stream()` 读取单向流类型 varint 阶段：遇到 FIN（`*read == 0 && input.complete()`）或终端读错误（`Canceled`/`ConnReset`/`BrokenPipe`）时直接安静退出协程而不触发连接错误，仅对非终端内部错误调用 `fail(Http3ErrorCode::InternalError)`；已识别为关键流（Control / QPACK Encoder / QPACK Decoder）后的关闭或重置仍保持触发 `H3_CLOSED_CRITICAL_STREAM`。
+  - 已在 `tests/Http3ControlStreamsTest.cpp` 新增 3 项回归用例：`ToleratesUniStreamClosedBeforeStreamHeader`、`ToleratesUniStreamResetBeforeStreamHeader`、`ToleratesUniStreamClosedMidStreamHeader`（修复前均误报 `H3_STREAM_CREATION_ERROR` 撕毁连接，修复后连接保持健康并正常处理后续控制流）。
 - **问题分析**：
   ```cpp
   auto read = co_await reader.lease->read(kHttp3ReadChunkSize, input);
