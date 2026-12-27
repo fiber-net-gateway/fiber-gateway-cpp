@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1–1.5 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1–1.6 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -47,7 +47,7 @@
 | 优先级 | 类别 | 核心问题摘要 |
 | --- | --- | --- |
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
-| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
+| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；~~服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头~~**[已修复，`6935eece`]** |
 | **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
@@ -178,9 +178,14 @@
 
 ---
 
-### 1.6 `ServerHttp3Request` 请求头校验缺陷：误拒合法 Header Token、漏拒 `proxy-connection` 与 Trailers 连接头
+### 1.6 `ServerHttp3Request` 请求头校验缺陷：误拒合法 Header Token、漏拒 `proxy-connection` 与 Trailers 连接头 —— **[已修复，commit `6935eece`]**
 - **类别**：协议合规性（RFC 9110 §5.6.2、RFC 9114 §4.2 / §4.3.1）
-- **位置**：`src/http/ServerHttp3Request.cpp:150-154, 487-498, 573-577, 607-626, 754-760`
+- **位置**：`src/http/ServerHttp3Request.cpp:150-156, 488-502, 573-582, 608-634, 790-888`
+- **修复与验证**：
+  - 复用 `detail::kHttp2RegularHeaderNameTable` 接受完整 RFC 9110 小写 `tchar` 字段名与 `tchar` 方法名，并拒绝裸 `":"` 伪头名；
+  - `regular_header_handler_map()` 补全 `proxy-connection` 禁用拦截，并在 `commit_regular_header()` 对请求头与 Trailers 统一执行 `apply_regular_header_policy()`（Trailers 同步拦截连接级头、`content-length` 与 `te`）；
+  - `finalize_pseudo_headers()` 对 `http`/`https` 与经典 `CONNECT` 拒绝包含 `userinfo`（`@`）的 `:authority`。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 新增 4 组共 9 项回归用例：`ServerRequestAcceptsValidTokenHeaderNamesAndMethods`、`ServerRequestRejectsProxyConnectionHeader`、`ServerRequestRejectsAuthorityWithUserinfo`、`ServerReadBodyRejectsForbiddenHeadersInTrailers`（修复前全部确定性失败，修复后全部通过）。
 - **问题分析**：
   1. **误拒合法 HTTP Header 名称字符**：`is_valid_header_name_char` 仅允许 `a-z`、`0-9`、`'-'`，拒绝了 RFC 9110 `tchar` 集合中的全部其余 14 个合法字符（`!#$%&'*+.^_`|~`），导致线上常见的带下划线自定义头（如 `x_forwarded_for`、`x_request_id`）全部被误判为 `H3_MESSAGE_ERROR`。同源的 `is_valid_method_char` 也漏掉了数字与合法 `tchar`。而仓库内 `src/http/detail/Http2HeaderDecodeUtil.h:35-57` **早已提供正确的 `consteval` 256 字节查表 `kHttp2RegularHeaderNameTable`**（且 `ClientHttp3Request` 正确实现了完整 `tchar` 校验）。
   2. **漏拒 `proxy-connection`**：`regular_header_handler_map()` 拦截了 `connection`/`keep-alive`/`transfer-encoding`/`upgrade`/`te`，漏掉了 RFC 9114 §4.2 明确列举的连接级头 `proxy-connection`。
