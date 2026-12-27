@@ -1,14 +1,11 @@
 #ifndef FIBER_QUIC_QUIC_TLS_SESSION_H
 #define FIBER_QUIC_QUIC_TLS_SESSION_H
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <variant>
 
 #include <fiber/common/mem/IoBufChain.h>
 #include "../common/IoError.h"
@@ -17,7 +14,6 @@
 #include "../net/TlsParams.h"
 #include "../tls/TlsInfo.h"
 #include "../tls/TlsTypes.h"
-#include "../tls/crypto/TlsSecret.h"
 
 namespace fiber::tls {
 enum class TlsQuicLevel : std::uint8_t;
@@ -62,6 +58,7 @@ private:
     struct HandshakeBase;
     struct ClientHandshake;
     struct ServerHandshake;
+    struct PostHandshakeState;
 
     [[nodiscard]] common::IoResult<void> restage_server_transport_params(ServerHandshake &hs) noexcept;
     void maybe_compatible_version_transition(const QuicTransportParams &parsed) noexcept;
@@ -74,6 +71,10 @@ public:
     [[nodiscard]] common::IoResult<void> provide_crypto_data(QuicEncryptionLevel level, mem::IoBufChain &data) noexcept;
     [[nodiscard]] common::IoResult<void> drive_handshake() noexcept;
     [[nodiscard]] common::IoResult<void> process_post_handshake() noexcept;
+    // Release active handshake engine/staging and post-handshake buffers once
+    // the connection enters Closing/Draining/Detached, while keeping latched
+    // metadata, negotiated suite, and alert/verify diagnostics intact.
+    void release_on_close() noexcept;
 
     [[nodiscard]] bool initialized() const noexcept;
     [[nodiscard]] bool handshake_done() const noexcept;
@@ -116,6 +117,10 @@ private:
     [[nodiscard]] common::IoResult<void> pump_post_handshake() noexcept;
     [[nodiscard]] common::IoResult<void> handle_new_session_ticket(std::span<const std::uint8_t> body) noexcept;
 
+    void destroy_handshake() noexcept;
+    void clear_post_handshake() noexcept;
+    [[nodiscard]] PostHandshakeState *ensure_post_handshake() noexcept;
+
     [[nodiscard]] HandshakeBase *handshake_base() noexcept;
     [[nodiscard]] ClientHandshake *client_handshake() noexcept;
     [[nodiscard]] ServerHandshake *server_handshake() noexcept;
@@ -123,34 +128,32 @@ private:
     [[nodiscard]] bool is_client() const noexcept;
 
     QuicConnection &connection_; // borrowed; the session is a member
-    // A live alternative always owns a non-null role-specific handshake state
-    // (staging + engine). monostate means no active handshake: before init,
-    // after the done-transition releases it, or after terminal failure
-    // releases it.
-    using Engine = std::variant<std::monostate, std::unique_ptr<ClientHandshake>, std::unique_ptr<ServerHandshake>>;
-    Engine engine_;
+    // Owns the active role-specific handshake state (staging + engine) until
+    // the done-transition, terminal failure, or connection close releases it.
+    // Static-dispatched by connection_.role() in destroy_handshake().
+    HandshakeBase *handshake_ = nullptr;
+    // Lazily allocated post-handshake state (client resumption_master + raw
+    // post-handshake CRYPTO stream buffer). Remains null on steady-state
+    // servers.
+    PostHandshakeState *post_handshake_ = nullptr;
 
     // Handshake tail (take_quic_result), latched once at the done-transition.
-    tls::TlsSecret resumption_master_{}; // client NST→PSK base (wiped on server)
     tls::TlsMetadataStorage metadata_{};
     tls::TlsCipherSuiteId negotiated_suite_ = tls::TlsCipherSuiteId::TlsAes128GcmSha256;
     common::IoErr terminal_error_ = common::IoErr::None;
-    bool suite_negotiated_ = false;
-    bool session_resumed_ = false;
-    bool early_data_accepted_ = false;
-    bool result_taken_ = false; // the done-transition ran
-    bool handshake_failed_ = false; // terminal failure released the handshake state
-    bool verify_failed_ = false; // a certificate alert ended the handshake
-
-    // Post-handshake consumer (10 §7): app-level CRYPTO bytes after the
-    // engine is done, as a raw handshake-message stream.
-    mem::IoBufChain post_buf_{};
 
     // Alert stashed by record_alert() (set from inside the engine) and
     // drained by drive_handshake() once the engine call returns, so
     // connection close state is never mutated re-entrantly.
     std::optional<std::uint8_t> pending_alert_;
     std::optional<std::uint8_t> last_alert_;
+    bool initialized_ = false;
+    bool suite_negotiated_ = false;
+    bool session_resumed_ = false;
+    bool early_data_accepted_ = false;
+    bool result_taken_ = false; // the done-transition ran
+    bool handshake_failed_ = false; // terminal failure released the handshake state
+    bool verify_failed_ = false; // a certificate alert ended the handshake
 };
 
 } // namespace fiber::quic

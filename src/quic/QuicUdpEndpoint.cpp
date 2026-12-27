@@ -916,7 +916,7 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
     }
 
     hosted_.add();
-    if (connection->options_.on_destroy == nullptr) {
+    if (connection->on_destroy_ == nullptr) {
         ++external_connections_alive_;
     }
     connection->attach_to_endpoint();
@@ -1999,7 +1999,7 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
         ++rejected_connection_count_;
         return std::unexpected(common::IoErr::NoMem);
     }
-    FIBER_ASSERT(connection->options_.on_destroy != nullptr);
+    FIBER_ASSERT(connection->on_destroy_ != nullptr);
     FIBER_ASSERT(&connection->endpoint() == this);
 
     auto registered = register_connection_id(*connection, connection->original_dcid_index, packet.dcid);
@@ -2462,8 +2462,7 @@ QuicUdpEndpoint::build_path_control_datagram(QuicConnection &connection, QuicSen
         }
 
         const std::size_t packet_limit =
-                source->mtu_probe ? std::max(candidate.mtu, static_cast<std::size_t>(source->min_packet_len))
-                                  : candidate.mtu;
+                source->mtu_probe ? std::max<std::size_t>(candidate.mtu, source->min_packet_len) : candidate.mtu;
         const std::size_t requested = std::min(capacity, packet_limit);
         QuicSendPathReservation &path_reservation = find_path_reservation(build_state, candidate);
         const std::size_t allowed =
@@ -2655,7 +2654,7 @@ common::IoResult<QuicBuildSendResult> QuicUdpEndpoint::build_send_datagram(QuicC
     }
 
     std::uint8_t *data = datagram.data;
-    const std::size_t requested = std::min(datagram.capacity, path->mtu);
+    const std::size_t requested = std::min<std::size_t>(datagram.capacity, path->mtu);
     datagram = QuicSendDatagram{};
     datagram.data = data;
     datagram.path = path;

@@ -454,6 +454,7 @@ struct QuicHandshakeState : public common::NonCopyable, public common::NonMovabl
     QuicPacketNumberSpace handshake_space{};
     QuicConnectionId current_initial_destination_connection_id{};
     QuicConnectionId server_initial_source_connection_id{};
+    QuicConnectionId retry_source_connection_id{};
     mem::IoBuf initial_token{};
     QuicTransportSettings remembered_peer_transport{};
     std::uint64_t early_next_local_bidi_stream_id = 0;
@@ -628,13 +629,13 @@ public:
     QuicConnection(QuicUdpEndpoint &endpoint, const Options &options) noexcept;
     ~QuicConnection();
 
-    [[nodiscard]] QuicConnectionRole role() const noexcept { return options_.role; }
+    [[nodiscard]] QuicConnectionRole role() const noexcept { return role_; }
     [[nodiscard]] QuicConnectionState state() const noexcept { return state_; }
     // The connection's wire version (feature/quic_v2.md §5.1): set at
     // construction, never renegotiated in place — a version change is a new
     // connection. version_spec() is the single resolution point every crypto
     // derivation goes through.
-    [[nodiscard]] std::uint32_t version() const noexcept { return options_.version; }
+    [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
     // The version this connection started with: the client's Chosen Version
     // (RFC 9368 §4 validates against it) and, under compatible version
     // negotiation, the pre-transition epoch (feature/quic_v2.md §11).
@@ -658,22 +659,30 @@ public:
     // Client: the effective preference list — Options::version_preference,
     // or empty when unset (callers treat empty as "only this version").
     [[nodiscard]] std::span<const std::uint32_t> version_preference() const noexcept;
-    [[nodiscard]] bool version_negotiation_reacted() const noexcept { return options_.version_negotiation_reacted; }
+    [[nodiscard]] bool version_negotiation_reacted() const noexcept { return version_negotiation_reacted_; }
     // Server: whether 0-RTT is accepted. Client: whether connect() offered it.
     [[nodiscard]] bool early_data_enabled() const noexcept;
     [[nodiscard]] bool early_data_attempted() const noexcept { return early_data_attempted_; }
     [[nodiscard]] bool early_data_accepted() const noexcept { return early_data_accepted_; }
-    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept { return options_.local_addr; }
-    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept { return options_.remote_addr; }
+    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept {
+        static const net::SocketAddress kEmptyAddr{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->local : kEmptyAddr;
+    }
+    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept {
+        static const net::SocketAddress kEmptyAddr{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->remote : kEmptyAddr;
+    }
     [[nodiscard]] const QuicConnectionId &original_destination_connection_id() const noexcept {
-        return options_.original_destination_connection_id;
+        return original_destination_connection_id_;
     }
-    [[nodiscard]] const QuicConnectionId &initial_destination_connection_id() const noexcept {
-        return options_.initial_destination_connection_id;
-    }
-    [[nodiscard]] const QuicConnectionId &local_connection_id() const noexcept { return options_.local_connection_id; }
+    [[nodiscard]] const QuicConnectionId &initial_destination_connection_id() const noexcept;
+    [[nodiscard]] const QuicConnectionId &local_connection_id() const noexcept { return local_connection_id_; }
     [[nodiscard]] const QuicConnectionId &remote_connection_id() const noexcept {
-        return options_.remote_connection_id;
+        static const QuicConnectionId kEmptyCid{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->remote_connection_id : kEmptyCid;
     }
     [[nodiscard]] const QuicConnectionId &current_initial_destination_connection_id() const noexcept;
     [[nodiscard]] bool has_server_initial_source_connection_id() const noexcept {
@@ -681,11 +690,9 @@ public:
     }
     [[nodiscard]] bool has_authenticated_server_packet() const noexcept { return has_authenticated_server_packet_; }
     [[nodiscard]] const QuicConnectionId &server_initial_source_connection_id() const noexcept;
-    [[nodiscard]] bool retried() const noexcept { return options_.has_retry_source_connection_id; }
+    [[nodiscard]] bool retried() const noexcept { return has_retry_source_connection_id_; }
     [[nodiscard]] bool retry_processed() const noexcept { return retry_processed_; }
-    [[nodiscard]] const QuicConnectionId &retry_source_connection_id() const noexcept {
-        return options_.retry_source_connection_id;
-    }
+    [[nodiscard]] const QuicConnectionId &retry_source_connection_id() const noexcept;
     [[nodiscard]] QuicErrorCode close_error() const noexcept {
         return static_cast<QuicErrorCode>(close_info_.error_code);
     }
@@ -1087,7 +1094,7 @@ public:
     // responsible for having already established that the packet is a short
     // header that failed to decrypt.
     [[nodiscard]] bool detects_stateless_reset(const std::uint8_t *packet_data, std::size_t packet_len) const noexcept;
-    [[nodiscard]] const QuicTransportSettings &local_transport() const noexcept { return options_.transport; }
+    [[nodiscard]] const QuicTransportSettings &local_transport() const noexcept { return local_transport_; }
     [[nodiscard]] const QuicPeerTransportState &peer_transport() const noexcept { return peer_transport_; }
     [[nodiscard]] bool peer_transport_params_received() const noexcept { return peer_transport_.received; }
     // Registration in the owning endpoint's connection list. The hook is the
@@ -1250,11 +1257,26 @@ private:
     friend class QuicPathManager;
     friend class QuicSendScheduler;
 
-    Options options_{};
     QuicUdpEndpoint &endpoint_;
     // The endpoint's loop, cached off the timer paths.
     event::EventLoop &loop_;
-    QuicConnectionState state_ = QuicConnectionState::Init;
+    void *destroy_owner_ = nullptr;
+    DestroyCallback on_destroy_ = nullptr;
+    void *owner_ = nullptr;
+    Ops ops_{};
+    const net::TlsServerParam *server_tls_ = nullptr;
+    std::unique_ptr<QuicHandshakeState> handshake_{};
+    QuicTransportSettings local_transport_{};
+    QuicPeerTransportState peer_transport_{};
+    QuicConnectionId original_destination_connection_id_{};
+    QuicConnectionId local_connection_id_{};
+    std::chrono::milliseconds keepalive_interval_{0};
+    std::chrono::milliseconds graceful_shutdown_grace_{30000};
+    std::chrono::milliseconds last_cc_msec_{0};
+    std::uint64_t conn_recv_low_water_ = kQuicDefaultConnRecvLowWater;
+    std::size_t stream_recv_low_water_ = kQuicStreamRecvDefaultLowWater;
+    std::uint64_t max_local_bidi_streams_ = kQuicDefaultMaxBidirectionalStreams;
+    std::uint64_t max_local_uni_streams_ = kQuicDefaultMaxUnidirectionalStreams;
     std::uint64_t next_local_bidi_stream_id_ = 0;
     std::uint64_t next_local_uni_stream_id_ = 0;
     PeerStreamLimitWindow peer_bidi_streams_{};
@@ -1263,11 +1285,8 @@ private:
     LocalStreamBlockedState local_uni_streams_blocked_{};
     mem::IoBufStorageBudget recv_storage_budget_{};
     QuicPacketNumberSpace application_space_{};
-    std::unique_ptr<QuicHandshakeState> handshake_{};
     QuicCongestionState congestion_{};
     QuicRttState rtt_{};
-    std::uint32_t pto_count_ = 0;
-    QuicLossTimerMode loss_timer_mode_ = QuicLossTimerMode::None;
     event::EventLoop::TimerEntry loss_timer_entry_{};
     event::EventLoop::TimerEntry key_update_discard_timer_entry_{};
     event::EventLoop::TimerEntry idle_timer_entry_{};
@@ -1277,7 +1296,6 @@ private:
     event::EventLoop::TimerEntry pacing_timer_entry_{};
     QuicPacerState pacer_{};
     QuicApplicationCrypto app_crypto_{};
-    QuicPeerTransportState peer_transport_{};
     QuicStreamTable streams_{};
     QuicTlsSession tls_{*this};
     QuicPathManager path_manager_{*this};
@@ -1306,19 +1324,42 @@ private:
     // be named in this header because WriteAwaiter is defined in QuicStream.cpp,
     // so the ring is driven with IntrusiveListHook primitives instead.
     common::IntrusiveListHook peer_data_wait_anchor_{};
+    // close_info_ is interpreted by state_: in GracefulClosing it is the staged
+    // final close, in Closing it is the sent CONNECTION_CLOSE, and in Draining it
+    // is the peer/stateless-reset reason.
+    QuicCloseInfo close_info_{};
+    // Coroutines parked in wait_closed(): counted from attach to detach.
+    async::LocalWaitGroup closed_{};
+#if FIBER_ENABLE_QLOG
+    QuicQlogTrace *qlog_ = nullptr;
+#endif
+    std::array<std::uint32_t, kQuicMaxEndpointVersions> version_preference_{};
+    // Copy of the last validated Version Negotiation packet's list (the wire
+    // slice borrows a transient datagram buffer).
+    static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;
+    std::array<std::uint32_t, kQuicVersionNegotiationListCapacity> version_negotiation_list_{};
+    std::uint32_t version_ = kQuicVersion1;
+    std::uint32_t original_version_ = 0;
+    std::uint32_t pto_count_ = 0;
+    std::uint32_t ref_count_ = 1;
+    common::IoErr connect_failure_ = common::IoErr::None;
+    QuicConnectionRole role_ = QuicConnectionRole::Server;
+    QuicConnectionState state_ = QuicConnectionState::Init;
+    QuicLossTimerMode loss_timer_mode_ = QuicLossTimerMode::None;
+    EndpointAttachment endpoint_attachment_ = EndpointAttachment::Unattached;
+    // Where connect() itself failed; Handshake once it handed off to the wire.
+    QuicConnectPhase connect_phase_ = QuicConnectPhase::Handshake;
+    std::uint8_t version_preference_count_ = 0;
+    std::uint8_t version_negotiation_list_len_ = 0;
+    bool version_negotiation_reacted_ = false;
+    bool has_retry_source_connection_id_ = false;
     bool data_blocked_reported_ = false;
     bool idle_send_timer_set_ = false;
     bool initial_discarded_ = false;
     bool handshake_discarded_ = false;
     bool has_server_initial_source_connection_id_ = false;
     bool has_authenticated_server_packet_ = false;
-    std::uint32_t original_version_ = 0;
     bool version_transitioned_ = false;
-    // Copy of the last validated Version Negotiation packet's list (the wire
-    // slice borrows a transient datagram buffer).
-    static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;
-    std::array<std::uint32_t, kQuicVersionNegotiationListCapacity> version_negotiation_list_{};
-    std::size_t version_negotiation_list_len_ = 0;
     bool retry_processed_ = false;
     // Client 0-RTT: what connect() offered and the handshake outcome.
     bool early_data_enabled_ = false;
@@ -1328,22 +1369,6 @@ private:
     bool state_dispatch_again_ = false;
     bool capacity_dispatch_running_ = false;
     bool capacity_dispatch_again_ = false;
-    EndpointAttachment endpoint_attachment_ = EndpointAttachment::Unattached;
-    std::uint32_t ref_count_ = 1;
-    // close_info_ is interpreted by state_: in GracefulClosing it is the staged
-    // final close, in Closing it is the sent CONNECTION_CLOSE, and in Draining it
-    // is the peer/stateless-reset reason. last_cc_msec_ rate-limits close-frame
-    // requeueing in Closing.
-    QuicCloseInfo close_info_{};
-    common::IoErr connect_failure_ = common::IoErr::None;
-    // Where connect() itself failed; Handshake once it handed off to the wire.
-    QuicConnectPhase connect_phase_ = QuicConnectPhase::Handshake;
-    std::chrono::milliseconds last_cc_msec_{0};
-    // Coroutines parked in wait_closed(): counted from attach to detach.
-    async::LocalWaitGroup closed_{};
-#if FIBER_ENABLE_QLOG
-    QuicQlogTrace *qlog_ = nullptr;
-#endif
 
     friend class QuicStream;
     friend class QuicStream::WriteAwaiter;

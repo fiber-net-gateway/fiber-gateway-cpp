@@ -135,7 +135,7 @@ QuicPath *QuicPathManager::create(const net::SocketAddress &remote, const net::S
     }
     slot->tag = tag;
     slot->seqnum = next_seqnum_++;
-    slot->mtu = kQuicCongestionMinInitialSize;
+    slot->mtu = static_cast<std::uint16_t>(kQuicCongestionMinInitialSize);
     for (std::uint64_t &packet_number: slot->mtu_packet_numbers) {
         packet_number = kUnsetPacketNumber;
     }
@@ -201,9 +201,6 @@ std::size_t QuicPathManager::rebind_paths_to_cid(std::uint64_t from_sequence,
         }
         path.remote_connection_id = to.cid;
         path.remote_connection_id_sequence = to.sequence_number;
-        if (&path == active_) {
-            connection_.options_.remote_connection_id = to.cid;
-        }
         ++rebound;
     }
     return rebound;
@@ -221,9 +218,6 @@ bool QuicPathManager::set_active(QuicPath &path) noexcept {
     }
     path.tag = QuicPathTag::Active;
     active_ = &path;
-    connection_.options_.remote_addr = path.remote;
-    connection_.options_.local_addr = path.local;
-    connection_.options_.remote_connection_id = path.remote_connection_id;
     connection_.congestion().mtu = path.mtu;
 #if FIBER_ENABLE_QLOG
     if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
@@ -238,7 +232,6 @@ void QuicPathManager::record_received(QuicPath &path, std::size_t len) noexcept 
     if (!path.allocated) {
         return;
     }
-    path.used = true;
     path.received += len;
 }
 
@@ -381,8 +374,7 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         if (!path.allocated || path.state != QuicPathState::Validating) {
             continue;
         }
-        if (std::memcmp(path.challenge[0], frame.data, sizeof(frame.data)) != 0 &&
-            std::memcmp(path.challenge[1], frame.data, sizeof(frame.data)) != 0) {
+        if (std::memcmp(path.challenge, frame.data, sizeof(frame.data)) != 0) {
             continue;
         }
 
@@ -408,7 +400,6 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         }
 
         path.validated = true;
-        path.mtu_unvalidated = false;
         path.state = QuicPathState::Idle;
         path.expires = QuicTime{0};
         path.tries = 0;
@@ -422,9 +413,6 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         }
 #endif
         if (active) {
-            connection_.options_.remote_addr = path.remote;
-            connection_.options_.local_addr = path.local;
-            connection_.options_.remote_connection_id = path.remote_connection_id;
             auto discovered = discover_path_mtu(path, now);
             if (!discovered) {
                 return std::unexpected(discovered.error());
@@ -451,19 +439,17 @@ common::IoResult<void> QuicPathManager::start_validation(QuicPath &path, QuicTim
     // keeps a single pending PATH_RESPONSE slot (picoquic) answers only the
     // last challenge it saw; with two different random payloads that answer
     // fails to match the first packet's challenge on the wire. RFC 9000
-    // §8.2.1 permits repeated challenges with identical data, and
-    // recv_path_response_frame_with_path still matches either slot.
-    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge[0]), sizeof(path.challenge[0])) != 1) {
+    // §8.2.1 permits repeated challenges with identical data.
+    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge), sizeof(path.challenge)) != 1) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    std::memcpy(path.challenge[1], path.challenge[0], sizeof(path.challenge[1]));
 
     clear_frames(path, QuicFrameType::PathChallenge);
-    auto first = queue_path_challenge_frame(path, path.challenge[0]);
+    auto first = queue_path_challenge_frame(path, path.challenge);
     if (!first) {
         return std::unexpected(first.error());
     }
-    auto second = queue_path_challenge_frame(path, path.challenge[1]);
+    auto second = queue_path_challenge_frame(path, path.challenge);
     if (!second) {
         clear_frames(path, QuicFrameType::PathChallenge);
         return std::unexpected(second.error());
@@ -483,11 +469,11 @@ common::IoResult<bool> QuicPathManager::expire_validation(QuicPath &path, QuicTi
 
     if (++path.tries < kQuicPathRetries) {
         clear_frames(path, QuicFrameType::PathChallenge);
-        auto first = queue_path_challenge_frame(path, path.challenge[0]);
+        auto first = queue_path_challenge_frame(path, path.challenge);
         if (!first) {
             return std::unexpected(first.error());
         }
-        auto second = queue_path_challenge_frame(path, path.challenge[1]);
+        auto second = queue_path_challenge_frame(path, path.challenge);
         if (!second) {
             return std::unexpected(second.error());
         }
@@ -529,7 +515,8 @@ common::IoResult<void> QuicPathManager::discover_path_mtu(QuicPath &path, QuicTi
         return {};
     }
 
-    const std::size_t peer_max = connection_.peer_transport().params.max_udp_payload_size;
+    const std::size_t peer_max =
+            std::min<std::size_t>(connection_.peer_transport().params.max_udp_payload_size, kQuicMaxUdpPayloadSize);
     if (peer_max <= path.mtu) {
         path.mtud = path.mtu;
         path.max_mtu = path.mtu;
@@ -539,18 +526,20 @@ common::IoResult<void> QuicPathManager::discover_path_mtu(QuicPath &path, QuicTi
     }
 
     if (path.max_mtu != 0) {
-        if (path.max_mtu <= path.mtu || path.max_mtu - path.mtu <= kQuicPathMtuPrecision) {
+        if (path.max_mtu <= path.mtu || static_cast<std::size_t>(path.max_mtu) - path.mtu <= kQuicPathMtuPrecision) {
             path.state = QuicPathState::Idle;
             path.expires = QuicTime{0};
             return {};
         }
 
-        path.mtud = (path.mtu + path.max_mtu) / 2;
+        path.mtud = static_cast<std::uint16_t>((static_cast<std::uint32_t>(path.mtu) + path.max_mtu) / 2);
     } else {
-        path.mtud = path.mtu * 2;
-        if (path.mtud >= peer_max) {
-            path.mtud = peer_max;
-            path.max_mtu = peer_max;
+        const std::uint32_t doubled = static_cast<std::uint32_t>(path.mtu) * 2;
+        if (doubled >= peer_max) {
+            path.mtud = static_cast<std::uint16_t>(peer_max);
+            path.max_mtu = static_cast<std::uint16_t>(peer_max);
+        } else {
+            path.mtud = static_cast<std::uint16_t>(doubled);
         }
     }
 

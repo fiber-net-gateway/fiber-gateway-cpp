@@ -370,29 +370,44 @@ void QuicConnection::Lease::reset() noexcept {
 }
 
 QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options) noexcept :
-    options_(options), endpoint_(endpoint), loop_(endpoint.loop_),
+    endpoint_(endpoint), loop_(endpoint.loop_), destroy_owner_(options.destroy_owner), on_destroy_(options.on_destroy),
+    owner_(options.owner), ops_(options.ops), server_tls_(options.server_tls), local_transport_(options.transport),
+    original_destination_connection_id_(options.original_destination_connection_id),
+    local_connection_id_(options.local_connection_id), keepalive_interval_(options.keepalive_interval),
+    graceful_shutdown_grace_(options.graceful_shutdown_grace),
+    conn_recv_low_water_(options.recv_flow.conn_recv_low_water),
+    stream_recv_low_water_(options.recv_flow.stream_low_water),
+    max_local_bidi_streams_(std::min(options.max_local_bidirectional_streams, kQuicMaxStreamLimit)),
+    max_local_uni_streams_(std::min(options.max_local_unidirectional_streams, kQuicMaxStreamLimit)),
     next_local_bidi_stream_id_(initial_stream_id(options.role, QuicStreamType::Bidirectional)),
-    next_local_uni_stream_id_(initial_stream_id(options.role, QuicStreamType::Unidirectional)) {
+    next_local_uni_stream_id_(initial_stream_id(options.role, QuicStreamType::Unidirectional)),
+    version_preference_(options.version_preference), version_(options.version), original_version_(options.version),
+    role_(options.role), version_preference_count_(static_cast<std::uint8_t>(options.version_preference_count)),
+    version_negotiation_reacted_(options.version_negotiation_reacted),
+    has_retry_source_connection_id_(options.has_retry_source_connection_id) {
     // The wire version is fixed for this connection's lifetime (feature/
     // quic_v2.md §5.1); rejecting an unknown one here pins the invariant at
     // the construction boundary instead of at the first version_spec() call.
-    FIBER_ASSERT(quic_version_spec(options_.version) != nullptr);
-    original_version_ = options_.version;
+    FIBER_ASSERT(quic_version_spec(version_) != nullptr);
     // The preference list, when present, is the ranking the driver selected
     // this version from (RFC 9368 §4 validates against it): the connection's
     // version must be one of its entries, and a reacted fallback connection
     // must carry one at all — an empty list would silently neuter the
     // downgrade check.
-    if (options_.version_preference_count > 0) {
-        FIBER_ASSERT(options_.version_preference_count <= options_.version_preference.size());
+    if (options.version_preference_count > 0) {
+        FIBER_ASSERT(options.version_preference_count <= version_preference_.size());
         bool contains_version = false;
-        for (std::size_t i = 0; i < options_.version_preference_count; ++i) {
-            contains_version = contains_version || options_.version_preference[i] == options_.version;
+        for (std::size_t i = 0; i < version_preference_count_; ++i) {
+            contains_version = contains_version || version_preference_[i] == version_;
         }
         FIBER_ASSERT(contains_version);
     }
-    FIBER_ASSERT(!options_.version_negotiation_reacted || options_.version_preference_count > 0);
-    recv_storage_budget_.init(options_.recv_flow.retained_storage_limit, &endpoint_.recv_storage_budget_);
+    FIBER_ASSERT(!version_negotiation_reacted_ || version_preference_count_ > 0);
+    FIBER_ASSERT(options.initial_destination_connection_id.empty() ||
+                 connection_id_equal(options.initial_destination_connection_id, original_destination_connection_id_) ||
+                 (has_retry_source_connection_id_ &&
+                  connection_id_equal(options.initial_destination_connection_id, options.retry_source_connection_id)));
+    recv_storage_budget_.init(options.recv_flow.retained_storage_limit, &endpoint_.recv_storage_budget_);
     auto peer_stream_limit = [](std::uint64_t concurrent_limit, std::uint64_t transport_limit,
                                 std::uint64_t default_limit) noexcept {
         concurrent_limit = std::min(concurrent_limit, kQuicMaxStreamLimit);
@@ -400,19 +415,13 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
         return concurrent_limit == default_limit && transport_limit != default_limit ? transport_limit
                                                                                      : concurrent_limit;
     };
-    options_.max_peer_bidirectional_streams =
-            peer_stream_limit(options_.max_peer_bidirectional_streams, options_.transport.initial_max_streams_bidi,
+    const std::uint64_t max_peer_bidi =
+            peer_stream_limit(options.max_peer_bidirectional_streams, local_transport_.initial_max_streams_bidi,
                               kQuicDefaultMaxBidirectionalStreams);
-    options_.max_peer_unidirectional_streams =
-            peer_stream_limit(options_.max_peer_unidirectional_streams, options_.transport.initial_max_streams_uni,
+    const std::uint64_t max_peer_uni =
+            peer_stream_limit(options.max_peer_unidirectional_streams, local_transport_.initial_max_streams_uni,
                               kQuicDefaultMaxUnidirectionalStreams);
-    options_.max_local_bidirectional_streams = std::min(options_.max_local_bidirectional_streams, kQuicMaxStreamLimit);
-    options_.max_local_unidirectional_streams =
-            std::min(options_.max_local_unidirectional_streams, kQuicMaxStreamLimit);
-    if (options_.initial_destination_connection_id.empty()) {
-        options_.initial_destination_connection_id = options_.original_destination_connection_id;
-    }
-    local_cids_[0].endpoint_index.cid_key = options_.local_connection_id;
+    local_cids_[0].endpoint_index.cid_key = local_connection_id_;
     local_cids_[0].sequence_number = 0;
     local_cids_[0].used = true;
     local_cids_[0].advertised = true;
@@ -421,46 +430,57 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
     // field, not via a NEW_CONNECTION_ID frame, but RFC 9000 §19.16 mandates
     // that the peer not RETIRE_CONNECTION_ID(0) referencing the packet's own
     // DCID; we track it like any other slot so path-CID accounting is uniform.
-    remote_cids_[0].cid = options_.remote_connection_id;
+    remote_cids_[0].cid = options.remote_connection_id;
     remote_cids_[0].sequence_number = 0;
-    remote_cids_[0].in_use = !options_.remote_connection_id.empty();
+    remote_cids_[0].in_use = !options.remote_connection_id.empty();
     remote_cids_[0].used = remote_cids_[0].in_use;
-    options_.transport.initial_max_data = options_.recv_flow.conn_recv_limit;
-    options_.transport.initial_max_stream_data_bidi_local = options_.recv_flow.stream_buffer_limit;
-    options_.transport.initial_max_stream_data_bidi_remote = options_.recv_flow.stream_buffer_limit;
-    options_.transport.initial_max_stream_data_uni = options_.recv_flow.stream_buffer_limit;
-    options_.transport.initial_max_streams_bidi = options_.max_peer_bidirectional_streams;
-    options_.transport.initial_max_streams_uni = options_.max_peer_unidirectional_streams;
-    peer_bidi_streams_.concurrent_limit = options_.max_peer_bidirectional_streams;
-    peer_bidi_streams_.advertised_limit = options_.max_peer_bidirectional_streams;
-    peer_uni_streams_.concurrent_limit = options_.max_peer_unidirectional_streams;
-    peer_uni_streams_.advertised_limit = options_.max_peer_unidirectional_streams;
-    recv_data_limit_ = options_.recv_flow.conn_recv_limit;
-    FIBER_ASSERT(options_.role == QuicConnectionRole::Server || options_.server_tls == nullptr);
+    local_transport_.initial_max_data = options.recv_flow.conn_recv_limit;
+    local_transport_.initial_max_stream_data_bidi_local = options.recv_flow.stream_buffer_limit;
+    local_transport_.initial_max_stream_data_bidi_remote = options.recv_flow.stream_buffer_limit;
+    local_transport_.initial_max_stream_data_uni = options.recv_flow.stream_buffer_limit;
+    local_transport_.initial_max_streams_bidi = max_peer_bidi;
+    local_transport_.initial_max_streams_uni = max_peer_uni;
+    peer_bidi_streams_.concurrent_limit = max_peer_bidi;
+    peer_bidi_streams_.advertised_limit = max_peer_bidi;
+    peer_uni_streams_.concurrent_limit = max_peer_uni;
+    peer_uni_streams_.advertised_limit = max_peer_uni;
+    recv_data_limit_ = options.recv_flow.conn_recv_limit;
+    FIBER_ASSERT(role_ == QuicConnectionRole::Server || server_tls_ == nullptr);
     QuicOutputFramePool &frame_pool = endpoint_.output_frame_pool_;
     application_space_.reset(QuicEncryptionLevel::Application);
     application_space_.set_frame_pool(frame_pool);
     application_space_.crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
+    if (has_retry_source_connection_id_) {
+        if (auto hs = ensure_handshake_state(); hs) {
+            (*hs)->retry_source_connection_id = options.retry_source_connection_id;
+            if (!options.initial_destination_connection_id.empty()) {
+                (*hs)->current_initial_destination_connection_id = options.initial_destination_connection_id;
+            } else if (role_ == QuicConnectionRole::Server) {
+                (*hs)->current_initial_destination_connection_id = options.retry_source_connection_id;
+            } else {
+                (*hs)->current_initial_destination_connection_id = original_destination_connection_id_;
+            }
+        }
+    }
     quic_congestion_init(congestion_, QuicTime{0});
     quic_rtt_init(rtt_);
 
-    QuicPath *path = path_manager_.create(options_.remote_addr, options_.local_addr, options_.remote_connection_id,
+    QuicPath *path = path_manager_.create(options.remote_addr, options.local_addr, options.remote_connection_id,
                                           QuicPathTag::Active);
     if (path != nullptr) {
-        path->validated = options_.initial_path_validated;
+        path->validated = options.initial_path_validated;
         (void) path_manager_.set_active(*path);
     }
 #if FIBER_ENABLE_QLOG
     const QuicQlogFactory &qlog_factory = endpoint_.qlog_factory();
     if (qlog_factory.valid()) {
-        QuicQlogSink sink = qlog_factory.open_connection(qlog_factory.ctx, options_.role,
-                                                         options_.original_destination_connection_id,
-                                                         options_.remote_addr, options_.version);
+        QuicQlogSink sink = qlog_factory.open_connection(qlog_factory.ctx, role_, original_destination_connection_id_,
+                                                         options.remote_addr, version_);
         if (sink.valid()) {
             const auto now = loop_.now();
             qlog_ = new (std::nothrow) QuicQlogTrace(sink, QuicQlogTraceInit{
-                                                                   .role = options_.role,
-                                                                   .odcid = options_.original_destination_connection_id,
+                                                                   .role = role_,
+                                                                   .odcid = original_destination_connection_id_,
                                                                    .reference_time = now,
                                                            });
             if (qlog_ == nullptr) {
@@ -468,9 +488,9 @@ QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options
                     sink.ops->destroy(sink.ctx);
                 }
             } else {
-                (void) qlog_->emit_connection_started(now, options_.local_addr, options_.remote_addr, options_.version,
-                                                      options_.local_connection_id, options_.remote_connection_id);
-                (void) qlog_->emit_parameters_set(now, true, options_.transport);
+                (void) qlog_->emit_connection_started(now, options.local_addr, options.remote_addr, version_,
+                                                      local_connection_id_, options.remote_connection_id);
+                (void) qlog_->emit_parameters_set(now, true, local_transport_);
             }
         }
     }
@@ -536,7 +556,7 @@ QuicConnection::~QuicConnection() {
     if (endpoint_attachment_ == EndpointAttachment::Unattached) {
         return;
     }
-    if (options_.on_destroy == nullptr) {
+    if (on_destroy_ == nullptr) {
         // Caller-owned storage: every lease but the owner's implicit one has
         // been dropped, and the endpoint stopped counting this connection at
         // detach. It only asserts, in its own destructor, that the storage
@@ -554,7 +574,7 @@ bool QuicConnection::early_data_enabled() const noexcept {
     if (role() == QuicConnectionRole::Client) {
         return early_data_enabled_;
     }
-    return options_.server_tls != nullptr && options_.server_tls->enable_early_data;
+    return server_tls_ != nullptr && server_tls_->enable_early_data;
 }
 
 common::IoResult<QuicHandshakeState *> QuicConnection::ensure_handshake_state() noexcept {
@@ -572,7 +592,7 @@ common::IoResult<QuicHandshakeState *> QuicConnection::ensure_handshake_state() 
     state->handshake_space.reset(QuicEncryptionLevel::Handshake);
     state->handshake_space.set_frame_pool(frame_pool);
     state->handshake_space.crypto_recv.init(recv_extent_pool(), {.storage_budget = &recv_storage_budget_});
-    state->current_initial_destination_connection_id = options_.initial_destination_connection_id;
+    state->current_initial_destination_connection_id = original_destination_connection_id_;
     state->crypto.initial_discarded = initial_discarded_;
     state->handshake_discarded = handshake_discarded_;
     handshake_ = std::move(state);
@@ -588,11 +608,26 @@ void QuicConnection::release_handshake_state_immediately() noexcept {
     handshake_.reset();
 }
 
+const QuicConnectionId &QuicConnection::initial_destination_connection_id() const noexcept {
+    if (role_ == QuicConnectionRole::Server && has_retry_source_connection_id_) {
+        return retry_source_connection_id();
+    }
+    return original_destination_connection_id_;
+}
+
+const QuicConnectionId &QuicConnection::retry_source_connection_id() const noexcept {
+    static const QuicConnectionId kEmptyCid{};
+    if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
+        return handshake->retry_source_connection_id;
+    }
+    return kEmptyCid;
+}
+
 const QuicConnectionId &QuicConnection::current_initial_destination_connection_id() const noexcept {
     if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
         return handshake->current_initial_destination_connection_id;
     }
-    return options_.initial_destination_connection_id;
+    return initial_destination_connection_id();
 }
 
 const QuicConnectionId &QuicConnection::server_initial_source_connection_id() const noexcept {
@@ -600,7 +635,7 @@ const QuicConnectionId &QuicConnection::server_initial_source_connection_id() co
     if (const QuicHandshakeState *handshake = handshake_.get(); handshake != nullptr) {
         return handshake->server_initial_source_connection_id;
     }
-    return has_server_initial_source_connection_id_ ? options_.remote_connection_id : kEmptyCid;
+    return has_server_initial_source_connection_id_ ? remote_connection_id() : kEmptyCid;
 }
 
 const mem::IoBuf &QuicConnection::initial_token() const noexcept {
@@ -622,8 +657,8 @@ common::IoResult<void> QuicConnection::remember_peer_transport(const QuicTranspo
     (*hs)->remembered_peer_transport = remembered;
     peer_transport_.params = remembered;
     peer_max_data_ = remembered.initial_max_data;
-    options_.max_local_bidirectional_streams = std::min(remembered.initial_max_streams_bidi, kQuicMaxStreamLimit);
-    options_.max_local_unidirectional_streams = std::min(remembered.initial_max_streams_uni, kQuicMaxStreamLimit);
+    max_local_bidi_streams_ = std::min(remembered.initial_max_streams_bidi, kQuicMaxStreamLimit);
+    max_local_uni_streams_ = std::min(remembered.initial_max_streams_uni, kQuicMaxStreamLimit);
     early_data_attempted_ = true;
     (*hs)->early_next_local_bidi_stream_id = next_local_bidi_stream_id_;
     (*hs)->early_next_local_uni_stream_id = next_local_uni_stream_id_;
@@ -663,7 +698,7 @@ common::IoResult<void> QuicConnection::connect(const QuicClientConnectParams &pa
     if (!token) {
         return fail(QuicConnectPhase::Connection, token.error());
     }
-    auto initial_crypto = init_initial_crypto(options_.original_destination_connection_id);
+    auto initial_crypto = init_initial_crypto(original_destination_connection_id_);
     if (!initial_crypto) {
         return fail(QuicConnectPhase::InitialCrypto, initial_crypto.error());
     }
@@ -692,7 +727,7 @@ QuicConnectError QuicConnection::connect_error(common::IoErr error) const noexce
     result.io_error = error;
     if (connect_phase_ != QuicConnectPhase::Handshake) {
         result.phase = connect_phase_;
-        result.offered_version = options_.version;
+        result.offered_version = version_;
         return result;
     }
     result.phase = error == common::IoErr::TimedOut ? QuicConnectPhase::Timeout : QuicConnectPhase::Handshake;
@@ -707,7 +742,7 @@ QuicConnectError QuicConnection::connect_error(common::IoErr error) const noexce
     if (error != common::IoErr::TimedOut) {
         if (connect_failure_ == common::IoErr::NotSupported && !has_authenticated_server_packet_) {
             result.phase = QuicConnectPhase::VersionNegotiation;
-            result.offered_version = options_.version;
+            result.offered_version = version_;
         } else if (result.close.error_code == static_cast<std::uint64_t>(QuicErrorCode::TransportParameterError)) {
             result.phase = QuicConnectPhase::TransportParameters;
         } else if (result.tls_alert != 0 || result.tls_verify_result != 0) {
@@ -1023,8 +1058,8 @@ void QuicConnection::dispatch_state_change() noexcept {
     state_dispatch_running_ = true;
     do {
         state_dispatch_again_ = false;
-        if (options_.ops.on_state_change != nullptr) {
-            options_.ops.on_state_change(options_.owner, *this);
+        if (ops_.on_state_change != nullptr) {
+            ops_.on_state_change(owner_, *this);
         }
     } while (state_dispatch_again_);
     state_dispatch_running_ = false;
@@ -1038,8 +1073,8 @@ void QuicConnection::dispatch_capacity_change() noexcept {
     capacity_dispatch_running_ = true;
     do {
         capacity_dispatch_again_ = false;
-        if (options_.ops.on_capacity_change != nullptr) {
-            options_.ops.on_capacity_change(options_.owner, *this);
+        if (ops_.on_capacity_change != nullptr) {
+            ops_.on_capacity_change(owner_, *this);
         }
     } while (capacity_dispatch_again_);
     capacity_dispatch_running_ = false;
@@ -1054,7 +1089,7 @@ void QuicConnection::enter_graceful_closing(QuicCloseInfo info, std::chrono::mil
     close_info_ = info;
     publish_state(QuicConnectionState::GracefulClosing);
 
-    const std::chrono::milliseconds delay = grace.count() > 0 ? grace : options_.graceful_shutdown_grace;
+    const std::chrono::milliseconds delay = grace.count() > 0 ? grace : graceful_shutdown_grace_;
     if (delay.count() > 0 && active_timer_loop() != nullptr) {
         if (close_timer_entry_.is_in_heap()) {
             loop_.cancel<QuicConnection, &QuicConnection::close_timer_entry_>(*this);
@@ -1094,6 +1129,7 @@ void QuicConnection::enter_closing(QuicCloseInfo info, bool immediate) noexcept 
     }
 #endif
 
+    tls_.release_on_close();
     enqueue_close_frames_all_levels();
     close_all_streams();
 
@@ -1127,6 +1163,7 @@ void QuicConnection::enter_draining(QuicCloseInfo info) noexcept {
     }
 #endif
     clear_pending_frames_all_levels();
+    tls_.release_on_close();
     release_handshake_state_immediately();
     app_crypto_.discard_previous_read();
     close_all_streams();
@@ -1240,7 +1277,7 @@ void QuicConnection::mark_closed() noexcept {
 }
 
 std::chrono::milliseconds QuicConnection::effective_idle_timeout() const noexcept {
-    return options_.transport.max_idle_timeout;
+    return local_transport_.max_idle_timeout;
 }
 
 void QuicConnection::arm_idle_timer() noexcept {
@@ -1492,7 +1529,7 @@ void QuicConnection::cancel_close_timer() noexcept {
 }
 
 std::chrono::milliseconds QuicConnection::keepalive_delay() const noexcept {
-    const std::chrono::milliseconds delay = options_.keepalive_interval;
+    const std::chrono::milliseconds delay = keepalive_interval_;
     if (delay.count() <= 0) {
         return std::chrono::milliseconds{0}; // keepalive disabled
     }
@@ -1737,7 +1774,7 @@ void QuicConnection::on_key_update_discard_timer(QuicConnection *connection) noe
     connection->app_crypto_.discard_previous_read();
 #if FIBER_ENABLE_QLOG
     if (had_previous && connection->qlog_ != nullptr) {
-        const QuicQlogKeyType peer_key = connection->options_.role == QuicConnectionRole::Server
+        const QuicQlogKeyType peer_key = connection->role_ == QuicConnectionRole::Server
                                                  ? QuicQlogKeyType::Client1RttSecret
                                                  : QuicQlogKeyType::Server1RttSecret;
         const std::uint64_t discarded_gen =
@@ -1970,10 +2007,12 @@ QuicConnection::try_attach_local_stream(QuicStream::Lease &&stream, QuicStreamTy
         return std::unexpected(common::IoErr::Busy);
     }
 
+    const std::size_t stream_buffer_limit =
+            static_cast<std::size_t>(local_transport_.initial_max_stream_data_bidi_local);
     QuicStreamRecvQueue::Options recv_options{
-            .buffer_limit = options_.recv_flow.stream_buffer_limit,
-            .low_water = options_.recv_flow.stream_low_water,
-            .max_stream_data = options_.recv_flow.stream_buffer_limit,
+            .buffer_limit = stream_buffer_limit,
+            .low_water = stream_recv_low_water_,
+            .max_stream_data = stream_buffer_limit,
             .storage_budget = &recv_storage_budget_,
     };
     const std::uint64_t id = next;
@@ -2062,20 +2101,22 @@ const QuicStream *QuicConnection::find_stream(std::uint64_t stream_id) const noe
 }
 
 common::IoResult<void> QuicConnection::create_peer_stream(std::uint64_t stream_id) noexcept {
+    const std::size_t stream_buffer_limit =
+            static_cast<std::size_t>(local_transport_.initial_max_stream_data_bidi_local);
     QuicStreamRecvQueue::Options recv_options{
-            .buffer_limit = options_.recv_flow.stream_buffer_limit,
-            .low_water = options_.recv_flow.stream_low_water,
-            .max_stream_data = options_.recv_flow.stream_buffer_limit,
+            .buffer_limit = stream_buffer_limit,
+            .low_water = stream_recv_low_water_,
+            .max_stream_data = stream_buffer_limit,
             .storage_budget = &recv_storage_budget_,
     };
-    QuicStream::Lease lease = options_.ops.create_stream(options_.owner, stream_id);
+    QuicStream::Lease lease = ops_.create_stream(owner_, stream_id);
     auto attached = attach_stream(std::move(lease), stream_id, recv_options, /*local_initiated=*/false);
     if (!attached) {
         return std::unexpected(attached.error());
     }
 
-    if (options_.ops.on_peer_stream_attached != nullptr) {
-        options_.ops.on_peer_stream_attached(options_.owner, **attached);
+    if (ops_.on_peer_stream_attached != nullptr) {
+        ops_.on_peer_stream_attached(owner_, **attached);
     }
     dispatch_capacity_change();
     return {};
@@ -2101,7 +2142,7 @@ common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::ui
         return std::unexpected(recorded.error());
     }
 
-    if (options_.ops.create_stream == nullptr) {
+    if (ops_.create_stream == nullptr) {
         return std::unexpected(common::IoErr::NotSupported);
     }
 
@@ -2419,8 +2460,7 @@ common::IoResult<void> QuicConnection::recv_max_streams_frame(const QuicMaxStrea
     }
 
     const QuicStreamType type = frame.bidirectional ? QuicStreamType::Bidirectional : QuicStreamType::Unidirectional;
-    std::uint64_t &limit =
-            frame.bidirectional ? options_.max_local_bidirectional_streams : options_.max_local_unidirectional_streams;
+    std::uint64_t &limit = frame.bidirectional ? max_local_bidi_streams_ : max_local_uni_streams_;
     if (frame.limit <= limit) {
         return {};
     }
@@ -2452,8 +2492,8 @@ common::IoResult<void> QuicConnection::set_app_ops(void *owner, const Ops &ops) 
     if (active_stream_count() != 0) {
         return std::unexpected(common::IoErr::Busy);
     }
-    options_.owner = owner;
-    options_.ops = ops;
+    owner_ = owner;
+    ops_ = ops;
     return {};
 }
 
@@ -2588,20 +2628,20 @@ void QuicConnection::maybe_release_handshake_state() noexcept {
 }
 
 const QuicVersionSpec &QuicConnection::version_spec() const noexcept {
-    const QuicVersionSpec *spec = quic_version_spec(options_.version);
+    const QuicVersionSpec *spec = quic_version_spec(version_);
     FIBER_ASSERT(spec != nullptr);
     return *spec;
 }
 
 common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) noexcept {
-    if (version_transitioned_ || target == options_.version || quic_version_spec(target) == nullptr) {
+    if (version_transitioned_ || target == version_ || quic_version_spec(target) == nullptr) {
         return std::unexpected(common::IoErr::Invalid);
     }
     // A peer-driven target must lie inside the set we advertised.
-    if (options_.version_preference_count > 0) {
+    if (version_preference_count_ > 0) {
         bool offered = false;
-        for (std::size_t i = 0; i < options_.version_preference_count; ++i) {
-            offered = offered || options_.version_preference[i] == target;
+        for (std::size_t i = 0; i < version_preference_count_; ++i) {
+            offered = offered || version_preference_[i] == target;
         }
         if (!offered) {
             return std::unexpected(common::IoErr::Invalid);
@@ -2617,18 +2657,18 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
     }
     // RFC 9001 §5.2: Initial secrets derive from the client's ORIGINAL DCID
     // and are Retry-invariant — both roles, both epochs, the same CID.
-    const QuicConnectionId &derivation_cid = options_.original_destination_connection_id;
-    auto stashed = (*hs)->crypto.install_legacy_initial(options_.role, derivation_cid, version_spec());
+    const QuicConnectionId &derivation_cid = original_destination_connection_id_;
+    auto stashed = (*hs)->crypto.install_legacy_initial(role_, derivation_cid, version_spec());
     if (!stashed) {
         return std::unexpected(stashed.error());
     }
-    options_.version = target;
+    version_ = target;
     auto rekeyed = reinit_initial_crypto(derivation_cid);
     if (!rekeyed) {
         return std::unexpected(rekeyed.error());
     }
     version_transitioned_ = true;
-    if (options_.role == QuicConnectionRole::Server) {
+    if (role_ == QuicConnectionRole::Server) {
         tls_.on_version_transition();
     } else {
         // RFC 9369 §4.1: the client MUST NOT send 0-RTT in the negotiated
@@ -2648,22 +2688,22 @@ common::IoResult<void> QuicConnection::transition_version(std::uint32_t target) 
     }
 #if FIBER_ENABLE_QLOG
     if (qlog_ != nullptr) {
-        (void) qlog_->emit_version_information(
-                loop_.now(), target,
-                options_.role == QuicConnectionRole::Client ? version_preference() : std::span<const std::uint32_t>{},
-                options_.role == QuicConnectionRole::Server ? endpoint_.supported_versions()
-                                                            : std::span<const std::uint32_t>{});
+        (void) qlog_->emit_version_information(loop_.now(), target,
+                                               role_ == QuicConnectionRole::Client ? version_preference()
+                                                                                   : std::span<const std::uint32_t>{},
+                                               role_ == QuicConnectionRole::Server ? endpoint_.supported_versions()
+                                                                                   : std::span<const std::uint32_t>{});
     }
 #endif
     return {};
 }
 
 std::span<const std::uint32_t> QuicConnection::version_preference() const noexcept {
-    if (options_.version_preference_count == 0) {
+    if (version_preference_count_ == 0) {
         return {};
     }
-    FIBER_ASSERT(options_.version_preference_count <= options_.version_preference.size());
-    return {options_.version_preference.data(), options_.version_preference_count};
+    FIBER_ASSERT(version_preference_count_ <= version_preference_.size());
+    return {version_preference_.data(), version_preference_count_};
 }
 
 common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionId &original_dcid) noexcept {
@@ -2674,7 +2714,7 @@ common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionI
     if (!hs) {
         return std::unexpected(hs.error());
     }
-    auto res = quic_init_initial_crypto((*hs)->crypto, options_.role, original_dcid, version_spec());
+    auto res = quic_init_initial_crypto((*hs)->crypto, role_, original_dcid, version_spec());
 #if FIBER_ENABLE_QLOG
     if (res && qlog_ != nullptr) {
         const auto now = loop_.now();
@@ -2688,7 +2728,7 @@ common::IoResult<void> QuicConnection::init_initial_crypto(const QuicConnectionI
 common::IoResult<void> QuicConnection::install_preverified_initial_crypto(
         const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
         QuicProtectionKeySlot &&initial_read_keys) noexcept {
-    if (initial_discarded_ || options_.role != QuicConnectionRole::Server || !initial_read_keys.view().ready()) {
+    if (initial_discarded_ || role_ != QuicConnectionRole::Server || !initial_read_keys.view().ready()) {
         return std::unexpected(common::IoErr::Invalid);
     }
     auto hs = ensure_handshake_state();
@@ -2722,7 +2762,7 @@ common::IoResult<void> QuicConnection::reinit_initial_crypto(const QuicConnectio
     if (!hs) {
         return std::unexpected(hs.error());
     }
-    auto res = quic_reinit_initial_crypto((*hs)->crypto, options_.role, destination_cid, version_spec());
+    auto res = quic_reinit_initial_crypto((*hs)->crypto, role_, destination_cid, version_spec());
 #if FIBER_ENABLE_QLOG
     if (res && qlog_ != nullptr) {
         const auto now = loop_.now();
@@ -2764,15 +2804,15 @@ common::IoResult<void> QuicConnection::recv_new_token_frame(const QuicInputFrame
         frame.data.len == 0 || frame.data.len > kMaxNewTokenLength) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (options_.ops.on_new_token != nullptr) {
-        options_.ops.on_new_token(options_.owner, *this, frame.data.data, frame.data.len);
+    if (ops_.on_new_token != nullptr) {
+        ops_.on_new_token(owner_, *this, frame.data.data, frame.data.len);
     }
     return {};
 }
 
 bool QuicConnection::on_new_tls_session(tls::TlsSessionState &&session) noexcept {
-    return role() == QuicConnectionRole::Client && !session.empty() && options_.ops.on_new_tls_session != nullptr &&
-           options_.ops.on_new_tls_session(options_.owner, *this, std::move(session));
+    return role() == QuicConnectionRole::Client && !session.empty() && ops_.on_new_tls_session != nullptr &&
+           ops_.on_new_tls_session(owner_, *this, std::move(session));
 }
 
 void QuicConnection::reset_after_retry() noexcept {
@@ -2865,9 +2905,9 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
                                                     const QuicReceivedDatagram &datagram) noexcept {
     constexpr std::size_t kMaxRetryTokenLength = static_cast<const std::size_t>(16 * 1024);
     if (role() != QuicConnectionRole::Client || state_ != QuicConnectionState::Handshaking || retry_processed_ ||
-        has_authenticated_server_packet_ || packet.type != QuicPacketType::Retry ||
-        packet.version != options_.version || packet.scid.empty() || packet.token.len == 0 ||
-        packet.token.len > kMaxRetryTokenLength || !connection_id_equal(packet.dcid, options_.local_connection_id)) {
+        has_authenticated_server_packet_ || packet.type != QuicPacketType::Retry || packet.version != version_ ||
+        packet.scid.empty() || packet.token.len == 0 || packet.token.len > kMaxRetryTokenLength ||
+        !connection_id_equal(packet.dcid, local_connection_id_)) {
         return false;
     }
 
@@ -2877,7 +2917,7 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
         return false;
     }
 
-    auto valid_tag = quic_validate_retry_integrity_tag(version_spec(), options_.original_destination_connection_id,
+    auto valid_tag = quic_validate_retry_integrity_tag(version_spec(), original_destination_connection_id_,
                                                        packet.packet_data, packet.packet_len);
     if (!valid_tag) {
         return std::unexpected(valid_tag.error());
@@ -2899,12 +2939,11 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
     }
 
 #if FIBER_ENABLE_QLOG
-    const QuicConnectionId prev_remote_cid = options_.remote_connection_id;
+    const QuicConnectionId prev_remote_cid = remote_connection_id();
 #endif
-    options_.retry_source_connection_id = packet.scid;
-    options_.has_retry_source_connection_id = true;
-    options_.remote_connection_id = packet.scid;
     FIBER_ASSERT(handshake_ != nullptr);
+    handshake_->retry_source_connection_id = packet.scid;
+    has_retry_source_connection_id_ = true;
     handshake_->current_initial_destination_connection_id = packet.scid;
     remote_cids_[0].cid = packet.scid;
     remote_cids_[0].sequence_number = 0;
@@ -2929,16 +2968,15 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
 bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) noexcept {
     if (role() != QuicConnectionRole::Client || state_ != QuicConnectionState::Handshaking ||
         has_authenticated_server_packet_ || packet.type != QuicPacketType::VersionNegotiation ||
-        !connection_id_equal(packet.dcid, options_.local_connection_id) ||
-        !connection_id_equal(packet.scid, options_.original_destination_connection_id) ||
-        packet.version_list.data == nullptr || packet.version_list.len == 0 ||
-        packet.version_list.len % sizeof(std::uint32_t) != 0) {
+        !connection_id_equal(packet.dcid, local_connection_id_) ||
+        !connection_id_equal(packet.scid, original_destination_connection_id_) || packet.version_list.data == nullptr ||
+        packet.version_list.len == 0 || packet.version_list.len % sizeof(std::uint32_t) != 0) {
         return false;
     }
     // RFC 9368 §4: a client that made this attempt based on a Version
     // Negotiation packet ignores every VN packet it receives from now on —
     // this connection's version is settled; further VNs are spoofable noise.
-    if (options_.version_negotiation_reacted) {
+    if (version_negotiation_reacted_) {
         return false;
     }
 
@@ -2948,7 +2986,7 @@ bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) 
         const std::uint32_t value =
                 (static_cast<std::uint32_t>(version[0]) << 24U) | (static_cast<std::uint32_t>(version[1]) << 16U) |
                 (static_cast<std::uint32_t>(version[2]) << 8U) | static_cast<std::uint32_t>(version[3]);
-        if (value == options_.version) {
+        if (value == version_) {
             // RFC 9000 §6.2: a server listing the offered version would have
             // accepted it — this packet is not a genuine negotiation.
             return false;
@@ -2960,7 +2998,7 @@ bool QuicConnection::handle_version_negotiation(const QuicPacketHeader &packet) 
     }
     // Longer lists than the stored prefix are truncated: only the
     // intersection with the client's preferences is ever consumed.
-    version_negotiation_list_len_ = std::min(entries, version_negotiation_list_.size());
+    version_negotiation_list_len_ = static_cast<std::uint8_t>(std::min(entries, version_negotiation_list_.size()));
 #if FIBER_ENABLE_QLOG
     if (qlog_ != nullptr) {
         (void) qlog_->emit_version_information(loop_.now(), 0, version_preference(), version_negotiation_list());
@@ -2986,7 +3024,7 @@ void QuicConnection::fail_client_connect(common::IoErr error) noexcept {
 }
 
 common::IoResult<void> QuicConnection::adopt_server_initial_source_connection_id(const QuicConnectionId &cid) noexcept {
-    if (options_.role != QuicConnectionRole::Client || cid.empty()) {
+    if (role_ != QuicConnectionRole::Client || cid.empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
     auto hs = ensure_handshake_state();
@@ -3000,12 +3038,11 @@ common::IoResult<void> QuicConnection::adopt_server_initial_source_connection_id
     }
 
 #if FIBER_ENABLE_QLOG
-    const QuicConnectionId prev_remote_cid = options_.remote_connection_id;
+    const QuicConnectionId prev_remote_cid = remote_connection_id();
 #endif
     (*hs)->server_initial_source_connection_id = cid;
     (*hs)->has_server_initial_source_connection_id = true;
     has_server_initial_source_connection_id_ = true;
-    options_.remote_connection_id = cid;
     remote_cids_[0].cid = cid;
     remote_cids_[0].sequence_number = 0;
     remote_cids_[0].in_use = true;
@@ -3026,10 +3063,10 @@ common::IoResult<void> QuicConnection::ensure_server_tls() noexcept {
     if (tls_.initialized()) {
         return {};
     }
-    if (options_.server_tls == nullptr) {
+    if (server_tls_ == nullptr) {
         return {};
     }
-    return tls_.init_server(*options_.server_tls);
+    return tls_.init_server(*server_tls_);
 }
 
 common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTransportParams &params) noexcept {
@@ -3039,30 +3076,31 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
     if (!params.has_initial_source_connection_id) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    const QuicConnectionId &expected_initial_source = options_.role == QuicConnectionRole::Client
-                                                              ? server_initial_source_connection_id()
-                                                              : options_.remote_connection_id;
-    if ((options_.role == QuicConnectionRole::Client && !has_server_initial_source_connection_id()) ||
+    const QuicConnectionId &expected_initial_source =
+            role_ == QuicConnectionRole::Client ? server_initial_source_connection_id() : remote_connection_id();
+    if ((role_ == QuicConnectionRole::Client && !has_server_initial_source_connection_id()) ||
         params.initial_source_connection_id.size() != expected_initial_source.size() ||
         (!params.initial_source_connection_id.empty() &&
          std::memcmp(params.initial_source_connection_id.data(), expected_initial_source.data(),
                      params.initial_source_connection_id.size()) != 0)) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (options_.role == QuicConnectionRole::Server) {
+    if (role_ == QuicConnectionRole::Server) {
         if (params.has_original_destination_connection_id || params.has_retry_source_connection_id ||
             params.has_stateless_reset_token) {
             return std::unexpected(common::IoErr::Invalid);
         }
     } else {
         if (!params.has_original_destination_connection_id ||
-            !connection_id_equal(params.original_destination_connection_id,
-                                 options_.original_destination_connection_id)) {
+            !connection_id_equal(params.original_destination_connection_id, original_destination_connection_id_)) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        if (options_.has_retry_source_connection_id) {
+        if (has_retry_source_connection_id_) {
+            if (handshake_ == nullptr) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
             if (!params.has_retry_source_connection_id ||
-                !connection_id_equal(params.retry_source_connection_id, options_.retry_source_connection_id)) {
+                !connection_id_equal(params.retry_source_connection_id, handshake_->retry_source_connection_id)) {
                 return std::unexpected(common::IoErr::Invalid);
             }
         } else if (params.has_retry_source_connection_id) {
@@ -3098,10 +3136,10 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
         (void) qlog_->emit_parameters_set(loop_.now(), false, applied);
     }
 #endif
-    if (options_.role == QuicConnectionRole::Client && params.has_stateless_reset_token) {
+    if (role_ == QuicConnectionRole::Client && params.has_stateless_reset_token) {
         install_remote_stateless_reset_token(remote_cids_[0], params.stateless_reset_token);
     }
-    if (options_.role == QuicConnectionRole::Client && params.has_preferred_address) {
+    if (role_ == QuicConnectionRole::Client && params.has_preferred_address) {
         if (connection_id_equal(params.preferred_address.connection_id, remote_cids_[0].cid) ||
             remote_cids_[1].in_use) {
             return std::unexpected(common::IoErr::Invalid);
@@ -3139,8 +3177,8 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
         }
     }
     peer_max_data_ = params.initial_max_data;
-    options_.max_local_bidirectional_streams = params.initial_max_streams_bidi;
-    options_.max_local_unidirectional_streams = params.initial_max_streams_uni;
+    max_local_bidi_streams_ = params.initial_max_streams_bidi;
+    max_local_uni_streams_ = params.initial_max_streams_uni;
     local_bidi_streams_blocked_ = {};
     local_uni_streams_blocked_ = {};
     streams_.for_each([this](QuicStream &stream) noexcept {
@@ -3150,8 +3188,8 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
     dispatch_capacity_change();
     const std::chrono::milliseconds peer_idle_timeout(params.max_idle_timeout);
     if (peer_idle_timeout.count() > 0 &&
-        (options_.transport.max_idle_timeout.count() <= 0 || peer_idle_timeout < options_.transport.max_idle_timeout)) {
-        options_.transport.max_idle_timeout = peer_idle_timeout;
+        (local_transport_.max_idle_timeout.count() <= 0 || peer_idle_timeout < local_transport_.max_idle_timeout)) {
+        local_transport_.max_idle_timeout = peer_idle_timeout;
     }
     if (QuicPath *path = active_path(); path != nullptr && path->validated) {
         const QuicTime now = active_timer_loop() != nullptr ? quic_time_ms(loop_.now()) : QuicTime{0};
@@ -3276,8 +3314,8 @@ void QuicConnection::on_early_data_rejected() noexcept {
     quic_congestion_reset_for_path(congestion_, rtt_, now);
     recount_in_flight_after_reset();
     quic_pacer_reset(pacer_);
-    if (options_.ops.on_early_data_rejected != nullptr) {
-        options_.ops.on_early_data_rejected(options_.owner);
+    if (ops_.on_early_data_rejected != nullptr) {
+        ops_.on_early_data_rejected(owner_);
     }
 }
 
@@ -3648,7 +3686,7 @@ common::IoResult<bool> QuicConnection::recv_new_connection_id_frame(const QuicNe
     // RFC 9000 §5.1.1: After processing NEW_CONNECTION_ID and adding/retiring
     // CIDs, if the number of active CIDs exceeds our advertised limit, close
     // the connection with CONNECTION_ID_LIMIT_ERROR.
-    if (active_remote_connection_id_count() > options_.transport.active_connection_id_limit) {
+    if (active_remote_connection_id_count() > local_transport_.active_connection_id_limit) {
         close(QuicErrorCode::ConnectionIdLimitError, static_cast<std::uint64_t>(QuicFrameType::NewConnectionId));
         return std::unexpected(common::IoErr::Invalid);
     }
@@ -3709,7 +3747,7 @@ std::size_t QuicConnection::packet_number_space_index(QuicEncryptionLevel level)
 }
 
 std::uint8_t QuicConnection::local_initiator_bit() const noexcept {
-    return options_.role == QuicConnectionRole::Server ? 1 : 0;
+    return role_ == QuicConnectionRole::Server ? 1 : 0;
 }
 
 QuicConnection::PeerStreamLimitWindow &QuicConnection::peer_stream_window(QuicStreamType type) noexcept {
@@ -3730,8 +3768,7 @@ QuicConnection::local_stream_blocked_state(QuicStreamType type) const noexcept {
 }
 
 std::uint64_t QuicConnection::local_stream_limit(QuicStreamType type) const noexcept {
-    return type == QuicStreamType::Bidirectional ? options_.max_local_bidirectional_streams
-                                                 : options_.max_local_unidirectional_streams;
+    return type == QuicStreamType::Bidirectional ? max_local_bidi_streams_ : max_local_uni_streams_;
 }
 
 std::uint64_t QuicConnection::peer_stream_limit(QuicStreamType type) const noexcept {
@@ -3789,6 +3826,7 @@ void QuicConnection::detach_from_endpoint() noexcept {
     handshake_gate_.notify();
     notify_peer_data_waiters(quic_close_source_io_error(close_info_.source));
     close_all_streams();
+    tls_.release_on_close();
     clear_frames_for_detach();
     app_crypto_.reset();
     streams_.clear();
@@ -3796,7 +3834,7 @@ void QuicConnection::detach_from_endpoint() noexcept {
     endpoint_attachment_ = EndpointAttachment::Detached;
     // Caller-owned storage is hosted only while attached: the endpoint's
     // shutdown() waits for this, not for the destructor.
-    if (options_.on_destroy == nullptr) {
+    if (on_destroy_ == nullptr) {
         endpoint_.hosted_.done();
     }
     closed_.done();
@@ -3808,8 +3846,8 @@ void QuicConnection::release() noexcept {
     FIBER_ASSERT(ref_count_ > 0);
     --ref_count_;
     if (ready_for_destruction()) {
-        FIBER_ASSERT(options_.on_destroy != nullptr);
-        options_.on_destroy(options_.destroy_owner, *this);
+        FIBER_ASSERT(on_destroy_ != nullptr);
+        on_destroy_(destroy_owner_, *this);
     }
 }
 
@@ -4271,13 +4309,13 @@ void QuicConnection::maybe_extend_recv_data_flow_control() noexcept {
     if (terminal_closing()) {
         return;
     }
-    const std::uint64_t window = options_.recv_flow.conn_recv_limit;
+    const std::uint64_t window = local_transport_.initial_max_data;
     if (window == 0) {
         return;
     }
 
     const std::uint64_t remaining = recv_data_limit_ > recv_data_consumed_ ? recv_data_limit_ - recv_data_consumed_ : 0;
-    if (remaining >= options_.recv_flow.conn_recv_low_water) {
+    if (remaining >= conn_recv_low_water_) {
         return;
     }
 

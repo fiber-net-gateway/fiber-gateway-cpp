@@ -369,8 +369,9 @@ TEST(QuicTlsSessionTest, MalformedShortNewSessionTicketFailsProcessPostHandshake
 
 TEST(QuicTlsSessionTest, SessionFootprintExcludesHandshakeStaging) {
     // Handshake-only staging buffers live inside the role-specific handshake
-    // allocation, and steady-state ALPN/SNI use 64-byte compact SBO storage.
-    EXPECT_LE(sizeof(fiber::quic::QuicTlsSession), 256U);
+    // allocation, post-handshake state is lazily allocated out-of-line, and
+    // steady-state ALPN/SNI use 64-byte compact SBO storage.
+    EXPECT_LE(sizeof(fiber::quic::QuicTlsSession), 128U);
 }
 
 TEST(QuicTlsSessionTest, TerminalFailureReleasesHandshakeStateAndLatchesError) {
@@ -524,5 +525,84 @@ TEST(QuicTlsSessionTest, ServerHandshakeFlightCoalescesIntoSingleCryptoFrame) {
         }
         EXPECT_EQ(1U, crypto_frames);
         EXPECT_GT(total_bytes, 100U);
+    });
+}
+
+TEST(QuicTlsSessionTest, CloseAndDrainReleaseActiveHandshakeEngineImmediately) {
+    ::fiber::test::run_in_quic_loop([](::fiber::mem::IoBufNodePool &) {
+        fiber::net::TlsCredentialOptions credential_options{};
+        credential_options.certificate_chain =
+                fiber::net::TlsPemSource::from_content(fiber::test::kQuicTestCertificatePem);
+        credential_options.private_key = fiber::net::TlsPemSource::from_content(fiber::test::kQuicTestPrivateKeyPem);
+        auto credential = fiber::net::TlsCredential::create(credential_options);
+        ASSERT_TRUE(credential.has_value());
+
+        fiber::net::TlsServerParam server_tls{};
+        server_tls.configure_callback = [](void *ctx, fiber::net::TlsServerHandshakeConfig &config,
+                                           const fiber::tls::TlsClientHelloView &) noexcept {
+            return config.add_credential(*static_cast<const fiber::net::TlsCredential *>(ctx));
+        };
+        server_tls.configure_ctx = &*credential;
+        server_tls.min_version = 0x0304;
+        server_tls.max_version = 0x0304;
+        server_tls.alpn = kAlpn;
+
+        const auto client_cid = cid(0x31);
+        const auto server_cid = cid(0x61);
+
+        fiber::quic::QuicConnection::Options client_options = fiber::test::quic_options();
+        client_options.role = fiber::quic::QuicConnectionRole::Client;
+        client_options.local_connection_id = client_cid;
+        client_options.remote_connection_id = server_cid;
+        client_options.original_destination_connection_id = server_cid;
+        fiber::quic::QuicConnection client(fiber::test::quic_endpoint(), client_options);
+        ASSERT_TRUE(client.init_initial_crypto(server_cid));
+        fiber::net::TlsClientParam client_tls{};
+        client_tls.min_version = 0x0304;
+        client_tls.max_version = 0x0304;
+        client_tls.alpn = kAlpn;
+        client_tls.server_name = "localhost";
+        ASSERT_TRUE(client.tls().init_client(client_tls, /*allow_insecure=*/true));
+        auto client_driven = client.tls().drive_handshake();
+        ASSERT_TRUE(client_driven || client_driven.error() == fiber::common::IoErr::WouldBlock);
+        const auto hello = queued_crypto(client, fiber::quic::QuicEncryptionLevel::Initial);
+        ASSERT_FALSE(hello.empty());
+
+        for (const bool drain: {false, true}) {
+            fiber::quic::QuicConnection::Options server_options = fiber::test::quic_options();
+            server_options.role = fiber::quic::QuicConnectionRole::Server;
+            server_options.local_connection_id = server_cid;
+            server_options.remote_connection_id = client_cid;
+            server_options.original_destination_connection_id = server_cid;
+            fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
+            ASSERT_TRUE(server.init_initial_crypto(server_cid));
+            ASSERT_TRUE(server.tls().init_server(server_tls));
+
+            auto hello_chain = crypto_chain(hello);
+            ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
+            auto server_driven = server.tls().drive_handshake();
+            ASSERT_FALSE(server_driven);
+            EXPECT_EQ(server_driven.error(), fiber::common::IoErr::WouldBlock);
+            EXPECT_EQ(credential->use_count(), 2U);
+
+            if (drain) {
+                server.begin_draining(fiber::quic::QuicErrorCode::NoError);
+            } else {
+                server.close(fiber::quic::QuicErrorCode::NoError);
+            }
+
+            EXPECT_EQ(credential->use_count(), 1U);
+            EXPECT_TRUE(server.tls().initialized());
+            EXPECT_FALSE(server.tls().handshake_done());
+            EXPECT_EQ(server.tls().server_name(), "localhost");
+
+            auto reinit = server.tls().init_server(server_tls);
+            ASSERT_FALSE(reinit);
+            EXPECT_EQ(reinit.error(), fiber::common::IoErr::Already);
+
+            auto redrive = server.tls().drive_handshake();
+            ASSERT_FALSE(redrive);
+            EXPECT_EQ(redrive.error(), fiber::common::IoErr::Canceled);
+        }
     });
 }

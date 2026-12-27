@@ -1283,7 +1283,7 @@ DetachedTask prepare_connection_for_new_token(fiber::quic::QuicConnection *conne
     connection->paths().clear_frames(*path, fiber::quic::QuicFrameType::PathChallenge);
 
     PathChallengeBytes challenge{};
-    std::memcpy(challenge.data(), path->challenge[0], challenge.size());
+    std::memcpy(challenge.data(), path->challenge, challenge.size());
     done_promise->set_value(challenge);
     co_return;
 }

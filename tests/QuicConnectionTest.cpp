@@ -1192,7 +1192,7 @@ TEST(QuicConnectionTest, MigrationQueuesPathChallengesAndValidatesPortOnlyRebind
         EXPECT_EQ(count_path_pending_frame_type(*next, fiber::quic::QuicFrameType::PathChallenge), 2U);
 
         fiber::quic::QuicPathChallengeFrame response{};
-        std::memcpy(response.data, next->challenge[0], sizeof(response.data));
+        std::memcpy(response.data, next->challenge, sizeof(response.data));
         auto validated = conn.recv_path_response_frame(response, fiber::quic::QuicTime{11000});
 
         ASSERT_TRUE(validated.has_value()) << static_cast<int>(validated.error());
@@ -1225,7 +1225,7 @@ TEST(QuicConnectionTest, ValidatingMigratedIpResetsCongestionAndRtt) {
         ASSERT_TRUE(conn.handle_migration(*next, false, fiber::quic::QuicTime{10000}).has_value());
 
         fiber::quic::QuicPathChallengeFrame response{};
-        std::memcpy(response.data, next->challenge[1], sizeof(response.data));
+        std::memcpy(response.data, next->challenge, sizeof(response.data));
         auto validated = conn.recv_path_response_frame(response, fiber::quic::QuicTime{11000});
 
         ASSERT_TRUE(validated.has_value()) << static_cast<int>(validated.error());
@@ -2079,7 +2079,7 @@ TEST(QuicConnectionTest, ClientActivatesPreferredAddressOnlyAfterPathValidation)
         EXPECT_EQ(conn.active_path(), initial);
 
         fiber::quic::QuicPathChallengeFrame response{};
-        std::memcpy(response.data, preferred->challenge[0], sizeof(response.data));
+        std::memcpy(response.data, preferred->challenge, sizeof(response.data));
         auto validated = conn.recv_path_response_frame_with_path(response, fiber::quic::QuicTime{100});
         ASSERT_TRUE(validated.has_value()) << static_cast<int>(validated.error());
         ASSERT_EQ(*validated, preferred);

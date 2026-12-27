@@ -255,7 +255,7 @@ TEST(QuicPathManagerTest, ProbePathValidationCompletesWithoutTouchingActiveState
 
         // Respond with the second challenge of the pair.
         fiber::quic::QuicPathChallengeFrame response{};
-        std::memcpy(response.data, probe->challenge[1], sizeof(response.data));
+        std::memcpy(response.data, probe->challenge, sizeof(response.data));
         auto matched = conn.recv_path_response_frame_with_path(response, fiber::quic::QuicTime{200});
         ASSERT_TRUE(matched.has_value()) << static_cast<int>(matched.error());
         EXPECT_EQ(*matched, probe);

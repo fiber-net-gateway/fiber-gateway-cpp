@@ -167,10 +167,12 @@ void QuicDataReassembler::init(mem::IoBufNodePool &pool, Options options) noexce
     clear();
     pool_ = &pool;
     buffer_limit_ = options.buffer_limit;
-    max_active_extents_ = options.max_active_extents;
+    max_active_extents_ = static_cast<std::uint32_t>(
+            std::min<std::size_t>(options.max_active_extents, std::numeric_limits<std::uint32_t>::max()));
     buffer_accounting_ = options.buffer_accounting;
     storage_budget_ = options.storage_budget;
-    compact_min_backing_capacity_ = options.compact_min_backing_capacity;
+    compact_min_backing_capacity_ = static_cast<std::uint32_t>(
+            std::min<std::size_t>(options.compact_min_backing_capacity, std::numeric_limits<std::uint32_t>::max()));
     compact_ratio_ = std::max<std::uint8_t>(options.compact_ratio, 1);
 }
 
@@ -263,7 +265,8 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
     mem::IoBuf compacted;
     bool use_compacted = false;
     if (storage_budget_ != nullptr) {
-        const bool amplified = !storage_budget_->retains(data) && data.capacity() >= compact_min_backing_capacity_ &&
+        const bool amplified = compact_min_backing_capacity_ != std::numeric_limits<std::uint32_t>::max() &&
+                               !storage_budget_->retains(data) && data.capacity() >= compact_min_backing_capacity_ &&
                                cost.bytes <= data.capacity() / compact_ratio_;
         if (!storage_budget_->compatible(data) || amplified) {
             auto compact = compact_missing(offset, data, cost.bytes, start);
