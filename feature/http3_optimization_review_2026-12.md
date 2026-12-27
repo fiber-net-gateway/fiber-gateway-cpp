@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1–1.3 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-27（P0 1.1–1.4 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -47,7 +47,7 @@
 | 优先级 | 类别 | 核心问题摘要 |
 | --- | --- | --- |
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
-| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
+| **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）；服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头 |
 | **P0** | 超时 / 异常安全 | `ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时；`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
@@ -130,11 +130,17 @@
 
 ---
 
-### 1.4 连接级 HTTP/3 协议错误仅关闭单流且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`
+### 1.4 连接级 HTTP/3 协议错误仅关闭单流且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09` —— **[已修复，commit `a721c88c`]**
 - **类别**：协议合规性（RFC 9114 §7.1 / §7.2.8、RFC 9204 §4.5）
 - **位置**：
-  - `src/http/ServerHttp3Request.cpp:185-198, 895-898, 969-973`
-  - `src/http/ClientHttp3Request.cpp:133-145, 1226-1230, 1252-1255, 1363-1367, 1378-1382, 1426-1436`
+  - `include/fiber/http/Http3Protocol.h:89-123`
+  - `src/http/Http3ControlStreamDecoder.cpp:25`
+  - `src/http/ServerHttp3Request.cpp:185-201, 895-902, 972-980`
+  - `src/http/ClientHttp3Request.cpp:133-148, 1441-1454`
+- **修复与验证**：
+  - 在 `include/fiber/http/Http3Protocol.h` 新增公共 `constexpr` 判定 `is_http2_reserved_frame_type()` 与 `is_http3_connection_error()`，由控制流解码器、服务端请求流与客户端请求流共享；
+  - 服务端与客户端的 `is_forbidden_request_stream_frame()` 均先拦截 `0x02`/`0x06`/`0x08`/`0x09`；`ServerHttp3Request::run_read_loop()`、`ServerHttp3Request::fail_read_body()` 与 `ClientHttp3Request::fail_response()` 遇到连接级错误（`FrameUnexpected`、`FrameError`、`IdError`、`QpackDecompressionFailed` 等）时同步调用 `conn_->close(error)` 关闭整条 HTTP/3 连接（`MessageError`/`RequestIncomplete`/`ExcessiveLoad` 等流级错误保持仅关闭单流）。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 与 `tests/Http3ClientConnectionTest.cpp` 新增 4 组共 16 项回归子用例：`ServerClosesConnectionOnHttp2ReservedFramesOnRequestStream`、`ServerClosesConnectionOnRequestStreamConnectionErrors`、`ClientClosesConnectionOnHttp2ReservedFramesOnResponseStream`、`ClientClosesConnectionOnResponseStreamConnectionErrors`（修复前全部确定性复现失败，修复后全部通过）。
 - **问题分析**：
   1. **漏拒 HTTP/2 保留帧**：`Http3ControlStreamDecoder.cpp:7-9` 正确拒绝了 `0x02` (PRIORITY)、`0x06` (PING)、`0x08` (WINDOW_UPDATE)、`0x09` (CONTINUATION)，但 `ServerHttp3Request` 与 `ClientHttp3Request` 的 `is_forbidden_request_stream_frame()` **均漏掉了这 4 个帧类型**，将其当作未知扩展帧静默跳过，违反 RFC 9114 §7.2.8（MUST 以 `H3_FRAME_UNEXPECTED` 触发**连接错误**）。
   2. **连接级错误降级为流错误**：在请求流上收到 `H3_FRAME_UNEXPECTED`、`H3_FRAME_ERROR`、`H3_ID_ERROR`（客户端收到未授权的 `PUSH_PROMISE`）或 `QPACK_DECOMPRESSION_FAILED` 时，RFC 9114 §7.1 / §7.2.5 / §7.2.8 与 RFC 9204 §4.5 明确要求必须触发**连接错误（`CONNECTION_CLOSE`）**。但 `ServerHttp3Request` 与 `ClientHttp3Request` 均只调用 `stream_.close(error_value(error))`，留下受损连接继续处于 `Running` 状态。
