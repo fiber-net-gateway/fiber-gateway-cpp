@@ -1179,6 +1179,13 @@ common::IoErr ServerHttp3Request::begin_body_frame(const Http3FrameHeader &heade
         if (exchange_.request_trailers_complete_) {
             return fail_request(Http3ErrorCode::MessageError);
         }
+        if (exchange_.request_body_spec_.is_content_length()) {
+            const std::size_t expected = exchange_.request_body_spec_.content_length();
+            if (request_body_received_ > expected ||
+                header.length > static_cast<std::uint64_t>(expected - request_body_received_)) {
+                return fail_request(Http3ErrorCode::MessageError);
+            }
+        }
         frame_payload_remaining_ = header.length;
         body_recv_state_ = BodyRecvState::DataPayload;
         return common::IoErr::None;
@@ -1190,6 +1197,10 @@ common::IoErr ServerHttp3Request::begin_body_frame(const Http3FrameHeader &heade
             return fail_request(Http3ErrorCode::FrameUnexpected);
         }
         if (exchange_.request_trailers_complete_) {
+            return fail_request(Http3ErrorCode::MessageError);
+        }
+        if (exchange_.request_body_spec_.is_content_length() &&
+            request_body_received_ != exchange_.request_body_spec_.content_length()) {
             return fail_request(Http3ErrorCode::MessageError);
         }
         frame_payload_remaining_ = header.length;
@@ -1235,6 +1246,10 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     if (inbound_buf_.complete()) {
                         if (frame_header_in_progress_) {
                             co_return fail_read_body(Http3ErrorCode::RequestIncomplete);
+                        }
+                        if (exchange_.request_body_spec_.is_content_length() &&
+                            request_body_received_ != exchange_.request_body_spec_.content_length()) {
+                            co_return fail_read_body(Http3ErrorCode::MessageError);
                         }
                         exchange_.request_trailers_complete_ = true;
                         body_recv_state_ = BodyRecvState::Complete;
@@ -1291,11 +1306,20 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     co_return std::unexpected(taken.error());
                 }
                 frame_payload_remaining_ -= take;
+                request_body_received_ += take;
+                if (exchange_.request_body_spec_.is_content_length() &&
+                    request_body_received_ > exchange_.request_body_spec_.content_length()) {
+                    co_return fail_read_body(Http3ErrorCode::MessageError);
+                }
                 // take_prefix transfers the QUIC FIN only when this read consumed all buffered input.
                 // It completes the HTTP body with this DATA chunk only when the DATA frame also ended.
                 if (out.complete()) {
                     if (frame_payload_remaining_ != 0) {
                         co_return fail_read_body(Http3ErrorCode::RequestIncomplete);
+                    }
+                    if (exchange_.request_body_spec_.is_content_length() &&
+                        request_body_received_ != exchange_.request_body_spec_.content_length()) {
+                        co_return fail_read_body(Http3ErrorCode::MessageError);
                     }
                     exchange_.request_trailers_complete_ = true;
                     body_recv_state_ = BodyRecvState::Complete;
@@ -1326,6 +1350,10 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
 
             case BodyRecvState::WaitFin: {
                 if (inbound_buf_.readable_bytes() == 0 && inbound_buf_.complete() && !frame_header_in_progress_) {
+                    if (exchange_.request_body_spec_.is_content_length() &&
+                        request_body_received_ != exchange_.request_body_spec_.content_length()) {
+                        co_return fail_read_body(Http3ErrorCode::MessageError);
+                    }
                     body_recv_state_ = BodyRecvState::Complete;
                     out.mark_complete();
                     co_return out;
@@ -1336,6 +1364,10 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     if (inbound_buf_.complete()) {
                         if (frame_header_in_progress_) {
                             co_return fail_read_body(Http3ErrorCode::RequestIncomplete);
+                        }
+                        if (exchange_.request_body_spec_.is_content_length() &&
+                            request_body_received_ != exchange_.request_body_spec_.content_length()) {
+                            co_return fail_read_body(Http3ErrorCode::MessageError);
                         }
                         body_recv_state_ = BodyRecvState::Complete;
                         out.mark_complete();

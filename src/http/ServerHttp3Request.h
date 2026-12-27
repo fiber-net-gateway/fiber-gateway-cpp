@@ -112,6 +112,7 @@ private:
     Http3FrameHeaderParser frame_parser_;
     Http3FrameHeader current_frame_{};
     std::uint64_t frame_payload_remaining_ = 0;
+    std::size_t request_body_received_ = 0;
     Http3ErrorCode request_parse_error_ = Http3ErrorCode::GeneralProtocolError;
     BodyRecvState body_recv_state_{};
     HttpBodySpec response_body_spec_{HttpBodySpec::Auto()};

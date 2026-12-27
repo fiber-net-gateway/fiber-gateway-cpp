@@ -1342,6 +1342,105 @@ TEST(Http3ServerConnectionTest, ServerReadBodyRejectsFinInsideDataPayload) {
     });
 }
 
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsBodyExceedingContentLength) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList request_headers{
+                {":method", "POST"}, {":scheme", "https"},    {":authority", "example.com"},
+                {":path", "/body"},  {"content-length", "5"},
+        };
+
+        std::vector<std::uint8_t> request;
+        append_frame(request, headers_frame(request_headers));
+        append_frame(request, data_frame("hello world"));
+
+        Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::Invalid);
+        EXPECT_TRUE(outcome.first_body.empty());
+        EXPECT_FALSE(outcome.first_complete);
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsMultiFrameBodyExceedingContentLength) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList request_headers{
+                {":method", "POST"}, {":scheme", "https"},    {":authority", "example.com"},
+                {":path", "/body"},  {"content-length", "5"},
+        };
+
+        std::vector<std::uint8_t> request;
+        append_frame(request, headers_frame(request_headers));
+        append_frame(request, data_frame("hel"));
+        append_frame(request, data_frame("lo!"));
+
+        Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::None);
+        EXPECT_EQ(outcome.first_body, "hel");
+        EXPECT_FALSE(outcome.first_complete);
+        EXPECT_EQ(outcome.second_error, fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(outcome.second_complete);
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsTruncatedBodyWithFin) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList request_headers{
+                {":method", "POST"}, {":scheme", "https"},    {":authority", "example.com"},
+                {":path", "/body"},  {"content-length", "5"},
+        };
+
+        std::vector<std::uint8_t> request;
+        append_frame(request, headers_frame(request_headers));
+        append_frame(request, data_frame("hel"));
+
+        Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(outcome.first_complete);
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsZeroBodyWhenContentLengthNonZero) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList request_headers{
+                {":method", "POST"}, {":scheme", "https"},    {":authority", "example.com"},
+                {":path", "/body"},  {"content-length", "5"},
+        };
+
+        std::vector<std::uint8_t> request = headers_frame(request_headers);
+
+        Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(outcome.first_complete);
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerReadBodyRejectsTruncatedBodyBeforeTrailers) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        HeaderList request_headers{
+                {":method", "POST"}, {":scheme", "https"},    {":authority", "example.com"},
+                {":path", "/body"},  {"content-length", "5"},
+        };
+        HeaderList trailers{{"digest", "sha-256=xyz"}};
+
+        std::vector<std::uint8_t> request;
+        append_frame(request, headers_frame(request_headers));
+        append_frame(request, data_frame("hel"));
+        append_frame(request, headers_frame(trailers));
+
+        Http3BodyReadOutcome outcome = run_http3_request_body(request);
+
+        EXPECT_EQ(outcome.first_error, fiber::common::IoErr::None);
+        EXPECT_EQ(outcome.first_body, "hel");
+        EXPECT_FALSE(outcome.first_complete);
+        EXPECT_EQ(outcome.second_error, fiber::common::IoErr::Invalid);
+        EXPECT_FALSE(outcome.second_complete);
+        EXPECT_FALSE(outcome.trailers_complete);
+    });
+}
+
 TEST(Http3ServerConnectionTest, ServerReadBodyParsesTrailersBeforeComplete) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         HeaderList request_headers{
