@@ -176,13 +176,14 @@ async::DetachedTask Http3ControlStreams::run_peer_uni_stream(quic::QuicStream::L
 
         auto read = co_await reader.lease->read(kHttp3ReadChunkSize, input);
         if (!read) {
-            if (read.error() != common::IoErr::Canceled || !stopping_readers_) {
-                fail(Http3ErrorCode::StreamCreationError);
+            if (!is_terminal_reader_error(read.error()) && !stopping_readers_) {
+                fail(Http3ErrorCode::InternalError);
             }
             co_return;
         }
         if (*read == 0 && input.complete()) {
-            fail(Http3ErrorCode::StreamCreationError);
+            // RFC 9114 section 6.2: tolerate unidirectional streams closed
+            // prior to the reception of the unidirectional stream header.
             co_return;
         }
     }

@@ -426,3 +426,114 @@ TEST(Http3ControlStreamsTest, AcceptedPushStreamKeepsControlStreamsAlive) {
     group.stop();
     group.join();
 }
+
+TEST(Http3ControlStreamsTest, ToleratesUniStreamClosedBeforeStreamHeader) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    ControlFixture h3(endpoint.get(), quic_options);
+    auto &quic = h3.quic();
+    auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&quic, &h3, &done]() -> fiber::async::DetachedTask {
+        // RFC 9114 section 6.2: a 0-byte FIN on a unidirectional stream before
+        // sending the stream type header must not tear down the connection.
+        feed_stream(quic, 2, {}, true);
+        co_await fiber::async::sleep(10ms);
+        auto control = control_settings_stream(6);
+        feed_stream(quic, 6, control);
+        co_await fiber::async::sleep(20ms);
+        EXPECT_TRUE(quic.accepting_new_streams());
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::NoError);
+        EXPECT_TRUE(h3.peer_control_stream_seen());
+        EXPECT_TRUE(h3.peer_settings_received());
+        EXPECT_EQ(h3.peer_settings().qpack_blocked_streams, 6U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+
+    h3.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ControlStreamsTest, ToleratesUniStreamResetBeforeStreamHeader) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    ControlFixture h3(endpoint.get(), quic_options);
+    auto &quic = h3.quic();
+    auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&quic, &h3, &done]() -> fiber::async::DetachedTask {
+        feed_stream(quic, 2, {}, false);
+        co_await fiber::async::sleep(1ms);
+        fiber::quic::QuicResetStreamFrame reset{};
+        reset.id = 2;
+        reset.error_code = static_cast<std::uint64_t>(fiber::http::Http3ErrorCode::RequestCancelled);
+        reset.final_size = 0;
+        EXPECT_TRUE(quic.recv_reset_stream_frame(reset).has_value());
+        co_await fiber::async::sleep(10ms);
+        auto control = control_settings_stream(4);
+        feed_stream(quic, 6, control);
+        co_await fiber::async::sleep(20ms);
+        EXPECT_TRUE(quic.accepting_new_streams());
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::NoError);
+        EXPECT_TRUE(h3.peer_control_stream_seen());
+        EXPECT_TRUE(h3.peer_settings_received());
+        EXPECT_EQ(h3.peer_settings().qpack_blocked_streams, 4U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+
+    h3.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ControlStreamsTest, ToleratesUniStreamClosedMidStreamHeader) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicConnection::Options quic_options{};
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    ControlFixture h3(endpoint.get(), quic_options);
+    auto &quic = h3.quic();
+    auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&quic, &h3, &done]() -> fiber::async::DetachedTask {
+        // 0x40 begins a 2-byte varint, closed with FIN before the second byte.
+        feed_stream(quic, 2, {0x40}, true);
+        co_await fiber::async::sleep(10ms);
+        auto control = control_settings_stream(2);
+        feed_stream(quic, 6, control);
+        co_await fiber::async::sleep(20ms);
+        EXPECT_TRUE(quic.accepting_new_streams());
+        EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::NoError);
+        EXPECT_TRUE(h3.peer_control_stream_seen());
+        EXPECT_TRUE(h3.peer_settings_received());
+        EXPECT_EQ(h3.peer_settings().qpack_blocked_streams, 2U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+
+    h3.finish();
+    group.stop();
+    group.join();
+}
