@@ -11,8 +11,9 @@ set -euo pipefail
 # Only translation units (.cpp/.cc/.cxx) are passed to clang-tidy — with -p a
 # header argument cannot be resolved to a compile command. Headers are checked
 # via TUs. Selecting any header checks the project TUs that transitively
-# include it, computed from the build tree's .o.d dependency records (a TU's
-# findings depend only on its own text and the headers it includes, so the
+# include it, computed from the build tree's dependency records (.ninja_deps
+# via `ninja -t deps` for Ninja trees, or .o.d files for Makefiles trees; a
+# TU's findings depend only on its own text and the headers it includes, so the
 # closure is sufficient). TUs without a dependency record are kept
 # conservatively; with no usable records at all, all project TUs are checked.
 
@@ -71,8 +72,8 @@ Checks changed project translation units with clang-tidy (mirrors format_code.sh
 Positional files/dirs replace the changed-file selection. Selecting any header
 (changed, untracked, deleted, or explicit, including within a directory) checks
 the project translation units that transitively include it, from the build
-tree's .o.d dependency records (all project TUs when no records are usable).
-Build the tree so the records cover its TUs.
+tree's dependency records (.ninja_deps or .o.d; all project TUs when no records
+are usable). Build the tree so the records cover its TUs.
 
 Options:
   -a         Check all tracked project translation units (src, apps, tests,
@@ -317,11 +318,12 @@ select_file() {
     esac
 }
 
-# For a header selection: add the project TUs whose recorded .o.d dependencies
-# mention any selected header (the transitive include closure — a TU can only
-# gain findings through headers it includes), plus project TUs with no record
-# (not built in this tree; cannot be ruled out). Returns 1 when nothing usable
-# was recorded, so the caller can fall back to checking every project TU.
+# For a header selection: add the project TUs whose recorded build dependencies
+# (.ninja_deps via `ninja -t deps`, or .o.d files) mention any selected header
+# (the transitive include closure — a TU can only gain findings through headers
+# it includes), plus project TUs with no record (not built in this tree; cannot
+# be ruled out). Returns 1 when nothing usable was recorded, so the caller can
+# fall back to checking every project TU.
 expand_header_closure() {
     if [[ -z "${DB}" ]]; then
         return 1
@@ -329,48 +331,143 @@ expand_header_closure() {
     local deps_dir
     deps_dir="$(dirname "${DB}")"
 
-    local -a dep_files=()
-    local path
-    while IFS= read -r -d '' path; do
-        dep_files+=("${path}")
-    done < <(find "${deps_dir}" -name '*.o.d' -print0 2>/dev/null)
-    if (( ${#dep_files[@]} == 0 )); then
-        return 1
-    fi
-
     local -a header_paths=()
     local header
     for header in "${headers[@]}"; do
         header_paths+=("$(realpath -m "${header}")")
     done
 
-    # Dep lists are absolute paths one per line ("path \\"), so fixed-string
-    # path matching is sound up to pathological names ("Foo.h.old"); a stray
-    # match only over-includes a TU, the safe direction.
-    local patterns
-    patterns="$(mktemp)"
-    printf '%s\n' "${header_paths[@]}" >"${patterns}"
-    local -A hit_files=()
-    local file
-    while IFS= read -r file; do
-        hit_files["${file}"]=1
-    done < <(grep -lF -f "${patterns}" "${dep_files[@]}" 2>/dev/null)
-    rm -f "${patterns}"
-
-    # The first dependency of a record is the TU it was compiled from.
     local -A recorded=()
     local -A in_closure=()
-    local dep_file tu
-    for dep_file in "${dep_files[@]}"; do
-        tu="$(sed -n '2{s/^ *//; s/ *\\$//; s/ *$//; p}' "${dep_file}")"
-        [[ -n "${tu}" ]] || continue
-        recorded["${tu}"]=1
-        if [[ -n "${hit_files[${dep_file}]+x}" ]]; then
-            in_closure["${tu}"]=1
-        fi
-    done
+    local source_kind=""
 
-    local closure=0 missing=0 skipped=0
+    if [[ -f "${deps_dir}/.ninja_deps" ]] && command -v ninja >/dev/null 2>&1; then
+        local patterns
+        patterns="$(mktemp)"
+        printf '%s\n' "${header_paths[@]}" >"${patterns}"
+        local kind tu
+        while IFS=$'\t' read -r kind tu; do
+            [[ -n "${tu}" ]] || continue
+            recorded["${tu}"]=1
+            if [[ "${kind}" == "H" ]]; then
+                in_closure["${tu}"]=1
+            fi
+        done < <(
+            (ninja -C "${deps_dir}" -t deps 2>/dev/null || true) | awk -v base="${deps_dir}" -v hdr_file="${patterns}" '
+                function normpath(p,    i, n, parts, out, k, res) {
+                    if (substr(p, 1, 1) != "/") {
+                        p = base "/" p
+                    }
+                    n = split(p, parts, "/")
+                    k = 0
+                    for (i = 1; i <= n; i++) {
+                        if (parts[i] == "" || parts[i] == ".") {
+                            continue
+                        }
+                        if (parts[i] == "..") {
+                            if (k > 0) {
+                                k--
+                            }
+                            continue
+                        }
+                        out[++k] = parts[i]
+                    }
+                    res = ""
+                    for (i = 1; i <= k; i++) {
+                        res = res "/" out[i]
+                    }
+                    return res == "" ? "/" : res
+                }
+                BEGIN {
+                    while ((getline h < hdr_file) > 0) {
+                        if (h != "") {
+                            want[h] = 1
+                        }
+                    }
+                    close(hdr_file)
+                    tu = ""
+                    first = 0
+                }
+                /^$/ {
+                    tu = ""
+                    first = 0
+                    next
+                }
+                /^[^ ]/ {
+                    tu = ""
+                    first = 1
+                    next
+                }
+                /^    / {
+                    p = substr($0, 5)
+                    if (first) {
+                        first = 0
+                        if (p ~ /\.(cpp|cc|cxx)$/) {
+                            tu = normpath(p)
+                            recorded[tu] = 1
+                        }
+                        next
+                    }
+                    if (tu != "" && !(tu in hit)) {
+                        if (p in want) {
+                            hit[tu] = 1
+                        } else if (index(p, "/..") > 0 || index(p, "/.") > 0 || substr(p, 1, 1) != "/") {
+                            if (normpath(p) in want) {
+                                hit[tu] = 1
+                            }
+                        }
+                    }
+                }
+                END {
+                    for (t in recorded) {
+                        print (t in hit ? "H" : "R") "\t" t
+                    }
+                }
+            '
+        )
+        rm -f "${patterns}"
+        if (( ${#recorded[@]} > 0 )); then
+            source_kind=".ninja_deps"
+        fi
+    fi
+
+    if [[ -z "${source_kind}" ]]; then
+        local -a dep_files=()
+        local path
+        while IFS= read -r -d '' path; do
+            dep_files+=("${path}")
+        done < <(find "${deps_dir}" -name '*.o.d' -print0 2>/dev/null)
+        if (( ${#dep_files[@]} == 0 )); then
+            return 1
+        fi
+
+        # Dep lists are absolute paths one per line ("path \\"), so fixed-string
+        # path matching is sound up to pathological names ("Foo.h.old"); a stray
+        # match only over-includes a TU, the safe direction.
+        local patterns
+        patterns="$(mktemp)"
+        printf '%s\n' "${header_paths[@]}" >"${patterns}"
+        local -A hit_files=()
+        local file
+        while IFS= read -r file; do
+            hit_files["${file}"]=1
+        done < <(grep -lF -f "${patterns}" "${dep_files[@]}" 2>/dev/null)
+        rm -f "${patterns}"
+
+        # The first dependency of a record is the TU it was compiled from.
+        local dep_file tu
+        for dep_file in "${dep_files[@]}"; do
+            tu="$(sed -n '2{s/^ *//; s/ *\\$//; s/ *$//; p}' "${dep_file}")"
+            [[ -n "${tu}" ]] || continue
+            recorded["${tu}"]=1
+            if [[ -n "${hit_files[${dep_file}]+x}" ]]; then
+                in_closure["${tu}"]=1
+            fi
+        done
+        source_kind=".o.d"
+    fi
+
+    local closure=0 missing=0 skipped=0 path
     for path in "${project_tus[@]}"; do
         if [[ -n "${in_closure[${path}]+x}" ]]; then
             add_tu "${path}"
@@ -386,7 +483,7 @@ expand_header_closure() {
     if (( ${#in_closure[@]} == 0 )); then
         return 1 # nothing includes the selection (brand-new header?) or path drift; go wide
     fi
-    echo "run_tidy.sh: header selected — checking ${closure} TU(s) in its include closure from ${deps_dir} .o.d records (${skipped} outside the closure skipped, ${missing} without records kept)" >&2
+    echo "run_tidy.sh: header selected — checking ${closure} TU(s) in its include closure from ${deps_dir} ${source_kind} records (${skipped} outside the closure skipped, ${missing} without records kept)" >&2
     return 0
 }
 
@@ -436,7 +533,7 @@ elif (( HEADER_SELECTED == 1 )); then
         project_tus+=("${REPO_ROOT}/${path}")
     done < <( { git ls-files -z -- "${TU_PATHS[@]}"; git ls-files --others --exclude-standard -z -- "${TU_PATHS[@]}"; } )
     if ! expand_header_closure; then
-        echo "run_tidy.sh: header selected — no usable .o.d dependency records; checking all project translation units (including indirect consumers)" >&2
+        echo "run_tidy.sh: header selected — no usable dependency records; checking all project translation units (including indirect consumers)" >&2
         for path in "${project_tus[@]}"; do
             add_tu "${path}"
         done
