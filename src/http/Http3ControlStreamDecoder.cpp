@@ -1,5 +1,7 @@
 #include <fiber/http/Http3ControlStreamDecoder.h>
 
+#include <memory>
+
 namespace fiber::http {
 
 Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3ControlStreamEvent &event) noexcept {
@@ -8,12 +10,12 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
     for (;;) {
         switch (state_) {
             case State::FrameHeader: {
-                Http3ParseStatus status = frame_header_parser_.parse(in);
+                Http3ParseStatus status = parser_.frame_header.parse(in);
                 if (status != Http3ParseStatus::Done) {
                     return status;
                 }
-                header_ = frame_header_parser_.header();
-                frame_header_parser_.reset();
+                header_ = parser_.frame_header.header();
+                parser_.frame_header.reset();
 
                 if (first_frame_ && header_.type != static_cast<std::uint64_t>(Http3FrameType::Settings)) {
                     return fail(Http3ErrorCode::MissingSettings);
@@ -34,14 +36,16 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
                 }
 
                 if (header_.type == static_cast<std::uint64_t>(Http3FrameType::Settings)) {
-                    settings_parser_.start(header_.length);
+                    std::construct_at(&parser_.settings);
+                    parser_.settings.start(header_.length);
                     state_ = State::Settings;
                     break;
                 }
 
                 if (header_.type == static_cast<std::uint64_t>(Http3FrameType::Goaway) ||
                     header_.type == static_cast<std::uint64_t>(Http3FrameType::MaxPushId)) {
-                    varint_parser_.start(header_.length);
+                    std::construct_at(&parser_.varint);
+                    parser_.varint.start(header_.length);
                     varint_event_type_ = header_.type == static_cast<std::uint64_t>(Http3FrameType::Goaway)
                                                  ? Http3ControlStreamEventType::Goaway
                                                  : Http3ControlStreamEventType::MaxPushId;
@@ -49,15 +53,16 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
                     break;
                 }
 
-                skip_parser_.start(header_.length);
+                std::construct_at(&parser_.skip);
+                parser_.skip.start(header_.length);
                 state_ = State::Skip;
                 break;
             }
 
             case State::Settings: {
-                Http3ParseStatus status = settings_parser_.parse(in);
+                Http3ParseStatus status = parser_.settings.parse(in);
                 if (status == Http3ParseStatus::Error) {
-                    error_ = settings_parser_.error();
+                    error_ = parser_.settings.error();
                     state_ = State::Error;
                     return Http3ParseStatus::Error;
                 }
@@ -66,16 +71,16 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
                 }
 
                 event.type = Http3ControlStreamEventType::Settings;
-                event.settings = settings_parser_.settings();
-                settings_parser_.reset();
+                event.settings = parser_.settings.settings();
+                std::construct_at(&parser_.frame_header);
                 state_ = State::FrameHeader;
                 return Http3ParseStatus::Done;
             }
 
             case State::Varint: {
-                Http3ParseStatus status = varint_parser_.parse(in);
+                Http3ParseStatus status = parser_.varint.parse(in);
                 if (status == Http3ParseStatus::Error) {
-                    error_ = varint_parser_.error();
+                    error_ = parser_.varint.error();
                     state_ = State::Error;
                     return Http3ParseStatus::Error;
                 }
@@ -84,19 +89,19 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
                 }
 
                 event.type = varint_event_type_;
-                event.id = varint_parser_.value();
-                varint_parser_.reset();
+                event.id = parser_.varint.value();
+                std::construct_at(&parser_.frame_header);
                 varint_event_type_ = Http3ControlStreamEventType::None;
                 state_ = State::FrameHeader;
                 return Http3ParseStatus::Done;
             }
 
             case State::Skip: {
-                Http3ParseStatus status = skip_parser_.parse(in);
+                Http3ParseStatus status = parser_.skip.parse(in);
                 if (status != Http3ParseStatus::Done) {
                     return status;
                 }
-                skip_parser_.reset();
+                std::construct_at(&parser_.frame_header);
                 state_ = State::FrameHeader;
                 break;
             }
@@ -108,10 +113,7 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
 }
 
 void Http3ControlStreamDecoder::reset() noexcept {
-    frame_header_parser_.reset();
-    settings_parser_.reset();
-    varint_parser_.reset();
-    skip_parser_.reset();
+    std::construct_at(&parser_.frame_header);
     header_ = {};
     error_ = {};
     state_ = State::FrameHeader;

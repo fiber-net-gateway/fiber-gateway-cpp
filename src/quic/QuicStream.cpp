@@ -95,10 +95,14 @@ void QuicStream::Lease::reset() noexcept {
 
 QuicStream::QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept :
     destroy_owner_(destroy_owner), on_destroy_(on_destroy) {
-    FIBER_ASSERT(on_destroy_ != nullptr);
+    FIBER_ASSERT(on_destroy_ != nullptr || destroy_owner_ == nullptr);
 }
 
 QuicStream::~QuicStream() {
+    FIBER_ASSERT(!attached_to_connection_);
+    if (on_destroy_ == nullptr) {
+        FIBER_ASSERT(ref_count_ == 1);
+    }
     FIBER_ASSERT(read_callback_ == nullptr);
     FIBER_ASSERT(write_callback_ == nullptr);
     FIBER_ASSERT(send_aborted_callback_ == nullptr);
@@ -798,6 +802,7 @@ void QuicStream::release() noexcept {
     FIBER_ASSERT(ref_count_ > 0);
     --ref_count_;
     if (ready_for_destruction()) {
+        FIBER_ASSERT(on_destroy_ != nullptr);
         on_destroy_(destroy_owner_, *this);
     }
 }

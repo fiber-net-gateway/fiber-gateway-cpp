@@ -160,3 +160,48 @@ TEST(Http3ControlStreamDecoderTest, RejectsMalformedGoawayPayload) {
         EXPECT_EQ(decoder.error().h3_error, fiber::http::Http3ErrorCode::FrameError);
     });
 }
+
+TEST(Http3ControlStreamDecoderTest, CompactUnionLayoutAndResetAcrossStates) {
+    static_assert(sizeof(fiber::http::Http3ControlStreamDecoder) <= 160);
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        std::vector<std::uint8_t> bytes;
+        append_frame(bytes, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Settings));
+        append_frame(bytes, 0x21, {1, 2, 3, 4});
+        std::vector<std::uint8_t> goaway_payload;
+        append_varint(goaway_payload, 16);
+        append_frame(bytes, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Goaway), goaway_payload);
+
+        fiber::http::Http3ControlStreamDecoder decoder;
+        fiber::http::Http3ControlStreamEvent event;
+        fiber::mem::IoBufChain chain;
+        bool saw_settings = false;
+        bool saw_goaway = false;
+        for (std::uint8_t byte: bytes) {
+            append_chain(chain, {byte});
+            for (;;) {
+                const auto status = decoder.parse(chain, event);
+                ASSERT_NE(status, fiber::http::Http3ParseStatus::Error);
+                if (status == fiber::http::Http3ParseStatus::NeedMore) {
+                    break;
+                }
+                if (event.type == fiber::http::Http3ControlStreamEventType::Settings) {
+                    saw_settings = true;
+                } else if (event.type == fiber::http::Http3ControlStreamEventType::Goaway) {
+                    saw_goaway = true;
+                    EXPECT_EQ(event.id, 16U);
+                }
+            }
+        }
+        EXPECT_TRUE(saw_settings);
+        EXPECT_TRUE(saw_goaway);
+
+        decoder.reset();
+        fiber::mem::IoBufChain second;
+        append_chain(second, bytes);
+        ASSERT_EQ(decoder.parse(second, event), fiber::http::Http3ParseStatus::Done);
+        EXPECT_EQ(event.type, fiber::http::Http3ControlStreamEventType::Settings);
+        ASSERT_EQ(decoder.parse(second, event), fiber::http::Http3ParseStatus::Done);
+        EXPECT_EQ(event.type, fiber::http::Http3ControlStreamEventType::Goaway);
+        EXPECT_EQ(event.id, 16U);
+    });
+}

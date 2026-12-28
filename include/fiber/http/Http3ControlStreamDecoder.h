@@ -36,12 +36,18 @@ private:
         Error,
     };
 
+    union ParserStorage {
+        Http3FrameHeaderParser frame_header;
+        Http3SettingsParser settings;
+        Http3FrameVarintParser varint;
+        Http3PayloadSkipParser skip;
+
+        ParserStorage() noexcept : frame_header() {}
+    };
+
     [[nodiscard]] Http3ParseStatus fail(Http3ErrorCode h3_error, common::IoErr io_error = common::IoErr::None) noexcept;
 
-    Http3FrameHeaderParser frame_header_parser_{};
-    Http3SettingsParser settings_parser_{};
-    Http3FrameVarintParser varint_parser_{};
-    Http3PayloadSkipParser skip_parser_{};
+    ParserStorage parser_{};
     Http3FrameHeader header_{};
     Http3ParseError error_{};
     State state_ = State::FrameHeader;

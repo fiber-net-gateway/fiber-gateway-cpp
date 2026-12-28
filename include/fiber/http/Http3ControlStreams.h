@@ -9,9 +9,11 @@
 #include <fiber/common/IoError.h>
 #include <fiber/common/NonCopyable.h>
 #include <fiber/common/NonMovable.h>
+#include <fiber/common/mem/IoBufChain.h>
 #include <fiber/quic/QuicConnection.h>
 #include <fiber/quic/QuicLocalStreamGate.h>
 #include "Http3ControlStreamDecoder.h"
+#include "Http3QpackControlStreamDecoder.h"
 
 namespace fiber::http {
 
@@ -39,9 +41,7 @@ public:
     [[nodiscard]] const Http3Settings &local_settings() const noexcept { return local_settings_; }
     [[nodiscard]] const Http3Settings &peer_settings() const noexcept { return peer_settings_; }
     [[nodiscard]] bool peer_settings_received() const noexcept { return peer_settings_received_; }
-    [[nodiscard]] bool local_control_stream_available() const noexcept {
-        return static_cast<bool>(local_control_stream_);
-    }
+    [[nodiscard]] bool local_control_stream_available() const noexcept { return local_control_stream_active_; }
     [[nodiscard]] bool peer_control_stream_seen() const noexcept { return peer_control_seen_; }
     [[nodiscard]] bool peer_qpack_encoder_stream_seen() const noexcept { return peer_qpack_encoder_stream_seen_; }
     [[nodiscard]] bool peer_qpack_decoder_stream_seen() const noexcept { return peer_qpack_decoder_stream_seen_; }
@@ -50,7 +50,34 @@ private:
     struct PeerUniStreamBase {
         common::IntrusiveListHook link{};
     };
-    class PeerUniStream;
+    class PeerUniStream final : public PeerUniStreamBase, public common::NonCopyable, public common::NonMovable {
+    public:
+        PeerUniStream() noexcept = default;
+        explicit PeerUniStream(Http3ControlStreams &owner) noexcept;
+        ~PeerUniStream();
+
+        void activate(Http3ControlStreams &owner) noexcept;
+        [[nodiscard]] quic::QuicStream &stream() noexcept { return stream_; }
+        [[nodiscard]] const quic::QuicStream &stream() const noexcept { return stream_; }
+        void detach_from_owner() noexcept;
+        static void on_readable(void *ctx, common::IoErr err) noexcept;
+
+    private:
+        static void destroy_owner(void *owner, quic::QuicStream & /*unused*/) noexcept;
+        void handle_read_error(common::IoErr err) noexcept;
+        void drain_readable() noexcept;
+        [[nodiscard]] bool process_input(bool eof) noexcept;
+        [[nodiscard]] bool classify_stream(bool eof) noexcept;
+        [[nodiscard]] bool process_control(bool eof) noexcept;
+        [[nodiscard]] bool process_qpack_encoder(bool eof) noexcept;
+        [[nodiscard]] bool process_qpack_decoder(bool eof) noexcept;
+
+        Http3ControlStreams *owner_ = nullptr;
+        quic::QuicStream stream_{};
+        mem::IoBufChain input_{};
+        Http3VarintParser stream_type_parser_{};
+        Http3StreamKind kind_ = Http3StreamKind::Unclassified;
+    };
 
     using PeerUniStreamList = common::IntrusiveList<PeerUniStreamBase, offsetof(PeerUniStreamBase, link)>;
 
@@ -65,8 +92,14 @@ private:
     void *owner_;
     Ops ops_;
     Http3Settings peer_settings_{};
-    quic::QuicStream::Lease local_control_stream_{};
+    quic::QuicStream local_control_stream_{};
+    PeerUniStream inline_peer_stream_{};
+    Http3ControlStreamDecoder control_decoder_{};
+    Http3QpackEncoderStreamDecoder qpack_encoder_decoder_{};
+    Http3QpackDecoderStreamDecoder qpack_decoder_decoder_{};
     PeerUniStreamList peer_streams_{};
+    bool local_control_stream_active_ = false;
+    bool inline_peer_stream_used_ = false;
     bool peer_settings_received_ = false;
     bool peer_control_seen_ = false;
     bool peer_qpack_encoder_stream_seen_ = false;

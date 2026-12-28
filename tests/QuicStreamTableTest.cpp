@@ -219,6 +219,30 @@ TEST(QuicStreamTest, CompactLayoutSizes) {
     static_assert(sizeof(fiber::quic::QuicStream) == 352);
 }
 
+TEST(QuicStreamTest, EmbeddedCallerOwnedStreamRetainsAndDetachesWithoutDestroyCallback) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        fiber::quic::QuicStream embedded;
+        EXPECT_EQ(embedded.destroy_callback(), nullptr);
+        EXPECT_EQ(embedded.owner(), nullptr);
+        EXPECT_EQ(embedded.ref_count(), 1U);
+
+        fiber::quic::QuicStreamTable table;
+        ASSERT_TRUE(table.init(4));
+        {
+            fiber::quic::QuicStream::Lease lease = embedded.lease();
+            EXPECT_EQ(embedded.ref_count(), 2U);
+            ASSERT_TRUE(table.insert(std::move(lease)));
+        }
+        EXPECT_EQ(embedded.ref_count(), 2U);
+        EXPECT_EQ(table.find(embedded.stream_id()), &embedded);
+
+        table.clear();
+        EXPECT_TRUE(table.empty());
+        EXPECT_FALSE(embedded.attached_to_connection());
+        EXPECT_EQ(embedded.ref_count(), 1U);
+    });
+}
+
 TEST(QuicStreamTableTest, ShrinksWithHysteresisAndKeepsRemainingStreamsReachable) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
         fiber::quic::QuicStreamTable table;

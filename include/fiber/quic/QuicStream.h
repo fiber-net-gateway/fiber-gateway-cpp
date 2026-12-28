@@ -97,7 +97,11 @@ public:
         QuicStream *stream_ = nullptr;
     };
 
-    QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept;
+    // Caller-owned embedded storage leaves `on_destroy` null (and must keep
+    // `destroy_owner` null): the owner holds the initial implicit ref_count_ == 1,
+    // hands out Lease via lease(), and destroys the stream only after it has
+    // detached from the connection and every external lease has been released.
+    QuicStream(void *destroy_owner = nullptr, DestroyCallback on_destroy = nullptr) noexcept;
     ~QuicStream();
 
     [[nodiscard]] std::uint64_t stream_id() const noexcept { return stream_id_; }
