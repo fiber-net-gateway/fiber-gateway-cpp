@@ -60,7 +60,7 @@ struct QuicUdpEndpointTestAccess {
     static void drain_socket(QuicUdpEndpoint &endpoint, Sink &&sink) {
         static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> buffer{};
         for (int i = 0; i < 64; ++i) {
-            auto got = endpoint.socket_->try_recv_packet(buffer.data(), buffer.size());
+            auto got = endpoint.socket_.try_recv_packet(buffer.data(), buffer.size());
             if (!got) {
                 return;
             }

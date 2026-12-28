@@ -1050,8 +1050,13 @@ common::IoResult<void> QuicTlsSession::apply_peer_transport_params() noexcept {
         return std::unexpected(common::IoErr::WouldBlock);
     }
     if (hs->peer_transport_params_state == HandshakeBase::PeerParamsState::Invalid) {
+        // close() releases the handshake engine synchronously (release_on_close),
+        // so the latched parse error must leave `hs` before the connection closes.
+        // Observed as a heap-use-after-free under ASan: a peer sending malformed
+        // transport parameters trips it on both roles.
+        const common::IoErr parse_error = hs->peer_transport_params_error;
         connection_.close(QuicErrorCode::TransportParameterError);
-        return std::unexpected(hs->peer_transport_params_error);
+        return std::unexpected(parse_error);
     }
     const bool client_role = client_handshake() != nullptr;
     const QuicTransportParams &params = hs->peer_transport_params;

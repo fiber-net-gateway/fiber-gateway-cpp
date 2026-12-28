@@ -17,6 +17,10 @@ constexpr std::uint8_t kStreamFrameLen = 0x02;
 constexpr std::uint8_t kStreamFrameOff = 0x04;
 constexpr std::size_t kSmallWriteBufCapacity = 1024 - mem::kIoBufControlBlockSize;
 
+// The largest value each QUIC varint size carries, indexed by log2 of its size.
+constexpr std::uint64_t kQuicVarintLargestBySize[]{(1ULL << 6U) - 1U, (1ULL << 14U) - 1U, (1ULL << 30U) - 1U,
+                                                   kMaxVarint};
+
 } // namespace
 QuicStreamSendQueue::QuicStreamSendQueue(mem::IoBufNodePool &pool) noexcept : QuicStreamSendQueue(pool, Options{}) {}
 
@@ -385,19 +389,25 @@ QuicStreamSendQueue::encode_stream_frame(std::uint64_t stream_id, std::uint8_t *
         use_len = false;
         actual_data = remaining;
     } else if (remaining >= 2) {
+        // The frame stops short of the packet end, so it carries a length: take
+        // the largest payload no greater than avail_data whose encoded length
+        // still fits in `remaining`. The encoded size moves against the value at
+        // the varint boundaries -- with 65 bytes of room, 64 needs two length
+        // bytes and does not fit while 63 needs one and does -- so every
+        // encoded size is tried and the widest payload wins. Stepping the
+        // payload against its own encoded size has no fixed point there and
+        // settled on 64, a frame one byte wider than the packet.
         use_len = true;
-        std::size_t max_data = remaining - 1;
-        for (int i = 0; i < 2; ++i) {
-            std::size_t revised = remaining - quic_varint_len(max_data);
-            if (revised == max_data) {
-                break;
-            }
-            max_data = revised;
+        std::uint64_t max_data = 0;
+        for (std::size_t i = 0; i < 4 && (1U << i) <= remaining; ++i) {
+            max_data = std::max(max_data, std::min({static_cast<std::uint64_t>(avail_data),
+                                                    static_cast<std::uint64_t>(remaining - (1U << i)),
+                                                    kQuicVarintLargestBySize[i]}));
         }
         if (max_data == 0) {
             return result;
         }
-        actual_data = std::min(max_data, avail_data);
+        actual_data = static_cast<std::size_t>(max_data);
     } else {
         return result;
     }

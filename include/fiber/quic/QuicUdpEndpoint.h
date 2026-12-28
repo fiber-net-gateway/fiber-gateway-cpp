@@ -96,7 +96,7 @@ public:
 
     struct EndpointOptions {
         net::SocketAddress bind_addr{};
-        std::size_t max_connections = 16U * 1024U;
+        std::size_t max_connections = std::size_t{16} * 1024;
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;

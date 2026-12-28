@@ -1,18 +1,24 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
 #include <vector>
 
+#include <fiber/net/IpAddress.h>
 #include <fiber/net/TlsCredential.h>
 #include <fiber/net/TlsParams.h>
 #include <fiber/net/TlsServerHandshakeConfig.h>
 #include <fiber/quic/QuicConnection.h>
+#include <fiber/quic/QuicPacketProcessor.h>
 #include <fiber/quic/QuicTlsSession.h>
 #include <fiber/tls/TlsTypes.h>
 #include "quic/QuicCrypto.h"
+#include "quic/QuicPacketCodec.h"
+#include "quic/QuicTransportParamsCodec.h"
 
 #include "QuicTestLoop.h"
 #include "QuicTestTlsCertificate.h"
@@ -60,10 +66,22 @@ std::vector<std::uint8_t> queued_crypto(fiber::quic::QuicConnection &connection,
     return out;
 }
 
-// Supplies a real server flight; the test controls the client's done-transition
-// and any bytes piggybacked after Finished.
+// How far with_handshake_pair drives the pair before the test sees it.
+enum class HandshakeStage {
+    // The server consumed the ClientHello; its session has not yet run
+    // drive_handshake(), so the client's transport parameters are latched but
+    // not applied.
+    ServerSawHello,
+    // The client also consumed the server's Initial records.
+    ClientSawServerHello,
+};
+
+// Drives a client and a server with real credentials up to `stage`. The
+// server's Handshake flight is still queued on the server, TLS records are fed
+// directly, and the packet layer has not seen a single packet: the test decides
+// what crosses it.
 template<typename F>
-void with_server_flight(F &&test) {
+void with_handshake_pair(F &&test, HandshakeStage stage = HandshakeStage::ClientSawServerHello) {
     ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
         fiber::net::TlsCredentialOptions credential_options{};
         credential_options.certificate_chain =
@@ -121,6 +139,10 @@ void with_server_flight(F &&test) {
         auto hello_chain = crypto_chain(hello);
         ASSERT_TRUE(server.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, hello_chain));
         EXPECT_TRUE(hello_chain.empty());
+        if (stage == HandshakeStage::ServerSawHello) {
+            test(client, server, tickets);
+            return;
+        }
         auto server_driven = server.tls().drive_handshake();
         ASSERT_TRUE(server_driven || server_driven.error() == fiber::common::IoErr::WouldBlock);
         ASSERT_FALSE(server.tls().handshake_done());
@@ -130,6 +152,16 @@ void with_server_flight(F &&test) {
         ASSERT_TRUE(client.adopt_server_initial_source_connection_id(server_cid));
         auto initial = crypto_chain(queued_crypto(server, fiber::quic::QuicEncryptionLevel::Initial));
         ASSERT_TRUE(client.tls().provide_crypto_data(fiber::quic::QuicEncryptionLevel::Initial, initial));
+        test(client, server, tickets);
+    });
+}
+
+// Supplies a real server flight; the test controls the client's done-transition
+// and any bytes piggybacked after Finished.
+template<typename F>
+void with_server_flight(F &&test) {
+    with_handshake_pair([&](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                            std::vector<std::uint8_t> &tickets) {
         auto flight = crypto_chain(queued_crypto(server, fiber::quic::QuicEncryptionLevel::Handshake));
         ASSERT_NE(flight.readable_bytes(), 0U);
         test(client, flight, tickets);
@@ -364,6 +396,128 @@ TEST(QuicTlsSessionTest, MalformedShortNewSessionTicketFailsProcessPostHandshake
         EXPECT_EQ(res.error(), fiber::common::IoErr::Invalid);
         EXPECT_TRUE(client.terminal_closing());
         EXPECT_EQ(client.tls().last_alert(), static_cast<std::uint8_t>(fiber::tls::TlsAlertDesc::DecodeError));
+    });
+}
+
+// Friend of QuicTlsSession: the engine callback that latches a peer's
+// transport-parameter parse result, driven with bytes of the test's choosing.
+namespace fiber::quic {
+
+struct QuicTlsSessionTestAccess {
+    static void feed_peer_params(QuicTlsSession &session, std::span<const std::uint8_t> params) noexcept {
+        session.on_quic_peer_params(params);
+    }
+    static bool handshake_engine_released(QuicTlsSession &session) noexcept {
+        return session.handshake_base() == nullptr;
+    }
+};
+
+} // namespace fiber::quic
+
+namespace {
+
+// A peer whose transport parameters fail to parse makes the engine callback
+// latch the parse error on the handshake state and defer the close to the next
+// drive_handshake(). close() releases that state synchronously, so the deferred
+// close must take the error out first: reading it afterwards was a
+// heap-use-after-free on both roles for any peer sending malformed transport
+// parameters (found by quic_client_fuzzer and quic_endpoint_fuzzer).
+TEST(QuicTlsSessionTest, InvalidPeerTransportParamsReportsParseErrorAcrossClose) {
+    // A duplicated zero-length parameter: rejected for either owner.
+    const std::array<std::uint8_t, 4> malformed{
+            static_cast<std::uint8_t>(fiber::quic::kQuicTpDisableActiveMigration),
+            0,
+            static_cast<std::uint8_t>(fiber::quic::kQuicTpDisableActiveMigration),
+            0,
+    };
+    const auto expect_deferred_close = [&](fiber::quic::QuicConnection &endpoint) {
+        fiber::quic::QuicTlsSession &session = endpoint.tls();
+        ASSERT_FALSE(fiber::quic::QuicTlsSessionTestAccess::handshake_engine_released(session));
+        ASSERT_NE(endpoint.state(), fiber::quic::QuicConnectionState::Closing);
+
+        fiber::quic::QuicTlsSessionTestAccess::feed_peer_params(session, malformed);
+        auto driven = session.drive_handshake();
+
+        ASSERT_FALSE(driven.has_value());
+        EXPECT_EQ(driven.error(), fiber::common::IoErr::Invalid);
+        // The close ran, and it is what released the engine.
+        EXPECT_EQ(endpoint.state(), fiber::quic::QuicConnectionState::Closing);
+        EXPECT_TRUE(fiber::quic::QuicTlsSessionTestAccess::handshake_engine_released(session));
+    };
+
+    // Server: the client's parameters failed to parse; the first drive closes.
+    with_handshake_pair([&](fiber::quic::QuicConnection & /*client*/, fiber::quic::QuicConnection &server,
+                            std::vector<std::uint8_t> & /*tickets*/) { expect_deferred_close(server); },
+                        HandshakeStage::ServerSawHello);
+    // Client: the server's parameters failed to parse.
+    with_handshake_pair([&](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection & /*server*/,
+                            std::vector<std::uint8_t> & /*tickets*/) { expect_deferred_close(client); });
+}
+
+} // namespace
+
+// A server drops its Handshake keys the moment the client's Finished completes
+// the handshake (RFC 9001 §4.9). The client's ACK of the server's Handshake
+// flight rides in that same packet, and a retransmission puts the retransmitted
+// CRYPTO ahead of the ACK. By the time the server reads the ACK its number space
+// is gone: the ACK is stale, not a failure. Treating it as one abandoned the
+// rest of the packet — the Initial space discard and the path validation — so
+// the server kept retransmitting ServerHello in Initial probes and stayed under
+// the anti-amplification limit until nothing fit and it fell silent (picoquic ×
+// handshakeloss / handshakecorruption, interop runner, 30 % loss).
+TEST(QuicTlsSessionTest, ServerFinishesHandshakeWhenAckTrailsFinishedInSamePacket) {
+    with_handshake_pair([](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                           std::vector<std::uint8_t> & /*tickets*/) {
+        using fiber::quic::QuicEncryptionLevel;
+        auto flight = crypto_chain(queued_crypto(server, QuicEncryptionLevel::Handshake));
+        ASSERT_NE(flight.readable_bytes(), 0U);
+        ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight));
+        const auto finished = queued_crypto(client, QuicEncryptionLevel::Handshake);
+        ASSERT_FALSE(finished.empty());
+
+        // CRYPTO(offset 0, Finished) then ACK(largest 0): the frame order of a
+        // retransmitted client Finished, sent as one Handshake packet.
+        ASSERT_LT(finished.size(), 64U);
+        std::vector<std::uint8_t> payload{0x06, 0x00, static_cast<std::uint8_t>(finished.size())};
+        payload.insert(payload.end(), finished.begin(), finished.end());
+        payload.insert(payload.end(), {0x02, 0x00, 0x00, 0x00, 0x00});
+
+        fiber::quic::QuicPacketEncodeSpec spec{};
+        spec.level = QuicEncryptionLevel::Handshake;
+        spec.dcid = client.remote_connection_id();
+        spec.payload = payload.data();
+        spec.payload_len = payload.size();
+        spec.payload_frame_count = 2;
+        spec.payload_ack_eliciting = true;
+        std::array<std::uint8_t, 512> datagram{};
+        std::array<std::uint8_t, 512> encode_plaintext{};
+        auto encoded = fiber::quic::quic_encode_packet(
+                client, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()}, datagram.data(),
+                datagram.size());
+        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+
+        ASSERT_NE(server.find_packet_number_space(QuicEncryptionLevel::Initial), nullptr);
+        ASSERT_NE(server.find_packet_number_space(QuicEncryptionLevel::Handshake), nullptr);
+        fiber::quic::QuicReceivedDatagram received{};
+        received.data = datagram.data();
+        received.len = encoded->packet_len;
+        received.peer = {fiber::net::IpAddress::loopback_v4(), 4433};
+        received.local = {fiber::net::IpAddress::loopback_v4(), 8443};
+        received.received_at = std::chrono::steady_clock::now();
+        auto result = fiber::quic::quic_process_datagram(
+                server, received, static_cast<std::uint8_t>(client.remote_connection_id().size()));
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+
+        // The whole packet ran to completion: handshake over, both handshake
+        // number spaces gone, and the path validated (which lifts the
+        // anti-amplification limit).
+        EXPECT_TRUE(server.tls().handshake_done());
+        EXPECT_TRUE(server.handshake_confirmed());
+        EXPECT_TRUE(result->handshake_confirmed);
+        EXPECT_EQ(server.find_packet_number_space(QuicEncryptionLevel::Initial), nullptr);
+        EXPECT_EQ(server.find_packet_number_space(QuicEncryptionLevel::Handshake), nullptr);
+        ASSERT_NE(result->path, nullptr);
+        EXPECT_TRUE(result->path->validated);
     });
 }
 

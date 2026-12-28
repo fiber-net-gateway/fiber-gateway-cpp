@@ -40,8 +40,12 @@ inline constexpr QuicTime kAbsoluteMaxPtoBackoff{std::chrono::hours{24 * 365}};
         return QuicTime{0};
     }
 
-    const std::int64_t raw = base.count();
-    const std::int64_t limit = std::min(std::max(raw, kMaxPtoBackoff.count()), kAbsoluteMaxPtoBackoff.count());
+    const std::int64_t raw = static_cast<std::int64_t>(base.count());
+    // chrono::milliseconds::rep is `long long` under libc++ but `long` under
+    // libstdc++, so the extremum templates cannot deduce a common type with
+    // std::int64_t; the explicit argument lets both convert implicitly.
+    const std::int64_t limit =
+            std::min<std::int64_t>(std::max<std::int64_t>(raw, kMaxPtoBackoff.count()), kAbsoluteMaxPtoBackoff.count());
     if (raw >= limit || count >= 63U) {
         return QuicTime{limit};
     }

@@ -454,6 +454,19 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         switch (frame.type) {
             case QuicFrameType::Ack:
             case QuicFrameType::AckEcn: {
+                // An earlier frame of this same packet can retire the packet's own
+                // number space: a server drops its Handshake keys the moment the
+                // client's Finished completes the handshake, and the client's
+                // retransmitted Finished carries its ACK behind the CRYPTO frame
+                // (observed with picoquic under loss). That ACK covers packets this
+                // endpoint no longer tracks, so it is stale, not a parse failure:
+                // failing the packet here skipped everything after the frame loop
+                // — the Initial space discard and the path validation — which left
+                // the server retransmitting ServerHello in Initial probes and stuck
+                // under the anti-amplification limit for the rest of the connection.
+                if (conn.find_packet_number_space(packet.level) == nullptr) {
+                    break;
+                }
                 const QuicPeerTransportState &peer = conn.peer_transport();
                 auto acked = quic_handle_ack_frame(conn, packet.level, frame, quic_time_ms(datagram.received_at),
                                                    peer.params.ack_delay_exponent, peer.params.max_ack_delay,

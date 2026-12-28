@@ -127,6 +127,8 @@ private:
 
     [[nodiscard]] bool is_client() const noexcept;
 
+    friend struct QuicTlsSessionTestAccess;
+
     QuicConnection &connection_; // borrowed; the session is a member
     // Owns the active role-specific handshake state (staging + engine) until
     // the done-transition, terminal failure, or connection close releases it.
