@@ -1,5 +1,6 @@
 #ifndef FIBER_HTTP_HTTP3_SERVER_CONNECTION_H
 #define FIBER_HTTP_HTTP3_SERVER_CONNECTION_H
+#include <chrono>
 #include <fiber/async/Spawn.h>
 #include <fiber/http/Http3ControlStreams.h>
 #include <fiber/http/Http3ServerOptions.h>
@@ -43,7 +44,7 @@ public:
         return state_ == Http3ConnectionState::Draining || state_ == Http3ConnectionState::Closing ||
                state_ == Http3ConnectionState::Closed;
     }
-    bool idle_timer_armed() const noexcept { return idle_timer_.is_in_heap(); }
+    bool idle_timer_armed() const noexcept { return idle_deadline_ != std::chrono::steady_clock::time_point{}; }
     void start() noexcept;
     void start_on_established() noexcept;
     void graceful_shutdown() noexcept;
@@ -94,6 +95,7 @@ private:
     std::uint64_t next_rejected_request_id_ = 0;
     std::uint64_t peer_goaway_push_id_ = 0;
     std::uint64_t peer_max_push_id_ = 0;
+    std::chrono::steady_clock::time_point idle_deadline_{};
     event::EventLoop::TimerEntry idle_timer_{};
     common::IntrusiveListHook worker_hook_{};
     Http3ConnectionState state_ = Http3ConnectionState::Prepared;

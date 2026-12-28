@@ -76,6 +76,12 @@ struct Http3ServerConnectionTestAccess {
     static void notify_detached(Http3ServerConnection &connection) noexcept {
         Http3ServerConnection::on_quic_detached(&connection, connection.quic());
     }
+    static bool idle_timer_in_heap(const Http3ServerConnection &connection) noexcept {
+        return connection.idle_timer_.is_in_heap();
+    }
+    static std::chrono::steady_clock::time_point idle_deadline(const Http3ServerConnection &connection) noexcept {
+        return connection.idle_deadline_;
+    }
 };
 
 } // namespace fiber::http

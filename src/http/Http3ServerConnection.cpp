@@ -6,6 +6,20 @@
 #include <utility>
 #include "http/ServerHttp3Request.h"
 namespace fiber::http {
+namespace {
+
+[[nodiscard]] std::chrono::steady_clock::time_point idle_deadline_after(std::chrono::steady_clock::time_point now,
+                                                                        std::chrono::milliseconds timeout) noexcept {
+    constexpr auto kMax = std::chrono::steady_clock::time_point::max();
+    const auto max_delta = std::chrono::duration_cast<std::chrono::milliseconds>(kMax - now);
+    if (timeout >= max_delta) {
+        return kMax;
+    }
+    return now + timeout;
+}
+
+} // namespace
+
 Http3ServerConnection::Http3ServerConnection(quic::QuicUdpEndpoint &endpoint,
                                              const quic::QuicConnection::Options &quic_options,
                                              const HttpHandler &handler,
@@ -19,6 +33,7 @@ Http3ServerConnection::~Http3ServerConnection() {
     FIBER_ASSERT(start_tasks_.empty() && drain_tasks_.empty());
     FIBER_ASSERT(wait_closed_joiners_.empty());
     FIBER_ASSERT(!idle_timer_.is_in_heap());
+    FIBER_ASSERT(idle_deadline_ == std::chrono::steady_clock::time_point{});
 }
 Http3ServerConnection *Http3ServerConnection::create(quic::QuicUdpEndpoint &endpoint,
                                                      const quic::QuicConnection::Options &quic_options,
@@ -257,22 +272,32 @@ void Http3ServerConnection::update_idle_timer() noexcept {
     if (cleanup_started_ || options_.idle_connection_timeout.count() <= 0) {
         return;
     }
-    // Serving anything, or already on the way out, means there is nothing to
-    // reclaim; a GOAWAY has been sent in the latter case and the drain runs on
-    // its own schedule.
-    if (active_server_request_count() != 0 || closing() || !quic_.accepting_new_streams()) {
+    // Already on the way out means there is nothing to reclaim; a GOAWAY has
+    // been sent in the draining case and shutdown runs on its own schedule.
+    if (closing() || !quic_.accepting_new_streams()) {
         cancel_idle_timer();
         return;
     }
-    // Restart rather than let a stale deadline through: the count reaching zero
-    // is what the timeout measures from.
-    cancel_idle_timer();
+    if (active_server_request_count() != 0) {
+        // Disarm logically without touching the timer heap so per-request
+        // churn avoids remove + re-insert. If the parked heap entry fires while
+        // requests are still live, on_idle_timeout() drops it cleanly.
+        idle_deadline_ = {};
+        return;
+    }
+    // Refresh the lazy deadline from the moment the active count reaches zero;
+    // keep any earlier heap entry in place and let on_idle_timeout() re-arm
+    // once if it fires before the extended deadline.
     event::EventLoop &loop = quic_.loop();
-    loop.post_at<Http3ServerConnection, &Http3ServerConnection::idle_timer_, &Http3ServerConnection::on_idle_timeout>(
-            loop.now() + options_.idle_connection_timeout, *this);
+    idle_deadline_ = idle_deadline_after(loop.now(), options_.idle_connection_timeout);
+    if (!idle_timer_.is_in_heap()) {
+        loop.post_at<Http3ServerConnection, &Http3ServerConnection::idle_timer_,
+                     &Http3ServerConnection::on_idle_timeout>(idle_deadline_, *this);
+    }
 }
 
 void Http3ServerConnection::cancel_idle_timer() noexcept {
+    idle_deadline_ = {};
     if (idle_timer_.is_in_heap()) {
         quic_.loop().cancel<Http3ServerConnection, &Http3ServerConnection::idle_timer_>(*this);
     }
@@ -280,12 +305,24 @@ void Http3ServerConnection::cancel_idle_timer() noexcept {
 
 void Http3ServerConnection::on_idle_timeout(Http3ServerConnection *connection) noexcept {
     FIBER_ASSERT(connection != nullptr);
+    constexpr std::chrono::steady_clock::time_point kUnset{};
+    if (connection->cleanup_started_ || connection->closing() || !connection->quic_.accepting_new_streams() ||
+        connection->options_.idle_connection_timeout.count() <= 0 || connection->active_server_request_count() != 0 ||
+        connection->idle_deadline_ == kUnset) {
+        connection->idle_deadline_ = kUnset;
+        return;
+    }
+    event::EventLoop &loop = connection->quic_.loop();
+    if (loop.now() < connection->idle_deadline_) {
+        loop.post_at<Http3ServerConnection, &Http3ServerConnection::idle_timer_,
+                     &Http3ServerConnection::on_idle_timeout>(connection->idle_deadline_, *connection);
+        return;
+    }
+    connection->idle_deadline_ = kUnset;
     // Retire politely: GOAWAY, then let anything that raced in finish. A request
     // arriving between the timer firing and this running is exactly that race,
     // and graceful_shutdown() waits it out.
-    if (!connection->closing()) {
-        connection->graceful_shutdown();
-    }
+    connection->graceful_shutdown();
 }
 
 

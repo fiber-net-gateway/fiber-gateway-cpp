@@ -3116,3 +3116,207 @@ TEST(Http3ServerConnectionTest, ServerClampsPeerUnidirectionalStreamLimitToHttp3
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, LazyIdleTimerKeepsHeapEntryAcrossActiveRequestAndExtendsDeadline) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.idle_connection_timeout = 180ms;
+
+        auto handler_entered = std::make_shared<std::atomic<bool>>(false);
+        auto release_handler = std::make_shared<std::atomic<bool>>(false);
+        ctx.handler = [handler_entered, release_handler](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            handler_entered->store(true, std::memory_order_release);
+            while (!release_handler->load(std::memory_order_acquire)) {
+                co_await fiber::async::sleep(5ms);
+            }
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            EXPECT_TRUE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            const auto initial_deadline = fiber::http::Http3ServerConnectionTestAccess::idle_deadline(h3);
+            EXPECT_NE(initial_deadline, std::chrono::steady_clock::time_point{});
+
+            co_await fiber::async::sleep(80ms);
+
+            HeaderList headers{
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/lazy-idle"},
+            };
+            auto request = headers_frame(headers);
+            feed_stream(h3.quic(), 0, request, true);
+
+            for (int i = 0; i < 100 && !handler_entered->load(std::memory_order_acquire); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_TRUE(handler_entered->load(std::memory_order_acquire));
+            EXPECT_EQ(h3.active_server_request_count(), 1U);
+            // Disarmed logically while serving, but the timer entry stays parked in the heap.
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            EXPECT_EQ(fiber::http::Http3ServerConnectionTestAccess::idle_deadline(h3),
+                      std::chrono::steady_clock::time_point{});
+
+            release_handler->store(true, std::memory_order_release);
+            for (int i = 0; i < 100 && h3.active_server_request_count() != 0; ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_EQ(h3.active_server_request_count(), 0U);
+            EXPECT_TRUE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            const auto extended_deadline = fiber::http::Http3ServerConnectionTestAccess::idle_deadline(h3);
+            EXPECT_GT(extended_deadline, initial_deadline);
+
+            // Sleep past the initial 180ms heap entry (~205ms elapsed), but well before the
+            // extended deadline (~265ms): on_idle_timeout() must re-arm without closing early.
+            co_await fiber::async::sleep(105ms);
+            EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Running);
+            EXPECT_TRUE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+
+            for (int i = 0; i < 60 && !h3.closing(); ++i) {
+                co_await fiber::async::sleep(10ms);
+            }
+            EXPECT_TRUE(h3.closing());
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_FALSE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            done.set_value();
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, LazyIdleTimerDropsParkedEntryDuringLongRequestAndRearmsOnCompletion) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.idle_connection_timeout = 80ms;
+
+        auto handler_entered = std::make_shared<std::atomic<bool>>(false);
+        auto release_handler = std::make_shared<std::atomic<bool>>(false);
+        ctx.handler = [handler_entered, release_handler](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            handler_entered->store(true, std::memory_order_release);
+            while (!release_handler->load(std::memory_order_acquire)) {
+                co_await fiber::async::sleep(5ms);
+            }
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            HeaderList headers{
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/long-request"},
+            };
+            auto request = headers_frame(headers);
+            feed_stream(h3.quic(), 0, request, true);
+
+            for (int i = 0; i < 100 && !handler_entered->load(std::memory_order_acquire); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_TRUE(handler_entered->load(std::memory_order_acquire));
+
+            // Wait for the initial parked heap timer to fire while the request is still live:
+            // it must drop cleanly out of the heap without re-arming or closing.
+            for (int i = 0; i < 80 && fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Running);
+            EXPECT_EQ(h3.active_server_request_count(), 1U);
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_FALSE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+
+            // Finishing the request re-inserts the timer for a fresh idle budget.
+            release_handler->store(true, std::memory_order_release);
+            for (int i = 0; i < 100 && h3.active_server_request_count() != 0; ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_EQ(h3.active_server_request_count(), 0U);
+            EXPECT_TRUE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+
+            co_await fiber::async::sleep(25ms);
+            EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Running);
+
+            for (int i = 0; i < 60 && !h3.closing(); ++i) {
+                co_await fiber::async::sleep(10ms);
+            }
+            EXPECT_TRUE(h3.closing());
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_FALSE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            done.set_value();
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, LazyIdleTimerCancelledWhenClosingDuringActiveRequest) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ServerRequestContext ctx;
+        ctx.options.idle_connection_timeout = 5s;
+        ctx.options.header_timeout = 5s;
+        ServerFixture fixture(endpoint.get(), options, ctx.options,
+                              [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; });
+        auto &h3 = fixture.connection();
+        auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            const std::vector<std::uint8_t> empty{};
+            feed_stream(h3.quic(), 0, empty, false);
+            EXPECT_EQ(h3.active_server_request_count(), 1U);
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_TRUE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+
+            h3.close();
+            EXPECT_FALSE(h3.idle_timer_armed());
+            EXPECT_FALSE(fiber::http::Http3ServerConnectionTestAccess::idle_timer_in_heap(h3));
+            done.set_value();
+            co_return;
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
