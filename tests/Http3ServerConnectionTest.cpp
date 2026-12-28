@@ -2465,7 +2465,7 @@ TEST(Http3ServerConnectionTest, ServerRequestRejectsAuthorityWithUserinfo) {
             SCOPED_TRACE(scheme);
             HeaderList headers{
                     {":method", "GET"},
-                    {":scheme", std::string(scheme)},
+                    {":scheme", scheme},
                     {":authority", "user:pass@example.com"},
                     {":path", "/"},
             };
