@@ -40,6 +40,7 @@
 #include <fiber/quic/QuicQlogFileSink.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/quic/QuicVersion.h>
+#include "QuicTestLoop.h"
 #include "QuicTestTlsCertificate.h"
 
 namespace {
@@ -538,9 +539,14 @@ void destroy_e2e_connection(void * /*unused*/, fiber::quic::QuicConnection &conn
 
 void destroy_e2e_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_e2e_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
+fiber::quic::QuicStream::Lease make_e2e_stream() noexcept {
     return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
                                                          fiber::quic::QuicStream(nullptr, destroy_e2e_stream));
+}
+
+fiber::quic::QuicPeerStreamResult create_e2e_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                    fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(make_e2e_stream());
 }
 
 fiber::quic::QuicConnection::Lease
@@ -548,7 +554,7 @@ create_e2e_server_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &en
                              const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
     owned.on_destroy = destroy_e2e_connection;
-    owned.ops.create_stream = create_e2e_stream;
+    owned.ops.create_peer_stream = create_e2e_stream;
     return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
 }
 
@@ -642,7 +648,7 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
                 client_opts.local_connection_id = identity->local_connection_id;
                 client_opts.max_local_bidirectional_streams = 0;
                 client_opts.max_local_unidirectional_streams = 0;
-                client_opts.ops.create_stream = create_e2e_stream;
+                client_opts.ops.create_peer_stream = create_e2e_stream;
 
                 fiber::quic::QuicConnection conn(client_ep, client_opts);
                 fiber::quic::QuicClientConnectParams connect_params{};
@@ -656,12 +662,13 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
                 if (conn.connect(connect_params)) {
                     auto confirmed = co_await conn.wait_confirmed(5s);
                     if (confirmed) {
-                        auto stream = create_e2e_stream(nullptr, 0);
+                        auto stream = make_e2e_stream();
                         auto attached = conn.try_attach_local_stream(std::move(stream),
                                                                      fiber::quic::QuicStreamType::Bidirectional);
                         if (attached) {
                             constexpr char kPayload[] = "hello-qlog-phase2";
-                            auto written = co_await (*attached)->write(kPayload, sizeof(kPayload) - 1, true, 5s);
+                            auto written = co_await fiber::test::quic_stream_write(**attached, kPayload,
+                                                                                   sizeof(kPayload) - 1, true, 5s);
                             ok = written.has_value() && *written == sizeof(kPayload) - 1;
                         }
                     }

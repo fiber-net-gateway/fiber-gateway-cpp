@@ -25,9 +25,10 @@ fiber::quic::QuicConnection::Options server_options(CallbackState &state) noexce
     fiber::quic::QuicConnection::Options options{};
     options.role = fiber::quic::QuicConnectionRole::Server;
     options.owner = &state;
-    options.ops.create_stream = [](void *owner, std::uint64_t /*stream_id*/) noexcept {
-        return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                             fiber::quic::QuicStream(owner, destroy_test_stream));
+    options.ops.create_peer_stream = [](void *owner, std::uint64_t /*stream_id*/,
+                                        fiber::quic::QuicConnection & /*conn*/) noexcept {
+        return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
+                new (std::nothrow) fiber::quic::QuicStream(owner, destroy_test_stream)));
     };
     // Keep idle timeout out of the way; teardown is always explicit here.
     options.transport.max_idle_timeout = std::chrono::seconds(60);
@@ -70,14 +71,14 @@ ReadResult to_read_result(fiber::common::IoResult<std::size_t> result) {
 }
 
 fiber::async::DetachedTask write_one(fiber::quic::QuicStream *stream, std::promise<WriteResult> *done) {
-    auto result = co_await stream->write(iobuf_of("!"));
+    auto result = co_await fiber::test::quic_stream_write(*stream, iobuf_of("!"));
     done->set_value(to_write_result(result));
     fiber::event::EventLoop::current().stop();
 }
 
 fiber::async::DetachedTask read_one(fiber::quic::QuicStream *stream, std::promise<ReadResult> *done) {
     fiber::mem::IoBufChain out;
-    auto result = co_await stream->read(64, out);
+    auto result = co_await fiber::test::quic_stream_read(*stream, 64, out);
     done->set_value(to_read_result(result));
     fiber::event::EventLoop::current().stop();
 }
@@ -108,9 +109,10 @@ void destroy_counting_stream(void *owner, fiber::quic::QuicStream &stream) noexc
     delete &stream;
 }
 
-fiber::quic::QuicStream::Lease create_counting_stream(void *owner, std::uint64_t /*stream_id*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(owner, destroy_counting_stream));
+fiber::quic::QuicPeerStreamResult create_counting_stream(void *owner, std::uint64_t /*stream_id*/,
+                                                         fiber::quic::QuicConnection & /*conn*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
+            new (std::nothrow) fiber::quic::QuicStream(owner, destroy_counting_stream)));
 }
 
 // Reads a stream to completion (the interop client's drain_response loop)
@@ -125,7 +127,7 @@ struct ParkedReadOutcome {
 fiber::async::DetachedTask parked_reader(fiber::quic::QuicStream *stream, ParkedReadOutcome *outcome) {
     fiber::mem::IoBufChain out;
     for (;;) {
-        const auto result = co_await stream->read(64, out);
+        const auto result = co_await fiber::test::quic_stream_read(*stream, 64, out);
         if (!result || out.complete()) {
             break;
         }
@@ -259,7 +261,7 @@ TEST(QuicStreamTeardownIoError, AckedFinDatagramRetiresStreamWhileReaderParked) 
         fiber::quic::QuicConnection::Options options{};
         options.role = fiber::quic::QuicConnectionRole::Server;
         options.owner = &count;
-        options.ops.create_stream = create_counting_stream;
+        options.ops.create_peer_stream = create_counting_stream;
         options.transport.max_idle_timeout = std::chrono::seconds(60);
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
 
@@ -345,7 +347,7 @@ TEST(QuicStreamTeardownIoError, LateCoroutineReadAfterTeardownReportsCanceled) {
             conn.close(fiber::quic::QuicErrorCode::NoError);
             conn.mark_closed();
             fiber::mem::IoBufChain out;
-            auto result = co_await stream->read(64, out);
+            auto result = co_await fiber::test::quic_stream_read(*stream, 64, out);
             done.set_value(to_read_result(result));
             fiber::event::EventLoop::current().stop();
         });
@@ -553,7 +555,7 @@ TEST(QuicStreamTeardownIoError, IdleTimeoutTeardownReportsTimedOut) {
         // orchestrator below owns stopping the loop once both results are in.
         fiber::async::spawn(group.at(0),
                             [stream = std::move(writer_lease), &writer_done]() -> fiber::async::DetachedTask {
-                                auto result = co_await stream->write(iobuf_of("!"));
+                                auto result = co_await fiber::test::quic_stream_write(*stream, iobuf_of("!"));
                                 writer_done.set_value(to_write_result(result));
                             });
         fiber::async::spawn(group.at(0), [&, stream = std::move(late_lease)]() -> fiber::async::DetachedTask {

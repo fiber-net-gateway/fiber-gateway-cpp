@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <fiber/async/LocalWaitGroup.h>
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -114,29 +115,49 @@ void destroy_connection(void * /*unused*/, fiber::quic::QuicConnection &connecti
 
 void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+fiber::async::Task<fiber::common::IoResult<std::size_t>> stream_read(fiber::quic::QuicStream &stream,
+                                                                     std::size_t max_bytes, fiber::mem::IoBufChain &out,
+                                                                     std::chrono::milliseconds timeout) noexcept {
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
+    for (;;) {
+        auto taken = stream.try_read(max_bytes, out);
+        if (taken || taken.error() != fiber::common::IoErr::WouldBlock) {
+            co_return taken;
+        }
+        auto ready = co_await fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+        if (!ready) {
+            co_return std::unexpected(ready.error());
+        }
+    }
 }
 
 // Writes the whole buffer, retrying the remaining suffix after partial
-// writes (QuicStream::write returns after the first payload batch). `fin` is
-// delivered with the final batch.
+// writes (QuicStream::try_write returns after the first payload batch). `fin`
+// is delivered with the final batch.
 fiber::async::Task<fiber::common::IoResult<std::size_t>> write_all(fiber::quic::QuicStream &stream,
                                                                    const std::uint8_t *data, std::size_t len, bool fin,
                                                                    std::chrono::milliseconds timeout) noexcept {
     if (len == 0) {
         if (fin) {
-            const auto written = co_await stream.write(nullptr, 0, true, timeout);
+            const auto written = stream.try_write(nullptr, 0, true);
             if (!written) {
                 co_return std::unexpected(written.error());
             }
         }
         co_return std::size_t{0};
     }
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
     std::size_t total = 0;
     while (len > 0) {
-        const auto written = co_await stream.write(data, len, fin, timeout);
+        const auto written = stream.try_write(data, len, fin);
         if (!written) {
+            if (written.error() == fiber::common::IoErr::WouldBlock) {
+                const auto ready = co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+                if (!ready) {
+                    co_return std::unexpected(ready.error());
+                }
+                continue;
+            }
             co_return std::unexpected(written.error());
         }
         data += *written;
@@ -154,7 +175,7 @@ fiber::async::Task<bool> read_request_path(fiber::quic::QuicStream &stream, std:
     bool terminated = false;
     while (!terminated && line_len < line.size()) {
         fiber::mem::IoBufChain chunk;
-        const auto read = co_await stream.read(line.size() - line_len, chunk, kStreamIoTimeout);
+        const auto read = co_await stream_read(stream, line.size() - line_len, chunk, kStreamIoTimeout);
         if (!read) {
             co_return false;
         }
@@ -270,16 +291,22 @@ fiber::async::Task<void> serve_hq_stream(HqServerContext &ctx, fiber::quic::Quic
     }
 }
 
-void on_peer_stream_attached(void *owner, fiber::quic::QuicStream &stream) noexcept {
+fiber::quic::QuicPeerStreamResult create_peer_stream(void *owner, std::uint64_t /*stream_id*/,
+                                                     fiber::quic::QuicConnection & /*conn*/) noexcept {
     auto &ctx = *static_cast<HqServerContext *>(owner);
-    // Take the lease synchronously (the stream may be retired before the
-    // coroutine first runs) and hand it to the handler through the coroutine
-    // parameter, which lives in the frame.
-    fiber::quic::QuicStream::Lease lease = stream.lease();
-    fiber::quic::QuicStream *pinned = lease.release_raw();
+    auto lease =
+            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+    if (!lease) {
+        return fiber::quic::QuicPeerStreamResult::fail_no_mem();
+    }
+    // Take a second lease synchronously and hand it to the spawned handler;
+    // spawn runs on the loop after create_peer_stream returns and the stream is
+    // attached.
+    fiber::quic::QuicStream *pinned = lease->lease().release_raw();
     ctx.stream_group.add();
     fiber::async::spawn(ctx.loop,
                         [&ctx, pinned]() -> fiber::async::DetachedTask { co_await serve_hq_stream(ctx, pinned); });
+    return fiber::quic::QuicPeerStreamResult::accept(std::move(lease));
 }
 
 fiber::quic::QuicConnection::Lease
@@ -288,8 +315,7 @@ create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
     fiber::quic::QuicConnection::Options owned = options;
     owned.on_destroy = destroy_connection;
     owned.owner = owner;
-    owned.ops.create_stream = create_stream;
-    owned.ops.on_peer_stream_attached = on_peer_stream_attached;
+    owned.ops.create_peer_stream = create_peer_stream;
     return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
 }
 

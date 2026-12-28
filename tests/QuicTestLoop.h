@@ -1,6 +1,11 @@
 #ifndef FIBER_TEST_QUIC_TEST_LOOP_H
 #define FIBER_TEST_QUIC_TEST_LOOP_H
 
+#include <chrono>
+#include <cstddef>
+#include <utility>
+
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
 #include <fiber/common/Assert.h>
@@ -97,6 +102,71 @@ inline fiber::quic::QuicUdpEndpoint &quic_endpoint() noexcept {
 // Convenience: default QuicConnection::Options for synchronous tests. Pair
 // with quic_endpoint() when constructing the connection.
 inline fiber::quic::QuicConnection::Options quic_options() noexcept { return {}; }
+
+inline fiber::async::Task<fiber::common::IoResult<std::size_t>>
+quic_stream_read(fiber::quic::QuicStream &stream, std::size_t max_bytes, fiber::mem::IoBufChain &out,
+                 std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept {
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
+    for (;;) {
+        auto taken = stream.try_read(max_bytes, out);
+        if (taken || taken.error() != fiber::common::IoErr::WouldBlock) {
+            co_return taken;
+        }
+        auto ready = co_await fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+        if (!ready) {
+            co_return std::unexpected(ready.error());
+        }
+    }
+}
+
+inline fiber::async::Task<fiber::common::IoResult<std::size_t>>
+quic_stream_write(fiber::quic::QuicStream &stream, const void *buf, std::size_t len, bool fin = false,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept {
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
+    for (;;) {
+        auto written = stream.try_write(buf, len, fin);
+        if (written || written.error() != fiber::common::IoErr::WouldBlock) {
+            co_return written;
+        }
+        auto ready = co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+        if (!ready) {
+            co_return std::unexpected(ready.error());
+        }
+    }
+}
+
+inline fiber::async::Task<fiber::common::IoResult<std::size_t>>
+quic_stream_write(fiber::quic::QuicStream &stream, fiber::mem::IoBuf buf, bool fin = false,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept {
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
+    for (;;) {
+        // NOLINTNEXTLINE(bugprone-use-after-move) try_write leaves buf intact on WouldBlock
+        auto written = stream.try_write(std::move(buf), fin);
+        if (written || written.error() != fiber::common::IoErr::WouldBlock) {
+            co_return written;
+        }
+        auto ready = co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+        if (!ready) {
+            co_return std::unexpected(ready.error());
+        }
+    }
+}
+
+inline fiber::async::Task<fiber::common::IoResult<std::size_t>>
+quic_stream_write(fiber::quic::QuicStream &stream, fiber::mem::IoBufChain &chain,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept {
+    const auto deadline = fiber::async::detail::ready_deadline_from_timeout(timeout);
+    for (;;) {
+        auto written = stream.try_write(chain);
+        if (written || written.error() != fiber::common::IoErr::WouldBlock) {
+            co_return written;
+        }
+        auto ready = co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+        if (!ready) {
+            co_return std::unexpected(ready.error());
+        }
+    }
+}
 
 } // namespace fiber::test
 

@@ -68,9 +68,10 @@ fiber::net::SocketAddress loopback(std::uint16_t port) { return {fiber::net::IpA
 
 void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*owner*/, std::uint64_t /*stream_id*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_test_stream));
+fiber::quic::QuicPeerStreamResult create_stream(void * /*owner*/, std::uint64_t /*stream_id*/,
+                                                fiber::quic::QuicConnection & /*conn*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
+            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
 }
 
 void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> &datagram,
@@ -903,7 +904,7 @@ TEST(QuicPacketProcessorTest, ProcessesEarlyDataStreamPacketWithEarlyKeys) {
         server_options.remote_addr = loopback(4433);
         server_options.local_connection_id = server_cid;
         server_options.remote_connection_id = client_cid;
-        server_options.ops.create_stream = create_stream;
+        server_options.ops.create_peer_stream = create_stream;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
         ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::EarlyData, false, suite,
                                                      secret.data(), 32));
@@ -1001,7 +1002,7 @@ TEST(QuicPacketProcessorTest, ConnectionCloseDuringGracefulShutdownEntersDrainin
         server_options.remote_addr = loopback(4433);
         server_options.local_connection_id = server_cid;
         server_options.remote_connection_id = client_cid;
-        server_options.ops.create_stream = create_stream;
+        server_options.ops.create_peer_stream = create_stream;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
         ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
                                                      secret.data(), 32));
@@ -1310,9 +1311,11 @@ TEST(QuicPacketProcessorTest, ReusesRxPlaintextBufferAcrossControlPacketsAndMove
         client.confirm_handshake();
 
         struct StreamFactory {
-            static fiber::quic::QuicStream::Lease create(void * /*owner*/, std::uint64_t /*stream_id*/) noexcept {
-                return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(
-                        nullptr, [](void * /*owner*/, fiber::quic::QuicStream &s) noexcept { delete &s; }));
+            static fiber::quic::QuicPeerStreamResult create(void * /*owner*/, std::uint64_t /*stream_id*/,
+                                                            fiber::quic::QuicConnection & /*conn*/) noexcept {
+                return fiber::quic::QuicPeerStreamResult::accept(
+                        fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(
+                                nullptr, [](void * /*owner*/, fiber::quic::QuicStream &s) noexcept { delete &s; })));
             }
         };
 
@@ -1324,7 +1327,7 @@ TEST(QuicPacketProcessorTest, ReusesRxPlaintextBufferAcrossControlPacketsAndMove
         server_options.remote_connection_id = client_cid;
         server_options.original_destination_connection_id = server_cid;
         server_options.initial_path_validated = true;
-        server_options.ops.create_stream = &StreamFactory::create;
+        server_options.ops.create_peer_stream = &StreamFactory::create;
         fiber::quic::QuicConnection server(fiber::test::quic_endpoint(), server_options);
         ASSERT_TRUE(server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
                                                      secret.data(), 32));

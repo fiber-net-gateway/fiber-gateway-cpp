@@ -139,8 +139,7 @@ quic::QuicConnection::Options Http3ClientConnection::own_quic_options(const quic
     options.destroy_owner = nullptr;
     options.on_destroy = nullptr;
     options.owner = owner;
-    options.ops = {.create_stream = &create_peer_stream,
-                   .on_peer_stream_attached = &on_peer_stream_attached,
+    options.ops = {.create_peer_stream = &create_peer_stream,
                    .on_state_change = &on_quic_state_change,
                    .on_capacity_change = &on_quic_capacity_change,
                    .on_new_tls_session = &on_new_tls_session,
@@ -148,18 +147,14 @@ quic::QuicConnection::Options Http3ClientConnection::own_quic_options(const quic
     return options;
 }
 
-quic::QuicStream::Lease Http3ClientConnection::create_peer_stream(void * /*unused*/,
-                                                                  std::uint64_t /*unused*/) noexcept {
-    return Http3ControlStreams::create_stream();
-}
-
-void Http3ClientConnection::on_peer_stream_attached(void *owner, quic::QuicStream &stream) noexcept {
+quic::QuicPeerStreamResult Http3ClientConnection::create_peer_stream(void *owner, std::uint64_t stream_id,
+                                                                     quic::QuicConnection & /*quic*/) noexcept {
     auto &self = *static_cast<Http3ClientConnection *>(owner);
-    if (stream.bidirectional()) {
+    if (quic::QuicStream::is_bidirectional_stream_id(stream_id)) {
         self.close(Http3ErrorCode::StreamCreationError);
-        return;
+        return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::StreamCreationError));
     }
-    self.control_.accept_peer_stream(stream);
+    return self.control_.create_peer_stream(stream_id);
 }
 
 void Http3ClientConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
@@ -419,7 +414,6 @@ void Http3ClientConnection::close(Http3ErrorCode error) noexcept {
 
 async::Task<void> Http3ClientConnection::join_protocol_tasks() noexcept {
     co_await start_tasks_.join();
-    co_await control_.join_readers();
     co_await drain_tasks_.join();
     state_ = Http3ConnectionState::Closed;
 }

@@ -2230,31 +2230,65 @@ const QuicStream *QuicConnection::find_stream(std::uint64_t stream_id) const noe
 }
 
 common::IoResult<void> QuicConnection::create_peer_stream(std::uint64_t stream_id) noexcept {
-    const std::size_t stream_buffer_limit =
-            static_cast<std::size_t>(local_transport_.initial_max_stream_data_bidi_local);
-    QuicStreamRecvQueue::Options recv_options{
-            .buffer_limit = stream_buffer_limit,
-            .low_water = stream_recv_low_water_,
-            .max_stream_data = stream_buffer_limit,
-            .storage_budget = &recv_storage_budget_,
-    };
-    QuicStream::Lease lease = ops_.create_stream(owner_, stream_id);
-    auto attached = attach_stream(std::move(lease), stream_id, recv_options, /*local_initiated=*/false);
-    if (!attached) {
-        return std::unexpected(attached.error());
+    auto slot = streams_.prepare_insert_slot(stream_id);
+    if (!slot) {
+        return std::unexpected(slot.error());
+    }
+    const std::size_t expected_size = streams_.size();
+    const std::size_t expected_buckets = streams_.bucket_count();
+
+    QuicPeerStreamResult created = ops_.create_peer_stream(owner_, stream_id, *this);
+    if (!accepting_new_streams()) {
+        return std::unexpected(common::IoErr::Canceled);
     }
 
-    // Advance opened_count only after the stream is attached, and before
-    // on_peer_stream_attached() runs so a synchronous reject/retire observes
-    // the stream as opened.
-    PeerStreamLimitWindow &window = peer_stream_window(stream_type(stream_id));
-    window.opened_count = std::max(window.opened_count, stream_sequence(stream_id) + 1);
+    switch (created.action) {
+        case QuicPeerStreamResult::Action::FailNoMem:
+            return std::unexpected(common::IoErr::NoMem);
 
-    if (ops_.on_peer_stream_attached != nullptr) {
-        ops_.on_peer_stream_attached(owner_, **attached);
+        case QuicPeerStreamResult::Action::Reject: {
+            PeerStreamLimitWindow &window = peer_stream_window(stream_type(stream_id));
+            window.opened_count = std::max(window.opened_count, stream_sequence(stream_id) + 1);
+            (void) queue_stop_sending_frame(stream_id, created.error_code);
+            if (is_bidirectional_stream(stream_id)) {
+                (void) queue_reset_stream_frame(stream_id, created.error_code, 0);
+            }
+            on_peer_stream_retired(stream_id);
+            dispatch_capacity_change();
+            return {};
+        }
+
+        case QuicPeerStreamResult::Action::Accept: {
+            if (!created.stream) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            if (created.stream->attached_to_connection() || created.stream->stream_id_assigned()) {
+                return std::unexpected(common::IoErr::Invalid);
+            }
+            FIBER_ASSERT(streams_.size() == expected_size);
+            FIBER_ASSERT(streams_.bucket_count() == expected_buckets);
+            (void) expected_size;
+            (void) expected_buckets;
+
+            const std::size_t stream_buffer_limit =
+                    static_cast<std::size_t>(local_transport_.initial_max_stream_data_bidi_local);
+            QuicStreamRecvQueue::Options recv_options{
+                    .buffer_limit = stream_buffer_limit,
+                    .low_water = stream_recv_low_water_,
+                    .max_stream_data = stream_buffer_limit,
+                    .storage_budget = &recv_storage_budget_,
+            };
+            QuicStream *stream = created.stream.get();
+            stream->assign_conn_ctx(*this, stream_id, recv_options, /*local_initiated=*/false);
+            streams_.commit_insert_slot(*slot, std::move(created.stream));
+
+            PeerStreamLimitWindow &window = peer_stream_window(stream_type(stream_id));
+            window.opened_count = std::max(window.opened_count, stream_sequence(stream_id) + 1);
+            dispatch_capacity_change();
+            return {};
+        }
     }
-    dispatch_capacity_change();
-    return {};
+    return std::unexpected(common::IoErr::Invalid);
 }
 
 common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::uint64_t stream_id) noexcept {
@@ -2267,7 +2301,7 @@ common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::ui
     if (!can_accept_peer_stream(stream_id)) {
         return std::unexpected(common::IoErr::Busy);
     }
-    if (ops_.create_stream == nullptr) {
+    if (ops_.create_peer_stream == nullptr) {
         return std::unexpected(common::IoErr::NotSupported);
     }
 
@@ -2277,10 +2311,9 @@ common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::ui
 
     // RFC 9000 §2.1 / §4.6: a stream ID used out of order opens all
     // lower-numbered streams of that type. Create each intermediate stream in
-    // ascending order, advancing opened_count per attached stream so a
+    // ascending order, advancing opened_count per attached/rejected stream so a
     // mid-loop failure (e.g. OOM or a connection close inside
-    // on_peer_stream_attached) never leaks uncreated stream IDs into
-    // opened_count.
+    // create_peer_stream) never leaks uncreated stream IDs into opened_count.
     const std::uint64_t target_seq = stream_sequence(stream_id);
     const std::uint64_t type_bits = stream_id & 3ULL;
     const std::uint64_t lower = from_seq < target_seq ? from_seq : target_seq;
@@ -2299,10 +2332,8 @@ common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::ui
         }
     }
 
-    // Look the target up again rather than keeping the attached pointer: the
-    // application may reject a stream inside on_peer_stream_attached (close()
-    // retires a stream with nothing to send, and the table's lease was its
-    // last reference). nullptr: the stream is already gone.
+    // Look the target up again: the application may have rejected it via
+    // QuicPeerStreamResult::reject(). nullptr means the stream is already gone.
     return streams_.find(stream_id);
 }
 
@@ -2388,6 +2419,7 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
         }
     }
 
+    QuicStream::Lease pin = stream->lease();
     auto received = stream->on_stream_data_recv(std::move(data), frame.offset, frame.fin);
     if (!received) {
         return std::unexpected(received.error());
@@ -2395,6 +2427,8 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
     commit_recv_data_delta(*received);
     if (stream->recv_queue_.stop_sending() || stream->recv_queue_.reset_received()) {
         stream->sync_conn_recv_data_consumed(stream->recv_queue_.received_end_offset());
+    } else {
+        stream->notify_readable();
     }
     try_release_stream(*stream);
     return {};
@@ -2454,12 +2488,14 @@ common::IoResult<void> QuicConnection::recv_reset_stream_frame(const QuicResetSt
         return std::unexpected(common::IoErr::Invalid);
     }
 
+    QuicStream::Lease pin = stream->lease();
     auto reset = stream->on_remote_reset(frame.error_code, frame.final_size);
     if (!reset) {
         return std::unexpected(reset.error());
     }
     commit_recv_data_delta(*reset);
     stream->sync_conn_recv_data_consumed(stream->recv_queue_.received_end_offset());
+    stream->notify_readable(common::IoErr::ConnReset);
     try_release_stream(*stream);
     return {};
 }
@@ -3307,14 +3343,18 @@ common::IoResult<void> QuicConnection::apply_peer_transport_params(const QuicTra
             }
         }
     }
-    peer_max_data_ = params.initial_max_data;
     max_local_bidi_streams_ = params.initial_max_streams_bidi;
     max_local_uni_streams_ = params.initial_max_streams_uni;
     local_bidi_streams_blocked_ = {};
     local_uni_streams_blocked_ = {};
     streams_.for_each([this](QuicStream &stream) noexcept {
-        stream.on_max_stream_data(initial_stream_send_limit(stream.stream_id()));
+        const bool was_writable = stream.write_ready();
+        stream.update_max_stream_data(initial_stream_send_limit(stream.stream_id()));
+        if (!was_writable && stream.has_write_callback()) {
+            wait_for_peer_data(stream);
+        }
     });
+    peer_max_data_ = params.initial_max_data;
     notify_peer_data_waiters();
     dispatch_capacity_change();
     const std::chrono::milliseconds peer_idle_timeout(params.max_idle_timeout);
@@ -4183,6 +4223,8 @@ common::IoResult<void> QuicConnection::on_stream_send_acked(std::uint64_t stream
     if (stream == nullptr) {
         return {};
     }
+    QuicStream::Lease pin = stream->lease();
+    const bool was_writable = stream->write_ready();
     auto acked = stream->mark_send_acked(offset, length, fin);
     if (!acked) {
         return std::unexpected(acked.error());
@@ -4194,6 +4236,9 @@ common::IoResult<void> QuicConnection::on_stream_send_acked(std::uint64_t stream
     auto queued = queue_stream_frame(*stream);
     if (!queued) {
         return std::unexpected(queued.error());
+    }
+    if (!was_writable) {
+        stream->notify_writable();
     }
     try_release_stream(*stream);
     return {};

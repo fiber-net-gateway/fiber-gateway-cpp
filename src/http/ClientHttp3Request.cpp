@@ -9,6 +9,7 @@
 #include <new>
 #include <utility>
 
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/HttpHeaderHash.h>
@@ -244,8 +245,16 @@ async::Task<common::IoResult<void>> ClientHttp3Request::write_frame(mem::IoBufCh
                                                                     std::chrono::milliseconds timeout) noexcept {
     const TimePoint deadline = deadline_after(timeout);
     while (frame.readable_bytes() != 0 || frame.complete()) {
-        auto written = co_await stream_.write(frame, remaining_timeout(deadline));
+        auto written = stream_.try_write(frame);
         if (!written) {
+            if (written.error() == common::IoErr::WouldBlock) {
+                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+                if (!ready) {
+                    handle_write_error(ready.error());
+                    co_return std::unexpected(ready.error());
+                }
+                continue;
+            }
             handle_write_error(written.error());
             co_return std::unexpected(written.error());
         }
@@ -469,7 +478,7 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(mem::Io
         if (!end_stream) {
             co_return 0;
         }
-        auto written = co_await stream_.write(nullptr, 0, true, remaining_timeout(deadline));
+        auto written = stream_.try_write(nullptr, 0, true);
         if (!written) {
             handle_write_error(written.error());
             co_return std::unexpected(written.error());
@@ -539,7 +548,7 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufC
             if (!end_stream) {
                 co_return 0;
             }
-            auto written = co_await stream_.write(nullptr, 0, true, remaining_timeout(deadline));
+            auto written = stream_.try_write(nullptr, 0, true);
             if (!written) {
                 handle_write_error(written.error());
                 co_return std::unexpected(written.error());
@@ -557,13 +566,27 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufC
         request_data_frame_end_ = end_stream;
     }
 
-    auto written = co_await stream_.write(chunk, remaining_timeout(deadline));
-    if (!written || *written == 0) {
-        const common::IoErr error = written ? common::IoErr::WouldBlock : written.error();
-        handle_write_error(error);
-        co_return std::unexpected(error);
+    std::size_t accepted = 0;
+    for (;;) {
+        auto written = stream_.try_write(chunk);
+        if (written) {
+            accepted = *written;
+            break;
+        }
+        if (written.error() != common::IoErr::WouldBlock) {
+            handle_write_error(written.error());
+            co_return std::unexpected(written.error());
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
     }
-    const std::size_t accepted = *written;
+    if (accepted == 0) {
+        handle_write_error(common::IoErr::WouldBlock);
+        co_return std::unexpected(common::IoErr::WouldBlock);
+    }
     if (accepted == body_len && end_stream) {
         chunk.clear_complete();
     }
@@ -622,7 +645,7 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::
             if (!end_stream) {
                 co_return 0;
             }
-            auto written = co_await stream_.write(nullptr, 0, true, remaining_timeout(deadline));
+            auto written = stream_.try_write(nullptr, 0, true);
             if (!written) {
                 handle_write_error(written.error());
                 co_return std::unexpected(written.error());
@@ -639,14 +662,29 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::
         request_data_frame_end_ = end_stream;
     }
 
-    auto written = co_await stream_.write(buf, len, end_stream, remaining_timeout(deadline));
-    if (!written || *written == 0) {
-        const common::IoErr error = written ? common::IoErr::WouldBlock : written.error();
-        handle_write_error(error);
-        co_return std::unexpected(error);
+    std::size_t accepted = 0;
+    for (;;) {
+        auto written = stream_.try_write(buf, len, end_stream);
+        if (written) {
+            accepted = *written;
+            break;
+        }
+        if (written.error() != common::IoErr::WouldBlock) {
+            handle_write_error(written.error());
+            co_return std::unexpected(written.error());
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
     }
-    request_data_frame_remaining_ -= *written;
-    request_body_sent_ += *written;
+    if (accepted == 0) {
+        handle_write_error(common::IoErr::WouldBlock);
+        co_return std::unexpected(common::IoErr::WouldBlock);
+    }
+    request_data_frame_remaining_ -= accepted;
+    request_body_sent_ += accepted;
     if (request_data_frame_remaining_ == 0) {
         request_data_frame_active_ = false;
         request_data_frame_end_ = false;
@@ -654,7 +692,7 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::
             request_finished_ = true;
         }
     }
-    co_return *written;
+    co_return accepted;
 }
 
 async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const HttpHeaders &headers,
@@ -749,12 +787,22 @@ async::Task<common::IoResult<void>> ClientHttp3Request::read_more_input(std::chr
     if (inbound_buf_.complete()) {
         co_return common::IoResult<void>{};
     }
-    auto read = co_await stream_.read(kHttp3ReadChunkSize, inbound_buf_, timeout);
-    if (!read) {
-        handle_io_error(read.error());
-        co_return std::unexpected(read.error());
+    const TimePoint deadline = deadline_after(timeout);
+    for (;;) {
+        auto read = stream_.try_read(kHttp3ReadChunkSize, inbound_buf_);
+        if (read || read.error() != common::IoErr::WouldBlock) {
+            if (!read) {
+                handle_io_error(read.error());
+                co_return std::unexpected(read.error());
+            }
+            co_return common::IoResult<void>{};
+        }
+        auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_io_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
     }
-    co_return common::IoResult<void>{};
 }
 
 async::Task<common::IoResult<void>> ClientHttp3Request::skip_frame_payload(std::uint64_t payload_length,

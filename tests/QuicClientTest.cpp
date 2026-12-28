@@ -36,8 +36,10 @@ void destroy_connection(void * /*unused*/, fiber::quic::QuicConnection &connecti
 
 void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+fiber::quic::QuicPeerStreamResult create_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(
+            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream)));
 }
 
 fiber::quic::QuicConnection::Lease
@@ -46,7 +48,7 @@ create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
     fiber::quic::QuicConnection::Options owned = options;
     owned.on_destroy = destroy_connection;
     owned.owner = owner;
-    owned.ops.create_stream = create_stream;
+    owned.ops.create_peer_stream = create_stream;
     return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
 }
 
@@ -76,7 +78,7 @@ make_client_options(fiber::quic::QuicUdpEndpoint &endpoint, const fiber::net::So
     options.local_connection_id = identity->local_connection_id;
     options.max_local_bidirectional_streams = 0;
     options.max_local_unidirectional_streams = 0;
-    options.ops.create_stream = create_stream;
+    options.ops.create_peer_stream = create_stream;
     return options;
 }
 

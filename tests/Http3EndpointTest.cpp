@@ -1727,7 +1727,7 @@ DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fi
             auto hold_stream = (*attached)->lease();
             // Send a truncated HEADERS frame header (type=0x01, length=32) with no FIN.
             constexpr std::uint8_t kPartialHeaders[] = {0x01, 0x20, 0x00};
-            auto written = co_await hold_stream->write(kPartialHeaders, sizeof(kPartialHeaders), false, 2s);
+            auto written = hold_stream->try_write(kPartialHeaders, sizeof(kPartialHeaders), false);
             if (!written) {
                 result = written.error();
             }

@@ -1,10 +1,9 @@
 #ifndef FIBER_QUIC_QUIC_STREAM_H
 #define FIBER_QUIC_QUIC_STREAM_H
 
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
 
-#include "../async/Task.h"
 #include "../common/IntrusiveList.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
@@ -48,6 +47,7 @@ inline constexpr std::uint64_t kQuicUnassignedStreamId = UINT64_MAX;
 class QuicStream : public common::NonCopyable, public common::NonMovable {
 public:
     using DestroyCallback = void (*)(void *owner, QuicStream &stream) noexcept;
+    using ReadyCallback = void (*)(void *ctx, common::IoErr err) noexcept;
     using SendAbortedCallback = void (*)(void *ctx) noexcept;
 
     class Lease {
@@ -137,24 +137,38 @@ public:
     [[nodiscard]] QuicStreamEarlyDataMode early_data_mode() const noexcept { return early_data_mode_; }
     [[nodiscard]] bool created_during_early_data() const noexcept { return created_during_early_data_; }
 
+    [[nodiscard]] bool read_ready() const noexcept;
+    [[nodiscard]] bool write_ready() const noexcept;
+    [[nodiscard]] std::size_t write_available() const noexcept;
+    [[nodiscard]] common::IoErr terminal_read_error() const noexcept;
+    [[nodiscard]] common::IoErr terminal_write_error() const noexcept;
+
     [[nodiscard]] common::IoResult<std::size_t> try_read(std::size_t max_bytes, mem::IoBufChain &out) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    read(std::size_t max_bytes, mem::IoBufChain &out,
-         std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const void *buf, std::size_t len, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const mem::IoBuf &buf, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBuf &&buf, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBufChain &chain) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(const void *buf, std::size_t len, bool fin = false,
-          std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(mem::IoBuf buf, bool fin = false,
-          std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(mem::IoBufChain &chain, std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
     [[nodiscard]] common::IoResult<void> stop_read(std::uint64_t error_code = 0) noexcept;
     [[nodiscard]] common::IoResult<void> reset(std::uint64_t error_code = 0) noexcept;
+
+    // Persistent readiness callbacks, never invoked inline by the setters.
+    // Callbacks may be pre-registered before the stream attaches; on an
+    // attached stream callers advance ready directions with try_read/try_write
+    // first (or check read_ready/write_ready). Terminal outcomes (err != None)
+    // auto-clear the slot before invoking the callback (at-most-once).
+    common::IoErr set_read_callback(ReadyCallback callback, void *ctx) noexcept;
+    common::IoErr clear_read_callback(ReadyCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_read_callback() const noexcept { return read_callback_ != nullptr; }
+    void reset_read_callback() noexcept {
+        read_callback_ = nullptr;
+        read_callback_ctx_ = nullptr;
+    }
+
+    common::IoErr set_write_callback(ReadyCallback callback, void *ctx) noexcept;
+    common::IoErr clear_write_callback(ReadyCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_write_callback() const noexcept { return write_callback_ != nullptr; }
+    void reset_write_callback() noexcept;
+
     // Runs inline, including while the connection is closing all streams.
     // Observe or defer work; do not destroy or mutate the connection/stream.
     common::IoErr set_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept;
@@ -178,8 +192,6 @@ public:
     [[nodiscard]] static bool is_unidirectional_stream_id(std::uint64_t stream_id) noexcept;
 
 private:
-    class WriteAwaiter;
-
     void assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
                          bool local_initiated,
                          QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
@@ -189,6 +201,7 @@ private:
     [[nodiscard]] common::IoResult<std::uint64_t> on_remote_reset(std::uint64_t error_code,
                                                                   std::uint64_t final_size) noexcept;
     [[nodiscard]] common::IoResult<void> on_remote_stop_sending(std::uint64_t error_code) noexcept;
+    void update_max_stream_data(std::uint64_t limit) noexcept;
     void on_max_stream_data(std::uint64_t limit) noexcept;
     [[nodiscard]] bool has_send_work() const noexcept;
     [[nodiscard]] common::IoResult<QuicStreamFrameEncodeStatus>
@@ -200,14 +213,15 @@ private:
     void retain() noexcept;
     void release() noexcept;
     [[nodiscard]] std::uint64_t stream_data_available() const noexcept;
-    [[nodiscard]] std::size_t write_available() const noexcept;
     [[nodiscard]] bool blocked_by_connection_window() const noexcept;
     void maybe_report_write_flow_blocked() noexcept;
     [[nodiscard]] bool should_retransmit_stream_data_blocked(std::uint64_t limit) const noexcept;
-    [[nodiscard]] common::IoErr terminal_write_error() const noexcept;
     void mark_send_aborted() noexcept;
-    void notify_write_waiter(common::IoErr result = common::IoErr::None) noexcept;
-    void cancel_write_waiter(WriteAwaiter *awaiter) noexcept;
+    void notify_readable(common::IoErr err = common::IoErr::None) noexcept;
+    void notify_writable(common::IoErr err = common::IoErr::None) noexcept;
+    void sync_peer_data_wait() noexcept;
+    void unlink_peer_data_wait() noexcept;
+    [[nodiscard]] static QuicStream *from_peer_data_wait_link(common::IntrusiveListHook *hook) noexcept;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     void sync_recv_state_from_queue() noexcept;
     void transition_qlog_send_state(std::uint8_t next_state) noexcept;
@@ -221,8 +235,12 @@ private:
     QuicStreamSendQueue send_queue_;
     std::uint64_t max_stream_data_ = 0;
     std::uint64_t conn_recv_consumed_offset_ = 0;
-    WriteAwaiter *write_waiter_ = nullptr;
     std::uint64_t last_stream_data_blocked_limit_ = 0;
+    ReadyCallback read_callback_ = nullptr;
+    void *read_callback_ctx_ = nullptr;
+    ReadyCallback write_callback_ = nullptr;
+    void *write_callback_ctx_ = nullptr;
+    common::IntrusiveListHook peer_data_wait_link_{};
     SendAbortedCallback send_aborted_callback_ = nullptr;
     void *send_aborted_callback_ctx_ = nullptr;
     void *destroy_owner_ = nullptr;

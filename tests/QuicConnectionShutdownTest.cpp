@@ -33,16 +33,17 @@ struct ShutdownCallbackState {};
 
 void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*owner*/, std::uint64_t /*stream_id*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_test_stream));
+fiber::quic::QuicPeerStreamResult create_stream(void * /*owner*/, std::uint64_t /*stream_id*/,
+                                                fiber::quic::QuicConnection & /*conn*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
+            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
 }
 
 fiber::quic::QuicConnection::Options established_server_options(ShutdownCallbackState &state) noexcept {
     fiber::quic::QuicConnection::Options options{};
     options.role = fiber::quic::QuicConnectionRole::Server;
     options.owner = &state;
-    options.ops.create_stream = create_stream;
+    options.ops.create_peer_stream = create_stream;
     // Don't let idle timeout interfere with graceful tests by default.
     options.transport.max_idle_timeout = std::chrono::seconds(60);
     // Default to the shared non-running test loop; callers that drive

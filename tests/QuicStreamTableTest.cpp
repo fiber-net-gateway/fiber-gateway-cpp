@@ -214,9 +214,9 @@ TEST(QuicStreamTableTest, ClearEmptiesTableBeforeDestroyCallbackRuns) {
 }
 
 TEST(QuicStreamTest, CompactLayoutSizes) {
-    static_assert(sizeof(fiber::quic::QuicStreamRecvQueue) == 144);
+    static_assert(sizeof(fiber::quic::QuicStreamRecvQueue) == 136);
     static_assert(sizeof(fiber::quic::QuicStreamSendQueue) == 80);
-    static_assert(sizeof(fiber::quic::QuicStream) == 320);
+    static_assert(sizeof(fiber::quic::QuicStream) == 352);
 }
 
 TEST(QuicStreamTableTest, ShrinksWithHysteresisAndKeepsRemainingStreamsReachable) {

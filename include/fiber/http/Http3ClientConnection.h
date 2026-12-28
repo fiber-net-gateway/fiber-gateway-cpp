@@ -158,8 +158,8 @@ private:
                                                                          common::IoErr &identity_error) noexcept;
     [[nodiscard]] static quic::QuicConnection::Options own_quic_options(const quic::QuicConnection::Options &base,
                                                                         Http3ClientConnection *owner) noexcept;
-    static quic::QuicStream::Lease create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept;
-    static void on_peer_stream_attached(void * /*owner*/, quic::QuicStream & /*stream*/) noexcept;
+    static quic::QuicPeerStreamResult create_peer_stream(void * /*owner*/, std::uint64_t /*stream_id*/,
+                                                         quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_state_change(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_capacity_change(void * /*owner*/, quic::QuicConnection & /*unused*/) noexcept;
     static bool on_new_tls_session(void * /*owner*/, quic::QuicConnection & /*quic*/,

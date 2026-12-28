@@ -481,6 +481,33 @@ enum class QuicLossTimerMode : std::uint8_t {
     Pto,
 };
 
+struct QuicPeerStreamResult {
+    enum class Action : std::uint8_t {
+        Accept,
+        Reject,
+        FailNoMem,
+    };
+
+    QuicStream::Lease stream{};
+    std::uint64_t error_code = 0;
+    Action action = Action::FailNoMem;
+
+    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream::Lease stream) noexcept {
+        if (!stream) {
+            return fail_no_mem();
+        }
+        return {.stream = std::move(stream), .error_code = 0, .action = Action::Accept};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult reject(std::uint64_t error_code) noexcept {
+        return {.stream = {}, .error_code = error_code, .action = Action::Reject};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult fail_no_mem() noexcept {
+        return {.stream = {}, .error_code = 0, .action = Action::FailNoMem};
+    }
+};
+
 // Loop-affine connection state: once constructed, all state transitions and
 // timer heap operations run on the hosting endpoint's loop.
 class QuicConnection : public common::NonCopyable, public common::NonMovable {
@@ -534,8 +561,13 @@ public:
     // the owner or the connection, nor drive a nested event loop. State hooks
     // may close or shut down; nested state notifications fold into another pass.
     struct Ops {
-        QuicStream::Lease (*create_stream)(void *owner, std::uint64_t stream_id) noexcept = nullptr;
-        void (*on_peer_stream_attached)(void *owner, QuicStream &stream) noexcept = nullptr;
+        // Runs inside the packet frame loop before the peer stream is attached.
+        // May construct and pre-register callbacks on the returned stream, return
+        // Reject(error_code) to reject without allocating a stream, or close the
+        // connection. Must not synchronously attach or retire streams on
+        // `connection`.
+        QuicPeerStreamResult (*create_peer_stream)(void *owner, std::uint64_t stream_id,
+                                                   QuicConnection &connection) noexcept = nullptr;
         void (*on_early_data_rejected)(void *owner) noexcept = nullptr;
         // state() moved and its stream/frame/timer bookkeeping is complete.
         // Read the new state from the connection. Endpoint detachment, which
@@ -845,7 +877,7 @@ public:
     try_attach_local_stream(QuicStream::Lease &&stream, QuicStreamType type,
                             QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     // nullptr value: the application rejected the stream inside
-    // on_peer_stream_attached and it is already retired (treat it as gone).
+    // create_peer_stream and it is already retired (treat it as gone).
     [[nodiscard]] common::IoResult<QuicStream *> get_or_create_peer_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] common::IoResult<void> recv_stream_frame(const QuicStreamFrame &frame, mem::IoBuf data) noexcept;
     [[nodiscard]] common::IoResult<void> recv_reset_stream_frame(const QuicResetStreamFrame &frame) noexcept;
@@ -1165,12 +1197,12 @@ private:
     attach_stream(QuicStream::Lease &&lease, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
                   bool local_initiated,
                   QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
-    // Invoke the app's create_stream callback, attach the stream to this
-    // connection, insert it into the stream table, then notify the app. Used for
-    // the target peer stream AND every implicitly-opened intermediate peer
-    // stream (RFC 9000 §2.1). Precondition: create_stream is set and stream_id
-    // is a peer stream within the advertised limit. Hands no pointer back: the
-    // notification may retire (and destroy) the stream before this returns.
+    // Reserve a stream-table slot, invoke the app's create_peer_stream callback,
+    // and either attach the returned stream infallibly or reject it without
+    // allocating one. Used for the target peer stream AND every
+    // implicitly-opened intermediate peer stream (RFC 9000 §2.1). Precondition:
+    // create_peer_stream is set and stream_id is a peer stream within the
+    // advertised limit.
     [[nodiscard]] common::IoResult<void> create_peer_stream(std::uint64_t stream_id) noexcept;
     void on_peer_stream_retired(std::uint64_t stream_id) noexcept;
     void maybe_extend_peer_stream_limit(QuicStreamType type) noexcept;
@@ -1248,8 +1280,8 @@ private:
     [[nodiscard]] bool has_pacing_exempt_send_work() const noexcept;
     [[nodiscard]] bool reserve_peer_data(std::uint64_t bytes) noexcept;
     [[nodiscard]] std::uint64_t initial_stream_send_limit(std::uint64_t stream_id) const noexcept;
-    void wait_for_peer_data(QuicStream::WriteAwaiter &awaiter) noexcept;
-    void cancel_peer_data_wait(QuicStream::WriteAwaiter &awaiter) noexcept;
+    void wait_for_peer_data(QuicStream &stream) noexcept;
+    void cancel_peer_data_wait(QuicStream &stream) noexcept;
     void notify_peer_data_waiters(common::IoErr result = common::IoErr::None) noexcept;
     void reset_after_retry() noexcept;
     [[nodiscard]] common::IoResult<void> start_preferred_path_validation() noexcept;
@@ -1341,9 +1373,7 @@ private:
     std::uint64_t last_data_blocked_limit_ = 0;
     QuicHandshakeGate handshake_gate_{*this};
     // Connection-window send waiters, as a hook ring anchored here. The queued
-    // nodes are QuicStream::WriteAwaiter hooks; IntrusiveList<T, Offset> cannot
-    // be named in this header because WriteAwaiter is defined in QuicStream.cpp,
-    // so the ring is driven with IntrusiveListHook primitives instead.
+    // nodes are QuicStream::peer_data_wait_link_ hooks.
     common::IntrusiveListHook peer_data_wait_anchor_{};
     // close_info_ is interpreted by state_: in GracefulClosing it is the staged
     // final close, in Closing it is the sent CONNECTION_CLOSE, and in Draining it
@@ -1392,7 +1422,6 @@ private:
     bool capacity_dispatch_again_ = false;
 
     friend class QuicStream;
-    friend class QuicStream::WriteAwaiter;
     friend class QuicUdpEndpoint;
 };
 

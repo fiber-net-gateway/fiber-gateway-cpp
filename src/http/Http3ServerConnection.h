@@ -1,5 +1,6 @@
 #ifndef FIBER_HTTP_HTTP3_SERVER_CONNECTION_H
 #define FIBER_HTTP_HTTP3_SERVER_CONNECTION_H
+#include <fiber/async/Spawn.h>
 #include <fiber/http/Http3ControlStreams.h>
 #include <fiber/http/Http3ServerOptions.h>
 #include <fiber/http/HttpExchange.h>
@@ -63,8 +64,8 @@ private:
                                                            Http3ServerConnection * /*owner*/) noexcept;
     static Http3Settings make_settings(const Http3ServerOptions & /*options*/) noexcept;
     static const Http3ControlStreams::Ops &control_ops() noexcept;
-    static quic::QuicStream::Lease create_peer_stream(void * /*owner*/, std::uint64_t /*id*/) noexcept;
-    static void on_peer_stream_attached(void * /*owner*/, quic::QuicStream & /*stream*/) noexcept;
+    static quic::QuicPeerStreamResult create_peer_stream(void * /*owner*/, std::uint64_t /*id*/,
+                                                         quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_state_change(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_capacity_change(void * /*owner*/, quic::QuicConnection & /*unused*/) noexcept;
     static void destroy_connection(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;

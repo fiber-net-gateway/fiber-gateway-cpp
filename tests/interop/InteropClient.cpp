@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -123,8 +124,10 @@ struct SessionStore {
 
 void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+fiber::quic::QuicPeerStreamResult create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                     fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(
+            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream)));
 }
 
 // ---- shared plumbing -------------------------------------------------------
@@ -254,9 +257,19 @@ void on_capacity_change(void *owner, fiber::quic::QuicConnection & /*unused*/) n
 fiber::async::Task<bool> drain_response(fiber::quic::QuicStream &stream, std::FILE *file) noexcept {
     for (;;) {
         fiber::mem::IoBufChain chunk;
-        const auto read = co_await stream.read(kReadChunkBytes, chunk, kStreamIoTimeout);
-        if (!read) {
-            co_return false;
+        const auto deadline = fiber::async::detail::ready_deadline_from_timeout(kStreamIoTimeout);
+        for (;;) {
+            const auto read = stream.try_read(kReadChunkBytes, chunk);
+            if (read) {
+                break;
+            }
+            if (read.error() != fiber::common::IoErr::WouldBlock) {
+                co_return false;
+            }
+            const auto ready = co_await fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+            if (!ready) {
+                co_return false;
+            }
         }
         if (!write_chain(file, chunk)) {
             co_return false;
@@ -304,15 +317,25 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const in
         co_return false;
     }
 
-    // QuicStream::write returns after the first payload batch; the fin goes
+    // QuicStream::try_write returns after the first payload batch; the fin goes
     // out with the final one. The request line is ~30 bytes against a 16 MiB
     // stream window, so the retry loop is formality, not hot path.
     const std::string request = "GET " + target.path + "\r\n";
     const auto *data = reinterpret_cast<const std::uint8_t *>(request.data());
     std::size_t remaining = request.size();
+    const auto write_deadline = fiber::async::detail::ready_deadline_from_timeout(kStreamIoTimeout);
     while (remaining > 0) {
-        const auto written = co_await stream.write(data, remaining, true, kStreamIoTimeout);
+        const auto written = stream.try_write(data, remaining, true);
         if (!written) {
+            if (written.error() == fiber::common::IoErr::WouldBlock) {
+                const auto ready =
+                        co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, write_deadline);
+                if (!ready) {
+                    error = "request write failed for " + target.url;
+                    co_return false;
+                }
+                continue;
+            }
             error = "request write failed for " + target.url;
             co_return false;
         }
@@ -430,7 +453,7 @@ struct HqClientContext {
     options.recv_flow.stream_buffer_limit = kStreamBufferLimit;
     options.max_local_bidirectional_streams = kMaxLocalStreams;
     options.max_local_unidirectional_streams = kMaxLocalStreams;
-    options.ops.create_stream = create_stream;
+    options.ops.create_peer_stream = create_peer_stream;
     options.ops.on_new_tls_session = on_new_tls_session;
     options.ops.on_new_token = on_new_token;
     options.ops.on_early_data_rejected = on_early_data_rejected;

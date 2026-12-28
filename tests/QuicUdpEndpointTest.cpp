@@ -298,9 +298,10 @@ fiber::net::SocketAddress loopback(std::uint16_t port) { return {fiber::net::IpA
 
 void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease make_test_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_test_stream));
+fiber::quic::QuicPeerStreamResult make_test_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                   fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
+            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
 }
 
 void destroy_heap_connection(void * /*unused*/, fiber::quic::QuicConnection &connection) noexcept {
@@ -1173,7 +1174,7 @@ DetachedTask shutdown_with_lease_held(fiber::quic::QuicUdpEndpoint *endpoint, fi
 
 DetachedTask write_stream_once(fiber::quic::QuicStream::Lease stream,
                                std::promise<fiber::common::IoResult<std::size_t>> *done_promise) {
-    done_promise->set_value(co_await stream->write(iobuf_of("!")));
+    done_promise->set_value(co_await fiber::test::quic_stream_write(*stream, iobuf_of("!")));
 }
 
 DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *endpoint,
@@ -1192,7 +1193,7 @@ DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *e
     }
 
     fiber::quic::QuicConnection::Ops ops{};
-    ops.create_stream = make_test_stream;
+    ops.create_peer_stream = make_test_stream;
     auto ops_set = connection->set_app_ops(nullptr, ops);
     if (!ops_set) {
         fail(ops_set.error());
@@ -1909,7 +1910,7 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     server_options.remote_addr = client.local_addr();
     server_options.local_connection_id = server_cid;
     server_options.remote_connection_id = client_cid;
-    server_options.ops.create_stream = make_test_stream;
+    server_options.ops.create_peer_stream = make_test_stream;
     fiber::quic::QuicConnection server(peer_host.get(), server_options);
     auto *path = server.active_path();
     if (path == nullptr) {
@@ -2034,7 +2035,7 @@ void run_application_stream_packet_test(F &&body) {
         options.role = fiber::quic::QuicConnectionRole::Server;
         options.local_addr = host.get().local_addr();
         options.remote_addr = client.local_addr();
-        options.ops.create_stream = make_test_stream;
+        options.ops.create_peer_stream = make_test_stream;
         fiber::quic::QuicConnection server(host.get(), options);
         fiber::quic::QuicConnection::Options peer_options{};
         peer_options.role = fiber::quic::QuicConnectionRole::Client;
@@ -2219,7 +2220,7 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(preface.error()));
         co_return;
     }
-    auto started = co_await (*attached)->write(*preface);
+    auto started = co_await fiber::test::quic_stream_write(**attached, *preface);
     if (!started) {
         done_promise->set_value(std::unexpected(started.error()));
         co_return;

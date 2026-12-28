@@ -53,8 +53,7 @@ quic::QuicConnection::Options Http3ServerConnection::make_quic_options(const qui
     options.destroy_owner = owner;
     options.on_destroy = &destroy_connection;
     options.owner = owner;
-    options.ops = {.create_stream = &create_peer_stream,
-                   .on_peer_stream_attached = &on_peer_stream_attached,
+    options.ops = {.create_peer_stream = &create_peer_stream,
                    .on_state_change = &on_quic_state_change,
                    .on_capacity_change = &on_quic_capacity_change};
     return options;
@@ -102,33 +101,29 @@ Http3ErrorCode Http3ServerConnection::on_peer_control_event(const Http3ControlSt
             return Http3ErrorCode::NoError;
     }
 }
-quic::QuicStream::Lease Http3ServerConnection::create_peer_stream(void *owner, std::uint64_t id) noexcept {
+quic::QuicPeerStreamResult Http3ServerConnection::create_peer_stream(void *owner, std::uint64_t id,
+                                                                     quic::QuicConnection & /*quic*/) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);
-    if (quic::QuicStream::is_bidirectional_stream_id(id) && !self.closing()) {
-        if (self.handler_owner_) {
-            return ServerHttp3Request::create(id, self, self.options_, self.handler_owner_);
-        }
-        return ServerHttp3Request::create(id, self, self.options_, *self.handler_);
-    }
-    return Http3ControlStreams::create_stream();
-}
-void Http3ServerConnection::on_peer_stream_attached(void *owner, quic::QuicStream &stream) noexcept {
-    auto &self = *static_cast<Http3ServerConnection *>(owner);
-    if (!stream.bidirectional()) {
-        self.control_.accept_peer_stream(stream);
-        return;
+    if (!quic::QuicStream::is_bidirectional_stream_id(id)) {
+        return self.control_.create_peer_stream(id);
     }
     if (self.closing()) {
-        stream.close(static_cast<std::uint64_t>(Http3ErrorCode::RequestRejected));
-        return;
+        return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::RequestRejected));
     }
-    auto *request = ServerHttp3Request::from_stream(stream);
+    quic::QuicStream::Lease lease = self.handler_owner_
+                                            ? ServerHttp3Request::create(id, self, self.options_, self.handler_owner_)
+                                            : ServerHttp3Request::create(id, self, self.options_, *self.handler_);
+    if (!lease) {
+        return quic::QuicPeerStreamResult::fail_no_mem();
+    }
+    auto *request = ServerHttp3Request::from_stream(*lease);
     FIBER_ASSERT(request != nullptr);
-    self.next_rejected_request_id_ = std::max(self.next_rejected_request_id_, stream.stream_id() + 4);
+    self.next_rejected_request_id_ = std::max(self.next_rejected_request_id_, id + 4);
     self.server_request_group_.add();
     ++self.live_server_requests_;
     self.update_idle_timer();
     request->start_read_loop(self.quic_.loop(), self);
+    return quic::QuicPeerStreamResult::accept(std::move(lease));
 }
 void Http3ServerConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);
@@ -224,7 +219,6 @@ void Http3ServerConnection::close(Http3ErrorCode error) noexcept {
 }
 async::Task<void> Http3ServerConnection::join_protocol_tasks() noexcept {
     co_await start_tasks_.join();
-    co_await control_.join_readers();
     co_await drain_tasks_.join();
     state_ = Http3ConnectionState::Closed;
 }
