@@ -721,10 +721,15 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
             space.crypto_sent += data.size();
             return true;
         }
+        // This callback runs re-entrantly inside the TLS engine (feed_quic /
+        // constructor), so allocation failures must not call connection_.close()
+        // here — close() destroys the active engine synchronously via
+        // release_on_close(). Returning false fails the engine with
+        // internal_error so drive_handshake() / init_client() closes after the
+        // engine unwinds.
         if (existing <= kMaxCoalescedCryptoFrameBytes && data.size() <= kMaxCoalescedCryptoFrameBytes - existing) {
             mem::IoBuf merged = mem::IoBuf::allocate(existing + data.size());
             if (!merged) {
-                connection_.close(QuicErrorCode::InternalError);
                 return false;
             }
             std::memcpy(merged.writable_data(), tail->data.readable_data(), existing);
@@ -738,7 +743,6 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
     }
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
-        connection_.close(QuicErrorCode::InternalError);
         return false;
     }
     frame->type = QuicFrameType::Crypto;
@@ -746,7 +750,6 @@ bool QuicTlsSession::on_quic_add_data(tls::TlsQuicLevel level, std::span<const s
     auto copied = quic_output_frame_set_owned_data(*frame, data.data(), data.size());
     if (!copied) {
         space.release_frame(*frame);
-        connection_.close(QuicErrorCode::InternalError);
         return false;
     }
     space.crypto_sent += data.size();
@@ -820,8 +823,24 @@ common::IoResult<void> QuicTlsSession::provide_crypto_data(QuicEncryptionLevel l
     if (!initialized()) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    if (result_taken_) {
+    auto provide_post_handshake = [&]() noexcept -> common::IoResult<void> {
+        // RFC 9001 §4.1.3: once the handshake completes, post-handshake TLS
+        // messages are only valid at the 1-RTT Application level.
+        if (level != QuicEncryptionLevel::Application) {
+            if (data.readable_bytes() == 0) {
+                return {};
+            }
+            clear_post_handshake();
+            record_alert(static_cast<std::uint8_t>(tls::TlsAlertDesc::UnexpectedMessage));
+            if (auto alert = take_pending_alert(); alert.has_value()) {
+                connection_.close_crypto_error(*alert);
+            }
+            return std::unexpected(common::IoErr::Invalid);
+        }
         return append_post_handshake(data);
+    };
+    if (result_taken_) {
+        return provide_post_handshake();
     }
     if (handshake_failed_) {
         return std::unexpected(terminal_error_);
@@ -845,7 +864,7 @@ common::IoResult<void> QuicTlsSession::provide_crypto_data(QuicEncryptionLevel l
         if (!finished) {
             return finished;
         }
-        return append_post_handshake(data);
+        return provide_post_handshake();
     }
     HandshakeBase *hs = handshake_;
     // RFC 9001 §4.1.3: the engine consumes CRYPTO data level by level and

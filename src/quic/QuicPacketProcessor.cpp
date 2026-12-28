@@ -275,7 +275,6 @@ void discard_packet_number_space(QuicConnection &conn, QuicEncryptionLevel level
             if (!queued) {
                 return std::unexpected(queued.error());
             }
-            discard_packet_number_space(conn, QuicEncryptionLevel::Handshake);
         }
         // RFC 9001 §6.5 — advance the read secret in place for forward secrecy
         // without eagerly allocating the 592 B next-epoch AEAD context; RX
@@ -454,24 +453,14 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
         switch (frame.type) {
             case QuicFrameType::Ack:
             case QuicFrameType::AckEcn: {
-                // An earlier frame of this same packet can retire the packet's own
-                // number space: a server drops its Handshake keys the moment the
-                // client's Finished completes the handshake, and the client's
-                // retransmitted Finished carries its ACK behind the CRYPTO frame
-                // (observed with picoquic under loss). That ACK covers packets this
-                // endpoint no longer tracks, so it is stale, not a parse failure:
-                // failing the packet here skipped everything after the frame loop
-                // — the Initial space discard and the path validation — which left
-                // the server retransmitting ServerHello in Initial probes and stuck
-                // under the anti-amplification limit for the rest of the connection.
-                if (conn.find_packet_number_space(packet.level) == nullptr) {
-                    break;
-                }
                 const QuicPeerTransportState &peer = conn.peer_transport();
                 auto acked = quic_handle_ack_frame(conn, packet.level, frame, quic_time_ms(datagram.received_at),
                                                    peer.params.ack_delay_exponent, peer.params.max_ack_delay,
                                                    conn.state() == QuicConnectionState::Established);
                 if (!acked) {
+                    if (acked.error() == common::IoErr::Invalid && !conn.terminal_closing()) {
+                        conn.close(QuicErrorCode::ProtocolViolation, static_cast<std::uint64_t>(frame.type));
+                    }
                     return std::unexpected(acked.error());
                 }
                 result.processed_ack = true;
@@ -657,6 +646,15 @@ process_decoded_packet(QuicConnection &conn, const QuicReceivedDatagram &datagra
                                           qlog_frames.frames(), qlog_frames.truncated());
     }
 #endif
+    // RFC 9001 §4.9.2: a server drops its Handshake keys once the client's
+    // Finished completes the handshake. Deferring the discard until after the
+    // frame loop lets any trailing ACK or duplicate CRYPTO frame in the same
+    // Handshake packet run against the live space — preserving RTT samples,
+    // unsent-packet-number validation, and CRYPTO deduplication — while still
+    // discarding before ACK-range tracking so no Handshake ACK is scheduled.
+    if (result.handshake_confirmed && conn.role() == QuicConnectionRole::Server) {
+        discard_packet_number_space(conn, QuicEncryptionLevel::Handshake);
+    }
     const bool space_active = conn.find_packet_number_space(packet.level) != nullptr;
     if (space_active) {
         space.on_packet_received(packet.packet_number, now, result.ack_eliciting, datagram.ecn);

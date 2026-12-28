@@ -454,23 +454,59 @@ TEST(QuicTlsSessionTest, InvalidPeerTransportParamsReportsParseErrorAcrossClose)
                             std::vector<std::uint8_t> & /*tickets*/) { expect_deferred_close(client); });
 }
 
+// Encodes a client Handshake packet carrying `payload` and feeds it to `server`.
+fiber::common::IoResult<fiber::quic::QuicPacketProcessResult>
+deliver_client_handshake_packet(fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                                std::span<const std::uint8_t> payload, std::uint32_t frame_count) {
+    fiber::quic::QuicPacketEncodeSpec spec{};
+    spec.level = fiber::quic::QuicEncryptionLevel::Handshake;
+    spec.dcid = client.remote_connection_id();
+    spec.payload = payload.data();
+    spec.payload_len = payload.size();
+    spec.payload_frame_count = frame_count;
+    spec.payload_ack_eliciting = true;
+    std::array<std::uint8_t, 512> datagram{};
+    std::array<std::uint8_t, 512> encode_plaintext{};
+    auto encoded = fiber::quic::quic_encode_packet(
+            client, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()}, datagram.data(),
+            datagram.size());
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+
+    fiber::quic::QuicReceivedDatagram received{};
+    received.data = datagram.data();
+    received.len = encoded->packet_len;
+    received.peer = {fiber::net::IpAddress::loopback_v4(), 4433};
+    received.local = {fiber::net::IpAddress::loopback_v4(), 8443};
+    received.received_at = std::chrono::steady_clock::now();
+    return fiber::quic::quic_process_datagram(server, received,
+                                              static_cast<std::uint8_t>(client.remote_connection_id().size()));
+}
+
 } // namespace
 
-// A server drops its Handshake keys the moment the client's Finished completes
-// the handshake (RFC 9001 §4.9). The client's ACK of the server's Handshake
+// A server drops its Handshake keys when the client's Finished completes the
+// handshake (RFC 9001 §4.9.2). The client's ACK of the server's Handshake
 // flight rides in that same packet, and a retransmission puts the retransmitted
-// CRYPTO ahead of the ACK. By the time the server reads the ACK its number space
-// is gone: the ACK is stale, not a failure. Treating it as one abandoned the
-// rest of the packet — the Initial space discard and the path validation — so
-// the server kept retransmitting ServerHello in Initial probes and stayed under
-// the anti-amplification limit until nothing fit and it fell silent (picoquic ×
-// handshakeloss / handshakecorruption, interop runner, 30 % loss).
+// CRYPTO ahead of the ACK. Deferring the Handshake space discard until the end
+// of the packet's frame loop lets the trailing ACK run against the live space
+// (preserving RTT/validation) and lets the rest of the packet — Initial space
+// discard and path validation — run to completion (picoquic × handshakeloss /
+// handshakecorruption, interop runner, 30 % loss).
 TEST(QuicTlsSessionTest, ServerFinishesHandshakeWhenAckTrailsFinishedInSamePacket) {
     with_handshake_pair([](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
                            std::vector<std::uint8_t> & /*tickets*/) {
         using fiber::quic::QuicEncryptionLevel;
         auto flight = crypto_chain(queued_crypto(server, QuicEncryptionLevel::Handshake));
         ASSERT_NE(flight.readable_bytes(), 0U);
+        // Simulate that the server transmitted Handshake packet #0 carrying its
+        // flight, so the client's trailing ACK(largest=0) acknowledges a sent
+        // packet rather than violating RFC 9000 §13.1.
+        auto *server_hs = server.find_packet_number_space(QuicEncryptionLevel::Handshake);
+        ASSERT_NE(server_hs, nullptr);
+        server_hs->next_packet_number = 1;
+
         ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight));
         const auto finished = queued_crypto(client, QuicEncryptionLevel::Handshake);
         ASSERT_FALSE(finished.empty());
@@ -482,35 +518,15 @@ TEST(QuicTlsSessionTest, ServerFinishesHandshakeWhenAckTrailsFinishedInSamePacke
         payload.insert(payload.end(), finished.begin(), finished.end());
         payload.insert(payload.end(), {0x02, 0x00, 0x00, 0x00, 0x00});
 
-        fiber::quic::QuicPacketEncodeSpec spec{};
-        spec.level = QuicEncryptionLevel::Handshake;
-        spec.dcid = client.remote_connection_id();
-        spec.payload = payload.data();
-        spec.payload_len = payload.size();
-        spec.payload_frame_count = 2;
-        spec.payload_ack_eliciting = true;
-        std::array<std::uint8_t, 512> datagram{};
-        std::array<std::uint8_t, 512> encode_plaintext{};
-        auto encoded = fiber::quic::quic_encode_packet(
-                client, spec, {.data = encode_plaintext.data(), .capacity = encode_plaintext.size()}, datagram.data(),
-                datagram.size());
-        ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
-
         ASSERT_NE(server.find_packet_number_space(QuicEncryptionLevel::Initial), nullptr);
         ASSERT_NE(server.find_packet_number_space(QuicEncryptionLevel::Handshake), nullptr);
-        fiber::quic::QuicReceivedDatagram received{};
-        received.data = datagram.data();
-        received.len = encoded->packet_len;
-        received.peer = {fiber::net::IpAddress::loopback_v4(), 4433};
-        received.local = {fiber::net::IpAddress::loopback_v4(), 8443};
-        received.received_at = std::chrono::steady_clock::now();
-        auto result = fiber::quic::quic_process_datagram(
-                server, received, static_cast<std::uint8_t>(client.remote_connection_id().size()));
+        auto result = deliver_client_handshake_packet(client, server, payload, 2);
         ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
 
-        // The whole packet ran to completion: handshake over, both handshake
-        // number spaces gone, and the path validated (which lifts the
-        // anti-amplification limit).
+        // The whole packet ran to completion: trailing ACK processed, handshake
+        // over, both handshake number spaces gone, and the path validated
+        // (which lifts the anti-amplification limit).
+        EXPECT_TRUE(result->processed_ack);
         EXPECT_TRUE(server.tls().handshake_done());
         EXPECT_TRUE(server.handshake_confirmed());
         EXPECT_TRUE(result->handshake_confirmed);
@@ -518,6 +534,100 @@ TEST(QuicTlsSessionTest, ServerFinishesHandshakeWhenAckTrailsFinishedInSamePacke
         EXPECT_EQ(server.find_packet_number_space(QuicEncryptionLevel::Handshake), nullptr);
         ASSERT_NE(result->path, nullptr);
         EXPECT_TRUE(result->path->validated);
+    });
+}
+
+// A duplicate CRYPTO frame trailing the client's Finished in the same Handshake
+// packet must be deduplicated against the still-live Handshake space rather
+// than aborting the packet with NotFound and skipping Initial discard and path
+// validation.
+TEST(QuicTlsSessionTest, ServerFinishesHandshakeWhenDuplicateCryptoTrailsFinishedInSamePacket) {
+    with_handshake_pair([](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                           std::vector<std::uint8_t> & /*tickets*/) {
+        using fiber::quic::QuicEncryptionLevel;
+        auto flight = crypto_chain(queued_crypto(server, QuicEncryptionLevel::Handshake));
+        ASSERT_NE(flight.readable_bytes(), 0U);
+        ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight));
+        const auto finished = queued_crypto(client, QuicEncryptionLevel::Handshake);
+        ASSERT_FALSE(finished.empty());
+        ASSERT_LT(finished.size(), 64U);
+
+        std::vector<std::uint8_t> payload;
+        for (int i = 0; i < 2; ++i) {
+            payload.push_back(0x06);
+            payload.push_back(0x00);
+            payload.push_back(static_cast<std::uint8_t>(finished.size()));
+            payload.insert(payload.end(), finished.begin(), finished.end());
+        }
+
+        auto result = deliver_client_handshake_packet(client, server, payload, 2);
+        ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+        EXPECT_TRUE(server.tls().handshake_done());
+        EXPECT_TRUE(server.handshake_confirmed());
+        EXPECT_TRUE(result->handshake_confirmed);
+        EXPECT_EQ(server.find_packet_number_space(QuicEncryptionLevel::Initial), nullptr);
+        EXPECT_EQ(server.find_packet_number_space(QuicEncryptionLevel::Handshake), nullptr);
+        ASSERT_NE(result->path, nullptr);
+        EXPECT_TRUE(result->path->validated);
+    });
+}
+
+// New (non-duplicate) Handshake-level CRYPTO bytes arriving after the client's
+// Finished in the same packet violate RFC 9001 §4.1.3 and must close with
+// CRYPTO_ERROR(unexpected_message) rather than leaking into 1-RTT post-handshake
+// processing.
+TEST(QuicTlsSessionTest, ServerRejectsUnexpectedCryptoBytesTrailingFinishedInSamePacket) {
+    with_handshake_pair([](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                           std::vector<std::uint8_t> & /*tickets*/) {
+        using fiber::quic::QuicEncryptionLevel;
+        auto flight = crypto_chain(queued_crypto(server, QuicEncryptionLevel::Handshake));
+        ASSERT_NE(flight.readable_bytes(), 0U);
+        ASSERT_TRUE(client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight));
+        const auto finished = queued_crypto(client, QuicEncryptionLevel::Handshake);
+        ASSERT_FALSE(finished.empty());
+        ASSERT_LT(finished.size(), 64U);
+
+        std::vector<std::uint8_t> payload{0x06, 0x00, static_cast<std::uint8_t>(finished.size())};
+        payload.insert(payload.end(), finished.begin(), finished.end());
+        // Trailing Handshake CRYPTO frame at offset = finished.size() with 4 extra bytes.
+        payload.insert(payload.end(), {0x06, static_cast<std::uint8_t>(finished.size()), 0x04, 0x04, 0x00, 0x00, 0x00});
+
+        auto result = deliver_client_handshake_packet(client, server, payload, 2);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
+        EXPECT_EQ(server.state(), fiber::quic::QuicConnectionState::Closing);
+        EXPECT_EQ(server.close_info().error_code,
+                  0x0100U | static_cast<std::uint64_t>(fiber::tls::TlsAlertDesc::UnexpectedMessage));
+    });
+}
+
+// When on_quic_add_data fails inside the TLS engine (feed_quic), it must not
+// close the connection re-entrantly (which destroys the active engine on the
+// call stack). Instead the engine unwinds with internal_error, and the next
+// drive_handshake() closes and releases the handshake state cleanly.
+TEST(QuicTlsSessionTest, OnQuicAddDataFailureUnwindsEngineBeforeClosing) {
+    with_handshake_pair([](fiber::quic::QuicConnection &client, fiber::quic::QuicConnection &server,
+                           std::vector<std::uint8_t> & /*tickets*/) {
+        using fiber::quic::QuicEncryptionLevel;
+        auto flight = crypto_chain(queued_crypto(server, QuicEncryptionLevel::Handshake));
+        ASSERT_NE(flight.readable_bytes(), 0U);
+
+        // Make on_quic_add_data(Handshake) fail when the client tries to emit
+        // its Finished during provide_crypto_data() -> feed_quic().
+        client.mark_packet_number_space_discarded(QuicEncryptionLevel::Handshake);
+
+        auto provided = client.tls().provide_crypto_data(QuicEncryptionLevel::Handshake, flight);
+        ASSERT_TRUE(provided.has_value());
+        EXPECT_NE(client.state(), fiber::quic::QuicConnectionState::Closing);
+        EXPECT_FALSE(fiber::quic::QuicTlsSessionTestAccess::handshake_engine_released(client.tls()));
+
+        auto driven = client.tls().drive_handshake();
+        ASSERT_FALSE(driven.has_value());
+        EXPECT_EQ(driven.error(), fiber::common::IoErr::Invalid);
+        EXPECT_EQ(client.state(), fiber::quic::QuicConnectionState::Closing);
+        EXPECT_TRUE(fiber::quic::QuicTlsSessionTestAccess::handshake_engine_released(client.tls()));
+        EXPECT_EQ(client.close_info().error_code,
+                  0x0100U | static_cast<std::uint64_t>(fiber::tls::TlsAlertDesc::InternalError));
     });
 }
 
