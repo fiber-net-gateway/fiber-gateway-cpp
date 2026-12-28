@@ -193,6 +193,7 @@ QuicSendScheduler::PumpResult QuicSendScheduler::pump() noexcept {
             break;
         }
 
+        QuicConnection::DispatchGuard guard(*connection);
         FlushResult result = flush_connection(*connection);
         ++flushes;
         pump_result.packets_sent += result.packets_sent;

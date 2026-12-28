@@ -110,7 +110,6 @@ private:
     void handle_connection_close(Http3ErrorCode error) noexcept;
     [[nodiscard]] std::string_view copy_to_pool(std::string_view value) noexcept;
 
-    quic::QuicConnection::Lease quic_lease_{};
     Http3ClientConnection *conn_ = nullptr;
     quic::QuicStream stream_;
     mem::BufPool *pool_ = nullptr;

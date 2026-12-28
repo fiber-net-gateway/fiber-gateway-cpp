@@ -72,6 +72,12 @@ struct Http3ClientConnectionTestAccess {
     Http3ClientConnection connection;
 };
 
+struct Http3ServerConnectionTestAccess {
+    static void notify_detached(Http3ServerConnection &connection) noexcept {
+        Http3ServerConnection::on_quic_detached(&connection, connection.quic());
+    }
+};
+
 } // namespace fiber::http
 
 namespace {
@@ -93,7 +99,6 @@ public:
                 endpoint, options, std::make_shared<const fiber::http::HttpHandler>(std::move(handler)), options_, this,
                 ops);
         FIBER_ASSERT(connection_ != nullptr);
-        lease_ = fiber::quic::QuicConnection::Lease::adopt(&connection_->quic());
     }
     ~ServerFixture() { finish(); }
     fiber::http::Http3ServerConnection &connection() { return *connection_; }
@@ -105,7 +110,7 @@ public:
             connection_->close();
             connection_->quic().mark_closed();
             co_await connection_->wait_closed();
-            lease_.reset();
+            fiber::http::Http3ServerConnectionTestAccess::notify_detached(*connection_);
         });
         FIBER_ASSERT(closed_future_.wait_for(5s) == std::future_status::ready);
         connection_ = nullptr;
@@ -117,7 +122,6 @@ private:
     std::promise<void> closed_;
     std::future<void> closed_future_;
     fiber::http::Http3ServerConnection *connection_ = nullptr;
-    fiber::quic::QuicConnection::Lease lease_;
 };
 // Caller-owned client connection, torn down far enough by finish() to be
 // destroyed off-loop after the group stops.

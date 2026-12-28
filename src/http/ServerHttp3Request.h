@@ -101,10 +101,9 @@ private:
     async::Task<common::IoResult<void>>
     write_data_frame_header(std::size_t payload_len, std::chrono::steady_clock::time_point deadline) noexcept;
 
-    // Set when the read loop starts; the request's stream lease keeps the
-    // connection alive for as long as the loop runs.
+    // Set when the read loop starts; Http3ServerConnection joins
+    // server_request_group_ before destroying itself.
     Http3ServerConnection *conn_ = nullptr;
-    quic::QuicConnection::Lease quic_lease_{};
     quic::QuicStream stream_;
     mem::IoBufChain inbound_buf_;
     HttpExchange exchange_;

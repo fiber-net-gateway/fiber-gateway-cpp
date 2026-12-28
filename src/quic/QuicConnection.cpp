@@ -382,23 +382,8 @@ QuicReadKeyEpoch QuicApplicationCrypto::select_read_epoch(bool wire_phase, std::
     return QuicReadKeyEpoch::Next;
 }
 
-QuicConnection::Lease::Lease(QuicConnection *connection) noexcept : connection_(connection) {
-    if (connection_) {
-        connection_->retain();
-    }
-}
-
-void QuicConnection::Lease::reset() noexcept {
-    if (!connection_) {
-        return;
-    }
-    QuicConnection *connection = connection_;
-    connection_ = nullptr;
-    connection->release();
-}
-
 QuicConnection::QuicConnection(QuicUdpEndpoint &endpoint, const Options &options) noexcept :
-    endpoint_(endpoint), loop_(endpoint.loop_), destroy_owner_(options.destroy_owner), on_destroy_(options.on_destroy),
+    endpoint_(endpoint), loop_(endpoint.loop_), detach_owner_(options.detach_owner), on_detached_(options.on_detached),
     owner_(options.owner), ops_(options.ops), server_tls_(options.server_tls), local_transport_(options.transport),
     original_destination_connection_id_(options.original_destination_connection_id),
     local_connection_id_(options.local_connection_id), keepalive_interval_(options.keepalive_interval),
@@ -545,11 +530,13 @@ event::EventLoop *QuicConnection::active_timer_loop() const noexcept {
 }
 
 QuicConnection::~QuicConnection() {
-    // A hosted connection is destroyed only after the endpoint detached it,
-    // which drained the flow-control and handshake waiters and cancelled every
-    // timer on the loop. Do not notify here: waiter completion posts a resume,
-    // which is not safe from a possibly off-loop destructor.
+    // A hosted connection is destroyed only after the endpoint detached it and
+    // all synchronous dispatch frames exited, which drained the flow-control
+    // and handshake waiters and cancelled every timer on the loop. Do not
+    // notify here: waiter completion posts a resume, which is not safe from a
+    // possibly off-loop destructor.
     FIBER_ASSERT(!attached_to_endpoint());
+    FIBER_ASSERT(dispatch_depth_ == 0);
     FIBER_ASSERT(peer_data_wait_anchor_.next == &peer_data_wait_anchor_);
     FIBER_ASSERT(!handshake_gate_.has_waiters());
     if (loop_.in_loop()) {
@@ -581,18 +568,8 @@ QuicConnection::~QuicConnection() {
     if (endpoint_attachment_ == EndpointAttachment::Unattached) {
         return;
     }
-    if (on_destroy_ == nullptr) {
-        // Caller-owned storage: every lease but the owner's implicit one has
-        // been dropped, and the endpoint stopped counting this connection at
-        // detach. It only asserts, in its own destructor, that the storage
-        // did not outlive it.
-        FIBER_ASSERT(ref_count_ == 1);
-        --endpoint_.external_connections_alive_;
-        return;
-    }
-    // Last: the endpoint's shutdown() may be joined on this and close the
-    // endpoint as soon as it resumes.
-    endpoint_.hosted_.done();
+    FIBER_ASSERT(endpoint_.attached_connections_alive_ > 0);
+    --endpoint_.attached_connections_alive_;
 }
 
 bool QuicConnection::early_data_enabled() const noexcept {
@@ -739,7 +716,7 @@ common::IoResult<void> QuicConnection::connect(const QuicClientConnectParams &pa
     if (!started) {
         return fail(QuicConnectPhase::Handshake, started.error());
     }
-    auto attached = endpoint_.attach_client_connection(lease());
+    auto attached = endpoint_.attach_client_connection(*this);
     if (!attached) {
         return fail(QuicConnectPhase::Endpoint, attached.error());
     }
@@ -1198,9 +1175,9 @@ void QuicConnection::enter_closed() noexcept {
     if (state_ == QuicConnectionState::Closed) {
         return;
     }
-    Lease pin = lease();
+    DispatchGuard guard(*this);
     mark_closed();
-    // Detaching can release the last lease once pin drops.
+    // Detaching schedules on_detached once the outermost DispatchGuard exits.
     if (attached_to_endpoint()) {
         endpoint_.detach_connection(*this);
     }
@@ -1866,7 +1843,7 @@ void QuicConnection::on_lifecycle_timer(QuicConnection *connection) noexcept {
     connection->lifecycle_armed_deadline_ = kUnset;
     const auto now = connection->loop_.now();
 
-    Lease pin = connection->lease();
+    DispatchGuard guard(*connection);
 
     if (connection->close_deadline_ != kUnset && now >= connection->close_deadline_) {
         connection->close_deadline_ = kUnset;
@@ -2031,6 +2008,7 @@ void QuicConnection::on_loss_detection_timer(QuicConnection *connection) noexcep
         return;
     }
 
+    DispatchGuard guard(*connection);
     const QuicTime now = quic_time_ms(connection->loop_.now());
     const QuicLossTimerMode mode = connection->loss_timer_mode_;
 #if FIBER_ENABLE_QLOG
@@ -3992,6 +3970,7 @@ void QuicConnection::detach_from_endpoint() noexcept {
     }
     FIBER_ASSERT(state_ == QuicConnectionState::Closed);
 
+    DispatchGuard guard(*this);
     handshake_gate_.notify();
     notify_peer_data_waiters(quic_close_source_io_error(close_info_.source));
     close_all_streams();
@@ -4001,26 +3980,46 @@ void QuicConnection::detach_from_endpoint() noexcept {
     streams_.clear();
 
     endpoint_attachment_ = EndpointAttachment::Detached;
-    // Caller-owned storage is hosted only while attached: the endpoint's
-    // shutdown() waits for this, not for the destructor.
-    if (on_destroy_ == nullptr) {
-        endpoint_.hosted_.done();
-    }
+    endpoint_.hosted_.done();
     closed_.done();
+    detach_pending_ = true;
 }
 
-void QuicConnection::retain() noexcept { ++ref_count_; }
+void QuicConnection::enter_dispatch() noexcept {
+    FIBER_ASSERT(dispatch_depth_ < UINT16_MAX);
+    ++dispatch_depth_;
+}
 
-void QuicConnection::release() noexcept {
-    FIBER_ASSERT(ref_count_ > 0);
-    --ref_count_;
-    if (ready_for_destruction()) {
-        FIBER_ASSERT(on_destroy_ != nullptr);
-        on_destroy_(destroy_owner_, *this);
+void QuicConnection::leave_dispatch() noexcept {
+    FIBER_ASSERT(dispatch_depth_ > 0);
+    --dispatch_depth_;
+    if (dispatch_depth_ == 0 && detach_pending_) {
+        finish_detach();
     }
 }
 
-bool QuicConnection::ready_for_destruction() const noexcept { return !attached_to_endpoint() && ref_count_ == 0; }
+void QuicConnection::finish_detach() noexcept {
+    FIBER_ASSERT(!attached_to_endpoint());
+    FIBER_ASSERT(dispatch_depth_ == 0);
+    if (!detach_pending_) {
+        return;
+    }
+    detach_pending_ = false;
+    if (on_detached_ != nullptr) {
+        DetachCallback cb = on_detached_;
+        void *owner = detach_owner_;
+        cb(owner, *this);
+    }
+}
+
+void QuicConnection::notify_detached_without_attach() noexcept {
+    FIBER_ASSERT(endpoint_attachment_ == EndpointAttachment::Unattached);
+    FIBER_ASSERT(!detach_pending_);
+    detach_pending_ = true;
+    if (dispatch_depth_ == 0) {
+        finish_detach();
+    }
+}
 
 bool QuicConnection::can_queue_frame() const noexcept { return !detached_from_endpoint(); }
 

@@ -516,45 +516,22 @@ struct QuicPeerStreamResult {
 // timer heap operations run on the hosting endpoint's loop.
 class QuicConnection : public common::NonCopyable, public common::NonMovable {
 public:
-    using DestroyCallback = void (*)(void *owner, QuicConnection &connection) noexcept;
+    using DetachCallback = void (*)(void *owner, QuicConnection &connection) noexcept;
 
-    class Lease {
+    // Stack-only RAII guard pinning a QuicConnection during synchronous
+    // transport/endpoint/timer dispatch. While dispatch_depth_ > 0,
+    // on_detached is deferred until the outermost DispatchGuard exits and
+    // the connection is no longer attached. Never hold across co_await.
+    class DispatchGuard : public common::NonCopyable, public common::NonMovable {
     public:
-        Lease() noexcept = default;
-        explicit Lease(QuicConnection *connection) noexcept;
+        explicit DispatchGuard(QuicConnection &connection) noexcept : connection_(&connection) {
+            connection_->enter_dispatch();
+        }
 
-        Lease(const Lease &) = delete;
-        Lease &operator=(const Lease &) = delete;
-
-        Lease(Lease &&other) noexcept : connection_(other.connection_) { other.connection_ = nullptr; }
-
-        Lease &operator=(Lease &&other) noexcept {
-            if (this == &other) {
-                return *this;
+        ~DispatchGuard() {
+            if (connection_ != nullptr) {
+                connection_->leave_dispatch();
             }
-            reset();
-            connection_ = other.connection_;
-            other.connection_ = nullptr;
-            return *this;
-        }
-
-        ~Lease() { reset(); }
-
-        void reset() noexcept;
-        [[nodiscard]] QuicConnection *release_raw() noexcept {
-            QuicConnection *connection = connection_;
-            connection_ = nullptr;
-            return connection;
-        }
-        [[nodiscard]] QuicConnection *get() const noexcept { return connection_; }
-        [[nodiscard]] QuicConnection &operator*() const noexcept { return *connection_; }
-        [[nodiscard]] QuicConnection *operator->() const noexcept { return connection_; }
-        [[nodiscard]] explicit operator bool() const noexcept { return connection_ != nullptr; }
-
-        [[nodiscard]] static Lease adopt(QuicConnection *connection) noexcept {
-            Lease lease;
-            lease.connection_ = connection;
-            return lease;
         }
 
     private:
@@ -574,8 +551,8 @@ public:
                                                    QuicConnection &connection) noexcept = nullptr;
         void (*on_early_data_rejected)(void *owner) noexcept = nullptr;
         // state() moved and its stream/frame/timer bookkeeping is complete.
-        // Read the new state from the connection. Endpoint detachment, which
-        // can release the last lease, happens after the Closed notification.
+        // Read the new state from the connection. Endpoint detachment and any
+        // deferred on_detached notification run after the Closed notification.
         void (*on_state_change)(void *owner, QuicConnection &connection) noexcept = nullptr;
         // The number of live streams changed in either direction, or the peer
         // granted us more stream credit (MAX_STREAMS, or its initial transport
@@ -643,14 +620,13 @@ public:
         std::uint64_t max_peer_unidirectional_streams = kQuicDefaultMaxUnidirectionalStreams;
         std::uint64_t max_local_bidirectional_streams = kQuicDefaultMaxBidirectionalStreams;
         std::uint64_t max_local_unidirectional_streams = kQuicDefaultMaxUnidirectionalStreams;
-        // Ownership of the connection storage. Set: the storage is released by
-        // on_destroy once the connection is detached and its last lease drops
-        // (server connections, and clients that keep the lease model). Null:
-        // the storage belongs to the caller, which destroys it after
-        // wait_closed(); the endpoint only counts such a connection until it
-        // detaches. Server admission requires a callback.
-        void *destroy_owner = nullptr;
-        DestroyCallback on_destroy = nullptr;
+        // Optional notification fired once when the connection is no longer
+        // attached to its endpoint AND no synchronous transport dispatch is on
+        // the stack (dispatch_depth() == 0). Server admission requires a
+        // non-null callback; stack/embedded client connections leave it null
+        // and wait on wait_closed() before destroying the connection.
+        void *detach_owner = nullptr;
+        DetachCallback on_detached = nullptr;
         void *owner = nullptr;
         Ops ops{};
         // Default grace period for graceful shutdown. Applies when shutdown()/
@@ -758,16 +734,17 @@ public:
     [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
     void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
     // Attached: indexed by the endpoint and serviced by its send scheduler.
-    // Detached: closed and unindexed; nothing more is sent, but the object
-    // stays alive -- and counted by the endpoint -- until its last lease drops.
+    // Detached: closed and unindexed; nothing more is sent, and on_detached
+    // fires once dispatch_depth() reaches zero.
     [[nodiscard]] bool attached_to_endpoint() const noexcept {
         return endpoint_attachment_ == EndpointAttachment::Attached;
     }
     [[nodiscard]] bool detached_from_endpoint() const noexcept {
         return endpoint_attachment_ == EndpointAttachment::Detached;
     }
-    [[nodiscard]] std::uint32_t ref_count() const noexcept { return ref_count_; }
-    [[nodiscard]] Lease lease() noexcept { return Lease(this); }
+    [[nodiscard]] bool detached() const noexcept { return !attached_to_endpoint() && dispatch_depth_ == 0; }
+    [[nodiscard]] std::uint16_t dispatch_depth() const noexcept { return dispatch_depth_; }
+    [[nodiscard]] DetachCallback detach_callback() const noexcept { return on_detached_; }
 
     common::IoResult<void> start_handshake() noexcept;
     common::IoResult<void> mark_established() noexcept;
@@ -798,8 +775,8 @@ public:
     [[nodiscard]] common::IoResult<void> remember_peer_transport(const QuicTransportSettings &remembered) noexcept;
     // Resolves once the connection has detached from its endpoint (state
     // Closed); immediately for one that never attached. The caller keeps the
-    // connection alive while parked -- it owns the storage, or holds a lease --
-    // and destroying a connection with a waiter parked is asserted.
+    // connection alive while parked; destroying a connection with a waiter
+    // parked is asserted.
     [[nodiscard]] async::Task<void> wait_closed() noexcept;
     void begin_draining(QuicErrorCode error = QuicErrorCode::NoError) noexcept;
     void begin_draining(QuicCloseInfo info) noexcept;
@@ -1150,11 +1127,8 @@ public:
     [[nodiscard]] const QuicTransportSettings &local_transport() const noexcept { return local_transport_; }
     [[nodiscard]] const QuicPeerTransportState &peer_transport() const noexcept { return peer_transport_; }
     [[nodiscard]] bool peer_transport_params_received() const noexcept { return peer_transport_.received; }
-    // Registration in the owning endpoint's connection list. The hook is the
-    // list membership; the lease keeps this connection alive while indexed,
-    // until detach moves it out to order its release after unindexing.
+    // Registration in the owning endpoint's connection list.
     common::IntrusiveListHook endpoint_link_{};
-    Lease endpoint_lease_{};
     QuicConnectionIdIndex original_dcid_index{};
     // Membership in the endpoint send scheduler's ready ring.
     common::IntrusiveListHook send_queue_hook_{};
@@ -1291,9 +1265,10 @@ private:
     [[nodiscard]] common::IoResult<void> start_preferred_path_validation() noexcept;
     void attach_to_endpoint() noexcept;
     void detach_from_endpoint() noexcept;
-    void retain() noexcept;
-    void release() noexcept;
-    [[nodiscard]] bool ready_for_destruction() const noexcept;
+    void enter_dispatch() noexcept;
+    void leave_dispatch() noexcept;
+    void finish_detach() noexcept;
+    void notify_detached_without_attach() noexcept;
     [[nodiscard]] bool can_queue_frame() const noexcept;
     [[nodiscard]] common::IoResult<void> check_recv_data_delta(std::uint64_t delta) const noexcept;
     void commit_recv_data_delta(std::uint64_t delta) noexcept;
@@ -1315,8 +1290,8 @@ private:
     QuicUdpEndpoint &endpoint_;
     // The endpoint's loop, cached off the timer paths.
     event::EventLoop &loop_;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
+    void *detach_owner_ = nullptr;
+    DetachCallback on_detached_ = nullptr;
     void *owner_ = nullptr;
     Ops ops_{};
     const net::TlsServerParam *server_tls_ = nullptr;
@@ -1396,7 +1371,7 @@ private:
     std::uint32_t version_ = kQuicVersion1;
     std::uint32_t original_version_ = 0;
     std::uint32_t pto_count_ = 0;
-    std::uint32_t ref_count_ = 1;
+    std::uint16_t dispatch_depth_ = 0;
     common::IoErr connect_failure_ = common::IoErr::None;
     QuicConnectionRole role_ = QuicConnectionRole::Server;
     QuicConnectionState state_ = QuicConnectionState::Init;
@@ -1424,6 +1399,7 @@ private:
     bool state_dispatch_again_ = false;
     bool capacity_dispatch_running_ = false;
     bool capacity_dispatch_again_ = false;
+    bool detach_pending_ = false;
 
     friend class QuicStream;
     friend class QuicUdpEndpoint;

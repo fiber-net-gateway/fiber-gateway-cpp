@@ -55,8 +55,9 @@ constexpr std::size_t kCidLen = 8;
 
 void destroy_stream(void * /*unused*/, QuicStream &stream) noexcept { delete &stream; }
 
-QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return QuicStream::Lease::adopt(new (std::nothrow) QuicStream(nullptr, destroy_stream));
+QuicPeerStreamResult create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                        QuicConnection & /*unused*/) noexcept {
+    return QuicPeerStreamResult::accept(new (std::nothrow) QuicStream(nullptr, destroy_stream));
 }
 
 void fixed_secret(std::uint8_t seed, std::array<std::uint8_t, 48> &out) {
@@ -84,7 +85,7 @@ struct Harness {
         opts.remote_connection_id = remote_cid;
         opts.original_destination_connection_id = fiber::fuzz::make_cid(0x70, kCidLen);
         opts.initial_path_validated = true;
-        opts.ops.create_stream = create_stream;
+        opts.ops.create_peer_stream = create_peer_stream;
         opts.graceful_shutdown_grace = std::chrono::milliseconds(1000);
         if (small_windows) {
             opts.recv_flow.conn_recv_limit = 4096;
@@ -311,10 +312,14 @@ void run_actions(Harness &h, std::span<const std::uint8_t> script) {
             case 2: {
                 const QuicStreamType type =
                         (action & 0x0f) == 1 ? QuicStreamType::Bidirectional : QuicStreamType::Unidirectional;
-                auto stream = h.conn.try_attach_local_stream(
-                        QuicStream::Lease::adopt(new (std::nothrow) QuicStream(nullptr, destroy_stream)), type);
-                if (stream && *stream != nullptr) {
-                    (void) (*stream)->try_write(kData, static_cast<std::size_t>(arg & 0x7) * 600, (arg & 0x8) != 0);
+                auto *raw = new (std::nothrow) QuicStream(nullptr, destroy_stream);
+                if (raw != nullptr) {
+                    auto stream = h.conn.try_attach_local_stream(*raw, type);
+                    if (!stream) {
+                        delete raw;
+                    } else if (*stream != nullptr) {
+                        (void) (*stream)->try_write(kData, static_cast<std::size_t>(arg & 0x7) * 600, (arg & 0x8) != 0);
+                    }
                 }
                 break;
             }

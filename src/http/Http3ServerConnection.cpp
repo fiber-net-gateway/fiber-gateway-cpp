@@ -17,6 +17,7 @@ Http3ServerConnection::Http3ServerConnection(quic::QuicUdpEndpoint &endpoint,
 Http3ServerConnection::~Http3ServerConnection() {
     FIBER_ASSERT(live_server_requests_ == 0 && server_request_group_.empty());
     FIBER_ASSERT(start_tasks_.empty() && drain_tasks_.empty());
+    FIBER_ASSERT(wait_closed_joiners_.empty());
     FIBER_ASSERT(!idle_timer_.is_in_heap());
 }
 Http3ServerConnection *Http3ServerConnection::create(quic::QuicUdpEndpoint &endpoint,
@@ -50,8 +51,8 @@ quic::QuicConnection::Options Http3ServerConnection::make_quic_options(const qui
     const std::uint64_t peer_uni_limit = normalize_http3_peer_unidirectional_stream_limit(configured_uni);
     options.transport.initial_max_streams_uni = peer_uni_limit;
     options.max_peer_unidirectional_streams = peer_uni_limit;
-    options.destroy_owner = owner;
-    options.on_destroy = &destroy_connection;
+    options.detach_owner = owner;
+    options.on_detached = &on_quic_detached;
     options.owner = owner;
     options.ops = {.create_peer_stream = &create_peer_stream,
                    .on_state_change = &on_quic_state_change,
@@ -221,10 +222,19 @@ async::Task<void> Http3ServerConnection::join_protocol_tasks() noexcept {
     state_ = Http3ConnectionState::Closed;
 }
 async::Task<void> Http3ServerConnection::wait_closed() noexcept {
-    auto lease = quic_.lease();
+    struct JoinerGuard {
+        async::LocalWaitGroup *group = nullptr;
+        ~JoinerGuard() {
+            if (group != nullptr) {
+                group->done();
+            }
+        }
+    };
+    wait_closed_joiners_.add();
+    JoinerGuard guard{&wait_closed_joiners_};
     co_await join_protocol_tasks();
 }
-void Http3ServerConnection::destroy_connection(void *owner, quic::QuicConnection &quic) noexcept {
+void Http3ServerConnection::on_quic_detached(void *owner, quic::QuicConnection &quic) noexcept {
     auto *self = static_cast<Http3ServerConnection *>(owner);
     FIBER_ASSERT(!self->cleanup_started_);
     self->cleanup_started_ = true;
@@ -237,6 +247,8 @@ void Http3ServerConnection::destroy_connection(void *owner, quic::QuicConnection
     self->control_.stop(self->close_error_);
     async::spawn(quic.loop(), [self]() -> async::DetachedTask {
         co_await self->join_protocol_tasks();
+        co_await self->server_request_group_.join();
+        co_await self->wait_closed_joiners_.join();
         self->ops_.on_closed(self->owner_, *self);
         delete self;
     });

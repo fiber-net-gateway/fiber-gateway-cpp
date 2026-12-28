@@ -175,9 +175,9 @@ QuicUdpEndpoint::~QuicUdpEndpoint() {
     close();
     address_token_codec_.reset();
     clear_stateless_reset_hmac();
-    // A caller-owned connection destroyed after this object would return its
-    // crypto blocks and receive credit to freed memory.
-    FIBER_ASSERT(external_connections_alive_ == 0);
+    // Any previously attached connection destroyed after this object would
+    // return its crypto blocks and receive credit to freed memory.
+    FIBER_ASSERT(attached_connections_alive_ == 0);
     FIBER_ASSERT(recv_storage_budget_.retained_capacity() == 0);
 }
 
@@ -574,9 +574,9 @@ common::IoResult<void> QuicUdpEndpoint::init_internal(const EndpointOptions &end
         }
     }
 
-    // A caller-owned connection still alive from an earlier run may hold
-    // credit in the budget about to be reinitialized.
-    FIBER_ASSERT(external_connections_alive_ == 0);
+    // Any previously attached connection still alive from an earlier run may
+    // hold credit in the budget about to be reinitialized.
+    FIBER_ASSERT(attached_connections_alive_ == 0);
     endpoint_options_ = endpoint_options;
     server_options_ = server_options != nullptr ? *server_options : ServerAdmissionOptions{};
     server_admission_enabled_ = server_options != nullptr;
@@ -825,12 +825,9 @@ async::Task<void> QuicUdpEndpoint::shutdown(QuicErrorCode error) noexcept {
 }
 
 void QuicUdpEndpoint::close() noexcept {
-    // Lease-owned connections are destroyed by their owners on the last lease
-    // drop; the endpoint cannot force that, so a close with such connections
-    // alive is an ordering bug in the caller. shutdown() waits for them. A
-    // caller-owned connection only has to be detached: its storage may still
-    // hold receive credit here, which is checked once it is gone, in the
-    // destructor.
+    // Every connection must be detached before closing the socket; shutdown()
+    // waits for that. Detached connections may still live until their owners
+    // release them, which is checked before reinit or in ~QuicUdpEndpoint().
     FIBER_ASSERT(hosted_.empty());
     FIBER_ASSERT(connections_.empty());
     if (!initialized_ && !socket_.valid()) {
@@ -870,7 +867,8 @@ void QuicUdpEndpoint::close() noexcept {
 }
 
 // Keep initialized_ and the connection pools intact until shutdown() joins
-// all leases. In particular, init() cannot reuse a failed endpoint too early.
+// all attached connections. In particular, init() cannot reuse a failed
+// endpoint too early.
 void QuicUdpEndpoint::stop_io() noexcept {
     // Only a started endpoint has callbacks registered with the loop. Before
     // start() nothing but this object references the socket, so init()'s own
@@ -931,14 +929,12 @@ common::IoResult<void> QuicUdpEndpoint::remove_connection(const QuicConnectionId
     return {};
 }
 
-common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection::Lease lease) noexcept {
+common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection &connection) noexcept {
     if (!initialized_ || closing_ || draining_ || !loop_.in_loop()) {
         return std::unexpected(common::IoErr::BadFd);
     }
-    QuicConnection *connection = lease.get();
-    if (connection == nullptr || connection->role() != QuicConnectionRole::Client ||
-        connection->attached_to_endpoint() || connection->endpoint_link_.linked() ||
-        connection->local_connection_id().empty()) {
+    if (connection.role() != QuicConnectionRole::Client || connection.attached_to_endpoint() ||
+        connection.endpoint_link_.linked() || connection.local_connection_id().empty()) {
         return std::unexpected(common::IoErr::Invalid);
     }
     if (active_connection_count_ >= endpoint_options_.max_connections) {
@@ -946,26 +942,23 @@ common::IoResult<void> QuicUdpEndpoint::attach_client_connection(QuicConnection:
         return std::unexpected(common::IoErr::NoMem);
     }
 
-    FIBER_ASSERT(&connection->endpoint() == this);
-    auto registered = register_connection_id(*connection, connection->local_cids_[0].endpoint_index,
-                                             connection->local_connection_id());
+    FIBER_ASSERT(&connection.endpoint() == this);
+    auto registered = register_connection_id(connection, connection.local_cids_[0].endpoint_index,
+                                             connection.local_connection_id());
     if (!registered) {
         ++rejected_connection_count_;
         return std::unexpected(registered.error());
     }
 
     hosted_.add();
-    if (connection->on_destroy_ == nullptr) {
-        ++external_connections_alive_;
-    }
-    connection->attach_to_endpoint();
-    for (QuicRemoteConnectionIdSlot &slot: connection->remote_cids_) {
+    ++attached_connections_alive_;
+    connection.attach_to_endpoint();
+    for (QuicRemoteConnectionIdSlot &slot: connection.remote_cids_) {
         if (slot.in_use && slot.has_stateless_reset_token) {
-            register_stateless_reset_token(*connection, slot);
+            register_stateless_reset_token(connection, slot);
         }
     }
-    connection->endpoint_lease_ = std::move(lease);
-    connections_.push_back(*connection);
+    connections_.push_back(connection);
     ++active_connection_count_;
     return {};
 }
@@ -1600,6 +1593,7 @@ void QuicUdpEndpoint::detach_connection(QuicConnection &connection) noexcept {
     if (!connection.attached_to_endpoint()) {
         return;
     }
+    QuicConnection::DispatchGuard guard(connection);
     connection.cancel_all_timers();
     send_scheduler_.remove(connection);
     if (write_blocked_ && !send_scheduler_.has_work()) {
@@ -1617,15 +1611,13 @@ void QuicUdpEndpoint::detach_connection(QuicConnection &connection) noexcept {
         --active_connection_count_;
     }
 
-    // The lease keeps the connection alive until it is fully unindexed;
-    // dropping it may be the final release, which destroys the connection.
-    QuicConnection::Lease lease = std::move(connection.endpoint_lease_);
+    // DispatchGuard keeps on_detached deferred until unindexing and
+    // detach_from_endpoint() finish.
     connection.detach_from_endpoint();
-    lease.reset();
 }
 
 void QuicUdpEndpoint::force_detach_connection(QuicConnection &connection) noexcept {
-    QuicConnection::Lease pin = connection.lease();
+    QuicConnection::DispatchGuard guard(connection);
     connection.mark_closed();
     if (connection.attached_to_endpoint()) {
         detach_connection(connection);
@@ -2150,31 +2142,32 @@ QuicUdpEndpoint::create_connection(const QuicPacketHeader &packet, const QuicRec
     conn_options.initial_path_validated = validation.address_validated;
     conn_options.server_tls = server_options_.tls;
 
-    QuicConnection::Lease lease =
+    QuicConnection *connection =
             server_options_.create_connection(server_options_.connection_owner, *this, conn_options);
-    QuicConnection *connection = lease.get();
     if (connection == nullptr) {
         ++rejected_connection_count_;
         return std::unexpected(common::IoErr::NoMem);
     }
-    FIBER_ASSERT(connection->on_destroy_ != nullptr);
+    FIBER_ASSERT(connection->on_detached_ != nullptr);
     FIBER_ASSERT(&connection->endpoint() == this);
 
     auto registered = register_connection_id(*connection, connection->original_dcid_index, packet.dcid);
     if (!registered) {
+        connection->notify_detached_without_attach();
         return std::unexpected(registered.error());
     }
     registered = register_connection_id(*connection, connection->local_cids_[0].endpoint_index, local_connection_id);
     if (!registered) {
         unregister_connection_id(connection->original_dcid_index);
+        connection->notify_detached_without_attach();
         return std::unexpected(registered.error());
     }
     // TLS (SSL_new) is deferred to QuicConnection::ensure_server_tls(),
     // invoked from quic_process_datagram after the first Initial packet is
     // authenticated. This avoids per-forged-packet SSL_new cost.
     hosted_.add();
+    ++attached_connections_alive_;
     connection->attach_to_endpoint();
-    connection->endpoint_lease_ = std::move(lease);
     connections_.push_back(*connection);
     ++active_connection_count_;
     return connection;
@@ -2457,6 +2450,7 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
         pre_decoded_ptr = &pre_decoded_initial;
     }
 
+    QuicConnection::DispatchGuard guard(*connection);
     if (!created && connection->role() == QuicConnectionRole::Client && packet.long_header) {
         if (packet.type == QuicPacketType::Retry) {
             auto accepted = connection->handle_retry(packet, datagram);
@@ -2494,10 +2488,13 @@ QuicUdpEndpoint::process_datagram(std::uint8_t *data, net::UdpPacketRecvResult r
     }
 
     QuicUdpReceiveResult out{};
-    out.connection = connection;
+    out.connection = connection->attached_to_endpoint() ? connection : nullptr;
     out.packet = *result;
     out.created = created;
     handle_receive_result(*connection, *result);
+    if (!connection->attached_to_endpoint()) {
+        out.connection = nullptr;
+    }
     return out;
 }
 

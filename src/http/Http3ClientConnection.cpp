@@ -134,10 +134,10 @@ quic::QuicConnection::Options Http3ClientConnection::make_quic_options(Http3Clie
 quic::QuicConnection::Options Http3ClientConnection::own_quic_options(const quic::QuicConnection::Options &base,
                                                                       Http3ClientConnection *owner) noexcept {
     auto options = base;
-    // Caller-owned storage: no destroy callback, the endpoint counts the
+    // Caller-owned storage: no detach callback, the endpoint counts the
     // connection only while attached.
-    options.destroy_owner = nullptr;
-    options.on_destroy = nullptr;
+    options.detach_owner = nullptr;
+    options.on_detached = nullptr;
     options.owner = owner;
     options.ops = {.create_peer_stream = &create_peer_stream,
                    .on_state_change = &on_quic_state_change,

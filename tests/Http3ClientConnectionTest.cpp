@@ -1169,7 +1169,7 @@ TEST(Http3ClientConnectionTest, WaitClosedResolvesWhenStartupFails) {
         h3.quic().mark_closed();
         co_await tasks.join();
         EXPECT_FALSE(h3.local_stream_gate().has_waiters());
-        EXPECT_EQ(h3.quic().ref_count(), 1U);
+        EXPECT_TRUE(h3.quic().detached());
         EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::RequestCancelled);
         done.set_value();
     });

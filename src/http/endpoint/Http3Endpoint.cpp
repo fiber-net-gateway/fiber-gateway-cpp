@@ -114,28 +114,28 @@ public:
 private:
     static void on_start(Http3EndpointWorker *self) noexcept { self->start(); }
 
-    [[nodiscard]] static quic::QuicConnection::Lease
+    [[nodiscard]] static quic::QuicConnection *
     create_connection_op(void *owner, quic::QuicUdpEndpoint &endpoint,
                          const quic::QuicConnection::Options &options) noexcept {
         return static_cast<Http3EndpointWorker *>(owner)->create_connection(endpoint, options);
     }
 
-    [[nodiscard]] quic::QuicConnection::Lease create_connection(quic::QuicUdpEndpoint &endpoint,
-                                                                const quic::QuicConnection::Options &options) noexcept {
+    [[nodiscard]] quic::QuicConnection *create_connection(quic::QuicUdpEndpoint &endpoint,
+                                                          const quic::QuicConnection::Options &options) noexcept {
         FIBER_ASSERT(&endpoint == &endpoint_);
         if (!admitting_) {
-            return {};
+            return nullptr;
         }
         live_.add();
         Http3ServerConnection *connection =
                 Http3ServerConnection::create(endpoint, options, *handler_, *options_, this, connection_ops());
         if (connection == nullptr) {
             live_.done();
-            return {};
+            return nullptr;
         }
         connections_.link(*connection);
         connection->start_on_established();
-        return quic::QuicConnection::Lease::adopt(&connection->quic());
+        return &connection->quic();
     }
 
     static const Http3ServerConnection::Ops &connection_ops() noexcept {

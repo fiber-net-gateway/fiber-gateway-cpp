@@ -2226,14 +2226,13 @@ void check_server_connection_destroyed_before_attach(bool wait_for_gate_park) {
             closed_promise.set_value();
             co_return;
         }
-        auto lease = fiber::quic::QuicConnection::Lease::adopt(&raw_conn->quic());
         raw_conn->start();
         if (wait_for_gate_park) {
             co_await fiber::async::sleep(10ms);
         }
-        // Drop the last lease without close()/mark_closed(), mirroring a failed
+        // Trigger on_detached without close()/mark_closed(), mirroring a failed
         // CID registration in QuicUdpEndpoint::create_connection().
-        lease.reset();
+        fiber::http::Http3ServerConnectionTestAccess::notify_detached(*raw_conn);
     });
 
     const auto status = closed_future.wait_for(300ms);
@@ -2890,11 +2889,10 @@ TEST(Http3ServerConnectionTest, StartOnEstablishedDefersControlStreamAndIdleTime
                     closed_promise.set_value();
                     co_return;
                 }
-                auto lease = fiber::quic::QuicConnection::Lease::adopt(&raw_conn->quic());
                 raw_conn->start_on_established();
                 EXPECT_EQ(raw_conn->state(), fiber::http::Http3ConnectionState::Prepared);
                 EXPECT_FALSE(raw_conn->idle_timer_armed());
-                lease.reset();
+                fiber::http::Http3ServerConnectionTestAccess::notify_detached(*raw_conn);
             });
 
             ASSERT_EQ(closed_future.wait_for(1s), std::future_status::ready);

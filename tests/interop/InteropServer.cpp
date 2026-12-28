@@ -330,14 +330,13 @@ fiber::quic::QuicPeerStreamResult create_peer_stream(void *owner, std::uint64_t 
     return fiber::quic::QuicPeerStreamResult::accept(stream_owner->stream);
 }
 
-fiber::quic::QuicConnection::Lease
-create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
-                         const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
+                                                      const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_connection;
+    owned.on_detached = destroy_connection;
     owned.owner = owner;
     owned.ops.create_peer_stream = create_peer_stream;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
 // Bind addresses: "" / "*" / "v6" / "v4" (wildcards), "[ipv6]", "[ipv6]:port",

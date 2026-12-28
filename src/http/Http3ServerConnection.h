@@ -7,8 +7,9 @@
 #include <memory>
 namespace fiber::http {
 class Http3ConnectionRegistry;
+struct Http3ServerConnectionTestAccess;
 // One allocation owns QUIC, protocol streams and server request policy.
-// The last QUIC lease schedules cleanup; on_closed unlinks the owner before deletion.
+// QUIC detach schedules cleanup; on_closed unlinks the owner before deletion.
 class Http3ServerConnection : public common::NonCopyable, public common::NonMovable {
 public:
     struct Ops {
@@ -68,7 +69,7 @@ private:
                                                          quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_state_change(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_capacity_change(void * /*owner*/, quic::QuicConnection & /*unused*/) noexcept;
-    static void destroy_connection(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
+    static void on_quic_detached(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
     static void on_idle_timeout(Http3ServerConnection * /*connection*/) noexcept;
     void update_idle_timer() noexcept;
     void cancel_idle_timer() noexcept;
@@ -86,6 +87,7 @@ private:
     async::LocalWaitGroup start_tasks_{};
     async::LocalWaitGroup drain_tasks_{};
     async::LocalWaitGroup server_request_group_{};
+    async::LocalWaitGroup wait_closed_joiners_{};
     std::size_t live_server_requests_ = 0;
     std::uint64_t connection_id_ = next_http_connection_id();
     std::uint64_t request_count_ = 0;
@@ -101,6 +103,7 @@ private:
     bool peer_goaway_received_ = false;
     bool peer_max_push_id_received_ = false;
     friend class Http3ConnectionRegistry;
+    friend struct Http3ServerConnectionTestAccess;
 };
 
 // Per-loop registry of live HTTP/3 sessions, walked only on its own loop.

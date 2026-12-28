@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -624,18 +625,17 @@ struct ServerFlight {
     QuicConnectionId scid{};
 };
 
-QuicConnection::Lease g_server_connection{};
+std::unique_ptr<QuicConnection> g_server_connection{};
 
-void destroy_server_connection(void * /*unused*/, QuicConnection &connection) noexcept { delete &connection; }
+void noop_server_detached(void * /*unused*/, QuicConnection & /*connection*/) noexcept {}
 
-QuicConnection::Lease create_server_connection(void * /*unused*/, QuicUdpEndpoint &endpoint,
-                                               const QuicConnection::Options &options) noexcept {
+QuicConnection *create_server_connection(void * /*unused*/, QuicUdpEndpoint &endpoint,
+                                         const QuicConnection::Options &options) noexcept {
     QuicConnection::Options opts = options;
-    opts.on_destroy = destroy_server_connection;
+    opts.on_detached = noop_server_detached;
     // NOLINTNEXTLINE(bugprone-unhandled-exception-at-new) OOM is fatal by policy
-    auto *connection = new QuicConnection(endpoint, opts);
-    g_server_connection = connection->lease();
-    return QuicConnection::Lease::adopt(connection);
+    g_server_connection.reset(new QuicConnection(endpoint, opts));
+    return g_server_connection.get();
 }
 
 Bytes crypto_bytes_at(QuicConnection &connection, QuicEncryptionLevel level) {

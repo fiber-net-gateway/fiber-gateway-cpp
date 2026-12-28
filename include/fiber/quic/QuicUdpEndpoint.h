@@ -140,26 +140,25 @@ public:
         std::chrono::seconds new_token_lifetime{600};
         void *connection_owner = nullptr;
         // Required. The endpoint never allocates QuicConnection itself; this
-        // callback must construct the connection on the given endpoint and
-        // return an owning lease whose destroy callback releases the concrete
-        // connection storage when ref_count reaches zero.
-        QuicConnection::Lease (*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
-                                                   const QuicConnection::Options &options) noexcept = nullptr;
+        // callback must construct the connection on the given endpoint with a
+        // non-null Options::on_detached callback. Once this returns non-null,
+        // the endpoint guarantees on_detached will be invoked once after the
+        // connection detaches (or if pre-attach CID registration fails).
+        QuicConnection *(*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
+                                             const QuicConnection::Options &options) noexcept = nullptr;
     };
 
     // The endpoint, every connection it hosts and the send scheduler all run
     // on this loop for the endpoint's whole lifetime; init() may be repeated
     // after close() but never rebinds the loop.
     //
-    // Lifetime: the endpoint outlives every connection it has hosted. A
-    // lease-owned connection stays alive until its last lease drops, and the
-    // endpoint refuses to close while any of them exists -- shutdown() is the
-    // only way to close an endpoint that still hosts connections. A
-    // caller-owned connection (QuicConnection::Options::on_destroy null) is
-    // hosted only until it detaches; its storage may outlive close(), but not
-    // this object, which asserts that in its destructor. Destroy all such
-    // storage before reinitializing the endpoint too: detached connections
-    // can still hold resources from its pools and receive-storage budget.
+    // Lifetime: the endpoint outlives every connection it has hosted. Every
+    // attached connection is tracked by `hosted_` until it detaches; shutdown()
+    // waits for all attached connections to detach before closing the socket.
+    // Every connection that was ever attached must also be destroyed before
+    // this endpoint is reinitialized or destroyed (asserted via
+    // `attached_connections_alive_`), because detached connections may still
+    // hold resources from its pools and receive-storage budget.
     explicit QuicUdpEndpoint(event::EventLoop &loop) noexcept;
     ~QuicUdpEndpoint();
 
@@ -331,7 +330,7 @@ private:
     [[nodiscard]] common::IoResult<void> register_connection_id(QuicConnection &connection,
                                                                 QuicConnectionIdIndex &index,
                                                                 const QuicConnectionId &cid) noexcept;
-    [[nodiscard]] common::IoResult<void> attach_client_connection(QuicConnection::Lease lease) noexcept;
+    [[nodiscard]] common::IoResult<void> attach_client_connection(QuicConnection &connection) noexcept;
     void register_stateless_reset_token(QuicConnection &connection, QuicRemoteConnectionIdSlot &slot) noexcept;
     void unregister_stateless_reset_token(QuicRemoteConnectionIdSlot &slot) noexcept;
     [[nodiscard]] bool handle_peer_stateless_reset(const std::uint8_t *packet_data, std::size_t packet_len) noexcept;
@@ -418,14 +417,13 @@ private:
     std::size_t reset_token_max_buckets_ = 0;
     std::size_t reset_token_count_ = 0;
     ConnectionList connections_{};
-    // Every connection ever attached: a lease-owned one from attach until its
-    // destructor runs, a caller-owned one from attach until it detaches.
-    // shutdown() joins it and close() requires it empty. Loop-local: a hosted
-    // connection is destroyed on this loop, or on it once quiescent.
+    // Every currently attached connection, from attach until detach.
+    // shutdown() joins it and close() requires it empty.
     async::LocalWaitGroup hosted_{};
-    // Caller-owned connections attached and not yet destroyed. Their storage
-    // may outlive close() but never this object.
-    std::size_t external_connections_alive_ = 0;
+    // Connections ever attached to this endpoint and not yet destroyed. Their
+    // storage may outlive close(), but must be destroyed before reinit or
+    // ~QuicUdpEndpoint().
+    std::size_t attached_connections_alive_ = 0;
     std::size_t active_connection_count_ = 0;
     std::size_t dropped_datagram_count_ = 0;
     std::size_t version_negotiation_sent_count_ = 0;

@@ -40,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string_view>
 #include <vector>
@@ -69,32 +70,34 @@ constexpr std::size_t kMaxWire = 48;
 
 void destroy_stream(void * /*unused*/, QuicStream &stream) noexcept { delete &stream; }
 
-QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return QuicStream::Lease::adopt(new (std::nothrow) QuicStream(nullptr, destroy_stream));
+QuicPeerStreamResult create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                        QuicConnection & /*unused*/) noexcept {
+    return QuicPeerStreamResult::accept(new (std::nothrow) QuicStream(nullptr, destroy_stream));
 }
 
-void destroy_connection(void * /*unused*/, QuicConnection &connection) noexcept { delete &connection; }
+void noop_detached(void * /*unused*/, QuicConnection & /*connection*/) noexcept {}
 
 struct ServerTracker {
-    std::array<QuicConnection::Lease, kMaxServerConnections> leases{};
+    std::array<std::unique_ptr<QuicConnection>, kMaxServerConnections> connections{};
     std::size_t count = 0;
 };
 
-QuicConnection::Lease create_server_connection(void *owner, QuicUdpEndpoint &endpoint,
-                                               const QuicConnection::Options &options) noexcept {
+QuicConnection *create_server_connection(void *owner, QuicUdpEndpoint &endpoint,
+                                         const QuicConnection::Options &options) noexcept {
     auto *tracker = static_cast<ServerTracker *>(owner);
     if (tracker->count == kMaxServerConnections) {
-        return {};
+        return nullptr;
     }
     QuicConnection::Options opts = options;
-    opts.on_destroy = destroy_connection;
-    opts.ops.create_stream = create_stream;
-    auto *connection = new (std::nothrow) QuicConnection(endpoint, opts);
-    if (connection == nullptr) {
-        return {};
+    opts.on_detached = noop_detached;
+    opts.ops.create_peer_stream = create_peer_stream;
+    std::unique_ptr<QuicConnection> connection(new (std::nothrow) QuicConnection(endpoint, opts));
+    if (!connection) {
+        return nullptr;
     }
-    tracker->leases[tracker->count++] = connection->lease();
-    return QuicConnection::Lease::adopt(connection);
+    QuicConnection *raw = connection.get();
+    tracker->connections[tracker->count++] = std::move(connection);
+    return raw;
 }
 
 struct ServerTls {
@@ -188,7 +191,7 @@ struct Net {
     Server &srv;
     QuicUdpEndpoint &cli;
     ClientCache cache{};
-    std::array<QuicConnection::Lease, kMaxClients> clients{};
+    std::array<std::unique_ptr<QuicConnection>, kMaxClients> clients{};
     std::size_t client_count = 0;
     std::vector<Bytes> c2s{};
     std::vector<Bytes> s2c{};
@@ -218,16 +221,14 @@ struct Net {
         options.initial_destination_connection_id = identity->original_destination_connection_id;
         options.remote_connection_id = identity->original_destination_connection_id;
         options.local_connection_id = identity->local_connection_id;
-        options.on_destroy = destroy_connection;
         options.owner = &cache;
-        options.ops.create_stream = create_stream;
+        options.ops.create_peer_stream = create_peer_stream;
         options.ops.on_new_tls_session = store_session;
         options.ops.on_new_token = store_token;
-        auto *raw = new (std::nothrow) QuicConnection(cli, options);
-        if (raw == nullptr) {
+        std::unique_ptr<QuicConnection> conn(new (std::nothrow) QuicConnection(cli, options));
+        if (!conn) {
             return;
         }
-        QuicConnection::Lease lease = QuicConnection::Lease::adopt(raw);
         QuicClientConnectParams params{};
         params.tls.min_version = 0x0304;
         params.tls.max_version = 0x0304;
@@ -243,8 +244,8 @@ struct Net {
             params.token = cache.token.data();
             params.token_len = cache.token.size();
         }
-        (void) lease->connect(params);
-        clients[client_count++] = std::move(lease);
+        (void) conn->connect(params);
+        clients[client_count++] = std::move(conn);
     }
 
     void send(QuicUdpEndpoint &endpoint, QuicConnection &conn, std::size_t max, std::vector<Bytes> &wire) {
@@ -379,7 +380,7 @@ struct Net {
 
     QuicConnection *newest_client() { return client_count == 0 ? nullptr : clients[client_count - 1].get(); }
     QuicConnection *newest_server() {
-        return srv.tracker.count == 0 ? nullptr : srv.tracker.leases[srv.tracker.count - 1].get();
+        return srv.tracker.count == 0 ? nullptr : srv.tracker.connections[srv.tracker.count - 1].get();
     }
 
     template<typename F>
@@ -394,8 +395,8 @@ struct Net {
     template<typename F>
     void each_server(F &&f) {
         for (std::size_t i = 0; i < srv.tracker.count; ++i) {
-            if (!srv.tracker.leases[i]->closed()) {
-                f(*srv.tracker.leases[i]);
+            if (!srv.tracker.connections[i]->closed()) {
+                f(*srv.tracker.connections[i]);
             }
         }
     }
@@ -411,10 +412,17 @@ struct Net {
 
     static void open_and_write(QuicConnection &conn, bool uni, std::size_t len, QuicStreamEarlyDataMode mode) {
         static const std::uint8_t kData[16 * 1024] = {};
+        auto *raw = new (std::nothrow) QuicStream(nullptr, destroy_stream);
+        if (raw == nullptr) {
+            return;
+        }
         auto stream = conn.try_attach_local_stream(
-                QuicStream::Lease::adopt(new (std::nothrow) QuicStream(nullptr, destroy_stream)),
-                uni ? QuicStreamType::Unidirectional : QuicStreamType::Bidirectional, mode);
-        if (stream && *stream != nullptr) {
+                *raw, uni ? QuicStreamType::Unidirectional : QuicStreamType::Bidirectional, mode);
+        if (!stream) {
+            delete raw;
+            return;
+        }
+        if (*stream != nullptr) {
             (void) (*stream)->try_write(kData, std::min(len, sizeof(kData)), true);
         }
     }
@@ -441,11 +449,11 @@ struct Net {
         }
         client_count = 0;
         for (std::size_t i = 0; i < srv.tracker.count; ++i) {
-            if (!srv.tracker.leases[i]->closed()) {
-                srv.tracker.leases[i]->close_immediately();
+            if (!srv.tracker.connections[i]->closed()) {
+                srv.tracker.connections[i]->close_immediately();
             }
-            co_await srv.tracker.leases[i]->wait_closed();
-            srv.tracker.leases[i].reset();
+            co_await srv.tracker.connections[i]->wait_closed();
+            srv.tracker.connections[i].reset();
         }
         srv.tracker.count = 0;
         FIBER_FUZZ_CHECK(cli.active_connection_count() == 0);

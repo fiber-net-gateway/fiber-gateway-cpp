@@ -547,7 +547,7 @@ void check_interrupted_connect(ConnectInterruption interruption) {
                 co_await connection.wait_closed();
             }
             EXPECT_FALSE(connection.quic().attached_to_endpoint());
-            EXPECT_EQ(connection.quic().ref_count(), 1U);
+            EXPECT_TRUE(connection.quic().detached());
             EXPECT_EQ(endpoint.get().active_connection_count(), 0U);
         }
         co_await endpoint.get().shutdown();

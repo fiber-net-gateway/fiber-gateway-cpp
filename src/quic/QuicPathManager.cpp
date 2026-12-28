@@ -797,6 +797,7 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
         return;
     }
 
+    QuicConnection::DispatchGuard guard(manager->connection_);
     const QuicTime now = quic_time_ms(manager->connection_.loop_.now());
     bool send_output = false;
     for (QuicPath &path: manager->paths_) {

@@ -63,8 +63,6 @@ QuicUdpEndpoint &client_endpoint() {
     return *endpoint;
 }
 
-void destroy_connection(void * /*unused*/, QuicConnection &connection) noexcept { delete &connection; }
-
 fiber::net::SocketAddress server_address(std::uint8_t flags) {
     switch (flags & 0x03) {
         case 1:
@@ -128,12 +126,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
     options.initial_destination_connection_id = options.original_destination_connection_id;
     options.remote_connection_id = options.original_destination_connection_id;
     options.local_connection_id = fiber::fuzz::client_scid();
-    options.on_destroy = destroy_connection;
-    auto *raw = new (std::nothrow) QuicConnection(endpoint, options);
-    if (raw == nullptr) {
-        co_return;
-    }
-    QuicConnection::Lease conn = QuicConnection::Lease::adopt(raw);
+    QuicConnection conn(endpoint, options);
 
     QuicClientConnectParams params{};
     params.tls.min_version = 0x0304;
@@ -147,13 +140,13 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
         params.token = kToken;
         params.token_len = sizeof(kToken);
     }
-    if (conn->connect(params)) {
+    if (conn.connect(params)) {
         Access::pump(endpoint);
         Server server{};
         auto now = fiber::fuzz::quic_loop().now();
         static std::array<std::uint8_t, kQuicMaxUdpPayloadSize> datagram{};
 
-        for (int records = 0; !in.empty() && records < 64 && !conn->closed(); ++records) {
+        for (int records = 0; !in.empty() && records < 64 && !conn.closed(); ++records) {
             const std::uint8_t kind = in.u8();
             const std::uint8_t flags = in.u8();
             std::span<const std::uint8_t> payload = in.bytes(in.u16());
@@ -164,23 +157,23 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             std::size_t len = 0;
             switch (kind & 0x07) {
                 case 0:
-                    len = seal_server_long(*conn, server, QuicPacketType::Initial, payload, pad_to, datagram.data(), 0,
+                    len = seal_server_long(conn, server, QuicPacketType::Initial, payload, pad_to, datagram.data(), 0,
                                            datagram.size());
                     break;
                 case 1:
-                    len = seal_server_long(*conn, server, QuicPacketType::Handshake, payload, pad_to, datagram.data(),
-                                           0, datagram.size());
+                    len = seal_server_long(conn, server, QuicPacketType::Handshake, payload, pad_to, datagram.data(), 0,
+                                           datagram.size());
                     break;
                 case 2: {
                     QuicPacketHeader packet{};
                     packet.type = QuicPacketType::Short;
                     packet.level = QuicEncryptionLevel::Application;
                     packet.flags =
-                            static_cast<std::uint8_t>(kPacketFlagFixed | (conn->key_phase() ? kPacketFlagKeyPhase : 0));
-                    packet.dcid = conn->local_connection_id();
+                            static_cast<std::uint8_t>(kPacketFlagFixed | (conn.key_phase() ? kPacketFlagKeyPhase : 0));
+                    packet.dcid = conn.local_connection_id();
                     packet.pn_len = 4;
                     packet.packet_number = server.pn(QuicEncryptionLevel::Application);
-                    const auto keys = conn->app_crypto().read();
+                    const auto keys = conn.app_crypto().read();
                     if (keys.ready()) {
                         len = fiber::fuzz::seal_packet(packet, keys, payload, datagram.data(), datagram.size());
                     }
@@ -188,8 +181,8 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 }
                 case 3: {
                     QuicRetryPacketSpec spec{};
-                    spec.original_dcid = conn->original_destination_connection_id();
-                    spec.dcid = conn->local_connection_id();
+                    spec.original_dcid = conn.original_destination_connection_id();
+                    spec.dcid = conn.local_connection_id();
                     spec.scid = fiber::fuzz::make_cid(payload.empty() ? 0x33 : payload[0], 8);
                     spec.token = {.data = payload.data(), .len = std::min<std::size_t>(payload.size(), 1024)};
                     QuicWriteCursor writer(datagram.data(), datagram.size());
@@ -205,8 +198,8 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 case 4: {
                     // [long|random][version 0][dcid][scid][versions...]
                     QuicWriteCursor writer(datagram.data(), datagram.size());
-                    const QuicConnectionId dcid = conn->local_connection_id();
-                    const QuicConnectionId scid = conn->original_destination_connection_id();
+                    const QuicConnectionId dcid = conn.local_connection_id();
+                    const QuicConnectionId scid = conn.original_destination_connection_id();
                     (void) writer.write_u8(static_cast<std::uint8_t>(kPacketFlagLong | (flags & 0x7f)));
                     (void) writer.write_be32(0);
                     (void) writer.write_u8(dcid.size());
@@ -220,10 +213,10 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 case 5: {
                     std::span<const std::uint8_t> first = payload.first(payload.size() / 2);
                     std::span<const std::uint8_t> second = payload.subspan(payload.size() / 2);
-                    len = seal_server_long(*conn, server, QuicPacketType::Initial, first, 0, datagram.data(), 0,
+                    len = seal_server_long(conn, server, QuicPacketType::Initial, first, 0, datagram.data(), 0,
                                            datagram.size());
                     if (len != 0) {
-                        len += seal_server_long(*conn, server, QuicPacketType::Handshake, second, pad_to,
+                        len += seal_server_long(conn, server, QuicPacketType::Handshake, second, pad_to,
                                                 datagram.data(), len, datagram.size());
                     }
                     break;
@@ -241,17 +234,16 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             FIBER_FUZZ_TRACE("  datagram len=%zu -> %s err=%d type=%d frames=%u state=%d\n", len,
                              result ? "ok" : "fail", result ? 0 : static_cast<int>(result.error()),
                              result ? static_cast<int>(result->packet.packet_type) : -1,
-                             result ? result->packet.frame_count : 0U, static_cast<int>(conn->state()));
+                             result ? result->packet.frame_count : 0U, static_cast<int>(conn.state()));
             if ((flags & 0x10) == 0) {
                 Access::pump(endpoint);
             }
         }
     }
-    if (!conn->closed()) {
-        conn->close_immediately();
+    if (!conn.closed()) {
+        conn.close_immediately();
     }
-    co_await conn->wait_closed();
-    conn.reset();
+    co_await conn.wait_closed();
     FIBER_FUZZ_CHECK(endpoint.active_connection_count() == 0);
     FIBER_FUZZ_CHECK(endpoint.retained_recv_storage_capacity() == 0);
 }

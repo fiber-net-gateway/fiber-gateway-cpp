@@ -43,24 +43,23 @@ fiber::quic::QuicPeerStreamResult create_stream(void * /*unused*/, std::uint64_t
                                                              fiber::quic::QuicStream(nullptr, destroy_stream));
 }
 
-fiber::quic::QuicConnection::Lease
-create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
-                         const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
+                                                      const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_connection;
+    owned.on_detached = destroy_connection;
     owned.owner = owner;
     owned.ops.create_peer_stream = create_stream;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
-fiber::quic::QuicConnection::Lease create_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
-                                                     const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
+                                               const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_connection;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    owned.on_detached = destroy_connection;
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
-// Options for a caller-owned client connection (no on_destroy): the endpoint
+// Options for a caller-owned client connection (no on_detached): the endpoint
 // hosts it only until it detaches, and the coroutine frame that builds it
 // destroys it after wait_closed().
 fiber::common::IoResult<fiber::quic::QuicConnection::Options>

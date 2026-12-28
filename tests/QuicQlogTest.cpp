@@ -548,13 +548,13 @@ fiber::quic::QuicPeerStreamResult create_e2e_stream(void * /*unused*/, std::uint
     return fiber::quic::QuicPeerStreamResult::accept(make_e2e_stream());
 }
 
-fiber::quic::QuicConnection::Lease
+fiber::quic::QuicConnection *
 create_e2e_server_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
                              const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_e2e_connection;
+    owned.on_detached = destroy_e2e_connection;
     owned.ops.create_peer_stream = create_e2e_stream;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
 bool contains_event(const std::vector<std::string> &records, std::string_view event_name) {

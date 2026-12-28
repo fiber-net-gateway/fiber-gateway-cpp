@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -65,31 +66,32 @@ constexpr std::size_t kMaxTracked = kMaxRecords;
 
 using fiber::fuzz::kTokenKey;
 
-// Connections the endpoint admitted during the current input. The endpoint
-// holds its own lease while they are attached; ours keeps a connection
-// alive (for its keys) until the input ends.
+// Connections the endpoint admitted during the current input. Tracker owns
+// the storage (for its keys) until teardown() destroys each connection after
+// wait_closed().
 struct Tracker {
-    std::array<QuicConnection::Lease, kMaxTracked> leases{};
+    std::array<std::unique_ptr<QuicConnection>, kMaxTracked> connections{};
     std::size_t count = 0;
 };
 
-void destroy_connection(void * /*unused*/, QuicConnection &connection) noexcept { delete &connection; }
+void noop_detached(void * /*unused*/, QuicConnection & /*connection*/) noexcept {}
 
-QuicConnection::Lease create_connection(void *owner, QuicUdpEndpoint &endpoint,
-                                        const QuicConnection::Options &options) noexcept {
-    QuicConnection::Options opts = options;
-    opts.destroy_owner = nullptr;
-    opts.on_destroy = destroy_connection;
-    auto *connection = new (std::nothrow) QuicConnection(endpoint, opts);
-    if (connection == nullptr) {
-        return {};
-    }
-    auto lease = QuicConnection::Lease::adopt(connection);
+QuicConnection *create_connection(void *owner, QuicUdpEndpoint &endpoint,
+                                  const QuicConnection::Options &options) noexcept {
     auto *tracker = static_cast<Tracker *>(owner);
-    if (tracker->count < kMaxTracked) {
-        tracker->leases[tracker->count++] = connection->lease();
+    if (tracker->count >= kMaxTracked) {
+        return nullptr;
     }
-    return lease;
+    QuicConnection::Options opts = options;
+    opts.detach_owner = nullptr;
+    opts.on_detached = noop_detached;
+    std::unique_ptr<QuicConnection> connection(new (std::nothrow) QuicConnection(endpoint, opts));
+    if (!connection) {
+        return nullptr;
+    }
+    QuicConnection *raw = connection.get();
+    tracker->connections[tracker->count++] = std::move(connection);
+    return raw;
 }
 
 struct ServerTls {
@@ -144,7 +146,7 @@ struct Server {
     // the next input starts from an empty endpoint.
     fiber::async::Task<void> teardown() {
         for (std::size_t i = 0; i < tracker.count; ++i) {
-            QuicConnection &connection = *tracker.leases[i];
+            QuicConnection &connection = *tracker.connections[i];
             // NOLINTNEXTLINE(bugprone-branch-clone) same call, but the arms guard distinct terminal states
             if (!connection.terminal_closing()) {
                 connection.close_immediately();
@@ -153,9 +155,9 @@ struct Server {
                 connection.close_immediately();
             }
             co_await connection.wait_closed();
-            FIBER_FUZZ_TRACE("  teardown conn %zu state=%d refs=%u\n", i, static_cast<int>(connection.state()),
-                             connection.ref_count());
-            tracker.leases[i].reset();
+            FIBER_FUZZ_TRACE("  teardown conn %zu state=%d depth=%u\n", i, static_cast<int>(connection.state()),
+                             static_cast<unsigned>(connection.dispatch_depth()));
+            tracker.connections[i].reset();
         }
         tracker.count = 0;
         FIBER_FUZZ_TRACE("  teardown: active=%zu retained=%zu\n", endpoint.active_connection_count(),
@@ -207,7 +209,7 @@ QuicConnection *target(Server &srv, std::uint8_t flags) {
     }
     // The n-th newest connection, so records keep targeting live ones.
     const std::size_t back = std::min<std::size_t>((flags >> 5) & 0x03, srv.tracker.count - 1);
-    return srv.tracker.leases[srv.tracker.count - 1 - back].get();
+    return srv.tracker.connections[srv.tracker.count - 1 - back].get();
 }
 
 QuicConnectionId initial_dcid(Server &srv, std::uint8_t kind) {
@@ -218,7 +220,7 @@ QuicConnectionId initial_dcid(Server &srv, std::uint8_t kind) {
             return fiber::fuzz::make_cid(0xD0, 4);
         case 3:
             if (srv.tracker.count != 0) {
-                return srv.tracker.leases[srv.tracker.count - 1]->local_connection_id();
+                return srv.tracker.connections[srv.tracker.count - 1]->local_connection_id();
             }
             [[fallthrough]];
         default:
