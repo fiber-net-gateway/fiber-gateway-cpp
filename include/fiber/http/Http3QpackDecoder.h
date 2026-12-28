@@ -41,6 +41,7 @@ public:
     void begin_block(void *ctx, const Ops *ops) noexcept;
     [[nodiscard]] common::IoErr decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
     [[nodiscard]] bool string_limit_exceeded() const noexcept { return string_limit_exceeded_; }
+    [[nodiscard]] std::uint32_t scratch_capacity() const noexcept { return scratch_cap_; }
 
 private:
     enum class State : std::uint8_t {

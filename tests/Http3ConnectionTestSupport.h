@@ -65,6 +65,9 @@ struct Http3ClientConnectionTestAccess {
     static quic::QuicClientCacheKey cache_key(const Http3ClientConnection &connection) noexcept {
         return connection.cache_key();
     }
+    static bool local_control_stream_available(const Http3ClientConnection &connection) noexcept {
+        return connection.control_.local_control_stream_available();
+    }
 
     Http3ClientConnection connection;
 };
@@ -176,6 +179,7 @@ public:
     }
     fiber::quic::QuicConnection &quic() { return quic_; }
     auto start() { return control_.start(); }
+    auto send_goaway(std::uint64_t id) { return control_.send_goaway(id); }
     void close(fiber::http::Http3ErrorCode error = fiber::http::Http3ErrorCode::NoError) {
         if (closing_) {
             return;
@@ -192,6 +196,7 @@ public:
     auto apply_peer_settings(const fiber::http::Http3Settings &s) { return control_.apply_peer_settings(s); }
     auto peer_settings_received() const { return control_.peer_settings_received(); }
     const auto &peer_settings() const { return control_.peer_settings(); }
+    bool local_control_stream_available() const { return control_.local_control_stream_available(); }
     bool peer_control_stream_seen() const { return control_.peer_control_stream_seen(); }
     bool peer_qpack_encoder_stream_seen() const { return control_.peer_qpack_encoder_stream_seen(); }
     bool peer_qpack_decoder_stream_seen() const { return control_.peer_qpack_decoder_stream_seen(); }

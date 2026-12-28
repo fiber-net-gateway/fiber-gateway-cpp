@@ -47,12 +47,17 @@ public:
                                                              std::chrono::milliseconds timeout) noexcept;
 
     common::IoResult<void> abort(common::IoErr reason = common::IoErr::Canceled) noexcept;
+    void detach_exchange() noexcept;
 
     [[nodiscard]] quic::QuicStream &stream() noexcept { return stream_; }
     [[nodiscard]] const quic::QuicStream &stream() const noexcept { return stream_; }
     [[nodiscard]] Http3ExtendedConnectSupport extended_connect_support() const noexcept;
     [[nodiscard]] Http3RequestOutcome outcome() const noexcept { return outcome_; }
     [[nodiscard]] common::IoErr terminal_error() const noexcept { return terminal_error_; }
+    [[nodiscard]] std::size_t inbound_buffered_bytes() const noexcept { return inbound_buf_.readable_bytes(); }
+    [[nodiscard]] bool inbound_buffer_empty() const noexcept { return inbound_buf_.empty(); }
+    [[nodiscard]] std::uint32_t qpack_scratch_capacity() const noexcept { return qpack_decoder_.scratch_capacity(); }
+    [[nodiscard]] bool has_pool() const noexcept { return pool_ != nullptr; }
 
 private:
     enum class RecvState : std::uint8_t {
@@ -97,6 +102,7 @@ private:
                                               common::IoErr reason = common::IoErr::Invalid) noexcept;
     [[nodiscard]] common::IoResult<void> finish_response() noexcept;
     void finish_observation() noexcept;
+    void release_response_buffers() noexcept;
     void handle_write_error(common::IoErr error) noexcept;
     void handle_io_error(common::IoErr error) noexcept;
     void reject_from_goaway(std::uint64_t goaway_id) noexcept;

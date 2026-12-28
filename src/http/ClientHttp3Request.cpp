@@ -803,6 +803,11 @@ common::IoErr ClientHttp3Request::begin_header_block(bool trailer) noexcept {
 
 async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool trailer, std::uint64_t payload_length,
                                                                            TimePoint deadline) noexcept {
+    struct DecoderReleaseGuard {
+        Http3QpackDecoder &decoder;
+        ~DecoderReleaseGuard() { decoder.release(); }
+    } release_guard{.decoder = qpack_decoder_};
+
     common::IoErr err = begin_header_block(trailer);
     if (err != common::IoErr::None) {
         co_return std::unexpected(err);
@@ -1347,6 +1352,7 @@ common::IoErr ClientHttp3Request::fail_response(Http3ErrorCode error, common::Io
     }
     finish_observation();
     stream_.close(error_value(error));
+    release_response_buffers();
     if (conn_ != nullptr && is_http3_connection_error(error)) {
         conn_->close(error);
     }
@@ -1362,6 +1368,7 @@ common::IoResult<void> ClientHttp3Request::finish_response() noexcept {
     outcome_ = Http3RequestOutcome::Complete;
     terminal_error_ = common::IoErr::None;
     finish_observation();
+    release_response_buffers();
     return {};
 }
 
@@ -1388,6 +1395,7 @@ void ClientHttp3Request::handle_io_error(common::IoErr error) noexcept {
         outcome_ = request_headers_sent_ ? Http3RequestOutcome::PossiblyProcessed : outcome_;
     }
     finish_observation();
+    release_response_buffers();
 }
 
 common::IoResult<void> ClientHttp3Request::abort(common::IoErr reason) noexcept {
@@ -1402,6 +1410,7 @@ common::IoResult<void> ClientHttp3Request::abort(common::IoErr reason) noexcept 
     auto reset = stream_.reset(error_value(Http3ErrorCode::RequestCancelled));
     auto stopped = stream_.stop_read(error_value(Http3ErrorCode::RequestCancelled));
     finish_observation();
+    release_response_buffers();
     if (!reset && reset.error() != common::IoErr::Canceled) {
         return std::unexpected(reset.error());
     }
@@ -1411,10 +1420,38 @@ common::IoResult<void> ClientHttp3Request::abort(common::IoErr reason) noexcept 
     return {};
 }
 
+void ClientHttp3Request::detach_exchange() noexcept {
+    if (recv_state_ != RecvState::Complete && recv_state_ != RecvState::Error) {
+        (void) abort(common::IoErr::Canceled);
+    } else {
+        if (recv_state_ == RecvState::Complete) {
+            if (!request_finished_ && !stream_.send_aborted()) {
+                (void) stream_.reset(error_value(Http3ErrorCode::NoError));
+            }
+        } else {
+            if (!request_finished_ && !stream_.send_aborted()) {
+                (void) stream_.reset(error_value(Http3ErrorCode::RequestCancelled));
+            }
+            (void) stream_.stop_read(error_value(Http3ErrorCode::RequestCancelled));
+        }
+        finish_observation();
+        release_response_buffers();
+    }
+    pool_ = nullptr;
+    current_head_ = nullptr;
+    pending_head_ = nullptr;
+    pending_name_ = {};
+}
+
 void ClientHttp3Request::finish_observation() noexcept {
     if (conn_ != nullptr && request_entry_.link.linked()) {
         conn_->unregister_client_request(request_entry_);
     }
+}
+
+void ClientHttp3Request::release_response_buffers() noexcept {
+    inbound_buf_.clear();
+    qpack_decoder_.release();
 }
 
 void ClientHttp3Request::on_rejected(void *owner, std::uint64_t goaway_id) noexcept {
@@ -1437,6 +1474,7 @@ void ClientHttp3Request::reject_from_goaway(std::uint64_t /*unused*/) noexcept {
     recv_state_ = RecvState::Error;
     (void) stream_.reset(error_value(Http3ErrorCode::RequestCancelled));
     (void) stream_.stop_read(error_value(Http3ErrorCode::RequestCancelled));
+    release_response_buffers();
 }
 
 void ClientHttp3Request::handle_connection_close(Http3ErrorCode /*unused*/) noexcept {
@@ -1446,6 +1484,7 @@ void ClientHttp3Request::handle_connection_close(Http3ErrorCode /*unused*/) noex
     }
     terminal_error_ = common::IoErr::Canceled;
     recv_state_ = RecvState::Error;
+    release_response_buffers();
 }
 
 } // namespace fiber::http

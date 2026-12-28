@@ -1,10 +1,13 @@
 #include <fiber/async/WaitGroup.h>
+#include <fiber/common/NonMovable.h>
 #include <fiber/http/ClientHttp3Exchange.h>
 
 #include <cstddef>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 #include "Http3ConnectionTestSupport.h"
+#include "http/ClientHttp3Request.h"
 #include "support/AllocFailure.h"
 
 namespace {
@@ -1470,4 +1473,240 @@ TEST(Http3ClientConnectionTest, ClientAcceptsCaseInsensitiveTeTrailersAndRejects
                       static_cast<std::uint64_t>(fiber::http::Http3ErrorCode::MessageError));
         }
     });
+}
+
+TEST(Http3ClientConnectionTest, PeerQuicCloseWithoutControlStreamDetachesRequestsAndStopsControl) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+    ASSERT_TRUE(start_h3_on_loop(group.at(0), h3.quic(), options, h3).ok);
+    EXPECT_TRUE(fiber::http::Http3ClientConnectionTestAccess::local_control_stream_available(h3));
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        ClientRequestNotification notification{};
+        fiber::http::Http3ClientRequestEntry entry{
+                .owner = &notification,
+                .on_rejected = &on_client_request_rejected,
+                .on_connection_close = &on_client_request_closed,
+                .stream_id = 4,
+        };
+        EXPECT_TRUE(fiber::http::Http3ClientConnectionTestAccess::register_client_request(h3, entry));
+
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/peer-close-no-control",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        // Simulate peer QUIC CONNECTION_CLOSE without any peer unidirectional stream.
+        h3.quic().begin_draining();
+        EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closing);
+        EXPECT_EQ(notification.closed, 1U);
+        EXPECT_FALSE(entry.link.linked());
+        EXPECT_FALSE(fiber::http::Http3ClientConnectionTestAccess::local_control_stream_available(h3));
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_FALSE(head);
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::PossiblyProcessed);
+
+        h3.quic().mark_closed();
+        co_await h3.wait_closed();
+        EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closed);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDetachesPoolAndUnblocksGracefulShutdown) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    fiber::http::Http3Client::Options client_options{};
+    client_options.drain_timeout = 3s;
+    ClientFixture fixture(endpoint.get(), options, client_options);
+    auto &h3 = fixture.connection();
+    ASSERT_TRUE(start_h3_on_loop(group.at(0), h3.quic(), options, h3).ok);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        fiber::quic::QuicStream::Lease dropped_stream;
+        {
+            fiber::mem::BufPool local_pool;
+            auto exchange = h3.open_exchange(local_pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Post,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/abandoned",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, false, 1s));
+            EXPECT_NE(exchange.stream(), nullptr);
+            if (exchange.stream() != nullptr) {
+                dropped_stream = exchange.stream()->lease();
+            }
+            // Leave scope without calling abort() while local_pool is destroyed.
+        }
+        auto *dropped_req = dropped_stream ? fiber::http::ClientHttp3Request::from_stream(*dropped_stream) : nullptr;
+        EXPECT_NE(dropped_req, nullptr);
+        if (dropped_req != nullptr) {
+            EXPECT_FALSE(dropped_req->has_pool());
+            EXPECT_TRUE(dropped_req->stream().stop_sending());
+            EXPECT_TRUE(dropped_req->stream().send_aborted());
+            EXPECT_TRUE(dropped_req->inbound_buffer_empty());
+            EXPECT_EQ(dropped_req->qpack_scratch_capacity(), 0U);
+        }
+        dropped_stream.reset();
+
+        // Also verify move-assignment over an unfinished exchange detaches the replaced request.
+        fiber::quic::QuicStream::Lease replaced_stream;
+        {
+            fiber::mem::BufPool pool1;
+            fiber::mem::BufPool pool2;
+            auto ex1 = h3.open_exchange(pool1);
+            auto ex2 = h3.open_exchange(pool2);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/replaced",
+            };
+            EXPECT_TRUE(co_await ex1.send_request_header(req, true, 1s));
+            EXPECT_NE(ex1.stream(), nullptr);
+            if (ex1.stream() != nullptr) {
+                replaced_stream = ex1.stream()->lease();
+            }
+            ex1 = std::move(ex2);
+            auto *replaced_req =
+                    replaced_stream ? fiber::http::ClientHttp3Request::from_stream(*replaced_stream) : nullptr;
+            EXPECT_NE(replaced_req, nullptr);
+            if (replaced_req != nullptr) {
+                EXPECT_FALSE(replaced_req->has_pool());
+                EXPECT_TRUE(replaced_req->stream().stop_sending());
+            }
+        }
+        replaced_stream.reset();
+
+        // Since both abandoned exchanges were detached, graceful_shutdown must not stall for 3s.
+        const auto started = std::chrono::steady_clock::now();
+        h3.graceful_shutdown();
+        co_await h3.wait_closed();
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        EXPECT_LT(elapsed, 1s);
+        EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closed);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientRequestReleasesQpackScratchAndInboundBuffersPromptly) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        const std::string large_header_value(256, 'v');
+
+        // 1. After read_header(), QPACK scratch is released immediately; after abort(), buffered body is released.
+        {
+            auto exchange = h3.open_exchange(pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/release-after-abort",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+            auto *client_req = exchange.stream() != nullptr
+                                       ? fiber::http::ClientHttp3Request::from_stream(*exchange.stream())
+                                       : nullptr;
+            EXPECT_NE(client_req, nullptr);
+            if (client_req == nullptr) {
+                co_return;
+            }
+
+            const std::string payload(512, 'b');
+            auto response = headers_frame({{":status", "200"}, {"x-custom-large", large_header_value}});
+            append_frame(response, data_frame(payload));
+            feed_stream(h3.quic(), exchange.stream_id(), response, false);
+
+            auto head = co_await exchange.read_header(1s);
+            EXPECT_TRUE(head && *head != nullptr);
+            if (head && *head != nullptr) {
+                EXPECT_EQ((*head)->headers.get("x-custom-large"), large_header_value);
+            }
+            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
+
+            auto first_chunk = co_await exchange.read_body(16, 1s);
+            EXPECT_TRUE(first_chunk);
+            EXPECT_GT(client_req->inbound_buffered_bytes(), 0U);
+
+            EXPECT_TRUE(exchange.abort());
+            EXPECT_TRUE(client_req->inbound_buffer_empty());
+            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
+        }
+
+        // 2. After normal completion, inbound_buf_ and QPACK scratch are both empty/released.
+        {
+            auto exchange = h3.open_exchange(pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/release-after-complete",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+            auto *client_req = exchange.stream() != nullptr
+                                       ? fiber::http::ClientHttp3Request::from_stream(*exchange.stream())
+                                       : nullptr;
+            EXPECT_NE(client_req, nullptr);
+            if (client_req == nullptr) {
+                co_return;
+            }
+
+            auto response = headers_frame({{":status", "200"}, {"x-custom-large", large_header_value}});
+            append_frame(response, data_frame("done"));
+            feed_stream(h3.quic(), exchange.stream_id(), response, true);
+
+            auto head = co_await exchange.read_header(1s);
+            EXPECT_TRUE(head && *head != nullptr);
+            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
+
+            auto chunk = co_await exchange.read_body(1024, 1s);
+            EXPECT_TRUE(chunk && chunk->complete());
+            EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+            EXPECT_TRUE(client_req->inbound_buffer_empty());
+            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
+        }
+    });
+}
+
+TEST(Http3ClientConnectionTest, ClientHttp3ExchangeIsMovableAndNonCopyable) {
+    static_assert(!std::is_copy_constructible_v<fiber::http::ClientHttp3Exchange>);
+    static_assert(!std::is_copy_assignable_v<fiber::http::ClientHttp3Exchange>);
+    static_assert(std::is_move_constructible_v<fiber::http::ClientHttp3Exchange>);
+    static_assert(std::is_move_assignable_v<fiber::http::ClientHttp3Exchange>);
+    static_assert(!std::is_base_of_v<fiber::common::NonMovable, fiber::http::ClientHttp3Exchange>);
+    SUCCEED();
 }

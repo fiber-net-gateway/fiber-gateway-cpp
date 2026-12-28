@@ -1029,3 +1029,91 @@ TEST(Http3ClientTest, ServerAddViewUppercaseHeaderEncodesLowercaseOnWire) {
     group.stop();
     group.join();
 }
+
+TEST(Http3ClientTest, WaitClosedWaitsForPeerQuicCloseWithoutPrematureClosedState) {
+    fiber::test::QuicTestTlsFile cert("h3-wait-closed-cert", fiber::test::kQuicTestCertificatePem);
+    fiber::test::QuicTestTlsFile key("h3-wait-closed-key", fiber::test::kQuicTestPrivateKeyPem);
+    ASSERT_TRUE(cert.valid());
+    ASSERT_TRUE(key.valid());
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::net::TlsCredentialOptions credential_options{};
+    credential_options.certificate_chain = fiber::net::TlsPemSource::from_file(cert.path());
+    credential_options.private_key = fiber::net::TlsPemSource::from_file(key.path());
+    auto credential = fiber::net::TlsCredential::create(credential_options);
+    ASSERT_TRUE(credential);
+
+    fiber::http::Http3Endpoint::Options server_options{};
+    server_options.tls.configure_callback = &fiber::net::configure_tls_with_credential;
+    server_options.tls.configure_ctx = &*credential;
+    server_options.address = {fiber::net::IpAddress::loopback_v4(), 0};
+
+    fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; };
+    fiber::http::Server server(group.at(0), std::move(handler));
+    auto *server_endpoint = server.add_endpoint<fiber::http::Http3Endpoint>(std::move(server_options));
+    ASSERT_TRUE(server.start());
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask { co_await server.serve(); });
+
+    fiber::quic::QuicUdpEndpoint client_endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::EndpointOptions endpoint_options{};
+    endpoint_options.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+    ASSERT_TRUE(client_endpoint.init(endpoint_options));
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    const fiber::net::SocketAddress server_addr = server_endpoint->local_addr();
+    const std::string &cert_path = cert.path();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+        EXPECT_TRUE(trust_store);
+        if (!trust_store) {
+            done.set_value();
+            co_return;
+        }
+        fiber::http::Http3Client::Options client_options{};
+        client_options.tls.trust_store = trust_store->get();
+        client_options.tls.verify_peer = true;
+        fiber::http::Http3Client client(client_endpoint, client_options);
+        EXPECT_TRUE(client_endpoint.start());
+
+        fiber::http::Http3ClientConnectOptions connect_options{};
+        connect_options.remote_addr = server_addr;
+        connect_options.server_name = "localhost";
+        connect_options.handshake_timeout = 2s;
+        fiber::http::Http3ClientConnection conn(client, connect_options);
+        auto connected = co_await conn.connect();
+        EXPECT_TRUE(connected);
+        if (connected) {
+            fiber::async::WaitGroup wait_done;
+            wait_done.add();
+            bool wait_completed = false;
+            fiber::async::spawn(fiber::event::EventLoop::current(), [&]() -> fiber::async::DetachedTask {
+                co_await conn.wait_closed();
+                wait_completed = true;
+                wait_done.done();
+            });
+            co_await fiber::async::sleep(20ms);
+            EXPECT_FALSE(wait_completed);
+            EXPECT_EQ(conn.state(), fiber::http::Http3ConnectionState::Running);
+
+            // Server stops and closes QUIC without client calling conn.shutdown().
+            co_await server.stop_and_wait();
+            co_await client_endpoint.shutdown();
+            co_await wait_done.join();
+            EXPECT_TRUE(wait_completed);
+            EXPECT_EQ(conn.state(), fiber::http::Http3ConnectionState::Closed);
+            EXPECT_FALSE(conn.quic().attached_to_endpoint());
+        } else {
+            co_await server.stop_and_wait();
+            co_await client_endpoint.shutdown();
+            co_await conn.wait_closed();
+        }
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    group.stop();
+    group.join();
+}

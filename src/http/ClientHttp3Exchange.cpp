@@ -51,12 +51,21 @@ ClientHttp3Exchange &ClientHttp3Exchange::operator=(ClientHttp3Exchange &&other)
     if (this == &other) {
         return *this;
     }
+    if (ClientHttp3Request *req = request(); req != nullptr) {
+        req->detach_exchange();
+    }
     conn_ = other.conn_;
     pool_ = other.pool_;
     stream_ = std::move(other.stream_);
     other.conn_ = nullptr;
     other.pool_ = nullptr;
     return *this;
+}
+
+ClientHttp3Exchange::~ClientHttp3Exchange() {
+    if (ClientHttp3Request *req = request(); req != nullptr) {
+        req->detach_exchange();
+    }
 }
 
 async::Task<common::IoResult<void>>

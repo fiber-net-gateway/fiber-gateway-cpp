@@ -91,16 +91,24 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
         fail(Http3ErrorCode::StreamCreationError);
         co_return std::unexpected(attached.error());
     }
+    if (stopping_readers_) {
+        co_return std::unexpected(common::IoErr::Canceled);
+    }
 
-    local_control_stream_ = (*attached)->lease();
+    // Hold a local lease across co_await write() so a concurrent stop() can
+    // clear local_control_stream_ without destroying the stream under the write.
+    quic::QuicStream::Lease local_stream = (*attached)->lease();
+    local_control_stream_ = local_stream->lease();
     mem::IoBufChain control_preface = std::move(*preface);
     while (!control_preface.empty()) {
-        auto written = co_await local_control_stream_->write(control_preface);
+        auto written = co_await local_stream->write(control_preface);
         if (!written) {
+            local_control_stream_.reset();
             fail(Http3ErrorCode::ClosedCriticalStream);
             co_return std::unexpected(written.error());
         }
         if (*written == 0 && !control_preface.empty()) {
+            local_control_stream_.reset();
             fail(Http3ErrorCode::ClosedCriticalStream);
             co_return std::unexpected(common::IoErr::WouldBlock);
         }
@@ -109,7 +117,7 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
     if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
         const auto now = quic_.loop().now();
         (void) qlog->emit_http_parameters_set(now, true, to_qlog_settings(local_settings_));
-        (void) qlog->emit_http_frame_created(now, local_control_stream_->stream_id(),
+        (void) qlog->emit_http_frame_created(now, local_stream->stream_id(),
                                              static_cast<std::uint64_t>(Http3FrameType::Settings),
                                              http3_settings_payload_len(local_settings_));
     }
@@ -361,6 +369,7 @@ void Http3ControlStreams::unregister_peer_stream(PeerStreamReader &reader) noexc
 
 void Http3ControlStreams::stop(Http3ErrorCode error) noexcept {
     stopping_readers_ = true;
+    local_control_stream_.reset();
     PeerStreamReader *reader = peer_readers_.front();
     while (reader != nullptr) {
         PeerStreamReader *next = peer_readers_.next_of(*reader);
@@ -378,25 +387,26 @@ void Http3ControlStreams::fail(Http3ErrorCode error) noexcept {
 }
 
 async::Task<common::IoResult<void>> Http3ControlStreams::send_goaway(std::uint64_t id) noexcept {
-    if (stopping_readers_) {
+    if (stopping_readers_ || !local_control_stream_) {
         co_return std::unexpected(common::IoErr::Canceled);
     }
-    FIBER_ASSERT(local_control_stream_);
+    quic::QuicStream::Lease stream = local_control_stream_->lease();
     auto frame = encode_http3_goaway_frame(id);
     if (!frame) {
         fail(Http3ErrorCode::InternalError);
         co_return std::unexpected(frame.error());
     }
     while (!frame->empty()) {
-        auto written = co_await local_control_stream_->write(*frame);
+        auto written = co_await stream->write(*frame);
         if (!written || (*written == 0 && !frame->empty())) {
+            local_control_stream_.reset();
             fail(Http3ErrorCode::ClosedCriticalStream);
             co_return std::unexpected(written ? common::IoErr::WouldBlock : written.error());
         }
     }
 #if FIBER_ENABLE_QLOG
     if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
-        (void) qlog->emit_http_frame_created(quic_.loop().now(), local_control_stream_->stream_id(),
+        (void) qlog->emit_http_frame_created(quic_.loop().now(), stream->stream_id(),
                                              static_cast<std::uint64_t>(Http3FrameType::Goaway),
                                              quic::quic_varint_len(id));
     }

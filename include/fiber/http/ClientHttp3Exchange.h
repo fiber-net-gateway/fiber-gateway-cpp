@@ -8,7 +8,6 @@
 #include "../async/Task.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
-#include "../common/NonMovable.h"
 #include "../common/mem/BufPool.h"
 #include "../quic/QuicStream.h"
 #include "ClientHttp3Types.h"
@@ -18,16 +17,17 @@ namespace fiber::http {
 class ClientHttp3Request;
 class Http3ClientConnection;
 
-class ClientHttp3Exchange : public common::NonCopyable, public common::NonMovable {
+class ClientHttp3Exchange : public common::NonCopyable {
 public:
     ClientHttp3Exchange() noexcept = default;
     ClientHttp3Exchange(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
     ClientHttp3Exchange(ClientHttp3Exchange &&other) noexcept;
     ClientHttp3Exchange &operator=(ClientHttp3Exchange &&other) noexcept;
-    ~ClientHttp3Exchange() = default;
+    ~ClientHttp3Exchange();
 
-    // The buffer pool and parent connection must outlive the exchange. Dropping an
-    // unfinished exchange does not cancel it; call abort() when abandoning a request.
+    // The buffer pool and parent connection must outlive the exchange. Destroying
+    // or move-assigning over an unfinished exchange automatically aborts it and
+    // detaches it from the connection and buffer pool.
 
     async::Task<common::IoResult<void>>
     send_request_header(const Http3RequestHead &head, bool end_stream,

@@ -160,7 +160,7 @@ private:
                                                                         Http3ClientConnection *owner) noexcept;
     static quic::QuicStream::Lease create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept;
     static void on_peer_stream_attached(void * /*owner*/, quic::QuicStream & /*stream*/) noexcept;
-    static void on_quic_state_change(void * /*owner*/, quic::QuicConnection & /*unused*/) noexcept;
+    static void on_quic_state_change(void * /*owner*/, quic::QuicConnection & /*quic*/) noexcept;
     static void on_quic_capacity_change(void * /*owner*/, quic::QuicConnection & /*unused*/) noexcept;
     static bool on_new_tls_session(void * /*owner*/, quic::QuicConnection & /*quic*/,
                                    tls::TlsSessionState && /*session*/) noexcept;
@@ -182,6 +182,10 @@ private:
     // Opens the local control stream and sends SETTINGS; connect() runs it
     // once the QUIC handshake is established.
     [[nodiscard]] async::Task<common::IoResult<void>> start() noexcept;
+    // Transitions the HTTP/3 connection into Closing, cancels pending local
+    // stream gate waiters, detaches active requests, and stops control streams.
+    // Returns false if already Closing or Closed.
+    bool enter_closing_state(Http3ErrorCode error) noexcept;
     // Immediate close; connect()'s failure paths run it after an immediate
     // QUIC close so no closing period is spent.
     void close(Http3ErrorCode error = Http3ErrorCode::NoError) noexcept;

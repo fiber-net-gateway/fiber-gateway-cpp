@@ -562,3 +562,72 @@ TEST(Http3ControlStreamsTest, ClampsLocalQpackDynamicTableSettingsToZero) {
     EXPECT_EQ(control.local_settings().max_field_section_size, 2048U);
     EXPECT_TRUE(control.local_settings().enable_connect_protocol);
 }
+
+TEST(Http3ControlStreamsTest, LocalControlStreamClearedOnStopAndConcurrentWriteFailure) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    // 1. stop() clears local_control_stream_.
+    {
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ControlFixture h3(endpoint.get(), quic_options);
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, quic_options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+        EXPECT_TRUE(h3.local_control_stream_available());
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            h3.stop_readers_only();
+            EXPECT_FALSE(h3.local_control_stream_available());
+            auto goaway = co_await h3.send_goaway(0);
+            EXPECT_FALSE(goaway);
+            done.set_value();
+        });
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        h3.finish();
+    }
+
+    // 2. Concurrent stop() + close while start() is suspended writing SETTINGS preface.
+    {
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ControlFixture h3(endpoint.get(), quic_options);
+        auto &quic = h3.quic();
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto params = valid_peer_transport_params(quic_options);
+            params.initial_max_stream_data_uni = 0;
+            EXPECT_TRUE(quic.apply_peer_transport_params(params));
+            EXPECT_TRUE(quic.mark_established());
+
+            fiber::async::LocalWaitGroup started;
+            started.add();
+            fiber::common::IoResult<void> start_result{};
+            fiber::async::spawn(fiber::event::EventLoop::current(), [&]() -> fiber::async::DetachedTask {
+                start_result = co_await h3.start();
+                started.done();
+            });
+            co_await fiber::async::sleep(5ms);
+            EXPECT_TRUE(h3.local_control_stream_available());
+
+            h3.stop_readers_only();
+            EXPECT_FALSE(h3.local_control_stream_available());
+            quic.mark_closed();
+
+            co_await started.join();
+            EXPECT_FALSE(start_result.has_value());
+            EXPECT_FALSE(h3.local_control_stream_available());
+            done.set_value();
+        });
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        h3.finish();
+    }
+
+    group.stop();
+    group.join();
+}

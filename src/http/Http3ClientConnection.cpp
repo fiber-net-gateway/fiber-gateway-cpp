@@ -162,8 +162,18 @@ void Http3ClientConnection::on_peer_stream_attached(void *owner, quic::QuicStrea
     self.control_.accept_peer_stream(stream);
 }
 
-void Http3ClientConnection::on_quic_state_change(void *owner, quic::QuicConnection & /*unused*/) noexcept {
-    static_cast<Http3ClientConnection *>(owner)->local_stream_gate_.on_state_change();
+void Http3ClientConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
+    auto &self = *static_cast<Http3ClientConnection *>(owner);
+    self.local_stream_gate_.on_state_change();
+    if (quic.closing() && self.state_ != Http3ConnectionState::Closing && self.state_ != Http3ConnectionState::Closed) {
+        const auto &info = quic.close_info();
+        Http3ErrorCode error =
+                self.state_ == Http3ConnectionState::Draining ? self.close_error_ : Http3ErrorCode::NoError;
+        if (info.frame_kind == quic::QuicCloseFrameKind::Application) {
+            error = static_cast<Http3ErrorCode>(info.error_code);
+        }
+        (void) self.enter_closing_state(error);
+    }
 }
 
 void Http3ClientConnection::on_quic_capacity_change(void *owner, quic::QuicConnection & /*unused*/) noexcept {
@@ -226,13 +236,14 @@ void Http3ClientConnection::abort_connect(Http3ErrorCode close_code) noexcept {
     // No closing or draining period for a connection that never served a
     // request: the peer has either already closed it or will never hear
     // from it again. One that never attached has nothing on the wire at all,
-    // so it is marked Closed in place.
+    // so it is marked Closed in place. Record the HTTP/3 closing state first
+    // so the synchronous QUIC state-change callback cannot overwrite close_code.
+    (void) enter_closing_state(close_code);
     if (quic_.attached_to_endpoint()) {
         quic_.close_immediately(quic::QuicErrorCode::NoError);
     } else {
         quic_.mark_closed();
     }
-    close(close_code);
 }
 
 async::Task<Http3ClientConnectResult> Http3ClientConnection::fail_connect(Http3ClientConnectError error,
@@ -387,15 +398,22 @@ async::DetachedTask Http3ClientConnection::run_graceful_shutdown(Http3ErrorCode 
     drain_tasks_.done();
 }
 
-void Http3ClientConnection::close(Http3ErrorCode error) noexcept {
+bool Http3ClientConnection::enter_closing_state(Http3ErrorCode error) noexcept {
     if (state_ == Http3ConnectionState::Closing || state_ == Http3ConnectionState::Closed) {
-        return;
+        return false;
     }
     close_error_ = error;
     state_ = Http3ConnectionState::Closing;
     local_stream_gate_.cancel_all(common::IoErr::Canceled);
     detach_client_requests(error);
     control_.stop(error);
+    return true;
+}
+
+void Http3ClientConnection::close(Http3ErrorCode error) noexcept {
+    if (!enter_closing_state(error)) {
+        return;
+    }
     quic_.close_application(static_cast<std::uint64_t>(error));
 }
 
@@ -454,8 +472,8 @@ Http3ClientConnection::connect_negotiating(std::optional<Http3ClientConnection> 
 }
 
 async::Task<void> Http3ClientConnection::wait_closed() noexcept {
-    co_await join_protocol_tasks();
     co_await quic_.wait_closed();
+    co_await join_protocol_tasks();
 }
 
 common::IoResult<void> Http3ClientConnection::register_client_request(Http3ClientRequestEntry &entry) noexcept {
