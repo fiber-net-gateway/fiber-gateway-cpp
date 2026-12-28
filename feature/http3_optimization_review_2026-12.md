@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-27（P0 1.1–1.8 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-28（P0 1.1–1.8、P1 2.1 已修复并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -49,7 +49,7 @@
 | **P0** | 正确性 / 死锁 | ~~`ClientHttp3Request::read_body()` 填满 `max_bytes` 前阻塞不返回（破坏 SSE/流式/隧道响应）~~**[已修复，`886a1229`]**；~~`Http3ServerConnection::destroy_connection()` 在建连注册失败路径未取消 `local_stream_gate_` 导致永久泄漏与服务停机死锁~~**[已修复，`bc300d9d`]** |
 | **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；~~服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头~~**[已修复，`6935eece`]** |
 | **P0** | 超时 / 异常安全 | ~~`ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时~~**[已修复，`7c8fbf4c`]**；~~`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配~~**[已修复，`d26ab9ba`]**；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
-| **P1** | 生命周期 / 内存滞留 | 服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器；`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
+| **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s；服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险 |
 | **P1** | CPU 热路径 | `Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）；`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
 | **P2** | CPU 深度优化 | `ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB |
 | **P2** | 内存瘦身 | `Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化（省 1–1.5 KiB/连接）；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
@@ -267,7 +267,14 @@
 
 ## 二、成员变量生命周期、所有权与资源滞留深度审查
 
-### 2.1 服务端生命周期与所有权链条审视
+### 2.1 服务端生命周期与所有权链条审视 —— **[已修复，commit `bfd09f37`]**
+
+- **修复与验证**：
+  - **2.1.1（延迟启动）**：`Http3ServerConnection` 新增 `start_on_established()`，在 `on_quic_state_change()` 首次到达 `QuicConnectionState::Established` 时再启动控制流与空闲定时器（同时保留 `start()` 显式语义，并在 `graceful_shutdown()`/`run_graceful_shutdown()` 保护 `Prepared` 态在途请求）；`Http3EndpointWorker::create_connection()` 改调 `connection->start_on_established()`。
+  - **2.1.2（handler 结束后立即释放内存与回调兜底）**：`HttpExchange` 新增私有 `release_request_memory()` 清空头/尾表、视图及 `BufPool` slab；`QuicStream` 新增 `has_send_aborted_callback()`/`reset_send_aborted_callback()`；`ServerHttp3Request::run_read_loop()` 所有退出路径均调用 `release_after_read_loop()` 立即释放 `inbound_buf_`、`handler_owner_` 与 `exchange_.pool_` 并断言/兜底清理中断回调。
+  - **2.1.3（`Draining` 态轻量化拒绝）**：`Http3ServerConnection::create_peer_stream()` 在 `self.closing()` 为真时直接返回轻量裸流 `Http3ControlStreams::create_stream()`，避免构造 1,240 B `ServerHttp3Request`、分配 4 KiB `BufPool` 与虚假递增 `request_count_`。
+  - **2.1.4（分片启动失败上报）**：`Http3Endpoint::Options` 新增 `on_shard_start_error` 回调，`Http3Endpoint` 新增原子状态 `failed_shard_count()` / `shard_start_error()`（`on_start()` 重置）；`Http3EndpointWorker::start()` 增加 `!admitting_` 早退并在 `endpoint_.start()` 失败时上报错误。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 与 `tests/Http3EndpointTest.cpp` 新增 4 项回归用例：`StartOnEstablishedDefersControlStreamAndIdleTimerUntilHandshakeCompletes`、`ServerRequestReleasesBufferedInputAndPoolMemoryAfterHandlerReturns`、`DrainingRejectsNewRequestWithoutConstructingServerRequestOrBumpingRequestCount`、`ShardStartFailureReportsErrorAndCallbackAndResetsOnRestart`（全部通过，`run_tidy.sh -j 4` 0 finding）。
 
 ```
 Http3Endpoint (options_, tls_param_, handler_)
