@@ -45,6 +45,9 @@ private:
     static void destroy_stream(void * /*unused*/, quic::QuicStream &stream) noexcept;
     static Http3Settings sanitize_local_settings(Http3Settings settings) noexcept;
     async::DetachedTask run_peer_uni_stream(quic::QuicStream::Lease stream) noexcept;
+    async::Task<void> run_control_stream(quic::QuicStream &stream, mem::IoBufChain &input) noexcept;
+    async::Task<void> run_qpack_encoder_stream(quic::QuicStream &stream, mem::IoBufChain &input) noexcept;
+    async::Task<void> run_qpack_decoder_stream(quic::QuicStream &stream, mem::IoBufChain &input) noexcept;
     common::IoResult<void> register_peer_stream(PeerStreamReader &reader, std::uint64_t type) noexcept;
     void unregister_peer_stream(PeerStreamReader &reader) noexcept;
     void fail(Http3ErrorCode error) noexcept;

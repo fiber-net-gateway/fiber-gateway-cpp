@@ -17,7 +17,6 @@ namespace fiber::http {
 namespace {
 
 constexpr std::string_view kHttp3Alpn = "h3";
-constexpr std::uint64_t kHttp3PeerUnidirectionalStreamLimit = 16;
 
 std::uint32_t effective_qpack_string_limit(std::size_t max_header_field_size) noexcept {
     if (max_header_field_size == 0) {
@@ -101,12 +100,13 @@ quic::QuicConnection::Options Http3ClientConnection::make_quic_options(Http3Clie
     quic_options.remote_addr = options.remote_addr;
     quic_options.transport = options.transport;
     quic_options.transport.initial_max_streams_bidi = 0;
-    quic_options.transport.initial_max_streams_uni =
-            std::max(quic_options.transport.initial_max_streams_uni, kHttp3PeerUnidirectionalStreamLimit);
+    const std::uint64_t peer_uni_limit =
+            normalize_http3_peer_unidirectional_stream_limit(quic_options.transport.initial_max_streams_uni);
+    quic_options.transport.initial_max_streams_uni = peer_uni_limit;
     quic_options.keepalive_interval = options.keepalive_interval;
     quic_options.recv_flow = options.recv_flow;
     quic_options.max_peer_bidirectional_streams = 0;
-    quic_options.max_peer_unidirectional_streams = kHttp3PeerUnidirectionalStreamLimit;
+    quic_options.max_peer_unidirectional_streams = peer_uni_limit;
     // A client opens no local stream until the peer's transport parameters
     // arrive; HTTP/3 does not attempt 0-RTT, so nothing seeds these earlier.
     quic_options.max_local_bidirectional_streams = 0;

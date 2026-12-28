@@ -2244,6 +2244,12 @@ common::IoResult<void> QuicConnection::create_peer_stream(std::uint64_t stream_i
         return std::unexpected(attached.error());
     }
 
+    // Advance opened_count only after the stream is attached, and before
+    // on_peer_stream_attached() runs so a synchronous reject/retire observes
+    // the stream as opened.
+    PeerStreamLimitWindow &window = peer_stream_window(stream_type(stream_id));
+    window.opened_count = std::max(window.opened_count, stream_sequence(stream_id) + 1);
+
     if (ops_.on_peer_stream_attached != nullptr) {
         ops_.on_peer_stream_attached(owner_, **attached);
     }
@@ -2258,37 +2264,33 @@ common::IoResult<QuicStream *> QuicConnection::get_or_create_peer_stream(std::ui
     if (QuicStream *stream = streams_.find(stream_id)) {
         return stream;
     }
-
-    const QuicStreamType type = stream_type(stream_id);
-    PeerStreamLimitWindow &window = peer_stream_window(type);
-    // Capture the gap lower bound BEFORE record_peer_stream_id advances the
-    // high-water mark; every sequence in [from_seq, target_seq] that is not
-    // already in the table must be created (RFC 9000 §2.1).
-    const std::uint64_t from_seq = window.opened_count;
-
-    auto recorded = record_peer_stream_id(stream_id);
-    if (!recorded) {
-        return std::unexpected(recorded.error());
+    if (!can_accept_peer_stream(stream_id)) {
+        return std::unexpected(common::IoErr::Busy);
     }
-
     if (ops_.create_stream == nullptr) {
         return std::unexpected(common::IoErr::NotSupported);
     }
 
+    const QuicStreamType type = stream_type(stream_id);
+    PeerStreamLimitWindow &window = peer_stream_window(type);
+    const std::uint64_t from_seq = window.opened_count;
+
     // RFC 9000 §2.1 / §4.6: a stream ID used out of order opens all
-    // lower-numbered streams of that type. nginx (ngx_quic_get_stream) advances
-    // the per-type count to (id>>2)+1 then creates every intermediate stream in
-    // a loop, notifying the application for each. They are real open streams
-    // (open state, no data, no FIN); frames arriving later for them are
-    // delivered, not dropped. Intermediate ids are always below the target,
-    // hence below the advertised limit (callers close with STREAM_LIMIT_ERROR
-    // on seq >= advertised_limit), so they are always creatable.
+    // lower-numbered streams of that type. Create each intermediate stream in
+    // ascending order, advancing opened_count per attached stream so a
+    // mid-loop failure (e.g. OOM or a connection close inside
+    // on_peer_stream_attached) never leaks uncreated stream IDs into
+    // opened_count.
     const std::uint64_t target_seq = stream_sequence(stream_id);
     const std::uint64_t type_bits = stream_id & 3ULL;
     const std::uint64_t lower = from_seq < target_seq ? from_seq : target_seq;
     for (std::uint64_t seq = lower; seq <= target_seq; ++seq) {
+        if (!accepting_new_streams()) {
+            return std::unexpected(common::IoErr::Canceled);
+        }
         const std::uint64_t id = (seq << 2) | type_bits;
         if (streams_.find(id) != nullptr) {
+            window.opened_count = std::max(window.opened_count, seq + 1);
             continue;
         }
         auto created = create_peer_stream(id);

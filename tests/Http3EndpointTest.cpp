@@ -2082,4 +2082,112 @@ TEST(Http3EndpointTest, ShardStartFailureReportsErrorAndCallbackAndResetsOnResta
     fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
 }
 
+TEST(Http3EndpointTest, AdvertisesClampedPeerUnidirectionalStreamLimit) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    struct Case {
+        bool override_limit;
+        std::uint64_t configured;
+        std::uint64_t expected;
+    };
+    const std::array<Case, 4> cases{{
+            {.override_limit = false,
+             .configured = 0,
+             .expected = fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams},
+            {.override_limit = true, .configured = 6, .expected = 6},
+            {.override_limit = true,
+             .configured = 128,
+             .expected = fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams},
+            {.override_limit = true, .configured = 1, .expected = fiber::http::kHttp3MinPeerUnidirectionalStreams},
+    }};
+
+    for (const Case &tc: cases) {
+        fiber::event::EventLoopGroup group(1);
+        fiber::event::EventLoopGroup client_group(1);
+        group.start();
+        client_group.start();
+
+        fiber::http::Http3ServerOptions http3_options{};
+        if (tc.override_limit) {
+            http3_options.transport.initial_max_streams_uni = tc.configured;
+        }
+
+        RunningServer running;
+        running.server = std::make_unique<Server>(group.at(0), fiber::http::HttpHandler{});
+        running.endpoint = running.server->add_endpoint<Http3Endpoint>(Http3Endpoint::Options{
+                .address = {fiber::net::IpAddress::loopback_v4(), 0},
+                .tls = tls_options(tls.credential),
+                .http3 = http3_options,
+                .handler = [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); },
+        });
+        ASSERT_NE(running.endpoint, nullptr);
+        ASSERT_TRUE(running.server->start().has_value());
+        spawn_serve(running, group.at(0));
+
+        const fiber::net::SocketAddress server_addr = running.endpoint->local_addr();
+        ASSERT_NE(server_addr.port(), 0);
+
+        struct ObservedLimits {
+            bool connected = false;
+            std::uint64_t server_initial_max_streams_uni = 0;
+        };
+        std::promise<ObservedLimits> promise;
+        auto future = promise.get_future();
+        const std::string cert_path = tls.cert.path();
+        fiber::async::spawn(client_group.at(0), [&client_group, server_addr, cert_path, &promise]() -> DetachedTask {
+            ObservedLimits observed{};
+            fiber::quic::QuicUdpEndpoint endpoint(client_group.at(0));
+            fiber::quic::QuicUdpEndpoint::EndpointOptions ep_opts{};
+            ep_opts.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+            if (!endpoint.init(ep_opts)) {
+                promise.set_value(observed);
+                co_return;
+            }
+            auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+            if (!trust_store) {
+                co_await endpoint.shutdown();
+                promise.set_value(observed);
+                co_return;
+            }
+            fiber::http::Http3Client::Options client_options{};
+            client_options.tls.trust_store = trust_store->get();
+            client_options.tls.verify_peer = true;
+            fiber::http::Http3Client client(endpoint, client_options);
+            if (!endpoint.start()) {
+                co_await endpoint.shutdown();
+                promise.set_value(observed);
+                co_return;
+            }
+            fiber::http::Http3ClientConnectOptions connect_options{};
+            connect_options.remote_addr = server_addr;
+            connect_options.server_name = "localhost";
+            connect_options.handshake_timeout = 3s;
+            fiber::http::Http3ClientConnection connection(client, connect_options);
+            auto connected = co_await connection.connect();
+            if (connected) {
+                observed.connected = true;
+                observed.server_initial_max_streams_uni =
+                        connection.quic().peer_transport().params.initial_max_streams_uni;
+            }
+            connection.shutdown(fiber::http::Http3ErrorCode::NoError);
+            co_await endpoint.shutdown();
+            co_await connection.wait_closed();
+            promise.set_value(observed);
+            co_return;
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        const ObservedLimits observed = future.get();
+        EXPECT_TRUE(observed.connected);
+        EXPECT_EQ(observed.server_initial_max_streams_uni, tc.expected);
+
+        running.stop_and_join();
+        group.stop();
+        group.join();
+        client_group.stop();
+        client_group.join();
+    }
+}
+
 } // namespace

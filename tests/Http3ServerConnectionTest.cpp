@@ -3048,3 +3048,80 @@ TEST(Http3ServerConnectionTest, DrainingRejectsNewRequestWithoutConstructingServ
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, ServerClampsPeerUnidirectionalStreamLimitToHttp3Bounds) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        const fiber::http::Http3ServerOptions defaults{};
+        EXPECT_EQ(defaults.transport.initial_max_streams_uni, fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams);
+
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        // 1. Default QUIC options (128) clamp to HTTP/3 ceiling (16), accepting
+        //    seq 15 (stream 62) and rejecting seq 16 (stream 66) with STREAM_LIMIT_ERROR.
+        {
+            auto options = fiber::test::quic_options();
+            ServerFixture fixture(endpoint.get(), options);
+            auto &h3 = fixture.connection();
+            auto &quic = h3.quic();
+            EXPECT_EQ(quic.local_transport().initial_max_streams_uni,
+                      fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams);
+
+            auto start = start_h3_on_loop(group.at(0), quic, options, h3);
+            ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+            std::promise<void> done;
+            auto future = done.get_future();
+            fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+                // seq 15 -> client uni stream ID (15 << 2) | 2 = 62 (within limit 16).
+                fiber::quic::QuicStreamFrame ok_frame{};
+                ok_frame.stream_id = (15ULL << 2) | 2ULL;
+                EXPECT_TRUE(quic.recv_stream_frame(ok_frame, {}).has_value());
+                EXPECT_FALSE(quic.closing());
+
+                // seq 16 -> client uni stream ID (16 << 2) | 2 = 66 (exceeds limit 16).
+                fiber::quic::QuicStreamFrame over_frame{};
+                over_frame.stream_id = (16ULL << 2) | 2ULL;
+                EXPECT_FALSE(quic.recv_stream_frame(over_frame, {}).has_value());
+                EXPECT_TRUE(quic.closing());
+                EXPECT_EQ(quic.close_error(), fiber::quic::QuicErrorCode::StreamLimitError);
+                done.set_value();
+                co_return;
+            });
+            ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+            fixture.finish();
+        }
+
+        // 2. Explicit lower/in-range/above-ceiling values clamp into [3, 16].
+        {
+            auto options = fiber::test::quic_options();
+            options.transport.initial_max_streams_uni = 8;
+            options.max_peer_unidirectional_streams = fiber::quic::kQuicDefaultMaxUnidirectionalStreams;
+            ServerFixture fixture(endpoint.get(), options);
+            EXPECT_EQ(fixture.connection().quic().local_transport().initial_max_streams_uni, 8U);
+            fixture.finish();
+        }
+        {
+            auto options = fiber::test::quic_options();
+            options.transport.initial_max_streams_uni = 1;
+            options.max_peer_unidirectional_streams = 1;
+            ServerFixture fixture(endpoint.get(), options);
+            EXPECT_EQ(fixture.connection().quic().local_transport().initial_max_streams_uni,
+                      fiber::http::kHttp3MinPeerUnidirectionalStreams);
+            fixture.finish();
+        }
+        {
+            auto options = fiber::test::quic_options();
+            options.transport.initial_max_streams_uni = 64;
+            options.max_peer_unidirectional_streams = 64;
+            ServerFixture fixture(endpoint.get(), options);
+            EXPECT_EQ(fixture.connection().quic().local_transport().initial_max_streams_uni,
+                      fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams);
+            fixture.finish();
+        }
+
+        group.stop();
+        group.join();
+    });
+}

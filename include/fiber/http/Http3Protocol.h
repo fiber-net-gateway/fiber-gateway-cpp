@@ -85,6 +85,21 @@ struct Http3FrameHeader {
     std::uint64_t length = 0;
 };
 
+// RFC 9114 section 6.2: both endpoints MUST allow at least 3 peer
+// unidirectional streams (control + QPACK encoder + QPACK decoder).
+inline constexpr std::uint64_t kHttp3MinPeerUnidirectionalStreams = 3;
+inline constexpr std::uint64_t kHttp3DefaultMaxPeerUnidirectionalStreams = 16;
+
+[[nodiscard]] constexpr std::uint64_t normalize_http3_peer_unidirectional_stream_limit(std::uint64_t limit) noexcept {
+    if (limit < kHttp3MinPeerUnidirectionalStreams) {
+        return kHttp3MinPeerUnidirectionalStreams;
+    }
+    if (limit > kHttp3DefaultMaxPeerUnidirectionalStreams) {
+        return kHttp3DefaultMaxPeerUnidirectionalStreams;
+    }
+    return limit;
+}
+
 // RFC 9114 section 7.2.8 / 11.2.1: HTTP/2 frame types reserved in HTTP/3.
 [[nodiscard]] constexpr bool is_http2_reserved_frame_type(std::uint64_t type) noexcept {
     return type == 0x02U || type == 0x06U || type == 0x08U || type == 0x09U;

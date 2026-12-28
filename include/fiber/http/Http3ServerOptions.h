@@ -17,6 +17,12 @@
 
 namespace fiber::http {
 
+[[nodiscard]] constexpr quic::QuicTransportSettings default_http3_server_transport_settings() noexcept {
+    quic::QuicTransportSettings settings{};
+    settings.initial_max_streams_uni = kHttp3DefaultMaxPeerUnidirectionalStreams;
+    return settings;
+}
+
 // HTTP/3 endpoint, QUIC transport and request policy.
 struct Http3ServerOptions {
     // One QuicUdpEndpoint is bound per worker loop (SO_REUSEPORT), so this is
@@ -30,7 +36,7 @@ struct Http3ServerOptions {
     std::size_t retained_storage_limit = quic::kQuicDefaultEndpointRetainedStorageLimit;
     net::UdpBindOptions udp{};
     quic::QuicSendScheduler::Options send{};
-    quic::QuicTransportSettings transport{};
+    quic::QuicTransportSettings transport = default_http3_server_transport_settings();
     quic::QuicRecvFlowControlSettings recv_flow{};
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     quic::QuicQlogFactory qlog{};

@@ -4509,3 +4509,96 @@ TEST(QuicConnectionTest, RecvStreamDataBlockedIgnoresRetiredStreamsAndRejectsUno
         EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::StreamStateError);
     });
 }
+
+TEST(QuicConnectionTest, OutOfOrderPeerStreamCreationFailureDoesNotLeakOpenedCount) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct FailFactoryState {
+            std::uint64_t fail_stream_id = fiber::quic::kQuicUnassignedStreamId;
+            bool close_on_attach = false;
+            std::size_t create_calls = 0;
+            std::size_t attach_calls = 0;
+            fiber::quic::QuicConnection *conn = nullptr;
+        };
+
+        // 1. Mid-loop OOM on stream 8 while jumping to stream 12 leaves streams
+        //    8 and 12 uncounted in opened_count so later frames are not dropped.
+        {
+            FailFactoryState state{};
+            state.fail_stream_id = 8;
+            auto options = fiber::test::quic_options();
+            options.role = fiber::quic::QuicConnectionRole::Server;
+            options.owner = &state;
+            options.ops.create_stream = [](void *owner, std::uint64_t id) noexcept -> fiber::quic::QuicStream::Lease {
+                auto *s = static_cast<FailFactoryState *>(owner);
+                ++s->create_calls;
+                if (id == s->fail_stream_id) {
+                    return {};
+                }
+                return make_test_stream();
+            };
+            options.ops.on_peer_stream_attached = [](void *owner, fiber::quic::QuicStream &) noexcept {
+                ++static_cast<FailFactoryState *>(owner)->attach_calls;
+            };
+            fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+
+            fiber::quic::QuicStreamFrame frame12{};
+            frame12.stream_id = 12;
+            frame12.length = 3;
+            auto failed = conn.recv_stream_frame(frame12, slice_of("abc"));
+            ASSERT_FALSE(failed.has_value());
+            EXPECT_EQ(failed.error(), fiber::common::IoErr::NoMem);
+            EXPECT_EQ(state.create_calls, 3U); // 0, 4 succeeded; 8 failed
+            EXPECT_EQ(state.attach_calls, 2U);
+            EXPECT_NE(conn.find_stream(0), nullptr);
+            EXPECT_NE(conn.find_stream(4), nullptr);
+            EXPECT_EQ(conn.find_stream(8), nullptr);
+            EXPECT_EQ(conn.find_stream(12), nullptr);
+            EXPECT_EQ(conn.active_stream_count(), 2U);
+
+            // Clearing the failure allows streams 8 and 12 to open and receive
+            // data instead of being treated as gone streams.
+            state.fail_stream_id = fiber::quic::kQuicUnassignedStreamId;
+            ASSERT_TRUE(conn.recv_stream_frame(frame12, slice_of("abc")).has_value());
+            EXPECT_EQ(state.attach_calls, 4U);
+            ASSERT_NE(conn.find_stream(8), nullptr);
+            ASSERT_NE(conn.find_stream(12), nullptr);
+            EXPECT_EQ(conn.active_stream_count(), 4U);
+
+            fiber::mem::IoBufChain out;
+            auto read = conn.find_stream(12)->try_read(3, out);
+            ASSERT_TRUE(read.has_value());
+            EXPECT_EQ(*read, 3U);
+        }
+
+        // 2. Closing the connection inside on_peer_stream_attached for an
+        //    intermediate stream stops creating the remaining gap streams.
+        {
+            FailFactoryState state{};
+            state.close_on_attach = true;
+            auto options = fiber::test::quic_options();
+            options.role = fiber::quic::QuicConnectionRole::Server;
+            options.owner = &state;
+            options.ops.create_stream = [](void *owner, std::uint64_t) noexcept -> fiber::quic::QuicStream::Lease {
+                ++static_cast<FailFactoryState *>(owner)->create_calls;
+                return make_test_stream();
+            };
+            options.ops.on_peer_stream_attached = [](void *owner, fiber::quic::QuicStream &) noexcept {
+                auto *s = static_cast<FailFactoryState *>(owner);
+                ++s->attach_calls;
+                if (s->close_on_attach && s->conn != nullptr) {
+                    s->conn->close(fiber::quic::QuicErrorCode::ApplicationError);
+                }
+            };
+            fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+            state.conn = &conn;
+
+            fiber::quic::QuicStreamFrame frame12{};
+            frame12.stream_id = 12;
+            auto res = conn.recv_stream_frame(frame12, {});
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error(), fiber::common::IoErr::Canceled);
+            EXPECT_EQ(state.create_calls, 1U);
+            EXPECT_EQ(state.attach_calls, 1U);
+        }
+    });
+}

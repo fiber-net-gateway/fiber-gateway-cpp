@@ -224,114 +224,138 @@ async::DetachedTask Http3ControlStreams::run_peer_uni_stream(quic::QuicStream::L
     }
 
     switch (reader.kind) {
-        case Http3StreamKind::Control: {
-            Http3ControlStreamDecoder decoder;
-            for (;;) {
-                Http3ControlStreamEvent event;
-                Http3ParseStatus status = decoder.parse(input, event);
-                if (status == Http3ParseStatus::Error) {
-                    fail(decoder.error().h3_error);
-                    co_return;
-                }
-                if (status == Http3ParseStatus::Done) {
-#if FIBER_ENABLE_QLOG
-                    if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
-                        const Http3FrameHeader &hdr = decoder.last_frame_header();
-                        (void) qlog->emit_http_frame_parsed(quic_.loop().now(), reader.lease->stream_id(), hdr.type,
-                                                            hdr.length);
-                    }
-#endif
-                    if (event.type == Http3ControlStreamEventType::Settings) {
-                        auto applied = apply_peer_settings(event.settings);
-                        if (!applied) {
-                            fail(Http3ErrorCode::SettingsError);
-                            co_return;
-                        }
-                    } else {
-                        auto error = ops_.on_control_event(owner_, event);
-                        if (error != Http3ErrorCode::NoError) {
-                            fail(error);
-                            co_return;
-                        }
-                    }
-                    continue;
-                }
+        case Http3StreamKind::Control:
+            co_await run_control_stream(*reader.lease, input);
+            co_return;
 
-                input.drop_empty_front();
-                auto read = co_await reader.lease->read(kHttp3ReadChunkSize, input);
-                if (!read) {
-                    if (read.error() == common::IoErr::Canceled && stopping_readers_) {
-                        co_return;
-                    }
-                    fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
-                                                                : Http3ErrorCode::FrameError);
-                    co_return;
-                }
-                if (*read == 0 && input.complete()) {
-                    fail(Http3ErrorCode::ClosedCriticalStream);
-                    co_return;
-                }
-            }
-        }
+        case Http3StreamKind::QpackEncoder:
+            co_await run_qpack_encoder_stream(*reader.lease, input);
+            co_return;
 
-        case Http3StreamKind::QpackEncoder: {
-            Http3QpackEncoderStreamDecoder decoder;
-            for (;;) {
-                Http3ParseStatus status = decoder.parse(input);
-                if (status == Http3ParseStatus::Error) {
-                    fail(decoder.error().h3_error);
-                    co_return;
-                }
-
-                input.drop_empty_front();
-                auto read = co_await reader.lease->read(kHttp3ReadChunkSize, input);
-                if (!read) {
-                    if (read.error() == common::IoErr::Canceled && stopping_readers_) {
-                        co_return;
-                    }
-                    fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
-                                                                : Http3ErrorCode::QpackEncoderStreamError);
-                    co_return;
-                }
-                if (*read == 0 && input.complete()) {
-                    fail(Http3ErrorCode::ClosedCriticalStream);
-                    co_return;
-                }
-            }
-        }
-
-        case Http3StreamKind::QpackDecoder: {
-            Http3QpackDecoderStreamDecoder decoder;
-            for (;;) {
-                Http3QpackDecoderStreamEvent event;
-                Http3ParseStatus status = decoder.parse(input, event);
-                if (status == Http3ParseStatus::Error) {
-                    fail(decoder.error().h3_error);
-                    co_return;
-                }
-                if (status == Http3ParseStatus::Done) {
-                    continue;
-                }
-
-                input.drop_empty_front();
-                auto read = co_await reader.lease->read(kHttp3ReadChunkSize, input);
-                if (!read) {
-                    if (read.error() == common::IoErr::Canceled && stopping_readers_) {
-                        co_return;
-                    }
-                    fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
-                                                                : Http3ErrorCode::QpackDecoderStreamError);
-                    co_return;
-                }
-                if (*read == 0 && input.complete()) {
-                    fail(Http3ErrorCode::ClosedCriticalStream);
-                    co_return;
-                }
-            }
-        }
+        case Http3StreamKind::QpackDecoder:
+            co_await run_qpack_decoder_stream(*reader.lease, input);
+            co_return;
 
         default:
             co_return;
+    }
+}
+
+// Keep the per-kind decoders out of run_peer_uni_stream()'s coroutine frame so
+// unclassified and QPACK streams do not allocate Http3ControlStreamDecoder.
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+async::Task<void> Http3ControlStreams::run_control_stream(quic::QuicStream &stream, mem::IoBufChain &input) noexcept {
+    Http3ControlStreamDecoder decoder;
+    for (;;) {
+        Http3ControlStreamEvent event;
+        Http3ParseStatus status = decoder.parse(input, event);
+        if (status == Http3ParseStatus::Error) {
+            fail(decoder.error().h3_error);
+            co_return;
+        }
+        if (status == Http3ParseStatus::Done) {
+#if FIBER_ENABLE_QLOG
+            if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
+                const Http3FrameHeader &hdr = decoder.last_frame_header();
+                (void) qlog->emit_http_frame_parsed(quic_.loop().now(), stream.stream_id(), hdr.type, hdr.length);
+            }
+#endif
+            if (event.type == Http3ControlStreamEventType::Settings) {
+                auto applied = apply_peer_settings(event.settings);
+                if (!applied) {
+                    fail(Http3ErrorCode::SettingsError);
+                    co_return;
+                }
+            } else {
+                auto error = ops_.on_control_event(owner_, event);
+                if (error != Http3ErrorCode::NoError) {
+                    fail(error);
+                    co_return;
+                }
+            }
+            continue;
+        }
+
+        input.drop_empty_front();
+        auto read = co_await stream.read(kHttp3ReadChunkSize, input);
+        if (!read) {
+            if (read.error() == common::IoErr::Canceled && stopping_readers_) {
+                co_return;
+            }
+            fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
+                                                        : Http3ErrorCode::FrameError);
+            co_return;
+        }
+        if (*read == 0 && input.complete()) {
+            fail(Http3ErrorCode::ClosedCriticalStream);
+            co_return;
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+async::Task<void> Http3ControlStreams::run_qpack_encoder_stream(quic::QuicStream &stream,
+                                                                mem::IoBufChain &input) noexcept {
+    Http3QpackEncoderStreamDecoder decoder;
+    for (;;) {
+        Http3ParseStatus status = decoder.parse(input);
+        if (status == Http3ParseStatus::Error) {
+            fail(decoder.error().h3_error);
+            co_return;
+        }
+
+        input.drop_empty_front();
+        auto read = co_await stream.read(kHttp3ReadChunkSize, input);
+        if (!read) {
+            if (read.error() == common::IoErr::Canceled && stopping_readers_) {
+                co_return;
+            }
+            fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
+                                                        : Http3ErrorCode::QpackEncoderStreamError);
+            co_return;
+        }
+        if (*read == 0 && input.complete()) {
+            fail(Http3ErrorCode::ClosedCriticalStream);
+            co_return;
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+async::Task<void> Http3ControlStreams::run_qpack_decoder_stream(quic::QuicStream &stream,
+                                                                mem::IoBufChain &input) noexcept {
+    Http3QpackDecoderStreamDecoder decoder;
+    for (;;) {
+        Http3QpackDecoderStreamEvent event;
+        Http3ParseStatus status = decoder.parse(input, event);
+        if (status == Http3ParseStatus::Error) {
+            fail(decoder.error().h3_error);
+            co_return;
+        }
+        if (status == Http3ParseStatus::Done) {
+            continue;
+        }
+
+        input.drop_empty_front();
+        auto read = co_await stream.read(kHttp3ReadChunkSize, input);
+        if (!read) {
+            if (read.error() == common::IoErr::Canceled && stopping_readers_) {
+                co_return;
+            }
+            fail(is_terminal_reader_error(read.error()) ? Http3ErrorCode::ClosedCriticalStream
+                                                        : Http3ErrorCode::QpackDecoderStreamError);
+            co_return;
+        }
+        if (*read == 0 && input.complete()) {
+            fail(Http3ErrorCode::ClosedCriticalStream);
+            co_return;
+        }
     }
 }
 

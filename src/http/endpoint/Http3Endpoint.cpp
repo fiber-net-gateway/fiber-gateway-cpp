@@ -56,6 +56,8 @@ public:
         }
         admission.tls = &tls;
         admission.transport = options_->transport;
+        admission.transport.initial_max_streams_uni =
+                normalize_http3_peer_unidirectional_stream_limit(admission.transport.initial_max_streams_uni);
         admission.transport.max_ack_delay = options_->max_ack_delay;
         admission.transport.ack_delay_exponent = options_->ack_delay_exponent;
         admission.keepalive_interval = options_->keepalive_interval;

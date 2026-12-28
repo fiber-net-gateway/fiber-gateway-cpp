@@ -43,6 +43,13 @@ Http3ServerConnection *Http3ServerConnection::create(quic::QuicUdpEndpoint &endp
 quic::QuicConnection::Options Http3ServerConnection::make_quic_options(const quic::QuicConnection::Options &base,
                                                                        Http3ServerConnection *owner) noexcept {
     auto options = base;
+    const std::uint64_t configured_uni =
+            base.max_peer_unidirectional_streams != quic::kQuicDefaultMaxUnidirectionalStreams
+                    ? base.max_peer_unidirectional_streams
+                    : base.transport.initial_max_streams_uni;
+    const std::uint64_t peer_uni_limit = normalize_http3_peer_unidirectional_stream_limit(configured_uni);
+    options.transport.initial_max_streams_uni = peer_uni_limit;
+    options.max_peer_unidirectional_streams = peer_uni_limit;
     options.destroy_owner = owner;
     options.on_destroy = &destroy_connection;
     options.owner = owner;
