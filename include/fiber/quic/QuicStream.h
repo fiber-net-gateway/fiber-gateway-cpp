@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "../common/Assert.h"
 #include "../common/IntrusiveList.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
@@ -46,62 +47,43 @@ inline constexpr std::uint64_t kQuicUnassignedStreamId = UINT64_MAX;
 
 class QuicStream : public common::NonCopyable, public common::NonMovable {
 public:
-    using DestroyCallback = void (*)(void *owner, QuicStream &stream) noexcept;
+    using DetachCallback = void (*)(void *owner, QuicStream &stream) noexcept;
     using ReadyCallback = void (*)(void *ctx, common::IoErr err) noexcept;
     using SendAbortedCallback = void (*)(void *ctx) noexcept;
 
-    class Lease {
+    // Synchronous stack-only re-entrancy guard. While dispatch_depth_ > 0,
+    // detaching from the connection marks detach_pending_ and defers
+    // on_detached until the outermost guard exits.
+    class DispatchGuard final {
     public:
-        Lease() noexcept = default;
-        explicit Lease(QuicStream *stream) noexcept : stream_(stream) {
-            if (stream_) {
-                stream_->retain();
+        explicit DispatchGuard(QuicStream &stream) noexcept : stream_(stream) { ++stream_.dispatch_depth_; }
+        ~DispatchGuard() {
+            FIBER_ASSERT(stream_.dispatch_depth_ > 0);
+            if (--stream_.dispatch_depth_ == 0 && stream_.detach_pending_) {
+                stream_.detach_pending_ = false;
+                if (stream_.on_detached_ != nullptr) {
+                    stream_.on_detached_(stream_.owner_, stream_);
+                }
             }
         }
 
-        Lease(const Lease &) = delete;
-        Lease &operator=(const Lease &) = delete;
-
-        Lease(Lease &&other) noexcept : stream_(other.stream_) { other.stream_ = nullptr; }
-
-        Lease &operator=(Lease &&other) noexcept {
-            if (this == &other) {
-                return *this;
-            }
-            reset();
-            stream_ = other.stream_;
-            other.stream_ = nullptr;
-            return *this;
-        }
-
-        ~Lease() { reset(); }
-
-        void reset() noexcept;
-        [[nodiscard]] QuicStream *release_raw() noexcept {
-            QuicStream *stream = stream_;
-            stream_ = nullptr;
-            return stream;
-        }
-        [[nodiscard]] QuicStream *get() const noexcept { return stream_; }
-        [[nodiscard]] QuicStream &operator*() const noexcept { return *stream_; }
-        [[nodiscard]] QuicStream *operator->() const noexcept { return stream_; }
-        [[nodiscard]] explicit operator bool() const noexcept { return stream_ != nullptr; }
-
-        [[nodiscard]] static Lease adopt(QuicStream *stream) noexcept {
-            Lease lease;
-            lease.stream_ = stream;
-            return lease;
-        }
+        DispatchGuard(const DispatchGuard &) = delete;
+        DispatchGuard &operator=(const DispatchGuard &) = delete;
+        DispatchGuard(DispatchGuard &&) = delete;
+        DispatchGuard &operator=(DispatchGuard &&) = delete;
+        static void *operator new(std::size_t) = delete;
+        static void *operator new[](std::size_t) = delete;
 
     private:
-        QuicStream *stream_ = nullptr;
+        QuicStream &stream_;
     };
 
-    // Caller-owned embedded storage leaves `on_destroy` null (and must keep
-    // `destroy_owner` null): the owner holds the initial implicit ref_count_ == 1,
-    // hands out Lease via lease(), and destroys the stream only after it has
-    // detached from the connection and every external lease has been released.
-    QuicStream(void *destroy_owner = nullptr, DestroyCallback on_destroy = nullptr) noexcept;
+    // Non-owning stream state machine. `on_detached` (when non-null) is invoked
+    // at most once after the stream detaches from its connection and every
+    // synchronous DispatchGuard has exited. Embedded/stack streams may use the
+    // default constructor (both `owner` and `on_detached` null).
+    QuicStream() noexcept = default;
+    QuicStream(void *owner, DetachCallback on_detached) noexcept;
     ~QuicStream();
 
     [[nodiscard]] std::uint64_t stream_id() const noexcept { return stream_id_; }
@@ -132,12 +114,14 @@ public:
     [[nodiscard]] bool send_aborted() const noexcept { return send_aborted_; }
     [[nodiscard]] bool attached_to_connection() const noexcept { return attached_to_connection_; }
     [[nodiscard]] QuicConnection *connection() const noexcept { return conn_; }
-    [[nodiscard]] std::uint32_t ref_count() const noexcept { return ref_count_; }
+    [[nodiscard]] std::uint16_t dispatch_depth() const noexcept { return dispatch_depth_; }
+    [[nodiscard]] bool detached() const noexcept {
+        return !attached_to_connection_ && dispatch_depth_ == 0 && !detach_pending_;
+    }
     // NOLINTNEXTLINE(readability-make-member-function-const) non-const twin returns a mutable pointer
-    [[nodiscard]] void *owner() noexcept { return destroy_owner_; }
-    [[nodiscard]] const void *owner() const noexcept { return destroy_owner_; }
-    [[nodiscard]] DestroyCallback destroy_callback() const noexcept { return on_destroy_; }
-    [[nodiscard]] Lease lease() noexcept { return Lease(this); }
+    [[nodiscard]] void *owner() noexcept { return owner_; }
+    [[nodiscard]] const void *owner() const noexcept { return owner_; }
+    [[nodiscard]] DetachCallback detach_callback() const noexcept { return on_detached_; }
     [[nodiscard]] QuicStreamEarlyDataMode early_data_mode() const noexcept { return early_data_mode_; }
     [[nodiscard]] bool created_during_early_data() const noexcept { return created_during_early_data_; }
 
@@ -189,7 +173,6 @@ public:
     void notify_connection_closing() noexcept { close(); }
 
     [[nodiscard]] bool ready_for_connection_release() const noexcept;
-    [[nodiscard]] bool ready_for_destruction() const noexcept;
 
     [[nodiscard]] static std::uint64_t stream_sequence(std::uint64_t stream_id) noexcept;
     [[nodiscard]] static bool is_bidirectional_stream_id(std::uint64_t stream_id) noexcept;
@@ -200,6 +183,7 @@ private:
                          bool local_initiated,
                          QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     void detach_from_connection() noexcept;
+    void notify_detached_without_attach() noexcept;
     [[nodiscard]] common::IoResult<std::uint64_t> on_stream_data_recv(mem::IoBuf data, std::uint64_t offset,
                                                                       bool fin) noexcept;
     [[nodiscard]] common::IoResult<std::uint64_t> on_remote_reset(std::uint64_t error_code,
@@ -214,8 +198,6 @@ private:
     [[nodiscard]] common::IoResult<void> mark_send_failed(std::size_t offset, std::size_t length, bool fin) noexcept;
     void maybe_extend_recv_flow_control() noexcept;
     void sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept;
-    void retain() noexcept;
-    void release() noexcept;
     [[nodiscard]] std::uint64_t stream_data_available() const noexcept;
     [[nodiscard]] bool blocked_by_connection_window() const noexcept;
     void maybe_report_write_flow_blocked() noexcept;
@@ -247,10 +229,11 @@ private:
     common::IntrusiveListHook peer_data_wait_link_{};
     SendAbortedCallback send_aborted_callback_ = nullptr;
     void *send_aborted_callback_ctx_ = nullptr;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
-    std::uint32_t ref_count_ = 1;
+    void *owner_ = nullptr;
+    DetachCallback on_detached_ = nullptr;
+    std::uint16_t dispatch_depth_ = 0;
     common::IoErr terminal_error_ = common::IoErr::None;
+    bool detach_pending_ = false;
     bool attached_to_connection_ = false;
     bool local_initiated_ = false;
     QuicStreamEarlyDataMode early_data_mode_ = QuicStreamEarlyDataMode::OneRttOnly;

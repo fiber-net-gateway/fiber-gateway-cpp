@@ -1025,9 +1025,7 @@ void check_queued_request_drain(bool peer_goaway) {
         fiber::mem::BufPool pool;
         auto exchange = h3.open_exchange(pool);
         for (int i = 0; i != 8; ++i) {
-            auto stream = fiber::http::Http3ControlStreams::create_stream();
-            EXPECT_TRUE(
-                    h3.quic().try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Bidirectional));
+            EXPECT_TRUE(fiber::test::attach_test_local_stream(h3.quic(), fiber::quic::QuicStreamType::Bidirectional));
         }
         fiber::async::WaitGroup sent;
         sent.add();
@@ -1089,9 +1087,7 @@ TEST(Http3ClientConnectionTest, SendRequestHeaderDeadlineSurvivesStreamAttachWai
         fiber::mem::BufPool pool;
         auto exchange = h3.open_exchange(pool);
         for (int i = 0; i != 8; ++i) {
-            auto stream = fiber::http::Http3ControlStreams::create_stream();
-            EXPECT_TRUE(
-                    h3.quic().try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Bidirectional));
+            EXPECT_TRUE(fiber::test::attach_test_local_stream(h3.quic(), fiber::quic::QuicStreamType::Bidirectional));
         }
 
         fiber::async::WaitGroup sent;
@@ -1550,7 +1546,7 @@ TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDe
     std::promise<void> done;
     auto future = done.get_future();
     fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
-        fiber::quic::QuicStream::Lease dropped_stream;
+        std::uint64_t dropped_stream_id = fiber::quic::kQuicUnassignedStreamId;
         {
             fiber::mem::BufPool local_pool;
             auto exchange = h3.open_exchange(local_pool);
@@ -1562,12 +1558,12 @@ TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDe
             };
             EXPECT_TRUE(co_await exchange.send_request_header(req, false, 1s));
             EXPECT_NE(exchange.stream(), nullptr);
-            if (exchange.stream() != nullptr) {
-                dropped_stream = exchange.stream()->lease();
-            }
+            dropped_stream_id = exchange.stream_id();
             // Leave scope without calling abort() while local_pool is destroyed.
         }
-        auto *dropped_req = dropped_stream ? fiber::http::ClientHttp3Request::from_stream(*dropped_stream) : nullptr;
+        fiber::quic::QuicStream *dropped_stream = h3.quic().find_stream(dropped_stream_id);
+        auto *dropped_req =
+                dropped_stream != nullptr ? fiber::http::ClientHttp3Request::from_stream(*dropped_stream) : nullptr;
         EXPECT_NE(dropped_req, nullptr);
         if (dropped_req != nullptr) {
             EXPECT_FALSE(dropped_req->has_pool());
@@ -1576,10 +1572,9 @@ TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDe
             EXPECT_TRUE(dropped_req->inbound_buffer_empty());
             EXPECT_EQ(dropped_req->qpack_scratch_capacity(), 0U);
         }
-        dropped_stream.reset();
 
         // Also verify move-assignment over an unfinished exchange detaches the replaced request.
-        fiber::quic::QuicStream::Lease replaced_stream;
+        std::uint64_t replaced_stream_id = fiber::quic::kQuicUnassignedStreamId;
         {
             fiber::mem::BufPool pool1;
             fiber::mem::BufPool pool2;
@@ -1593,19 +1588,18 @@ TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDe
             };
             EXPECT_TRUE(co_await ex1.send_request_header(req, true, 1s));
             EXPECT_NE(ex1.stream(), nullptr);
-            if (ex1.stream() != nullptr) {
-                replaced_stream = ex1.stream()->lease();
-            }
+            replaced_stream_id = ex1.stream_id();
             ex1 = std::move(ex2);
-            auto *replaced_req =
-                    replaced_stream ? fiber::http::ClientHttp3Request::from_stream(*replaced_stream) : nullptr;
+            fiber::quic::QuicStream *replaced_stream = h3.quic().find_stream(replaced_stream_id);
+            auto *replaced_req = replaced_stream != nullptr
+                                         ? fiber::http::ClientHttp3Request::from_stream(*replaced_stream)
+                                         : nullptr;
             EXPECT_NE(replaced_req, nullptr);
             if (replaced_req != nullptr) {
                 EXPECT_FALSE(replaced_req->has_pool());
                 EXPECT_TRUE(replaced_req->stream().stop_sending());
             }
         }
-        replaced_stream.reset();
 
         // Since both abandoned exchanges were detached, graceful_shutdown must not stall for 3s.
         const auto started = std::chrono::steady_clock::now();

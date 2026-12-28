@@ -71,19 +71,19 @@ QuicLocalStreamGate::~QuicLocalStreamGate() { cancel_all(common::IoErr::Canceled
 
 std::size_t QuicLocalStreamGate::waiter_count(QuicStreamType type) const noexcept { return queue_for(type).count; }
 
-common::IoResult<QuicStream *> QuicLocalStreamGate::try_attach(QuicStream::Lease &&stream, QuicStreamType type,
+common::IoResult<QuicStream *> QuicLocalStreamGate::try_attach(QuicStream &stream, QuicStreamType type,
                                                                QuicStreamEarlyDataMode early_data_mode) noexcept {
     if (queue_for(type).head != nullptr) {
         const common::IoErr status = connection_.local_stream_attach_status(type, early_data_mode);
         return std::unexpected(status == common::IoErr::None ? common::IoErr::Busy : status);
     }
-    return connection_.try_attach_local_stream(std::move(stream), type, early_data_mode);
+    return connection_.try_attach_local_stream(stream, type, early_data_mode);
 }
 
 async::Task<common::IoResult<QuicStream *>>
-QuicLocalStreamGate::attach(QuicStream::Lease stream, QuicStreamType type, std::chrono::milliseconds timeout,
+QuicLocalStreamGate::attach(QuicStream &stream, QuicStreamType type, std::chrono::milliseconds timeout,
                             QuicStreamEarlyDataMode early_data_mode) noexcept {
-    auto immediate = try_attach(std::move(stream), type, early_data_mode);
+    auto immediate = try_attach(stream, type, early_data_mode);
     if (immediate || immediate.error() != common::IoErr::Busy) {
         co_return immediate;
     }
@@ -110,11 +110,8 @@ QuicLocalStreamGate::attach(QuicStream::Lease stream, QuicStreamType type, std::
             co_return std::unexpected(wait_result);
         }
         // The waiter is still queued, so this goes straight to the connection:
-        // it is the request the freed credit was woken for. Every Busy return
-        // in try_attach_local_stream happens before it touches the lease, so
-        // the retry re-moves an intact stream.
-        // NOLINTNEXTLINE(bugprone-use-after-move)
-        auto attached = connection_.try_attach_local_stream(std::move(stream), type, early_data_mode);
+        // it is the request the freed credit was woken for.
+        auto attached = connection_.try_attach_local_stream(stream, type, early_data_mode);
         if (attached || attached.error() != common::IoErr::Busy) {
             co_return attached;
         }

@@ -44,7 +44,7 @@ constexpr std::size_t kHttp3ReadChunkSize = 4096;
 } // namespace
 
 Http3ControlStreams::PeerUniStream::PeerUniStream(Http3ControlStreams &owner) noexcept :
-    owner_(&owner), stream_(this, &PeerUniStream::destroy_owner) {}
+    owner_(&owner), stream_(this, &PeerUniStream::on_detached) {}
 
 Http3ControlStreams::PeerUniStream::~PeerUniStream() { detach_from_owner(); }
 
@@ -52,7 +52,7 @@ void Http3ControlStreams::PeerUniStream::activate(Http3ControlStreams &owner) no
     FIBER_ASSERT(owner_ == nullptr);
     FIBER_ASSERT(!link.linked());
     FIBER_ASSERT(!stream_.attached_to_connection());
-    FIBER_ASSERT(stream_.destroy_callback() == nullptr);
+    FIBER_ASSERT(stream_.detach_callback() == nullptr);
     owner_ = &owner;
 }
 
@@ -67,7 +67,6 @@ void Http3ControlStreams::PeerUniStream::detach_from_owner() noexcept {
 
 void Http3ControlStreams::PeerUniStream::on_readable(void *ctx, common::IoErr err) noexcept {
     auto *self = static_cast<PeerUniStream *>(ctx);
-    quic::QuicStream::Lease pin = self->stream_.lease();
     Http3ControlStreams *owner = self->owner_;
     if (owner == nullptr || owner->stopping_readers_) {
         self->detach_from_owner();
@@ -80,7 +79,7 @@ void Http3ControlStreams::PeerUniStream::on_readable(void *ctx, common::IoErr er
     self->drain_readable();
 }
 
-void Http3ControlStreams::PeerUniStream::destroy_owner(void *owner, quic::QuicStream & /*unused*/) noexcept {
+void Http3ControlStreams::PeerUniStream::on_detached(void *owner, quic::QuicStream & /*unused*/) noexcept {
     delete static_cast<PeerUniStream *>(owner);
 }
 
@@ -333,15 +332,8 @@ Http3ControlStreams::Http3ControlStreams(quic::QuicConnection &quic, quic::QuicL
 
 Http3ControlStreams::~Http3ControlStreams() {
     FIBER_ASSERT(peer_streams_.empty());
-    FIBER_ASSERT(!local_control_stream_.attached_to_connection());
-    FIBER_ASSERT(local_control_stream_.ref_count() == 1);
-    FIBER_ASSERT(!inline_peer_stream_.stream().attached_to_connection());
-    FIBER_ASSERT(inline_peer_stream_.stream().ref_count() == 1);
-}
-
-quic::QuicStream::Lease Http3ControlStreams::create_stream() noexcept {
-    auto *stream = new (std::nothrow) quic::QuicStream(nullptr, &Http3ControlStreams::destroy_stream);
-    return quic::QuicStream::Lease::adopt(stream);
+    FIBER_ASSERT(local_control_stream_.detached());
+    FIBER_ASSERT(inline_peer_stream_.stream().detached());
 }
 
 quic::QuicPeerStreamResult Http3ControlStreams::create_peer_stream(std::uint64_t stream_id) noexcept {
@@ -351,24 +343,21 @@ quic::QuicPeerStreamResult Http3ControlStreams::create_peer_stream(std::uint64_t
         return quic::QuicPeerStreamResult::reject(error_value(Http3ErrorCode::RequestCancelled));
     }
     PeerUniStream *peer = nullptr;
-    quic::QuicStream::Lease lease{};
     if (!inline_peer_stream_used_) {
         inline_peer_stream_used_ = true;
         inline_peer_stream_.activate(*this);
         peer = &inline_peer_stream_;
-        lease = inline_peer_stream_.stream().lease();
     } else {
         peer = new (std::nothrow) PeerUniStream(*this);
         if (peer == nullptr) {
             return quic::QuicPeerStreamResult::fail_no_mem();
         }
-        lease = quic::QuicStream::Lease::adopt(&peer->stream());
     }
     const common::IoErr registered = peer->stream().set_read_callback(&PeerUniStream::on_readable, peer);
     FIBER_ASSERT(registered == common::IoErr::None);
     (void) registered;
     peer_streams_.push_back(*peer);
-    return quic::QuicPeerStreamResult::accept(std::move(lease));
+    return quic::QuicPeerStreamResult::accept(peer->stream());
 }
 
 async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
@@ -385,8 +374,7 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
         co_return std::unexpected(preface.error());
     }
 
-    auto attached =
-            co_await local_stream_gate_.attach(local_control_stream_.lease(), quic::QuicStreamType::Unidirectional);
+    auto attached = co_await local_stream_gate_.attach(local_control_stream_, quic::QuicStreamType::Unidirectional);
     if (!attached) {
         fail(Http3ErrorCode::StreamCreationError);
         co_return std::unexpected(attached.error());
@@ -396,16 +384,13 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
         co_return std::unexpected(common::IoErr::Canceled);
     }
 
-    // Hold a local lease across co_await writes so the embedded stream keeps an
-    // explicit ref while suspended even if stop() clears availability.
-    quic::QuicStream::Lease local_stream = local_control_stream_.lease();
     local_control_stream_active_ = true;
     mem::IoBufChain control_preface = std::move(*preface);
     while (!control_preface.empty()) {
-        auto written = local_stream->try_write(control_preface);
+        auto written = local_control_stream_.try_write(control_preface);
         if (!written) {
             if (written.error() == common::IoErr::WouldBlock) {
-                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(*local_stream);
+                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(local_control_stream_);
                 if (!ready) {
                     local_control_stream_active_ = false;
                     fail(Http3ErrorCode::ClosedCriticalStream);
@@ -430,7 +415,7 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
     if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
         const auto now = quic_.loop().now();
         (void) qlog->emit_http_parameters_set(now, true, to_qlog_settings(local_settings_));
-        (void) qlog->emit_http_frame_created(now, local_stream->stream_id(),
+        (void) qlog->emit_http_frame_created(now, local_control_stream_.stream_id(),
                                              static_cast<std::uint64_t>(Http3FrameType::Settings),
                                              http3_settings_payload_len(local_settings_));
     }
@@ -488,7 +473,6 @@ void Http3ControlStreams::stop(Http3ErrorCode error) noexcept {
     while (node != nullptr) {
         PeerUniStreamBase *next = peer_streams_.next_of(*node);
         auto *peer = static_cast<PeerUniStream *>(node);
-        quic::QuicStream::Lease pin = peer->stream().lease();
         peer->detach_from_owner();
         (void) peer->stream().stop_read(error_value(error));
         node = next;
@@ -505,17 +489,16 @@ async::Task<common::IoResult<void>> Http3ControlStreams::send_goaway(std::uint64
     if (stopping_readers_ || !local_control_stream_active_) {
         co_return std::unexpected(common::IoErr::Canceled);
     }
-    quic::QuicStream::Lease stream = local_control_stream_.lease();
     auto frame = encode_http3_goaway_frame(id);
     if (!frame) {
         fail(Http3ErrorCode::InternalError);
         co_return std::unexpected(frame.error());
     }
     while (!frame->empty()) {
-        auto written = stream->try_write(*frame);
+        auto written = local_control_stream_.try_write(*frame);
         if (!written) {
             if (written.error() == common::IoErr::WouldBlock) {
-                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(*stream);
+                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(local_control_stream_);
                 if (!ready) {
                     local_control_stream_active_ = false;
                     fail(Http3ErrorCode::ClosedCriticalStream);
@@ -538,14 +521,12 @@ async::Task<common::IoResult<void>> Http3ControlStreams::send_goaway(std::uint64
     }
 #if FIBER_ENABLE_QLOG
     if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
-        (void) qlog->emit_http_frame_created(quic_.loop().now(), stream->stream_id(),
+        (void) qlog->emit_http_frame_created(quic_.loop().now(), local_control_stream_.stream_id(),
                                              static_cast<std::uint64_t>(Http3FrameType::Goaway),
                                              quic::quic_varint_len(id));
     }
 #endif
     co_return common::IoResult<void>{};
 }
-
-void Http3ControlStreams::destroy_stream(void * /*unused*/, quic::QuicStream &stream) noexcept { delete &stream; }
 
 } // namespace fiber::http

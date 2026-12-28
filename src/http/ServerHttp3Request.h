@@ -27,12 +27,12 @@ class Http3ServerConnection;
 
 class ServerHttp3Request final : public HttpExchangeIo, public common::NonCopyable, public common::NonMovable {
 public:
-    [[nodiscard]] static quic::QuicStream::Lease create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                                        const Http3ServerOptions &http_options,
-                                                        const HttpHandler &handler) noexcept;
-    [[nodiscard]] static quic::QuicStream::Lease create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                                        const Http3ServerOptions &http_options,
-                                                        std::shared_ptr<const HttpHandler> handler) noexcept;
+    [[nodiscard]] static ServerHttp3Request *create(std::uint64_t stream_id, Http3ServerConnection &conn,
+                                                    const Http3ServerOptions &http_options,
+                                                    const HttpHandler &handler) noexcept;
+    [[nodiscard]] static ServerHttp3Request *create(std::uint64_t stream_id, Http3ServerConnection &conn,
+                                                    const Http3ServerOptions &http_options,
+                                                    std::shared_ptr<const HttpHandler> handler) noexcept;
 
     [[nodiscard]] static ServerHttp3Request *from_stream(quic::QuicStream &stream) noexcept;
     [[nodiscard]] static const ServerHttp3Request *from_stream(const quic::QuicStream &stream) noexcept;
@@ -79,9 +79,11 @@ private:
     ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn, const Http3ServerOptions &http_options,
                        const HttpHandler &handler, std::shared_ptr<const HttpHandler> handler_owner = {}) noexcept;
 
-    static void destroy_owner(void *owner, quic::QuicStream &stream) noexcept;
+    static void on_stream_detached(void *owner, quic::QuicStream &stream) noexcept;
+    void maybe_destroy() noexcept;
 
-    async::DetachedTask run_read_loop(quic::QuicStream::Lease lease) noexcept;
+    async::DetachedTask run_read_loop() noexcept;
+    void finish_read_loop() noexcept;
     void release_after_read_loop() noexcept;
     async::Task<common::IoResult<void>> parse_request_header() noexcept;
     async::Task<common::IoResult<void>> parse_header_block(HeaderBlockTarget target, std::uint64_t payload_length,
@@ -123,6 +125,8 @@ private:
     std::size_t response_body_sent_ = 0;
     std::size_t response_data_frame_remaining_ = 0;
     bool read_loop_started_ = false;
+    bool read_loop_done_ = false;
+    bool stream_detached_ = false;
     bool request_head_received_ = false;
     bool handler_started_ = false;
     bool handler_done_ = false;

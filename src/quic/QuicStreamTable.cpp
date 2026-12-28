@@ -37,7 +37,6 @@ void QuicStreamTable::clear() noexcept {
         if (stream != nullptr) {
             buckets[i] = Bucket{};
             stream->detach_from_connection();
-            QuicStream::Lease::adopt(stream).reset();
         }
     }
 }
@@ -85,40 +84,34 @@ common::IoResult<std::size_t> QuicStreamTable::prepare_insert_slot(std::uint64_t
     return std::unexpected(common::IoErr::NoMem);
 }
 
-void QuicStreamTable::commit_insert_slot(std::size_t slot, QuicStream::Lease &&lease) noexcept {
-    QuicStream *stream = lease.get();
-    FIBER_ASSERT(stream != nullptr);
+void QuicStreamTable::commit_insert_slot(std::size_t slot, QuicStream &stream) noexcept {
     FIBER_ASSERT(slot < bucket_count_);
     FIBER_ASSERT(buckets_[slot].stream == nullptr);
     buckets_[slot] = Bucket{
-            .stream_id = stream->stream_id(),
-            .stream = lease.release_raw(),
+            .stream_id = stream.stream_id(),
+            .stream = &stream,
     };
     ++size_;
 }
 
-bool QuicStreamTable::insert(QuicStream::Lease &&lease) noexcept {
-    QuicStream *stream = lease.get();
-    if (stream == nullptr) {
-        return false;
-    }
-    auto slot = prepare_insert_slot(stream->stream_id());
+bool QuicStreamTable::insert(QuicStream &stream) noexcept {
+    auto slot = prepare_insert_slot(stream.stream_id());
     if (!slot) {
         return false;
     }
-    commit_insert_slot(*slot, std::move(lease));
+    commit_insert_slot(*slot, stream);
     return true;
 }
 
-QuicStream::Lease QuicStreamTable::erase(std::uint64_t stream_id) noexcept {
+QuicStream *QuicStreamTable::erase(std::uint64_t stream_id) noexcept {
     const std::size_t slot = find_slot(stream_id);
     if (slot == bucket_count_) {
-        return {};
+        return nullptr;
     }
 
     QuicStream *stream = buckets_[slot].stream;
     erase_at(slot);
-    return QuicStream::Lease::adopt(stream);
+    return stream;
 }
 
 std::size_t QuicStreamTable::next_pow2(std::size_t value) noexcept {

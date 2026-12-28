@@ -234,7 +234,7 @@ enum class ServerHttp3Request::BodyRecvState : std::uint8_t {
 ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn,
                                        const Http3ServerOptions &http_options, const HttpHandler &handler,
                                        std::shared_ptr<const HttpHandler> handler_owner) noexcept :
-    quic_lease_(conn.quic().lease()), stream_(this, &ServerHttp3Request::destroy_owner),
+    quic_lease_(conn.quic().lease()), stream_(this, &ServerHttp3Request::on_stream_detached),
     exchange_(conn.quic().remote_addr()), handler_(&handler), handler_owner_(std::move(handler_owner)),
     max_header_field_size_(http_options.max_header_field_size),
     max_header_list_size_(http_options.max_header_list_size),
@@ -267,33 +267,24 @@ ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConne
     (void) exchange_.init_connection_info(conn_info, conn.next_request_number(), stream_id);
 }
 
-quic::QuicStream::Lease ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                                   const Http3ServerOptions &http_options,
-                                                   const HttpHandler &handler) noexcept {
-    auto *request = new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, handler);
-    if (request == nullptr) {
-        return {};
-    }
-    return quic::QuicStream::Lease::adopt(&request->stream_);
+ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
+                                               const Http3ServerOptions &http_options,
+                                               const HttpHandler &handler) noexcept {
+    return new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, handler);
 }
 
-quic::QuicStream::Lease ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                                   const Http3ServerOptions &http_options,
-                                                   std::shared_ptr<const HttpHandler> handler) noexcept {
+ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
+                                               const Http3ServerOptions &http_options,
+                                               std::shared_ptr<const HttpHandler> handler) noexcept {
     if (!handler) {
-        return {};
+        return nullptr;
     }
     const HttpHandler *handler_ptr = handler.get();
-    auto *request =
-            new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, *handler_ptr, std::move(handler));
-    if (request == nullptr) {
-        return {};
-    }
-    return quic::QuicStream::Lease::adopt(&request->stream_);
+    return new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, *handler_ptr, std::move(handler));
 }
 
 ServerHttp3Request *ServerHttp3Request::from_stream(quic::QuicStream &stream) noexcept {
-    if (stream.destroy_callback() != &ServerHttp3Request::destroy_owner) {
+    if (stream.detach_callback() != &ServerHttp3Request::on_stream_detached) {
         return nullptr;
     }
     auto *request = static_cast<ServerHttp3Request *>(stream.owner());
@@ -304,7 +295,7 @@ ServerHttp3Request *ServerHttp3Request::from_stream(quic::QuicStream &stream) no
 }
 
 const ServerHttp3Request *ServerHttp3Request::from_stream(const quic::QuicStream &stream) noexcept {
-    if (stream.destroy_callback() != &ServerHttp3Request::destroy_owner) {
+    if (stream.detach_callback() != &ServerHttp3Request::on_stream_detached) {
         return nullptr;
     }
     const auto *request = static_cast<const ServerHttp3Request *>(stream.owner());
@@ -320,7 +311,7 @@ void ServerHttp3Request::start_read_loop(event::EventLoop &loop, Http3ServerConn
     }
     read_loop_started_ = true;
     conn_ = &conn;
-    async::spawn(loop, [this, lease = stream_.lease()]() mutable { return run_read_loop(std::move(lease)); });
+    async::spawn(loop, [this]() { return run_read_loop(); });
 }
 
 ServerHttp3Request::~ServerHttp3Request() {
@@ -334,8 +325,16 @@ ServerHttp3Request::~ServerHttp3Request() {
     }
 }
 
-void ServerHttp3Request::destroy_owner(void *owner, quic::QuicStream & /*unused*/) noexcept {
-    delete static_cast<ServerHttp3Request *>(owner);
+void ServerHttp3Request::on_stream_detached(void *owner, quic::QuicStream & /*unused*/) noexcept {
+    auto *self = static_cast<ServerHttp3Request *>(owner);
+    self->stream_detached_ = true;
+    self->maybe_destroy();
+}
+
+void ServerHttp3Request::maybe_destroy() noexcept {
+    if (stream_detached_ && (!read_loop_started_ || read_loop_done_)) {
+        delete this;
+    }
 }
 
 class ServerHttp3Request::HeaderBlockParser final : public common::NonCopyable, public common::NonMovable {
@@ -966,18 +965,20 @@ void ServerHttp3Request::release_after_read_loop() noexcept {
     exchange_.release_request_memory();
 }
 
-async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease lease) noexcept {
-    if (!lease) {
-        co_return;
-    }
+void ServerHttp3Request::finish_read_loop() noexcept {
+    release_after_read_loop();
+    read_loop_done_ = true;
+    maybe_destroy();
+}
 
+async::DetachedTask ServerHttp3Request::run_read_loop() noexcept {
     auto parsed = co_await parse_request_header();
     if (!parsed) {
         stream_.close(error_value(request_parse_error_));
         if (conn_ != nullptr && is_http3_connection_error(request_parse_error_)) {
             conn_->close(request_parse_error_);
         }
-        release_after_read_loop();
+        finish_read_loop();
         co_return;
     }
     if (exchange_.request_body_spec_.is_stream() && inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
@@ -986,7 +987,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
 
     if (handler_ == nullptr) {
         stream_.close(error_value(Http3ErrorCode::InternalError));
-        release_after_read_loop();
+        finish_read_loop();
         co_return;
     }
 
@@ -1019,8 +1020,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
     if (!response_finished_) {
         stream_.close(error_value(Http3ErrorCode::RequestCancelled));
     }
-    release_after_read_loop();
-    (void) lease;
+    finish_read_loop();
     co_return;
 }
 

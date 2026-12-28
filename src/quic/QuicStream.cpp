@@ -78,31 +78,20 @@ void QuicConnection::notify_peer_data_waiters(common::IoErr result) noexcept {
         }
         QuicStream *stream = QuicStream::from_peer_data_wait_link(pending.next);
         stream->peer_data_wait_link_.unlink_self();
-        QuicStream::Lease pin = stream->lease();
+        QuicStream::DispatchGuard guard(*stream);
         stream->notify_writable(result);
     }
     FIBER_ASSERT(!pending.linked());
 }
 
-void QuicStream::Lease::reset() noexcept {
-    if (!stream_) {
-        return;
-    }
-    QuicStream *stream = stream_;
-    stream_ = nullptr;
-    stream->release();
-}
-
-QuicStream::QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept :
-    destroy_owner_(destroy_owner), on_destroy_(on_destroy) {
-    FIBER_ASSERT(on_destroy_ != nullptr || destroy_owner_ == nullptr);
+QuicStream::QuicStream(void *owner, DetachCallback on_detached) noexcept : owner_(owner), on_detached_(on_detached) {
+    FIBER_ASSERT(on_detached_ != nullptr || owner_ == nullptr);
 }
 
 QuicStream::~QuicStream() {
     FIBER_ASSERT(!attached_to_connection_);
-    if (on_destroy_ == nullptr) {
-        FIBER_ASSERT(ref_count_ == 1);
-    }
+    FIBER_ASSERT(dispatch_depth_ == 0);
+    FIBER_ASSERT(!detach_pending_);
     FIBER_ASSERT(read_callback_ == nullptr);
     FIBER_ASSERT(write_callback_ == nullptr);
     FIBER_ASSERT(send_aborted_callback_ == nullptr);
@@ -180,6 +169,7 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
     sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
     const std::size_t result = *taken;
     if (conn_ != nullptr && !conn_->terminal_closing()) {
+        DispatchGuard guard(*this);
         conn_->try_release_stream(*this);
     }
     return result;
@@ -396,7 +386,7 @@ common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept 
         }
         return std::unexpected(common::IoErr::Invalid);
     }
-    Lease self_pin = lease();
+    DispatchGuard guard(*this);
     if (conn_ != nullptr) {
         auto queued = conn_->queue_stop_sending_frame(stream_id_, error_code);
         if (!queued) {
@@ -427,7 +417,7 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
     if (!attached_to_connection_) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    Lease self_pin = lease();
+    DispatchGuard guard(*this);
     auto final_size = send_queue_.reset(error_code);
     if (!final_size) {
         return std::unexpected(final_size.error());
@@ -530,7 +520,7 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
     if (closed_) {
         return;
     }
-    Lease self_pin = lease();
+    DispatchGuard guard(*this);
     closed_ = true;
     terminal_error_ = terminal;
 
@@ -618,7 +608,7 @@ void QuicStream::update_max_stream_data(std::uint64_t limit) noexcept {
 }
 
 void QuicStream::on_max_stream_data(std::uint64_t limit) noexcept {
-    Lease self_pin = lease();
+    DispatchGuard guard(*this);
     const bool was_writable = write_ready();
     update_max_stream_data(limit);
     if (!was_writable) {
@@ -725,8 +715,6 @@ bool QuicStream::ready_for_connection_release() const noexcept {
     return local_initiated_ ? send_done : recv_done;
 }
 
-bool QuicStream::ready_for_destruction() const noexcept { return !attached_to_connection_ && ref_count_ == 0; }
-
 std::uint64_t QuicStream::stream_sequence(std::uint64_t stream_id) noexcept { return stream_id >> 2U; }
 
 bool QuicStream::is_bidirectional_stream_id(std::uint64_t stream_id) noexcept {
@@ -771,6 +759,7 @@ void QuicStream::assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id,
 }
 
 void QuicStream::detach_from_connection() noexcept {
+    DispatchGuard guard(*this);
     const common::IoErr terminal = terminal_error_ != common::IoErr::None ? terminal_error_ : common::IoErr::Canceled;
     const bool abort_recv = recv_queue_.initialized() && !recv_queue_.finished() && !recv_queue_.reset_received() &&
                             !recv_queue_.stop_sending();
@@ -787,6 +776,7 @@ void QuicStream::detach_from_connection() noexcept {
     attached_to_connection_ = false;
     stream_send_pending_ = false;
     stream_data_blocked_reported_ = false;
+    detach_pending_ = true;
     if (abort_recv) {
         notify_readable(terminal);
     }
@@ -796,14 +786,14 @@ void QuicStream::detach_from_connection() noexcept {
     notify_writable(terminal);
 }
 
-void QuicStream::retain() noexcept { ++ref_count_; }
-
-void QuicStream::release() noexcept {
-    FIBER_ASSERT(ref_count_ > 0);
-    --ref_count_;
-    if (ready_for_destruction()) {
-        FIBER_ASSERT(on_destroy_ != nullptr);
-        on_destroy_(destroy_owner_, *this);
+void QuicStream::notify_detached_without_attach() noexcept {
+    FIBER_ASSERT(!attached_to_connection_);
+    if (dispatch_depth_ != 0) {
+        detach_pending_ = true;
+        return;
+    }
+    if (on_detached_ != nullptr) {
+        on_detached_(owner_, *this);
     }
 }
 

@@ -539,9 +539,8 @@ void destroy_e2e_connection(void * /*unused*/, fiber::quic::QuicConnection &conn
 
 void destroy_e2e_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease make_e2e_stream() noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_e2e_stream));
+fiber::quic::QuicStream *make_e2e_stream() noexcept {
+    return new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_e2e_stream);
 }
 
 fiber::quic::QuicPeerStreamResult create_e2e_stream(void * /*unused*/, std::uint64_t /*unused*/,
@@ -662,18 +661,21 @@ TEST(QuicQlogE2ETest, CapturesLiveHandshakeStreamAndCloseEvents) {
                 if (conn.connect(connect_params)) {
                     auto confirmed = co_await conn.wait_confirmed(5s);
                     if (confirmed) {
-                        auto stream = make_e2e_stream();
-                        auto attached = conn.try_attach_local_stream(std::move(stream),
-                                                                     fiber::quic::QuicStreamType::Bidirectional);
+                        fiber::quic::QuicStream local_stream;
+                        auto attached =
+                                conn.try_attach_local_stream(local_stream, fiber::quic::QuicStreamType::Bidirectional);
                         if (attached) {
                             constexpr char kPayload[] = "hello-qlog-phase2";
                             auto written = co_await fiber::test::quic_stream_write(**attached, kPayload,
                                                                                    sizeof(kPayload) - 1, true, 5s);
                             ok = written.has_value() && *written == sizeof(kPayload) - 1;
                         }
+                        conn.close_immediately();
+                        co_await conn.wait_closed();
+                    } else {
+                        conn.close_immediately();
+                        co_await conn.wait_closed();
                     }
-                    conn.close_immediately();
-                    co_await conn.wait_closed();
                 }
             }
         }

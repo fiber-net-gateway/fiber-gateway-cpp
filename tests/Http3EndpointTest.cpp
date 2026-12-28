@@ -1714,20 +1714,17 @@ DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fi
     }
 
     fiber::common::IoErr result = fiber::common::IoErr::None;
+    fiber::quic::QuicStream hold_stream;
     {
-        auto *raw_stream =
-                new fiber::quic::QuicStream(nullptr, [](void *, fiber::quic::QuicStream &s) noexcept { delete &s; });
-        auto lease = fiber::quic::QuicStream::Lease::adopt(raw_stream);
-        auto attached = co_await connection.local_stream_gate().attach(std::move(lease),
+        auto attached = co_await connection.local_stream_gate().attach(hold_stream,
                                                                        fiber::quic::QuicStreamType::Bidirectional, 2s);
         if (!attached) {
             result = attached.error();
             stream_opened->set_value();
         } else {
-            auto hold_stream = (*attached)->lease();
             // Send a truncated HEADERS frame header (type=0x01, length=32) with no FIN.
             constexpr std::uint8_t kPartialHeaders[] = {0x01, 0x20, 0x00};
-            auto written = hold_stream->try_write(kPartialHeaders, sizeof(kPartialHeaders), false);
+            auto written = hold_stream.try_write(kPartialHeaders, sizeof(kPartialHeaders), false);
             if (!written) {
                 result = written.error();
             }
@@ -1738,7 +1735,7 @@ DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fi
             while (hold.wait_for(0ms) != std::future_status::ready) {
                 co_await fiber::async::sleep(10ms);
             }
-            hold_stream->close();
+            hold_stream.close();
         }
     }
 

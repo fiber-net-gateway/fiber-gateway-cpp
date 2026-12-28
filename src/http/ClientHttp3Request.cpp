@@ -188,10 +188,10 @@ private:
 } // namespace
 
 ClientHttp3Request::ClientHttp3Request(Http3ClientConnection &conn, mem::BufPool &pool) noexcept :
-    quic_lease_(conn.quic().lease()), conn_(&conn), stream_(this, &ClientHttp3Request::destroy_owner), pool_(&pool),
-    request_entry_{.owner = this,
-                   .on_rejected = &ClientHttp3Request::on_rejected,
-                   .on_connection_close = &ClientHttp3Request::on_connection_close} {
+    quic_lease_(conn.quic().lease()), conn_(&conn), stream_(this, &ClientHttp3Request::on_stream_detached),
+    pool_(&pool), request_entry_{.owner = this,
+                                 .on_rejected = &ClientHttp3Request::on_rejected,
+                                 .on_connection_close = &ClientHttp3Request::on_connection_close} {
     (void) qpack_decoder_.init(conn.max_qpack_string_size());
 }
 
@@ -200,13 +200,12 @@ ClientHttp3Request::~ClientHttp3Request() {
     qpack_decoder_.release();
 }
 
-quic::QuicStream::Lease ClientHttp3Request::create(Http3ClientConnection &conn, mem::BufPool &pool) noexcept {
-    auto *request = new (std::nothrow) ClientHttp3Request(conn, pool);
-    return request == nullptr ? quic::QuicStream::Lease{} : quic::QuicStream::Lease::adopt(&request->stream_);
+ClientHttp3Request *ClientHttp3Request::create(Http3ClientConnection &conn, mem::BufPool &pool) noexcept {
+    return new (std::nothrow) ClientHttp3Request(conn, pool);
 }
 
 ClientHttp3Request *ClientHttp3Request::from_stream(quic::QuicStream &stream) noexcept {
-    if (stream.destroy_callback() != &ClientHttp3Request::destroy_owner) {
+    if (stream.detach_callback() != &ClientHttp3Request::on_stream_detached) {
         return nullptr;
     }
     auto *request = static_cast<ClientHttp3Request *>(stream.owner());
@@ -214,15 +213,23 @@ ClientHttp3Request *ClientHttp3Request::from_stream(quic::QuicStream &stream) no
 }
 
 const ClientHttp3Request *ClientHttp3Request::from_stream(const quic::QuicStream &stream) noexcept {
-    if (stream.destroy_callback() != &ClientHttp3Request::destroy_owner) {
+    if (stream.detach_callback() != &ClientHttp3Request::on_stream_detached) {
         return nullptr;
     }
     const auto *request = static_cast<const ClientHttp3Request *>(stream.owner());
     return request != nullptr && &request->stream_ == &stream ? request : nullptr;
 }
 
-void ClientHttp3Request::destroy_owner(void *owner, quic::QuicStream & /*unused*/) noexcept {
-    delete static_cast<ClientHttp3Request *>(owner);
+void ClientHttp3Request::on_stream_detached(void *owner, quic::QuicStream & /*unused*/) noexcept {
+    auto *self = static_cast<ClientHttp3Request *>(owner);
+    self->stream_detached_ = true;
+    self->maybe_destroy();
+}
+
+void ClientHttp3Request::maybe_destroy() noexcept {
+    if (stream_detached_ && exchange_detached_) {
+        delete this;
+    }
 }
 
 common::IoResult<void> ClientHttp3Request::register_attached() noexcept {
@@ -1489,6 +1496,8 @@ void ClientHttp3Request::detach_exchange() noexcept {
     current_head_ = nullptr;
     pending_head_ = nullptr;
     pending_name_ = {};
+    exchange_detached_ = true;
+    maybe_destroy();
 }
 
 void ClientHttp3Request::finish_observation() noexcept {

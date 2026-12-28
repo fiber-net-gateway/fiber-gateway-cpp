@@ -650,7 +650,7 @@ TEST(Http3ControlStreamsTest, LocalAndFirstPeerStreamsAreInlineAndOverflowFallsB
         fiber::quic::QuicStream *local_control = quic.find_stream(3);
         EXPECT_NE(local_control, nullptr);
         if (local_control != nullptr) {
-            EXPECT_EQ(local_control->destroy_callback(), nullptr);
+            EXPECT_EQ(local_control->detach_callback(), nullptr);
         }
 
         // First peer uni stream (ID 2) claims the inline slot; subsequent streams (6, 10, 14) fall back to heap.
@@ -677,16 +677,16 @@ TEST(Http3ControlStreamsTest, LocalAndFirstPeerStreamsAreInlineAndOverflowFallsB
         EXPECT_NE(s10, nullptr);
         EXPECT_NE(s14, nullptr);
         if (s2 != nullptr) {
-            EXPECT_EQ(s2->destroy_callback(), nullptr);
+            EXPECT_EQ(s2->detach_callback(), nullptr);
         }
         if (s6 != nullptr) {
-            EXPECT_NE(s6->destroy_callback(), nullptr);
+            EXPECT_NE(s6->detach_callback(), nullptr);
         }
         if (s10 != nullptr) {
-            EXPECT_NE(s10->destroy_callback(), nullptr);
+            EXPECT_NE(s10->detach_callback(), nullptr);
         }
         if (s14 != nullptr) {
-            EXPECT_NE(s14->destroy_callback(), nullptr);
+            EXPECT_NE(s14->detach_callback(), nullptr);
         }
 
         auto goaway = co_await h3.send_goaway(4);
@@ -728,7 +728,7 @@ TEST(Http3ControlStreamsTest, GreaseStreamInInlineSlotDoesNotBreakSubsequentCrit
         fiber::quic::QuicStream *inline_grease = quic.find_stream(2);
         EXPECT_NE(inline_grease, nullptr);
         if (inline_grease != nullptr) {
-            EXPECT_EQ(inline_grease->destroy_callback(), nullptr);
+            EXPECT_EQ(inline_grease->detach_callback(), nullptr);
             EXPECT_TRUE(inline_grease->stop_sending());
         }
 
@@ -754,7 +754,7 @@ TEST(Http3ControlStreamsTest, GreaseStreamInInlineSlotDoesNotBreakSubsequentCrit
             fiber::quic::QuicStream *stream = quic.find_stream(id);
             EXPECT_NE(stream, nullptr);
             if (stream != nullptr) {
-                EXPECT_NE(stream->destroy_callback(), nullptr);
+                EXPECT_NE(stream->detach_callback(), nullptr);
             }
         }
 

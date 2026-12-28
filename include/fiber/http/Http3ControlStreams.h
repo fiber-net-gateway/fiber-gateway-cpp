@@ -31,7 +31,6 @@ public:
                         void *owner, const Ops &ops) noexcept;
     ~Http3ControlStreams();
 
-    static quic::QuicStream::Lease create_stream() noexcept;
     [[nodiscard]] quic::QuicPeerStreamResult create_peer_stream(std::uint64_t stream_id) noexcept;
     async::Task<common::IoResult<void>> start() noexcept;
     async::Task<common::IoResult<void>> send_goaway(std::uint64_t id) noexcept;
@@ -63,7 +62,7 @@ private:
         static void on_readable(void *ctx, common::IoErr err) noexcept;
 
     private:
-        static void destroy_owner(void *owner, quic::QuicStream & /*unused*/) noexcept;
+        static void on_detached(void *owner, quic::QuicStream & /*unused*/) noexcept;
         void handle_read_error(common::IoErr err) noexcept;
         void drain_readable() noexcept;
         [[nodiscard]] bool process_input(bool eof) noexcept;
@@ -81,7 +80,6 @@ private:
 
     using PeerUniStreamList = common::IntrusiveList<PeerUniStreamBase, offsetof(PeerUniStreamBase, link)>;
 
-    static void destroy_stream(void * /*unused*/, quic::QuicStream &stream) noexcept;
     static Http3Settings sanitize_local_settings(Http3Settings settings) noexcept;
     common::IoResult<Http3StreamKind> register_peer_stream_type(std::uint64_t type) noexcept;
     void fail(Http3ErrorCode error) noexcept;

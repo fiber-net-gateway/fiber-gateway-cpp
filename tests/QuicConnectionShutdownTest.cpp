@@ -35,8 +35,8 @@ void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noe
 
 fiber::quic::QuicPeerStreamResult create_stream(void * /*owner*/, std::uint64_t /*stream_id*/,
                                                 fiber::quic::QuicConnection & /*conn*/) noexcept {
-    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
-            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_test_stream));
 }
 
 fiber::quic::QuicConnection::Options established_server_options(ShutdownCallbackState &state) noexcept {

@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <new>
 #include <utility>
 
 #include <fiber/async/ReadyAwaiter.h>
@@ -102,6 +103,28 @@ inline fiber::quic::QuicUdpEndpoint &quic_endpoint() noexcept {
 // Convenience: default QuicConnection::Options for synchronous tests. Pair
 // with quic_endpoint() when constructing the connection.
 inline fiber::quic::QuicConnection::Options quic_options() noexcept { return {}; }
+
+inline void delete_detached_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
+
+[[nodiscard]] inline fiber::quic::QuicStream *new_self_deleting_test_stream() noexcept {
+    return new (std::nothrow) fiber::quic::QuicStream(nullptr, &delete_detached_test_stream);
+}
+
+[[nodiscard]] inline fiber::common::IoResult<fiber::quic::QuicStream *>
+attach_test_local_stream(fiber::quic::QuicConnection &conn, fiber::quic::QuicStreamType type,
+                         fiber::quic::QuicStreamEarlyDataMode early_data_mode =
+                                 fiber::quic::QuicStreamEarlyDataMode::OneRttOnly) noexcept {
+    fiber::quic::QuicStream *stream = new_self_deleting_test_stream();
+    if (stream == nullptr) {
+        return std::unexpected(fiber::common::IoErr::NoMem);
+    }
+    auto attached = conn.try_attach_local_stream(*stream, type, early_data_mode);
+    if (!attached) {
+        delete stream;
+        return std::unexpected(attached.error());
+    }
+    return attached;
+}
 
 inline fiber::async::Task<fiber::common::IoResult<std::size_t>>
 quic_stream_read(fiber::quic::QuicStream &stream, std::size_t max_bytes, fiber::mem::IoBufChain &out,

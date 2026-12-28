@@ -300,8 +300,8 @@ void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noe
 
 fiber::quic::QuicPeerStreamResult make_test_stream(void * /*unused*/, std::uint64_t /*unused*/,
                                                    fiber::quic::QuicConnection & /*unused*/) noexcept {
-    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
-            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_test_stream));
 }
 
 void destroy_heap_connection(void * /*unused*/, fiber::quic::QuicConnection &connection) noexcept {
@@ -1172,9 +1172,36 @@ DetachedTask shutdown_with_lease_held(fiber::quic::QuicUdpEndpoint *endpoint, fi
     done_promise->set_value(summary);
 }
 
-DetachedTask write_stream_once(fiber::quic::QuicStream::Lease stream,
+struct BlockedWriteStream {
+    fiber::quic::QuicStream stream;
+    bool stream_detached = false;
+    bool writer_done = false;
+
+    BlockedWriteStream() noexcept : stream(this, &BlockedWriteStream::on_detached) {}
+
+    static void on_detached(void *owner, fiber::quic::QuicStream & /*unused*/) noexcept {
+        auto *self = static_cast<BlockedWriteStream *>(owner);
+        self->stream_detached = true;
+        self->maybe_destroy();
+    }
+
+    void finish_writer() noexcept {
+        writer_done = true;
+        maybe_destroy();
+    }
+
+    void maybe_destroy() noexcept {
+        if (stream_detached && writer_done) {
+            delete this;
+        }
+    }
+};
+
+DetachedTask write_stream_once(BlockedWriteStream *owner,
                                std::promise<fiber::common::IoResult<std::size_t>> *done_promise) {
-    done_promise->set_value(co_await fiber::test::quic_stream_write(*stream, iobuf_of("!")));
+    auto written = co_await fiber::test::quic_stream_write(owner->stream, iobuf_of("!"));
+    owner->finish_writer();
+    done_promise->set_value(written);
 }
 
 DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *endpoint,
@@ -1193,7 +1220,14 @@ DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *e
     }
 
     fiber::quic::QuicConnection::Ops ops{};
-    ops.create_peer_stream = make_test_stream;
+    ops.create_peer_stream = [](void * /*unused*/, std::uint64_t /*unused*/,
+                                fiber::quic::QuicConnection & /*unused*/) noexcept {
+        auto *owner = new (std::nothrow) BlockedWriteStream();
+        if (owner == nullptr) {
+            return fiber::quic::QuicPeerStreamResult::fail_no_mem();
+        }
+        return fiber::quic::QuicPeerStreamResult::accept(owner->stream);
+    };
     auto ops_set = connection->set_app_ops(nullptr, ops);
     if (!ops_set) {
         fail(ops_set.error());
@@ -1215,10 +1249,9 @@ DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *e
         co_return;
     }
 
+    auto *owner = static_cast<BlockedWriteStream *>(stream->owner());
     fiber::event::EventLoop &loop = fiber::event::EventLoop::current();
-    fiber::async::spawn(loop, [stream = stream->lease(), write_promise]() mutable {
-        return write_stream_once(std::move(stream), write_promise);
-    });
+    fiber::async::spawn(loop, [owner, write_promise]() { return write_stream_once(owner, write_promise); });
 
     // Let the writer run first and link its WriteAwaiter into the connection's
     // peer-data list. Stream credit is available, while connection MAX_DATA is
@@ -2209,8 +2242,7 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
         co_return;
     }
 
-    auto stream = fiber::http::Http3ControlStreams::create_stream();
-    auto attached = server.try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Unidirectional);
+    auto attached = fiber::test::attach_test_local_stream(server, fiber::quic::QuicStreamType::Unidirectional);
     if (!attached) {
         done_promise->set_value(std::unexpected(attached.error()));
         co_return;

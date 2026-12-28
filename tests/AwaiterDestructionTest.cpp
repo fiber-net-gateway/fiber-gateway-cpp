@@ -235,12 +235,12 @@ TEST(AwaiterDestructionTest, TimeoutDestroysTaskParkedOnConnectAndCleansPoller) 
 TEST(AwaiterDestructionTest, TimeoutDestroysSuspendedQuicStreamReadyAwaitersCleanly) {
     fiber::event::EventLoop loop;
     fiber::test::QuicTestEndpoint endpoint(loop);
+    fiber::quic::QuicStream stream;
     fiber::quic::QuicConnection::Options options{};
     options.role = fiber::quic::QuicConnectionRole::Server;
-    options.ops.create_peer_stream = [](void *, std::uint64_t, fiber::quic::QuicConnection &) noexcept {
-        return fiber::quic::QuicPeerStreamResult::accept(
-                fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(
-                        nullptr, [](void *, fiber::quic::QuicStream &s) noexcept { delete &s; })));
+    options.owner = &stream;
+    options.ops.create_peer_stream = [](void *owner, std::uint64_t, fiber::quic::QuicConnection &) noexcept {
+        return fiber::quic::QuicPeerStreamResult::accept(*static_cast<fiber::quic::QuicStream *>(owner));
     };
     fiber::quic::QuicConnection conn(endpoint.get(), options);
 
@@ -256,20 +256,19 @@ TEST(AwaiterDestructionTest, TimeoutDestroysSuspendedQuicStreamReadyAwaitersClea
             loop.stop();
             co_return;
         }
-        fiber::quic::QuicStream::Lease stream = (*stream_res)->lease();
         // Grant stream credit while leaving MAX_DATA at 0 so WritableAwaiter
         // links into peer_data_wait_anchor_.
         EXPECT_TRUE(conn.recv_max_stream_data_frame({.id = 0, .limit = 16}).has_value());
 
         auto r = co_await fiber::async::timeout_for(
-                [&]() { return fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(*stream, 500ms); }, 20ms);
+                [&]() { return fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(stream, 500ms); }, 20ms);
         read_err = r ? fiber::common::IoErr::None : r.error();
-        read_slot_clear = !stream->has_read_callback();
+        read_slot_clear = !stream.has_read_callback();
 
         auto w = co_await fiber::async::timeout_for(
-                [&]() { return fiber::async::WritableAwaiter<fiber::quic::QuicStream>(*stream, 500ms); }, 20ms);
+                [&]() { return fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, 500ms); }, 20ms);
         write_err = w ? fiber::common::IoErr::None : w.error();
-        write_slot_clear = !stream->has_write_callback();
+        write_slot_clear = !stream.has_write_callback();
 
         // Trigger both directions afterwards to prove no dangling callbacks/links remain.
         EXPECT_TRUE(conn.recv_max_data_frame({.max_data = 16}).has_value());

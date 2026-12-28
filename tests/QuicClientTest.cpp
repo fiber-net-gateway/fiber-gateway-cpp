@@ -23,6 +23,7 @@
 #include <fiber/quic/QuicClientConnect.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/tls/TlsTicketService.h>
+#include "QuicTestLoop.h"
 #include "QuicTestTlsCertificate.h"
 #include "TlsClientIdentityTestData.h"
 
@@ -38,8 +39,8 @@ void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept
 
 fiber::quic::QuicPeerStreamResult create_stream(void * /*unused*/, std::uint64_t /*unused*/,
                                                 fiber::quic::QuicConnection & /*unused*/) noexcept {
-    return fiber::quic::QuicPeerStreamResult::accept(
-            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream)));
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_stream));
 }
 
 fiber::quic::QuicConnection::Lease
@@ -556,11 +557,9 @@ fiber::async::DetachedTask connect_twice_with_cache(
             } else {
                 summary.early_write_ready = second.early_write_ready();
                 summary.token_reused = second.initial_token().readable() == cache->token.size();
-                auto stream = fiber::quic::QuicStream::Lease::adopt(
-                        new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
                 auto attached =
-                        second.try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Bidirectional,
-                                                       fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+                        fiber::test::attach_test_local_stream(second, fiber::quic::QuicStreamType::Bidirectional,
+                                                              fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
                 if (attached) {
                     fiber::mem::IoBuf data = fiber::mem::IoBuf::allocate(4);
                     if (data) {
@@ -1640,10 +1639,9 @@ fiber::async::DetachedTask connect_twice_across_servers(fiber::quic::QuicUdpEndp
                 summary.error = connected.error();
             } else {
                 summary.early_write_ready = second.early_write_ready();
-                auto attached = second.try_attach_local_stream(
-                        fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                                      fiber::quic::QuicStream(nullptr, destroy_stream)),
-                        fiber::quic::QuicStreamType::Bidirectional, fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+                auto attached =
+                        fiber::test::attach_test_local_stream(second, fiber::quic::QuicStreamType::Bidirectional,
+                                                              fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
                 if (attached) {
                     fiber::mem::IoBuf data = fiber::mem::IoBuf::allocate(4);
                     if (data) {

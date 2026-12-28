@@ -110,20 +110,18 @@ quic::QuicPeerStreamResult Http3ServerConnection::create_peer_stream(void *owner
     if (self.closing()) {
         return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::RequestRejected));
     }
-    quic::QuicStream::Lease lease = self.handler_owner_
-                                            ? ServerHttp3Request::create(id, self, self.options_, self.handler_owner_)
-                                            : ServerHttp3Request::create(id, self, self.options_, *self.handler_);
-    if (!lease) {
+    ServerHttp3Request *request = self.handler_owner_
+                                          ? ServerHttp3Request::create(id, self, self.options_, self.handler_owner_)
+                                          : ServerHttp3Request::create(id, self, self.options_, *self.handler_);
+    if (request == nullptr) {
         return quic::QuicPeerStreamResult::fail_no_mem();
     }
-    auto *request = ServerHttp3Request::from_stream(*lease);
-    FIBER_ASSERT(request != nullptr);
     self.next_rejected_request_id_ = std::max(self.next_rejected_request_id_, id + 4);
     self.server_request_group_.add();
     ++self.live_server_requests_;
     self.update_idle_timer();
     request->start_read_loop(self.quic_.loop(), self);
-    return quic::QuicPeerStreamResult::accept(std::move(lease));
+    return quic::QuicPeerStreamResult::accept(request->stream());
 }
 void Http3ServerConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);

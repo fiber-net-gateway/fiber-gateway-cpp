@@ -70,8 +70,8 @@ void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noe
 
 fiber::quic::QuicPeerStreamResult create_stream(void * /*owner*/, std::uint64_t /*stream_id*/,
                                                 fiber::quic::QuicConnection & /*conn*/) noexcept {
-    return fiber::quic::QuicPeerStreamResult::accept(fiber::quic::QuicStream::Lease::adopt(
-            new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_test_stream)));
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_test_stream));
 }
 
 void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> &datagram,
@@ -1313,9 +1313,8 @@ TEST(QuicPacketProcessorTest, ReusesRxPlaintextBufferAcrossControlPacketsAndMove
         struct StreamFactory {
             static fiber::quic::QuicPeerStreamResult create(void * /*owner*/, std::uint64_t /*stream_id*/,
                                                             fiber::quic::QuicConnection & /*conn*/) noexcept {
-                return fiber::quic::QuicPeerStreamResult::accept(
-                        fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(
-                                nullptr, [](void * /*owner*/, fiber::quic::QuicStream &s) noexcept { delete &s; })));
+                return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow) fiber::quic::QuicStream(
+                        nullptr, [](void * /*owner*/, fiber::quic::QuicStream &s) noexcept { delete &s; }));
             }
         };
 

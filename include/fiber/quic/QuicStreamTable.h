@@ -26,10 +26,10 @@ public:
     [[nodiscard]] QuicStream *find(std::uint64_t stream_id) noexcept;
     [[nodiscard]] const QuicStream *find(std::uint64_t stream_id) const noexcept;
 
-    [[nodiscard]] bool insert(QuicStream::Lease &&lease) noexcept;
+    [[nodiscard]] bool insert(QuicStream &stream) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> prepare_insert_slot(std::uint64_t stream_id) noexcept;
-    void commit_insert_slot(std::size_t slot, QuicStream::Lease &&lease) noexcept;
-    [[nodiscard]] QuicStream::Lease erase(std::uint64_t stream_id) noexcept;
+    void commit_insert_slot(std::size_t slot, QuicStream &stream) noexcept;
+    [[nodiscard]] QuicStream *erase(std::uint64_t stream_id) noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] std::size_t bucket_count() const noexcept { return bucket_count_; }
@@ -102,7 +102,7 @@ public:
             }
             erase_at_no_shrink(idx);
             erased_any = true;
-            on_erased(QuicStream::Lease::adopt(stream));
+            on_erased(*stream);
             FIBER_ASSERT(buckets_.get() == expected_buckets);
             if (buckets_[idx].stream == nullptr) {
                 ++step;

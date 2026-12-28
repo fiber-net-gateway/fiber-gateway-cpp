@@ -26,7 +26,7 @@ class ClientHttp3Request : public common::NonCopyable, public common::NonMovable
 public:
     ~ClientHttp3Request();
 
-    [[nodiscard]] static quic::QuicStream::Lease create(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
+    [[nodiscard]] static ClientHttp3Request *create(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
     [[nodiscard]] static ClientHttp3Request *from_stream(quic::QuicStream &stream) noexcept;
     [[nodiscard]] static const ClientHttp3Request *from_stream(const quic::QuicStream &stream) noexcept;
 
@@ -69,7 +69,8 @@ private:
 
     ClientHttp3Request(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
 
-    static void destroy_owner(void *owner, quic::QuicStream &stream) noexcept;
+    static void on_stream_detached(void *owner, quic::QuicStream &stream) noexcept;
+    void maybe_destroy() noexcept;
     static void on_rejected(void *owner, std::uint64_t goaway_id) noexcept;
     static void on_connection_close(void *owner, Http3ErrorCode error) noexcept;
     static const Http3QpackDecoder::Ops &decoder_ops() noexcept;
@@ -138,6 +139,8 @@ private:
     bool current_block_trailer_ = false;
     bool current_block_has_status_ = false;
     bool saw_regular_header_ = false;
+    bool stream_detached_ = false;
+    bool exchange_detached_ = false;
     bool current_content_length_seen_ = false;
     bool response_content_length_seen_ = false;
     bool response_no_body_ = false;

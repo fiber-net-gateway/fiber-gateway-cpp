@@ -346,15 +346,6 @@ TEST(QuicSentPacketRingTest, LostPiggybackedAckTriggersForceSend) {
     EXPECT_EQ(connection.congestion().in_flight, 0U);
 }
 
-void destroy_test_stream(void *owner, QuicStream &stream) noexcept {
-    (void) owner;
-    delete &stream;
-}
-
-QuicStream::Lease make_test_stream() noexcept {
-    return QuicStream::Lease::adopt(new (std::nothrow) QuicStream(nullptr, destroy_test_stream));
-}
-
 TEST(QuicSentPacketRingTest, MultiStreamAndSidecarPacketAckAndLossLifecycle) {
     fiber::test::run_in_quic_loop([](fiber::mem::IoBufNodePool &) {
         fiber::net::UdpSocket sink(fiber::test::quic_loop());
@@ -394,8 +385,8 @@ TEST(QuicSentPacketRingTest, MultiStreamAndSidecarPacketAckAndLossLifecycle) {
                             .has_value());
         ASSERT_TRUE(connection.mark_established().has_value());
 
-        auto s0 = connection.try_attach_local_stream(make_test_stream(), QuicStreamType::Bidirectional);
-        auto s4 = connection.try_attach_local_stream(make_test_stream(), QuicStreamType::Bidirectional);
+        auto s0 = fiber::test::attach_test_local_stream(connection, QuicStreamType::Bidirectional);
+        auto s4 = fiber::test::attach_test_local_stream(connection, QuicStreamType::Bidirectional);
         ASSERT_TRUE(s0.has_value());
         ASSERT_TRUE(s4.has_value());
         const std::uint64_t id0 = (*s0)->stream_id();

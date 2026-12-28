@@ -471,17 +471,11 @@ TEST_P(Http3UnreadRequestBodyTest, HandlerCompletionStopsUnreadRequestWithApprop
         std::vector<std::uint8_t> request = headers_frame(headers);
         std::promise<void> feed_done;
         auto feed_future = feed_done.get_future();
-        fiber::quic::QuicStream::Lease request_stream;
-        fiber::async::spawn(group.at(0),
-                            [&quic, &request, &feed_done, &request_stream]() -> fiber::async::DetachedTask {
-                                auto stream = quic.get_or_create_peer_stream(0);
-                                EXPECT_TRUE(stream.has_value());
-                                if (stream && *stream != nullptr) {
-                                    // Cancellation can retire the stream before the state is inspected.
-                                    request_stream = (*stream)->lease();
-                                }
-                                return feed_stream_then_delay(&quic, &request, 0, &feed_done);
-                            });
+        fiber::async::spawn(group.at(0), [&quic, &request, &feed_done]() -> fiber::async::DetachedTask {
+            auto stream = quic.get_or_create_peer_stream(0);
+            EXPECT_TRUE(stream.has_value());
+            return feed_stream_then_delay(&quic, &request, 0, &feed_done);
+        });
 
         ASSERT_EQ(feed_future.wait_for(2s), std::future_status::ready);
         ASSERT_EQ(header_future.wait_for(2s), std::future_status::ready);
@@ -494,12 +488,11 @@ TEST_P(Http3UnreadRequestBodyTest, HandlerCompletionStopsUnreadRequestWithApprop
         };
         std::promise<StreamState> stream_state;
         auto stream_state_future = stream_state.get_future();
-        fiber::async::spawn(group.at(0), [&request_stream, &stream_state]() -> fiber::async::DetachedTask {
-            const fiber::quic::QuicStream *stream = request_stream.get();
+        fiber::async::spawn(group.at(0), [&quic, &stream_state]() -> fiber::async::DetachedTask {
+            const fiber::quic::QuicStream *stream = quic.find_stream(0);
             stream_state.set_value({.receive_stopped = stream != nullptr && stream->stop_sending(),
                                     .response_aborted = stream != nullptr && stream->send_aborted(),
                                     .stop_error_code = stream != nullptr ? stream->stop_error_code() : 0});
-            request_stream.reset();
             co_return;
         });
         ASSERT_EQ(stream_state_future.wait_for(2s), std::future_status::ready);

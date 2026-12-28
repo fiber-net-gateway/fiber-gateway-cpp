@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <expected>
+#include <memory>
 #include <utility>
 
 #include <fiber/common/Assert.h>
@@ -42,29 +43,33 @@ ClientHttp3Exchange::ClientHttp3Exchange(Http3ClientConnection &conn, mem::BufPo
     conn_(&conn), pool_(&pool) {}
 
 ClientHttp3Exchange::ClientHttp3Exchange(ClientHttp3Exchange &&other) noexcept :
-    conn_(other.conn_), pool_(other.pool_), stream_(std::move(other.stream_)) {
+    conn_(other.conn_), pool_(other.pool_), request_(other.request_) {
     other.conn_ = nullptr;
     other.pool_ = nullptr;
+    other.request_ = nullptr;
 }
 
 ClientHttp3Exchange &ClientHttp3Exchange::operator=(ClientHttp3Exchange &&other) noexcept {
     if (this == &other) {
         return *this;
     }
-    if (ClientHttp3Request *req = request(); req != nullptr) {
-        req->detach_exchange();
+    if (request_ != nullptr) {
+        request_->detach_exchange();
+        request_ = nullptr;
     }
     conn_ = other.conn_;
     pool_ = other.pool_;
-    stream_ = std::move(other.stream_);
+    request_ = other.request_;
     other.conn_ = nullptr;
     other.pool_ = nullptr;
+    other.request_ = nullptr;
     return *this;
 }
 
 ClientHttp3Exchange::~ClientHttp3Exchange() {
-    if (ClientHttp3Request *req = request(); req != nullptr) {
-        req->detach_exchange();
+    if (request_ != nullptr) {
+        request_->detach_exchange();
+        request_ = nullptr;
     }
 }
 
@@ -195,52 +200,44 @@ Http3RequestOutcome ClientHttp3Exchange::outcome() const noexcept {
 }
 
 std::uint64_t ClientHttp3Exchange::stream_id() const noexcept {
-    return !stream_ ? quic::kQuicUnassignedStreamId : stream_->stream_id();
+    return request_ == nullptr ? quic::kQuicUnassignedStreamId : request_->stream().stream_id();
+}
+
+quic::QuicStream *ClientHttp3Exchange::stream() noexcept { return request_ == nullptr ? nullptr : &request_->stream(); }
+
+const quic::QuicStream *ClientHttp3Exchange::stream() const noexcept {
+    return request_ == nullptr ? nullptr : &request_->stream();
 }
 
 async::Task<common::IoResult<ClientHttp3Request *>>
 ClientHttp3Exchange::ensure_request_opened(TimePoint deadline) noexcept {
-    if (stream_) {
-        ClientHttp3Request *req = request();
-        co_return req == nullptr ? common::IoResult<ClientHttp3Request *>(std::unexpected(common::IoErr::Invalid))
-                                 : common::IoResult<ClientHttp3Request *>(req);
+    if (request_ != nullptr) {
+        co_return common::IoResult<ClientHttp3Request *>(request_);
     }
     if (conn_ == nullptr || pool_ == nullptr || !conn_->accepting_requests()) {
         co_return std::unexpected(conn_ == nullptr || pool_ == nullptr ? common::IoErr::Invalid
                                                                        : common::IoErr::Canceled);
     }
 
-    quic::QuicStream::Lease owned = ClientHttp3Request::create(*conn_, *pool_);
+    std::unique_ptr<ClientHttp3Request> owned(ClientHttp3Request::create(*conn_, *pool_));
     if (!owned) {
         co_return std::unexpected(common::IoErr::NoMem);
     }
-    auto attached = co_await conn_->local_stream_gate().attach(std::move(owned), quic::QuicStreamType::Bidirectional,
+    auto attached = co_await conn_->local_stream_gate().attach(owned->stream(), quic::QuicStreamType::Bidirectional,
                                                                remaining_timeout(deadline));
     if (!attached) {
         co_return std::unexpected(attached.error());
     }
 
-    stream_ = (*attached)->lease();
-    ClientHttp3Request *req = request();
-    if (req == nullptr) {
-        stream_.reset();
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
+    ClientHttp3Request *req = owned.release();
+    request_ = req;
     auto registered = req->register_attached();
     if (!registered) {
-        (void) req->abort(registered.error());
-        stream_.reset();
+        request_ = nullptr;
+        req->detach_exchange();
         co_return std::unexpected(registered.error());
     }
     co_return req;
-}
-
-ClientHttp3Request *ClientHttp3Exchange::request() noexcept {
-    return stream_ ? ClientHttp3Request::from_stream(*stream_) : nullptr;
-}
-
-const ClientHttp3Request *ClientHttp3Exchange::request() const noexcept {
-    return stream_ ? ClientHttp3Request::from_stream(*stream_) : nullptr;
 }
 
 } // namespace fiber::http

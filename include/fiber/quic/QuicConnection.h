@@ -488,23 +488,27 @@ struct QuicPeerStreamResult {
         FailNoMem,
     };
 
-    QuicStream::Lease stream{};
+    QuicStream *stream = nullptr;
     std::uint64_t error_code = 0;
     Action action = Action::FailNoMem;
 
-    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream::Lease stream) noexcept {
-        if (!stream) {
+    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream &stream) noexcept {
+        return {.stream = &stream, .error_code = 0, .action = Action::Accept};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream *stream) noexcept {
+        if (stream == nullptr) {
             return fail_no_mem();
         }
-        return {.stream = std::move(stream), .error_code = 0, .action = Action::Accept};
+        return {.stream = stream, .error_code = 0, .action = Action::Accept};
     }
 
     [[nodiscard]] static QuicPeerStreamResult reject(std::uint64_t error_code) noexcept {
-        return {.stream = {}, .error_code = error_code, .action = Action::Reject};
+        return {.stream = nullptr, .error_code = error_code, .action = Action::Reject};
     }
 
     [[nodiscard]] static QuicPeerStreamResult fail_no_mem() noexcept {
-        return {.stream = {}, .error_code = 0, .action = Action::FailNoMem};
+        return {.stream = nullptr, .error_code = 0, .action = Action::FailNoMem};
     }
 };
 
@@ -874,7 +878,7 @@ public:
         return local_stream_attach_status(type, early_data_mode) == common::IoErr::None;
     }
     [[nodiscard]] common::IoResult<QuicStream *>
-    try_attach_local_stream(QuicStream::Lease &&stream, QuicStreamType type,
+    try_attach_local_stream(QuicStream &stream, QuicStreamType type,
                             QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     // nullptr value: the application rejected the stream inside
     // create_peer_stream and it is already retired (treat it as gone).
@@ -1194,7 +1198,7 @@ private:
     // connection.
     [[nodiscard]] bool peer_stream_exceeds_advertised_limit(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] common::IoResult<QuicStream *>
-    attach_stream(QuicStream::Lease &&lease, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
+    attach_stream(QuicStream &stream, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
                   bool local_initiated,
                   QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     // Reserve a stream-table slot, invoke the app's create_peer_stream callback,

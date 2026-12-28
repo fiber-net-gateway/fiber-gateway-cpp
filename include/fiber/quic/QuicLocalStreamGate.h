@@ -39,19 +39,20 @@ public:
     ~QuicLocalStreamGate();
 
     // Immediate attempt. Returns Busy while other requests of this type are
-    // queued: a newcomer must not barge ahead of them. The lease is consumed
-    // only on success, so a caller may retry with the same stream.
+    // queued: a newcomer must not barge ahead of them. The caller keeps
+    // ownership of `stream` and may retry on Busy.
     [[nodiscard]] common::IoResult<QuicStream *>
-    try_attach(QuicStream::Lease &&stream, QuicStreamType type,
+    try_attach(QuicStream &stream, QuicStreamType type,
                QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
 
     // Suspends while the connection has no credit for this type, resuming in
     // arrival order. Timeout zero is a poll, timeout max waits indefinitely.
     // Closure, or a cancel_all from the owner, cancels every waiter. A
     // ReplaySafe caller never waits: it wants 0-RTT or an answer, so it gets
-    // Busy rather than a wait for the handshake to finish.
+    // Busy rather than a wait for the handshake to finish. `stream` must
+    // outlive this call.
     [[nodiscard]] async::Task<common::IoResult<QuicStream *>>
-    attach(QuicStream::Lease stream, QuicStreamType type,
+    attach(QuicStream &stream, QuicStreamType type,
            std::chrono::milliseconds timeout = std::chrono::milliseconds::max(),
            QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
 
