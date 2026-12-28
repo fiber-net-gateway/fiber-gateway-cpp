@@ -97,7 +97,7 @@ Http3ErrorCode Http3ServerConnection::on_peer_control_event(const Http3ControlSt
 }
 quic::QuicStream::Lease Http3ServerConnection::create_peer_stream(void *owner, std::uint64_t id) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);
-    if (quic::QuicStream::is_bidirectional_stream_id(id)) {
+    if (quic::QuicStream::is_bidirectional_stream_id(id) && !self.closing()) {
         if (self.handler_owner_) {
             return ServerHttp3Request::create(id, self, self.options_, self.handler_owner_);
         }
@@ -126,6 +126,11 @@ void Http3ServerConnection::on_peer_stream_attached(void *owner, quic::QuicStrea
 void Http3ServerConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
     auto &self = *static_cast<Http3ServerConnection *>(owner);
     self.local_stream_gate_.on_state_change();
+    if (self.start_on_established_ && self.state_ == Http3ConnectionState::Prepared &&
+        quic.state() == quic::QuicConnectionState::Established) {
+        self.start_on_established_ = false;
+        self.start();
+    }
     if (!quic.accepting_new_streams()) {
         self.cancel_idle_timer();
     }
@@ -137,10 +142,21 @@ void Http3ServerConnection::start() noexcept {
     if (state_ != Http3ConnectionState::Prepared) {
         return;
     }
+    start_on_established_ = false;
     state_ = Http3ConnectionState::Starting;
     start_tasks_.add();
     async::spawn(quic_.loop(), [this]() { return run_start(); });
     update_idle_timer();
+}
+void Http3ServerConnection::start_on_established() noexcept {
+    if (state_ != Http3ConnectionState::Prepared) {
+        return;
+    }
+    if (quic_.state() == quic::QuicConnectionState::Established) {
+        start();
+        return;
+    }
+    start_on_established_ = true;
 }
 async::DetachedTask Http3ServerConnection::run_start() noexcept {
     auto result = co_await control_.start();
@@ -163,9 +179,10 @@ void Http3ServerConnection::graceful_shutdown() noexcept {
         return;
     }
     const bool unstarted = state_ == Http3ConnectionState::Prepared;
+    start_on_established_ = false;
     state_ = Http3ConnectionState::Draining;
     cancel_idle_timer();
-    if (unstarted) {
+    if (unstarted && live_server_requests_ == 0) {
         close();
         return;
     }
@@ -175,7 +192,11 @@ void Http3ServerConnection::graceful_shutdown() noexcept {
 async::DetachedTask Http3ServerConnection::run_graceful_shutdown() noexcept {
     co_await start_tasks_.join();
     if (state_ == Http3ConnectionState::Draining) {
-        if (control_.local_control_stream_available() && co_await control_.send_goaway(next_rejected_request_id_)) {
+        if (control_.local_control_stream_available()) {
+            if (co_await control_.send_goaway(next_rejected_request_id_)) {
+                co_await server_request_group_.join();
+            }
+        } else if (live_server_requests_ != 0) {
             co_await server_request_group_.join();
         }
         close();
@@ -186,6 +207,7 @@ void Http3ServerConnection::close(Http3ErrorCode error) noexcept {
     if (state_ == Http3ConnectionState::Closing || state_ == Http3ConnectionState::Closed) {
         return;
     }
+    start_on_established_ = false;
     state_ = Http3ConnectionState::Closing;
     close_error_ = error;
     cancel_idle_timer();
@@ -207,6 +229,7 @@ void Http3ServerConnection::destroy_connection(void *owner, quic::QuicConnection
     auto *self = static_cast<Http3ServerConnection *>(owner);
     FIBER_ASSERT(!self->cleanup_started_);
     self->cleanup_started_ = true;
+    self->start_on_established_ = false;
     if (self->state_ != Http3ConnectionState::Closing && self->state_ != Http3ConnectionState::Closed) {
         self->state_ = Http3ConnectionState::Closing;
     }

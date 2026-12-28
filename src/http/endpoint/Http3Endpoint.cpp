@@ -81,12 +81,16 @@ public:
 
     void start() noexcept {
         FIBER_ASSERT(loop_.in_loop());
-        if (!endpoint_.valid()) {
+        if (!admitting_ || !endpoint_.valid()) {
             return;
         }
         auto started = endpoint_.start();
         if (!started && started.error() != common::IoErr::Already) {
+            const common::IoErr err = started.error();
             endpoint_.close();
+            if (owner_ != nullptr) {
+                owner_->report_shard_start_error(index_, err);
+            }
         }
     }
 
@@ -128,7 +132,7 @@ private:
             return {};
         }
         connections_.link(*connection);
-        connection->start();
+        connection->start_on_established();
         return quic::QuicConnection::Lease::adopt(&connection->quic());
     }
 
@@ -178,6 +182,8 @@ common::IoResult<void> Http3Endpoint::on_start(Server &server) noexcept {
     pending_workers_.reset();
     worker_count_ = 0;
     claimed_worker_count_ = 0;
+    failed_shard_count_.store(0, std::memory_order_release);
+    shard_start_error_.store(common::IoErr::None, std::memory_order_release);
     handler_ = nullptr;
     if (gate_opened_) {
         serve_gate_.add();
@@ -268,6 +274,16 @@ void Http3Endpoint::on_stop() noexcept {
     pending_workers_.reset();
     gate_opened_ = true;
     serve_gate_.done();
+}
+
+void Http3Endpoint::report_shard_start_error(std::size_t index, common::IoErr error) noexcept {
+    failed_shard_count_.fetch_add(1, std::memory_order_acq_rel);
+    common::IoErr expected = common::IoErr::None;
+    (void) shard_start_error_.compare_exchange_strong(expected, error, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed);
+    if (options_.on_shard_start_error != nullptr) {
+        options_.on_shard_start_error(options_.on_shard_start_error_ctx, index, error);
+    }
 }
 
 } // namespace fiber::http

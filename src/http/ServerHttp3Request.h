@@ -43,6 +43,8 @@ public:
     [[nodiscard]] const quic::QuicStream &stream() const noexcept { return stream_; }
     [[nodiscard]] HttpExchange &exchange() noexcept { return exchange_; }
     [[nodiscard]] const HttpExchange &exchange() const noexcept { return exchange_; }
+    [[nodiscard]] std::size_t buffered_inbound_bytes() const noexcept { return inbound_buf_.readable_bytes(); }
+    [[nodiscard]] bool has_handler_owner() const noexcept { return handler_owner_ != nullptr; }
 
     void start_read_loop(event::EventLoop &loop, Http3ServerConnection &conn) noexcept;
 
@@ -80,6 +82,7 @@ private:
     static void destroy_owner(void *owner, quic::QuicStream &stream) noexcept;
 
     async::DetachedTask run_read_loop(quic::QuicStream::Lease lease) noexcept;
+    void release_after_read_loop() noexcept;
     async::Task<common::IoResult<void>> parse_request_header() noexcept;
     async::Task<common::IoResult<void>> parse_header_block(HeaderBlockTarget target, std::uint64_t payload_length,
                                                            std::chrono::steady_clock::time_point deadline) noexcept;

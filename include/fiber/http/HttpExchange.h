@@ -188,6 +188,7 @@ public:
 
 private:
     void set_io(HttpExchangeIo *io) noexcept;
+    void release_request_memory() noexcept;
     [[nodiscard]] bool init_connection_info(const HttpConnectionInfo &info, std::uint64_t connection_requests,
                                             std::uint64_t stream_id) noexcept;
     void cache_request_header_field(const HttpHeaders::HeaderField &field) noexcept;

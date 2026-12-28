@@ -956,6 +956,15 @@ std::string_view ServerHttp3Request::HeaderBlockParser::copy_to_pool(const std::
     return {mem, len};
 }
 
+void ServerHttp3Request::release_after_read_loop() noexcept {
+    FIBER_ASSERT(!stream_.has_send_aborted_callback());
+    stream_.reset_send_aborted_callback();
+    inbound_buf_.clear();
+    handler_ = nullptr;
+    handler_owner_.reset();
+    exchange_.release_request_memory();
+}
+
 async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease lease) noexcept {
     if (!lease) {
         co_return;
@@ -967,6 +976,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
         if (conn_ != nullptr && is_http3_connection_error(request_parse_error_)) {
             conn_->close(request_parse_error_);
         }
+        release_after_read_loop();
         co_return;
     }
     if (exchange_.request_body_spec_.is_stream() && inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
@@ -975,6 +985,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
 
     if (handler_ == nullptr) {
         stream_.close(error_value(Http3ErrorCode::InternalError));
+        release_after_read_loop();
         co_return;
     }
 
@@ -1007,6 +1018,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop(quic::QuicStream::Lease le
     if (!response_finished_) {
         stream_.close(error_value(Http3ErrorCode::RequestCancelled));
     }
+    release_after_read_loop();
     (void) lease;
     co_return;
 }

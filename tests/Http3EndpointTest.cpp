@@ -49,6 +49,10 @@ struct Http3EndpointTestAccess {
         return endpoint.create_worker(loop, index);
     }
     static void on_stop(Http3Endpoint &endpoint) noexcept { endpoint.on_stop(); }
+    static void report_shard_start_error(Http3Endpoint &endpoint, std::size_t index,
+                                         fiber::common::IoErr error) noexcept {
+        endpoint.report_shard_start_error(index, error);
+    }
 };
 
 } // namespace fiber::http
@@ -2018,6 +2022,63 @@ TEST(Http3EndpointTest, OnStartHandlesNothrowAllocationOomCleanly) {
     for (auto *worker: workers) {
         delete worker;
     }
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
+}
+
+TEST(Http3EndpointTest, ShardStartFailureReportsErrorAndCallbackAndResetsOnRestart) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    struct FailureCapture {
+        std::atomic<int> calls{0};
+        std::size_t first_index = 999;
+        fiber::common::IoErr first_error = fiber::common::IoErr::None;
+        std::size_t second_index = 999;
+        fiber::common::IoErr second_error = fiber::common::IoErr::None;
+    } capture;
+
+    auto on_error = [](void *ctx, std::size_t shard_index, fiber::common::IoErr error) noexcept {
+        auto *state = static_cast<FailureCapture *>(ctx);
+        const int call = state->calls.fetch_add(1, std::memory_order_acq_rel);
+        if (call == 0) {
+            state->first_index = shard_index;
+            state->first_error = error;
+        } else if (call == 1) {
+            state->second_index = shard_index;
+            state->second_error = error;
+        }
+    };
+
+    fiber::event::EventLoopGroup group(2);
+    Server server(
+            group.at(0), [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); }, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .on_shard_start_error = on_error,
+            .on_shard_start_error_ctx = &capture,
+    });
+
+    EXPECT_EQ(endpoint.failed_shard_count(), 0U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::None);
+
+    fiber::http::Http3EndpointTestAccess::report_shard_start_error(endpoint, 1, fiber::common::IoErr::NoMem);
+    fiber::http::Http3EndpointTestAccess::report_shard_start_error(endpoint, 0, fiber::common::IoErr::BadFd);
+
+    EXPECT_EQ(endpoint.failed_shard_count(), 2U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::NoMem);
+    EXPECT_EQ(capture.calls.load(), 2);
+    EXPECT_EQ(capture.first_index, 1U);
+    EXPECT_EQ(capture.first_error, fiber::common::IoErr::NoMem);
+    EXPECT_EQ(capture.second_index, 0U);
+    EXPECT_EQ(capture.second_error, fiber::common::IoErr::BadFd);
+
+    // Starting the endpoint again clears any previously recorded shard start failure.
+    auto started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+    ASSERT_TRUE(started.has_value());
+    EXPECT_EQ(endpoint.failed_shard_count(), 0U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::None);
+
     fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
 }
 

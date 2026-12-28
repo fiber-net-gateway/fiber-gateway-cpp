@@ -159,6 +159,11 @@ public:
     // Observe or defer work; do not destroy or mutate the connection/stream.
     common::IoErr set_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept;
     common::IoErr clear_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_send_aborted_callback() const noexcept { return send_aborted_callback_ != nullptr; }
+    void reset_send_aborted_callback() noexcept {
+        send_aborted_callback_ = nullptr;
+        send_aborted_callback_ctx_ = nullptr;
+    }
     void close(std::uint64_t error_code = 0, common::IoErr terminal = common::IoErr::Canceled) noexcept;
 
     // Compatibility shim for callers that still use the old connection-close

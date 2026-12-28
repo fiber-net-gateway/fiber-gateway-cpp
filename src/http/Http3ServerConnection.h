@@ -32,6 +32,7 @@ public:
     // Validates a client GOAWAY / MAX_PUSH_ID frame (RFC 9114 sections 5.2 and 7.2.7).
     [[nodiscard]] Http3ErrorCode on_peer_control_event(const Http3ControlStreamEvent &event) noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept { return connection_id_; }
+    [[nodiscard]] std::uint64_t request_count() const noexcept { return request_count_; }
     [[nodiscard]] std::uint64_t next_request_number() noexcept { return ++request_count_; }
     Http3ConnectionState state() const noexcept { return state_; }
     Http3ErrorCode close_error() const noexcept { return close_error_; }
@@ -42,6 +43,7 @@ public:
     }
     bool idle_timer_armed() const noexcept { return idle_timer_.is_in_heap(); }
     void start() noexcept;
+    void start_on_established() noexcept;
     void graceful_shutdown() noexcept;
     void close(Http3ErrorCode error = Http3ErrorCode::NoError) noexcept;
     // Request destruction, after response delivery, balances admission here.
@@ -94,6 +96,7 @@ private:
     Http3ConnectionState state_ = Http3ConnectionState::Prepared;
     Http3ErrorCode close_error_ = Http3ErrorCode::NoError;
     bool cleanup_started_ = false;
+    bool start_on_established_ = false;
     bool peer_goaway_received_ = false;
     bool peer_max_push_id_received_ = false;
     friend class Http3ConnectionRegistry;

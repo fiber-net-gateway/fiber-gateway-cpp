@@ -113,6 +113,24 @@ void HttpExchange::set_io(HttpExchangeIo *io) noexcept {
     io_ = io;
 }
 
+void HttpExchange::release_request_memory() noexcept {
+    FIBER_ASSERT(io_ == nullptr);
+    FIBER_ASSERT(response_channel_waiter_ == nullptr);
+    request_headers_.release();
+    request_trailers_.release();
+    request_header_refs_ = {};
+    uri_ = {};
+    method_view_ = {};
+    version_view_ = {};
+    scheme_view_ = {};
+    protocol_view_ = {};
+    connection_info_.tls.sni = {};
+    connection_info_.tls.alpn = {};
+    header_bufs_.clear();
+    trailer_bufs_.clear();
+    pool_.reset();
+}
+
 bool HttpExchange::response_channel_closed() const noexcept {
     FIBER_ASSERT(io_ != nullptr);
     return io_ == nullptr || io_->response_channel_closed();
