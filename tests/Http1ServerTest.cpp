@@ -2189,43 +2189,45 @@ TEST(Http1ServerTest, ShutdownAndWait) {
     delete server;
 }
 
-TEST(Http1ServerTest, TcharLookupAndIgnoreInvalidHeadersPolicy) {
-    auto run_case = [](bool ignore_invalid) {
-        fiber::event::EventLoopGroup group(1);
-        group.start();
+TEST(Http1ServerTest, RetainsTcharAndPermissiveHeadersAndSendsErrorResponses) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
 
-        std::promise<uint16_t> port_promise;
-        std::promise<fiber::http::Server *> server_promise;
-        std::promise<std::pair<std::string, std::string>> headers_promise;
-        auto port_future = port_promise.get_future();
-        auto server_future = server_promise.get_future();
-        auto headers_future = headers_promise.get_future();
+    std::promise<uint16_t> port_promise;
+    std::promise<fiber::http::Server *> server_promise;
+    std::promise<std::pair<std::string, std::string>> headers_promise;
+    auto port_future = port_promise.get_future();
+    auto server_future = server_promise.get_future();
+    auto headers_future = headers_promise.get_future();
 
-        fiber::http::Http1Endpoint::Options endpoint_options{};
-        endpoint_options.http1.ignore_invalid_headers = ignore_invalid;
+    fiber::http::Http1Endpoint::Options endpoint_options{};
+    endpoint_options.http1.header_init_size = 64;
+    endpoint_options.http1.header_large_size = 128;
+    endpoint_options.http1.header_large_num = 2;
 
-        fiber::async::spawn(group.at(0), [&]() {
-            auto handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
-                headers_promise.set_value({
-                        std::string(exchange.request_headers().get("x.custom+tag")),
-                        std::string(exchange.request_headers().get("x@test")),
-                });
-                auto header_result = co_await send_final_header(
-                        exchange, 200, nullptr, fiber::http::ResponseBodySpec::ContentLength(2), {}, false);
-                if (!header_result) {
-                    co_return;
-                }
-                co_await exchange.write_all(reinterpret_cast<const uint8_t *>("ok"), 2, true);
+    fiber::async::spawn(group.at(0), [&]() {
+        auto handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            headers_promise.set_value({
+                    std::string(exchange.request_headers().get("x.custom+tag")),
+                    std::string(exchange.request_headers().get("x@test")),
+            });
+            auto header_result = co_await send_final_header(exchange, 200, nullptr,
+                                                            fiber::http::ResponseBodySpec::ContentLength(2), {}, false);
+            if (!header_result) {
                 co_return;
-            };
-            return start_server(&group.at(0), handler, nullptr, &port_promise, &server_promise, endpoint_options);
-        });
+            }
+            co_await exchange.write_all(reinterpret_cast<const uint8_t *>("ok"), 2, true);
+            co_return;
+        };
+        return start_server(&group.at(0), handler, nullptr, &port_promise, &server_promise, endpoint_options);
+    });
 
-        uint16_t port = port_future.get();
-        ASSERT_NE(port, 0);
-        auto *server = server_future.get();
-        ASSERT_NE(server, nullptr);
+    uint16_t port = port_future.get();
+    ASSERT_NE(port, 0);
+    auto *server = server_future.get();
+    ASSERT_NE(server, nullptr);
 
+    {
         int client = connect_client(port);
         ASSERT_GE(client, 0);
         const char *request = "GET /tchar HTTP/1.1\r\n"
@@ -2241,23 +2243,39 @@ TEST(Http1ServerTest, TcharLookupAndIgnoreInvalidHeadersPolicy) {
         ASSERT_EQ(headers_future.wait_for(2s), std::future_status::ready);
         auto [tchar_val, non_tchar_val] = headers_future.get();
         EXPECT_EQ(tchar_val, "ok");
-        if (ignore_invalid) {
-            EXPECT_TRUE(non_tchar_val.empty());
-        } else {
-            EXPECT_EQ(non_tchar_val, "permissive");
-        }
+        EXPECT_EQ(non_tchar_val, "permissive");
+    }
 
-        std::promise<void> shutdown_promise;
-        auto shutdown_future = shutdown_promise.get_future();
-        fiber::async::spawn(group.at(0), [server, &shutdown_promise]() {
-            return shutdown_server_and_signal(server, &shutdown_promise);
-        });
-        ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
-        group.stop();
-        group.join();
-        delete server;
-    };
+    {
+        int client = connect_client(port);
+        ASSERT_GE(client, 0);
+        const char *bad_header = "GET /bad HTTP/1.1\r\nHost: localhost\r\nBad Header: 1\r\n\r\n";
+        ASSERT_EQ(::send(client, bad_header, std::strlen(bad_header), 0),
+                  static_cast<ssize_t>(std::strlen(bad_header)));
+        std::string response = recv_all(client);
+        ::close(client);
+        EXPECT_NE(response.find("HTTP/1.1 400 Bad Request\r\n"), std::string::npos);
+        EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos);
+    }
 
-    run_case(false);
-    run_case(true);
+    {
+        int client = connect_client(port);
+        ASSERT_GE(client, 0);
+        std::string too_large = "GET /big HTTP/1.1\r\nHost: localhost\r\nX-Big: " + std::string(200, 'a') + "\r\n\r\n";
+        ASSERT_EQ(::send(client, too_large.data(), too_large.size(), 0), static_cast<ssize_t>(too_large.size()));
+        std::string response = recv_all(client);
+        ::close(client);
+        EXPECT_NE(response.find("HTTP/1.1 431 Request Header Fields Too Large\r\n"), std::string::npos);
+        EXPECT_NE(response.find("Connection: close\r\n"), std::string::npos);
+    }
+
+    std::promise<void> shutdown_promise;
+    auto shutdown_future = shutdown_promise.get_future();
+    fiber::async::spawn(group.at(0), [server, &shutdown_promise]() {
+        return shutdown_server_and_signal(server, &shutdown_promise);
+    });
+    ASSERT_EQ(shutdown_future.wait_for(2s), std::future_status::ready);
+    group.stop();
+    group.join();
+    delete server;
 }

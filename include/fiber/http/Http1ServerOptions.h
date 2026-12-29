@@ -25,10 +25,6 @@ struct Http1ServerOptions {
     // Read and discard an unread request body so the connection can be reused
     // instead of closed.
     bool drain_unread_body = false;
-    // Drop header lines whose names contain non-tchar bytes instead of storing
-    // them (Nginx ignore_invalid_headers). Defaults to false to preserve
-    // permissive pass-through behavior.
-    bool ignore_invalid_headers = false;
 };
 
 } // namespace fiber::http

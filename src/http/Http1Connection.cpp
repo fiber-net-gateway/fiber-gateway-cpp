@@ -79,6 +79,35 @@ Http1HeaderParseBufferOptions header_parse_buffer_options(const Http1ServerOptio
     };
 }
 
+constexpr std::string_view kBadRequestResponse =
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+constexpr std::string_view kHeaderTooLargeResponse =
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fiber::async::Task<void> send_parse_error_response(HttpTransport *transport, ParseCode code,
+                                                   std::chrono::milliseconds timeout) noexcept {
+    if (!transport || !transport->valid()) {
+        co_return;
+    }
+    const std::string_view response = code == ParseCode::HeaderTooLarge ? kHeaderTooLargeResponse : kBadRequestResponse;
+    mem::IoBuf buf = mem::IoBuf::allocate(response.size());
+    if (!buf) {
+        co_return;
+    }
+    std::memcpy(buf.writable_data(), response.data(), response.size());
+    buf.commit(response.size());
+    mem::IoBufChain chain;
+    if (!chain.append(std::move(buf))) {
+        co_return;
+    }
+    while (chain.readable_bytes() > 0) {
+        auto write_result = co_await transport->writev(chain, timeout);
+        if (!write_result || *write_result == 0) {
+            co_return;
+        }
+    }
+}
+
 } // namespace
 
 Http1Connection::Http1Connection(std::unique_ptr<HttpTransport> transport, const HttpHandler &handler,
@@ -302,9 +331,6 @@ Http1Connection::parse_request(HttpExchange &exchange, mem::IoBufChain &header_b
                 if (!line.header_name_start || !line.header_name_end || line.header_name_end < line.header_name_start) {
                     co_return ParseCode::InvalidHeader;
                 }
-                if (line.invalid_header && options_.ignore_invalid_headers) {
-                    continue;
-                }
                 std::size_t name_len = static_cast<std::size_t>(line.header_name_end - line.header_name_start);
                 std::string_view name(reinterpret_cast<char *>(line.header_name_start), name_len);
                 std::string_view value;
@@ -401,6 +427,7 @@ fiber::async::Task<void> Http1Connection::run() {
             break;
         }
         if (*parse_result != ParseCode::Ok) {
+            co_await send_parse_error_response(transport_.get(), *parse_result, options_.write_timeout);
             break;
         }
 
