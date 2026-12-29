@@ -144,13 +144,20 @@ public:
             SSL_CTX_set_early_data_enabled(ctx, 1);
         }
 
+        // SSL_CTX_use_certificate / SSL_CTX_use_PrivateKey keep their own reference to what they
+        // are given, so the loaded objects are released here either way. The ctx takes over
+        // |intermediate| only when SSL_CTX_add0_chain_cert succeeds.
         X509 *leaf = load_cert(opt.leaf_pem);
-        if (leaf == nullptr || SSL_CTX_use_certificate(ctx, leaf) != 1) {
+        const bool leaf_ok = leaf != nullptr && SSL_CTX_use_certificate(ctx, leaf) == 1;
+        X509_free(leaf);
+        if (!leaf_ok) {
             return nullptr;
         }
         if (opt.intermediate_pem != nullptr) {
             X509 *intermediate = load_cert(opt.intermediate_pem);
-            if (intermediate == nullptr || SSL_CTX_add0_chain_cert(ctx, intermediate) != 1) {
+            const bool chained = intermediate != nullptr && SSL_CTX_add0_chain_cert(ctx, intermediate) == 1;
+            if (!chained) {
+                X509_free(intermediate);
                 return nullptr;
             }
         }
@@ -159,13 +166,17 @@ public:
             EVP_PKEY_free(key);
             return nullptr;
         }
+        EVP_PKEY_free(key);
 
         if (opt.groups != nullptr && SSL_CTX_set1_groups_list(ctx, opt.groups) != 1) {
             return nullptr;
         }
         if (opt.client_trust_pem != nullptr) {
             X509 *root = load_cert(opt.client_trust_pem);
-            if (root == nullptr || X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) != 1) {
+            // The store keeps its own reference, so ours is released either way.
+            const bool trusted = root != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) == 1;
+            X509_free(root);
+            if (!trusted) {
                 return nullptr;
             }
             SSL_CTX_set_verify(ctx,

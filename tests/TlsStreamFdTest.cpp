@@ -1083,13 +1083,17 @@ int stash_new_session(SSL * /*unused*/, SSL_SESSION *sess) noexcept {
     return 1; // the stash took ownership
 }
 
-struct StashedSessionsGuard {
-    ~StashedSessionsGuard() {
-        for (SSL_SESSION *sess: stashed_sessions()) {
-            SSL_SESSION_free(sess);
-        }
-        stashed_sessions().clear();
+// The stash owns every session the callback took over, so dropping entries
+// means freeing them.
+void free_stashed_sessions() noexcept {
+    for (SSL_SESSION *sess: stashed_sessions()) {
+        SSL_SESSION_free(sess);
     }
+    stashed_sessions().clear();
+}
+
+struct StashedSessionsGuard {
+    ~StashedSessionsGuard() { free_stashed_sessions(); }
 };
 
 struct BsslSocketClient {
@@ -1276,7 +1280,7 @@ TEST(TlsStreamFdTest, BoringsslClientResumesAcrossTicketServiceRebuild) {
 
     for (const bool tls12_only: {false, true}) {
         SCOPED_TRACE(tls12_only ? "tls12" : "tls13");
-        stashed_sessions().clear();
+        free_stashed_sessions(); // the previous round's ticket is still owned by the stash
 
         // Fixed material, born a minute ago (inside the mint window). The
         // phase-2 service is built from the same bytes — that is the restart.

@@ -148,7 +148,10 @@ public:
         }
         if (opt.trust_pem != nullptr) {
             X509 *root = load_cert(opt.trust_pem);
-            if (root == nullptr || X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) != 1) {
+            // The store keeps its own reference, so ours is released either way.
+            const bool trusted = root != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) == 1;
+            X509_free(root);
+            if (!trusted) {
                 SSL_CTX_free(ctx);
                 return nullptr;
             }
@@ -183,13 +186,26 @@ public:
             return nullptr;
         }
         if (opt.client_cert) {
-            // The same credential the 06 client tests use as mTLS material.
+            // The same credential the 06 client tests use as mTLS material. SSL_use_certificate and
+            // SSL_use_PrivateKey keep their own references; the SSL takes over |intermediate| only
+            // when SSL_add0_chain_cert succeeds.
             X509 *leaf = load_cert(certfix::kClientRsaPem);
             X509 *intermediate = load_cert(certfix::kIntermediateRsaPem);
             EVP_PKEY *key = load_key(certfix::kRsa2048KeyPem);
-            if (leaf == nullptr || intermediate == nullptr || key == nullptr ||
-                SSL_use_certificate(client->ssl_, leaf) != 1 || SSL_add0_chain_cert(client->ssl_, intermediate) != 1 ||
-                SSL_use_PrivateKey(client->ssl_, key) != 1 || SSL_check_private_key(client->ssl_) != 1) {
+            bool chained = false;
+            bool usable = leaf != nullptr && intermediate != nullptr && key != nullptr &&
+                          SSL_use_certificate(client->ssl_, leaf) == 1;
+            if (usable) {
+                chained = SSL_add0_chain_cert(client->ssl_, intermediate) == 1;
+                usable = chained && SSL_use_PrivateKey(client->ssl_, key) == 1 &&
+                         SSL_check_private_key(client->ssl_) == 1;
+            }
+            X509_free(leaf);
+            EVP_PKEY_free(key);
+            if (!chained) {
+                X509_free(intermediate);
+            }
+            if (!usable) {
                 return nullptr;
             }
         }

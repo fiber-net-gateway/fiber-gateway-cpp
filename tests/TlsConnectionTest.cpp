@@ -125,7 +125,10 @@ public:
             SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
         }
         X509 *root = load_cert(certfix::kRootRsaPem);
-        if (root == nullptr || X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) != 1) {
+        // The store keeps its own reference, so ours is released either way.
+        const bool trusted = root != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) == 1;
+        X509_free(root);
+        if (!trusted) {
             SSL_CTX_free(ctx);
             return nullptr;
         }

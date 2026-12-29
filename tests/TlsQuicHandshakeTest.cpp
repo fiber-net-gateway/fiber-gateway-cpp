@@ -274,7 +274,10 @@ struct BoringQuic {
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
         if (opt.verify_server) {
             X509 *root = load_cert(certfix::kRootRsaPem);
-            if (root == nullptr || X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) != 1) {
+            // The store keeps its own reference, so ours is released either way.
+            const bool trusted = root != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) == 1;
+            X509_free(root);
+            if (!trusted) {
                 SSL_CTX_free(ctx);
                 return nullptr;
             }
@@ -299,12 +302,24 @@ struct BoringQuic {
         }
         SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+        // SSL_CTX_use_certificate / SSL_CTX_use_PrivateKey keep their own reference; the ctx takes
+        // over |intermediate| only when SSL_CTX_add0_chain_cert succeeds.
         X509 *leaf = load_cert(certfix::kLeafRsaPem);
         X509 *intermediate = load_cert(certfix::kIntermediateRsaPem);
         EVP_PKEY *key = load_key(certfix::kRsa2048KeyPem);
-        if (leaf == nullptr || intermediate == nullptr || key == nullptr || SSL_CTX_use_certificate(ctx, leaf) != 1 ||
-            SSL_CTX_add0_chain_cert(ctx, intermediate) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1 ||
-            SSL_CTX_check_private_key(ctx) != 1) {
+        bool chained = false;
+        bool usable =
+                leaf != nullptr && intermediate != nullptr && key != nullptr && SSL_CTX_use_certificate(ctx, leaf) == 1;
+        if (usable) {
+            chained = SSL_CTX_add0_chain_cert(ctx, intermediate) == 1;
+            usable = chained && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+        }
+        X509_free(leaf);
+        EVP_PKEY_free(key);
+        if (!chained) {
+            X509_free(intermediate);
+        }
+        if (!usable) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
