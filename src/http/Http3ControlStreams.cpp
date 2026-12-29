@@ -1,5 +1,7 @@
 #include <fiber/http/Http3ControlStreams.h>
 
+#include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -7,6 +9,7 @@
 #include <utility>
 
 #include <fiber/async/ReadyAwaiter.h>
+#include <fiber/async/WaitAwaiter.h>
 #include <fiber/common/Assert.h>
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/http/Http3Codec.h>
@@ -314,26 +317,103 @@ bool Http3ControlStreams::PeerUniStream::process_qpack_decoder(bool eof) noexcep
     }
 }
 
-Http3Settings Http3ControlStreams::sanitize_local_settings(Http3Settings settings) noexcept {
-    // Only the QPACK static table is implemented: advertising a dynamic table would let the
-    // peer encoder reference entries this endpoint can never decode (RFC 9204 section 3.2.3).
-    settings.qpack_max_table_capacity = 0;
-    settings.qpack_blocked_streams = 0;
-    return settings;
-}
+class Http3ControlStreams::StartWaiter final : public async::WaitAwaiter {
+public:
+    explicit StartWaiter(Http3ControlStreams &owner) noexcept :
+        WaitAwaiter(std::chrono::steady_clock::time_point::max(), &StartWaiter::detach_from_owner), owner_(owner) {
+        FIBER_ASSERT(owner_.start_waiter_ == nullptr);
+        owner_.start_waiter_ = this;
+        linked_ = true;
+        begin_wait({}, owner_.quic_.loop());
+    }
 
-Http3ControlStreams::Http3ControlStreams(quic::QuicConnection &quic, quic::QuicLocalStreamGate &gate,
-                                         Http3Settings settings, void *owner, const Ops &ops) noexcept :
-    quic_(quic), local_stream_gate_(gate), local_settings_(sanitize_local_settings(settings)), owner_(owner),
-    ops_(ops) {
+    ~StartWaiter() { detach(); }
+
+    [[nodiscard]] bool await_ready() const noexcept { return result() != common::IoErr::None || signaled_; }
+
+    bool await_suspend(std::coroutine_handle<> handle) noexcept {
+        begin_wait(handle, *loop());
+        return true;
+    }
+
+    [[nodiscard]] common::IoErr await_resume() noexcept { return result(); }
+
+    void retry_blocked() noexcept { signaled_ = false; }
+
+    void signal_available() noexcept {
+        if (signaled_ || result() != common::IoErr::None) {
+            return;
+        }
+        signaled_ = true;
+        post_resume();
+    }
+
+private:
+    static void detach_from_owner(async::WaitAwaiter &base) noexcept {
+        auto &self = static_cast<StartWaiter &>(base);
+        if (self.linked_) {
+            FIBER_ASSERT(self.owner_.start_waiter_ == &self);
+            self.owner_.start_waiter_ = nullptr;
+            self.linked_ = false;
+        }
+    }
+
+    Http3ControlStreams &owner_;
+    bool linked_ = false;
+    bool signaled_ = false;
+};
+
+Http3ControlStreams::Http3ControlStreams(quic::QuicConnection &quic, Http3Settings settings, void *owner,
+                                         const Ops &ops) noexcept :
+    quic_(quic), owner_(owner), ops_(ops), local_max_field_section_size_(settings.max_field_section_size),
+    local_enable_connect_protocol_(settings.enable_connect_protocol) {
     FIBER_ASSERT(owner_ != nullptr && ops_.on_control_event != nullptr && ops_.on_push_stream != nullptr &&
                  ops_.on_error != nullptr);
 }
 
 Http3ControlStreams::~Http3ControlStreams() {
+    FIBER_ASSERT(start_waiter_ == nullptr);
     FIBER_ASSERT(peer_streams_.empty());
     FIBER_ASSERT(local_control_stream_.detached());
     FIBER_ASSERT(inline_peer_stream_.stream().detached());
+}
+
+void Http3ControlStreams::handle_start_waiter_change() noexcept {
+    StartWaiter *waiter = start_waiter_;
+    if (waiter == nullptr) {
+        return;
+    }
+    const common::IoErr status = quic_.local_stream_attach_status(quic::QuicStreamType::Unidirectional);
+    if (status == common::IoErr::None) {
+        waiter->signal_available();
+    } else if (status != common::IoErr::Busy) {
+        waiter->complete(status);
+    }
+}
+
+async::Task<common::IoResult<void>> Http3ControlStreams::wait_local_control_stream_attach() noexcept {
+    if (stopping_readers_) {
+        co_return std::unexpected(common::IoErr::Canceled);
+    }
+    StartWaiter waiter(*this);
+    for (;;) {
+        const common::IoErr wait_result = co_await waiter;
+        if (wait_result != common::IoErr::None) {
+            co_return std::unexpected(wait_result);
+        }
+        if (stopping_readers_) {
+            co_return std::unexpected(common::IoErr::Canceled);
+        }
+        auto attached = quic_.try_attach_local_stream(local_control_stream_, quic::QuicStreamType::Unidirectional);
+        if (attached) {
+            FIBER_ASSERT(*attached == &local_control_stream_);
+            co_return common::IoResult<void>{};
+        }
+        if (attached.error() != common::IoErr::Busy) {
+            co_return std::unexpected(attached.error());
+        }
+        waiter.retry_blocked();
+    }
 }
 
 quic::QuicPeerStreamResult Http3ControlStreams::create_peer_stream(std::uint64_t stream_id) noexcept {
@@ -369,17 +449,25 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
     }
     FIBER_ASSERT(!local_control_stream_active_);
     FIBER_ASSERT(!local_control_stream_.attached_to_connection() && !local_control_stream_.stream_id_assigned());
-    auto preface = encode_http3_control_stream_preface(local_settings_);
+    auto preface = encode_http3_control_stream_preface(local_settings());
     if (!preface) {
         co_return std::unexpected(preface.error());
     }
 
-    auto attached = co_await local_stream_gate_.attach(local_control_stream_, quic::QuicStreamType::Unidirectional);
+    auto attached = quic_.try_attach_local_stream(local_control_stream_, quic::QuicStreamType::Unidirectional);
     if (!attached) {
-        fail(Http3ErrorCode::StreamCreationError);
-        co_return std::unexpected(attached.error());
+        if (attached.error() != common::IoErr::Busy) {
+            fail(Http3ErrorCode::StreamCreationError);
+            co_return std::unexpected(attached.error());
+        }
+        auto waited = co_await wait_local_control_stream_attach();
+        if (!waited) {
+            fail(Http3ErrorCode::StreamCreationError);
+            co_return std::unexpected(waited.error());
+        }
+    } else {
+        FIBER_ASSERT(*attached == &local_control_stream_);
     }
-    FIBER_ASSERT(*attached == &local_control_stream_);
     if (stopping_readers_) {
         co_return std::unexpected(common::IoErr::Canceled);
     }
@@ -414,10 +502,11 @@ async::Task<common::IoResult<void>> Http3ControlStreams::start() noexcept {
 #if FIBER_ENABLE_QLOG
     if (quic::QuicQlogTrace *qlog = quic_.qlog(); qlog != nullptr) {
         const auto now = quic_.loop().now();
-        (void) qlog->emit_http_parameters_set(now, true, to_qlog_settings(local_settings_));
+        const Http3Settings settings = local_settings();
+        (void) qlog->emit_http_parameters_set(now, true, to_qlog_settings(settings));
         (void) qlog->emit_http_frame_created(now, local_control_stream_.stream_id(),
                                              static_cast<std::uint64_t>(Http3FrameType::Settings),
-                                             http3_settings_payload_len(local_settings_));
+                                             http3_settings_payload_len(settings));
     }
 #endif
 
@@ -469,6 +558,9 @@ common::IoResult<Http3StreamKind> Http3ControlStreams::register_peer_stream_type
 void Http3ControlStreams::stop(Http3ErrorCode error) noexcept {
     stopping_readers_ = true;
     local_control_stream_active_ = false;
+    if (StartWaiter *waiter = start_waiter_; waiter != nullptr) {
+        waiter->complete(common::IoErr::Canceled);
+    }
     PeerUniStreamBase *node = peer_streams_.front();
     while (node != nullptr) {
         PeerUniStreamBase *next = peer_streams_.next_of(*node);

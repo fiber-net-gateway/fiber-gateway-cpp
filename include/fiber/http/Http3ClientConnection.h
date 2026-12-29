@@ -137,7 +137,7 @@ public:
     [[nodiscard]] Http3ConnectionState state() const noexcept { return state_; }
     [[nodiscard]] Http3ErrorCode close_error() const noexcept { return close_error_; }
     [[nodiscard]] bool peer_settings_received() const noexcept { return control_.peer_settings_received(); }
-    [[nodiscard]] const Http3Settings &local_settings() const noexcept { return control_.local_settings(); }
+    [[nodiscard]] const Http3Settings &local_settings() const noexcept;
     [[nodiscard]] const Http3Settings &peer_settings() const noexcept { return control_.peer_settings(); }
     [[nodiscard]] bool peer_goaway_received() const noexcept { return peer_goaway_received_; }
     [[nodiscard]] std::uint64_t peer_goaway_id() const noexcept { return peer_goaway_id_; }
@@ -176,9 +176,9 @@ private:
                                      : std::string_view{name_storage_.get() + server_name_len_, verify_name_len_};
     }
     [[nodiscard]] quic::QuicClientCacheKey cache_key() const noexcept;
-    [[nodiscard]] std::size_t max_header_field_size() const noexcept { return max_header_field_size_; }
-    [[nodiscard]] std::size_t max_header_list_size() const noexcept { return max_header_list_size_; }
-    [[nodiscard]] std::uint32_t max_qpack_string_size() const noexcept { return max_qpack_string_size_; }
+    [[nodiscard]] std::size_t max_header_field_size() const noexcept;
+    [[nodiscard]] std::size_t max_header_list_size() const noexcept;
+    [[nodiscard]] std::uint32_t max_qpack_string_size() const noexcept;
     // Opens the local control stream and sends SETTINGS; connect() runs it
     // once the QUIC handshake is established.
     [[nodiscard]] async::Task<common::IoResult<void>> start() noexcept;
@@ -212,30 +212,27 @@ private:
     std::uint32_t verify_name_len_ = 0;
     const net::SocketAddress remote_addr_;
     const std::chrono::milliseconds handshake_timeout_;
-    const bool allow_insecure_;
     const tls::TlsKeylogCallback keylog_ = nullptr;
     void *const keylog_ctx_ = nullptr;
     // Set by the constructor when copying server_name/verify_name fails (OOM);
     // surfaced by connect() as ClientInit.
     common::IoErr init_error_ = common::IoErr::None;
     // Set by the constructor when the endpoint could not allocate an identity;
-    // surfaced by connect().
+    // surfaced by connect(). Declared before quic_ because make_quic_options()
+    // writes it before quic_ initializes.
     common::IoErr identity_error_ = common::IoErr::None;
+    const bool allow_insecure_;
+    Http3ConnectionState state_ = Http3ConnectionState::Prepared;
+    bool peer_goaway_received_ = false;
     quic::QuicConnection quic_;
     quic::QuicLocalStreamGate local_stream_gate_;
     Http3ControlStreams control_;
-    const std::chrono::milliseconds drain_timeout_;
-    const std::size_t max_header_field_size_;
-    const std::size_t max_header_list_size_;
-    const std::uint32_t max_qpack_string_size_;
     ClientRequestList client_requests_{};
     async::LocalWaitGroup client_request_group_{};
     async::LocalWaitGroup start_tasks_{};
     async::LocalWaitGroup drain_tasks_{};
-    Http3ConnectionState state_ = Http3ConnectionState::Prepared;
     Http3ErrorCode close_error_ = Http3ErrorCode::NoError;
     std::uint64_t peer_goaway_id_ = 0;
-    bool peer_goaway_received_ = false;
 
     friend class ClientHttp3Exchange;
     friend class ClientHttp3Request;

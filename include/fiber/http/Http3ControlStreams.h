@@ -11,7 +11,6 @@
 #include <fiber/common/NonMovable.h>
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/quic/QuicConnection.h>
-#include <fiber/quic/QuicLocalStreamGate.h>
 #include "Http3ControlStreamDecoder.h"
 #include "Http3QpackControlStreamDecoder.h"
 
@@ -27,25 +26,39 @@ public:
     };
 
     // QPACK dynamic table settings are forced to zero (static table only).
-    Http3ControlStreams(quic::QuicConnection &quic, quic::QuicLocalStreamGate &gate, Http3Settings settings,
-                        void *owner, const Ops &ops) noexcept;
+    // `quic`, `owner`, and `ops` must outlive this object.
+    Http3ControlStreams(quic::QuicConnection &quic, Http3Settings settings, void *owner, const Ops &ops) noexcept;
     ~Http3ControlStreams();
 
     [[nodiscard]] quic::QuicPeerStreamResult create_peer_stream(std::uint64_t stream_id) noexcept;
+    void on_local_stream_change() noexcept {
+        if (start_waiter_ != nullptr) [[unlikely]] {
+            handle_start_waiter_change();
+        }
+    }
     async::Task<common::IoResult<void>> start() noexcept;
     async::Task<common::IoResult<void>> send_goaway(std::uint64_t id) noexcept;
     void stop(Http3ErrorCode error) noexcept;
     common::IoResult<void> apply_peer_settings(const Http3Settings &settings) noexcept;
 
-    [[nodiscard]] const Http3Settings &local_settings() const noexcept { return local_settings_; }
+    [[nodiscard]] Http3Settings local_settings() const noexcept {
+        return {
+                .qpack_max_table_capacity = 0,
+                .qpack_blocked_streams = 0,
+                .max_field_section_size = local_max_field_section_size_,
+                .enable_connect_protocol = local_enable_connect_protocol_,
+        };
+    }
     [[nodiscard]] const Http3Settings &peer_settings() const noexcept { return peer_settings_; }
     [[nodiscard]] bool peer_settings_received() const noexcept { return peer_settings_received_; }
     [[nodiscard]] bool local_control_stream_available() const noexcept { return local_control_stream_active_; }
+    [[nodiscard]] bool waiting_for_local_control_stream() const noexcept { return start_waiter_ != nullptr; }
     [[nodiscard]] bool peer_control_stream_seen() const noexcept { return peer_control_seen_; }
     [[nodiscard]] bool peer_qpack_encoder_stream_seen() const noexcept { return peer_qpack_encoder_stream_seen_; }
     [[nodiscard]] bool peer_qpack_decoder_stream_seen() const noexcept { return peer_qpack_decoder_stream_seen_; }
 
 private:
+    class StartWaiter;
     struct PeerUniStreamBase {
         common::IntrusiveListHook link{};
     };
@@ -80,15 +93,16 @@ private:
 
     using PeerUniStreamList = common::IntrusiveList<PeerUniStreamBase, offsetof(PeerUniStreamBase, link)>;
 
-    static Http3Settings sanitize_local_settings(Http3Settings settings) noexcept;
+    [[gnu::noinline]] async::Task<common::IoResult<void>> wait_local_control_stream_attach() noexcept;
+    void handle_start_waiter_change() noexcept;
     common::IoResult<Http3StreamKind> register_peer_stream_type(std::uint64_t type) noexcept;
     void fail(Http3ErrorCode error) noexcept;
 
     quic::QuicConnection &quic_;
-    quic::QuicLocalStreamGate &local_stream_gate_;
-    const Http3Settings local_settings_;
+    StartWaiter *start_waiter_ = nullptr;
     void *owner_;
-    Ops ops_;
+    const Ops &ops_;
+    const std::uint64_t local_max_field_section_size_ = 0;
     Http3Settings peer_settings_{};
     quic::QuicStream local_control_stream_{};
     PeerUniStream inline_peer_stream_{};
@@ -96,6 +110,7 @@ private:
     Http3QpackEncoderStreamDecoder qpack_encoder_decoder_{};
     Http3QpackDecoderStreamDecoder qpack_decoder_decoder_{};
     PeerUniStreamList peer_streams_{};
+    const bool local_enable_connect_protocol_ = false;
     bool local_control_stream_active_ = false;
     bool inline_peer_stream_used_ = false;
     bool peer_settings_received_ = false;

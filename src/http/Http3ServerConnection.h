@@ -5,7 +5,6 @@
 #include <fiber/http/Http3ControlStreams.h>
 #include <fiber/http/Http3ServerOptions.h>
 #include <fiber/http/HttpExchange.h>
-#include <memory>
 namespace fiber::http {
 class Http3ConnectionRegistry;
 struct Http3ServerConnectionTestAccess;
@@ -16,18 +15,13 @@ public:
     struct Ops {
         void (*on_closed)(void *, Http3ServerConnection &) noexcept = nullptr;
     };
-    // The endpoint, Options and Ops outlive the connection.
+    // The endpoint, handler, Options and Ops outlive the connection.
     static Http3ServerConnection *create(quic::QuicUdpEndpoint & /*endpoint*/,
                                          const quic::QuicConnection::Options & /*quic_options*/,
                                          const HttpHandler & /*handler*/, const Http3ServerOptions & /*options*/,
                                          void * /*owner*/, const Ops & /*ops*/) noexcept;
-    static Http3ServerConnection *create(quic::QuicUdpEndpoint & /*endpoint*/,
-                                         const quic::QuicConnection::Options & /*quic_options*/,
-                                         std::shared_ptr<const HttpHandler> /*handler*/,
-                                         const Http3ServerOptions & /*options*/, void * /*owner*/,
-                                         const Ops & /*ops*/) noexcept;
     quic::QuicConnection &quic() noexcept { return quic_; }
-    const Http3Settings &local_settings() const noexcept { return control_.local_settings(); }
+    [[nodiscard]] Http3Settings local_settings() const noexcept { return control_.local_settings(); }
     // Peer SETTINGS_MAX_FIELD_SECTION_SIZE; 0 means unlimited or not yet received.
     [[nodiscard]] std::uint64_t peer_max_field_section_size() const noexcept {
         return control_.peer_settings_received() ? control_.peer_settings().max_field_section_size : 0;
@@ -39,7 +33,7 @@ public:
     [[nodiscard]] std::uint64_t next_request_number() noexcept { return ++request_count_; }
     Http3ConnectionState state() const noexcept { return state_; }
     Http3ErrorCode close_error() const noexcept { return close_error_; }
-    std::size_t active_server_request_count() const noexcept { return live_server_requests_; }
+    std::size_t active_server_request_count() const noexcept { return server_request_group_.count(); }
     bool closing() const noexcept {
         return state_ == Http3ConnectionState::Draining || state_ == Http3ConnectionState::Closing ||
                state_ == Http3ConnectionState::Closed;
@@ -59,8 +53,8 @@ public:
 
 private:
     Http3ServerConnection(quic::QuicUdpEndpoint & /*endpoint*/, const quic::QuicConnection::Options & /*quic_options*/,
-                          const HttpHandler & /*handler*/, std::shared_ptr<const HttpHandler> /*handler_owner*/,
-                          const Http3ServerOptions & /*options*/, void * /*owner*/, const Ops & /*ops*/) noexcept;
+                          const HttpHandler & /*handler*/, const Http3ServerOptions & /*options*/, void * /*owner*/,
+                          const Ops & /*ops*/) noexcept;
     ~Http3ServerConnection();
     static quic::QuicConnection::Options make_quic_options(const quic::QuicConnection::Options & /*base*/,
                                                            Http3ServerConnection * /*owner*/) noexcept;
@@ -77,19 +71,16 @@ private:
     async::DetachedTask run_start() noexcept;
     async::DetachedTask run_graceful_shutdown() noexcept;
     async::Task<void> join_protocol_tasks() noexcept;
-    const HttpHandler *handler_ = nullptr;
-    std::shared_ptr<const HttpHandler> handler_owner_{};
+    const HttpHandler &handler_;
     const Http3ServerOptions &options_;
     void *owner_;
     const Ops &ops_;
     quic::QuicConnection quic_;
-    quic::QuicLocalStreamGate local_stream_gate_;
     Http3ControlStreams control_;
     async::LocalWaitGroup start_tasks_{};
     async::LocalWaitGroup drain_tasks_{};
     async::LocalWaitGroup server_request_group_{};
     async::LocalWaitGroup wait_closed_joiners_{};
-    std::size_t live_server_requests_ = 0;
     std::uint64_t connection_id_ = next_http_connection_id();
     std::uint64_t request_count_ = 0;
     std::uint64_t next_rejected_request_id_ = 0;
@@ -98,8 +89,8 @@ private:
     std::chrono::steady_clock::time_point idle_deadline_{};
     event::EventLoop::TimerEntry idle_timer_{};
     common::IntrusiveListHook worker_hook_{};
-    Http3ConnectionState state_ = Http3ConnectionState::Prepared;
     Http3ErrorCode close_error_ = Http3ErrorCode::NoError;
+    Http3ConnectionState state_ = Http3ConnectionState::Prepared;
     bool cleanup_started_ = false;
     bool start_on_established_ = false;
     bool peer_goaway_received_ = false;

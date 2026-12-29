@@ -704,6 +704,7 @@ TEST(Http3ClientConnectionTest, ReadBodyDeadlineCapsSlowTrickledInput) {
 } // namespace
 
 TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {
+    static_assert(sizeof(fiber::http::Http3ClientConnection) - sizeof(fiber::quic::QuicConnection) <= 1288);
     fiber::event::EventLoopGroup group(1);
     group.start();
     fiber::test::QuicTestEndpoint endpoint(group.at(0));
@@ -723,8 +724,12 @@ TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {
     for (const auto &test: cases) {
         fiber::http::Http3Client::Options options{};
         options.max_header_list_size = test.receive_limit;
+        options.local_settings.qpack_max_table_capacity = 4096;
+        options.local_settings.qpack_blocked_streams = 16;
         options.local_settings.max_field_section_size = test.advertised_limit;
         ClientFixture fixture(endpoint.get(), quic_options, options);
+        EXPECT_EQ(fixture.connection().local_settings().qpack_max_table_capacity, 0U);
+        EXPECT_EQ(fixture.connection().local_settings().qpack_blocked_streams, 0U);
         EXPECT_EQ(fixture.connection().local_settings().max_field_section_size, test.expected);
         fixture.finish();
     }
@@ -1159,7 +1164,7 @@ TEST(Http3ClientConnectionTest, WaitClosedResolvesWhenStartupFails) {
             tasks.done();
         });
         co_await fiber::async::sleep(1ms);
-        EXPECT_EQ(h3.local_stream_gate().waiter_count(), 1U);
+        EXPECT_TRUE(fiber::http::Http3ClientConnectionTestAccess::waiting_for_local_control_stream(h3));
         fiber::async::spawn(fiber::event::EventLoop::current(), [&]() -> fiber::async::DetachedTask {
             co_await h3.wait_closed();
             EXPECT_EQ(h3.state(), fiber::http::Http3ConnectionState::Closed);
@@ -1169,6 +1174,7 @@ TEST(Http3ClientConnectionTest, WaitClosedResolvesWhenStartupFails) {
         h3.shutdown();
         h3.quic().mark_closed();
         co_await tasks.join();
+        EXPECT_FALSE(fiber::http::Http3ClientConnectionTestAccess::waiting_for_local_control_stream(h3));
         EXPECT_FALSE(h3.local_stream_gate().has_waiters());
         EXPECT_TRUE(h3.quic().detached());
         EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::RequestCancelled);

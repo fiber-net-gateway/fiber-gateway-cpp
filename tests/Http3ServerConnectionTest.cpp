@@ -2207,8 +2207,7 @@ void check_server_connection_destroyed_before_attach(bool wait_for_gate_park) {
     fiber::quic::QuicConnection::Options quic_options{};
     fiber::test::QuicTestEndpoint endpoint(group.at(0));
     fiber::http::Http3ServerOptions http_options{};
-    auto handler = std::make_shared<const fiber::http::HttpHandler>(
-            [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; });
+    fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; };
 
     std::promise<void> closed_promise;
     auto closed_future = closed_promise.get_future();
@@ -2871,8 +2870,9 @@ TEST(Http3ServerConnectionTest, StartOnEstablishedDefersControlStreamAndIdleTime
             fiber::test::QuicTestEndpoint endpoint(group.at(0));
             fiber::http::Http3ServerOptions http_options{};
             http_options.idle_connection_timeout = 500ms;
-            auto handler = std::make_shared<const fiber::http::HttpHandler>(
-                    [](fiber::http::HttpExchange &) -> fiber::async::Task<void> { co_return; });
+            fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+                co_return;
+            };
 
             std::promise<void> closed_promise;
             auto closed_future = closed_promise.get_future();
@@ -3954,11 +3954,11 @@ TEST(Http3ServerConnectionTest, SharedPtrHandlerConnectionDoesNotBumpHandlerRefC
                             static_cast<std::promise<void> *>(owner)->set_value();
                         },
         };
-        auto *conn = fiber::http::Http3ServerConnection::create(endpoint.get(), options, shared_handler, http_options,
+        auto *conn = fiber::http::Http3ServerConnection::create(endpoint.get(), options, *shared_handler, http_options,
                                                                 &closed, ops);
         ASSERT_NE(conn, nullptr);
-        // Only this test variable + Http3ServerConnection::handler_owner_ hold the handler.
-        EXPECT_EQ(shared_handler.use_count(), 2L);
+        // Neither Http3ServerConnection nor ServerHttp3Request retains a shared_ptr copy.
+        EXPECT_EQ(shared_handler.use_count(), 1L);
 
         auto start = start_h3_on_loop(group.at(0), conn->quic(), options, *conn);
         ASSERT_TRUE(start.ok);
@@ -3987,7 +3987,7 @@ TEST(Http3ServerConnectionTest, SharedPtrHandlerConnectionDoesNotBumpHandlerRefC
         });
 
         ASSERT_EQ(all_done_future.wait_for(5s), std::future_status::ready);
-        EXPECT_EQ(observed_use_count.load(std::memory_order_acquire), 2L);
+        EXPECT_EQ(observed_use_count.load(std::memory_order_acquire), 1L);
 
         std::promise<void> close_done;
         auto close_done_future = close_done.get_future();
@@ -4005,4 +4005,9 @@ TEST(Http3ServerConnectionTest, SharedPtrHandlerConnectionDoesNotBumpHandlerRefC
         group.stop();
         group.join();
     });
+}
+
+TEST(Http3ServerConnectionTest, CompactConnectionShellLayout) {
+    static_assert(sizeof(fiber::http::Http3ServerConnection) - sizeof(fiber::quic::QuicConnection) <= 1304);
+    SUCCEED();
 }

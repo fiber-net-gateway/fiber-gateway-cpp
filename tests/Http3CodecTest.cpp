@@ -38,6 +38,12 @@ void append_varint(std::vector<std::uint8_t> &out, std::uint64_t value) {
 } // namespace
 
 TEST(Http3CodecTest, VarintParserSupportsSplitInput) {
+    static_assert(sizeof(fiber::http::Http3VarintParser) <= 16);
+    static_assert(sizeof(fiber::http::Http3FrameHeaderParser) <= 40);
+    static_assert(sizeof(fiber::http::Http3PayloadSkipParser) <= 16);
+    static_assert(sizeof(fiber::http::Http3FrameVarintParser) <= 24);
+    static_assert(sizeof(fiber::http::Http3SettingsParser) <= 64);
+    static_assert(sizeof(fiber::http::Http3QpackPrefixIntParser) <= 16);
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
         std::vector<std::uint8_t> bytes;
         append_varint(bytes, 15293);
@@ -72,6 +78,7 @@ TEST(Http3CodecTest, SettingsParserRejectsDuplicateParameter) {
         parser.start(payload.size());
         EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Error);
         EXPECT_EQ(parser.error().h3_error, fiber::http::Http3ErrorCode::SettingsError);
+        EXPECT_EQ(parser.error().io_error, fiber::common::IoErr::Already);
     });
 }
 

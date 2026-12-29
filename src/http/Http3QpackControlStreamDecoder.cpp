@@ -56,12 +56,12 @@ Http3ParseStatus Http3QpackEncoderStreamDecoder::parse(mem::IoBufChain &in) noex
 
 void Http3QpackEncoderStreamDecoder::reset() noexcept {
     prefix_parser_.reset();
-    error_ = {.h3_error = Http3ErrorCode::QpackEncoderStreamError};
+    io_error_ = common::IoErr::None;
     state_ = State::Instruction;
 }
 
 Http3ParseStatus Http3QpackEncoderStreamDecoder::fail(common::IoErr io_error) noexcept {
-    error_ = {.h3_error = Http3ErrorCode::QpackEncoderStreamError, .io_error = io_error};
+    io_error_ = io_error;
     state_ = State::Error;
     return Http3ParseStatus::Error;
 }
@@ -113,12 +113,12 @@ Http3ParseStatus Http3QpackDecoderStreamDecoder::parse(mem::IoBufChain &in,
 
 void Http3QpackDecoderStreamDecoder::reset() noexcept {
     prefix_parser_.reset();
-    error_ = {.h3_error = Http3ErrorCode::QpackDecoderStreamError};
+    io_error_ = common::IoErr::None;
     state_ = State::Instruction;
 }
 
 Http3ParseStatus Http3QpackDecoderStreamDecoder::fail(common::IoErr io_error) noexcept {
-    error_ = {.h3_error = Http3ErrorCode::QpackDecoderStreamError, .io_error = io_error};
+    io_error_ = io_error;
     state_ = State::Error;
     return Http3ParseStatus::Error;
 }

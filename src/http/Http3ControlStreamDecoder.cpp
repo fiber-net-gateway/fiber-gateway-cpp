@@ -62,9 +62,8 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
             case State::Settings: {
                 Http3ParseStatus status = parser_.settings.parse(in);
                 if (status == Http3ParseStatus::Error) {
-                    error_ = parser_.settings.error();
-                    state_ = State::Error;
-                    return Http3ParseStatus::Error;
+                    const Http3ParseError err = parser_.settings.error();
+                    return fail(err.h3_error, err.io_error);
                 }
                 if (status != Http3ParseStatus::Done) {
                     return status;
@@ -80,9 +79,8 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
             case State::Varint: {
                 Http3ParseStatus status = parser_.varint.parse(in);
                 if (status == Http3ParseStatus::Error) {
-                    error_ = parser_.varint.error();
-                    state_ = State::Error;
-                    return Http3ParseStatus::Error;
+                    const Http3ParseError err = parser_.varint.error();
+                    return fail(err.h3_error, err.io_error);
                 }
                 if (status != Http3ParseStatus::Done) {
                     return status;
@@ -115,14 +113,16 @@ Http3ParseStatus Http3ControlStreamDecoder::parse(mem::IoBufChain &in, Http3Cont
 void Http3ControlStreamDecoder::reset() noexcept {
     std::construct_at(&parser_.frame_header);
     header_ = {};
-    error_ = {};
+    error_code_ = Http3ErrorCode::GeneralProtocolError;
+    io_error_ = common::IoErr::None;
     state_ = State::FrameHeader;
     varint_event_type_ = Http3ControlStreamEventType::None;
     first_frame_ = true;
 }
 
 Http3ParseStatus Http3ControlStreamDecoder::fail(Http3ErrorCode h3_error, common::IoErr io_error) noexcept {
-    error_ = {.h3_error = h3_error, .io_error = io_error};
+    error_code_ = h3_error;
+    io_error_ = io_error;
     state_ = State::Error;
     return Http3ParseStatus::Error;
 }

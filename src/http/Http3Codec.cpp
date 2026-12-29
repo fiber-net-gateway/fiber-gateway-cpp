@@ -100,7 +100,6 @@ Http3ParseStatus Http3VarintParser::parse(mem::IoBufChain &in) noexcept {
 
 void Http3VarintParser::reset() noexcept {
     value_ = 0;
-    error_ = {};
     target_len_ = 0;
     read_len_ = 0;
     complete_ = false;
@@ -154,8 +153,6 @@ Http3ParseStatus Http3FrameHeaderParser::parse(mem::IoBufChain &in) noexcept {
             }
             case State::Done:
                 return Http3ParseStatus::Done;
-            case State::Error:
-                return Http3ParseStatus::Error;
         }
     }
 }
@@ -163,13 +160,11 @@ Http3ParseStatus Http3FrameHeaderParser::parse(mem::IoBufChain &in) noexcept {
 void Http3FrameHeaderParser::reset() noexcept {
     varint_.reset();
     header_ = {};
-    error_ = {};
     state_ = State::Type;
 }
 
 void Http3PayloadSkipParser::start(std::uint64_t length) noexcept {
     remaining_ = length;
-    error_ = {};
     started_ = true;
 }
 
@@ -191,7 +186,6 @@ Http3ParseStatus Http3PayloadSkipParser::parse(mem::IoBufChain &in) noexcept {
 
 void Http3PayloadSkipParser::reset() noexcept {
     remaining_ = 0;
-    error_ = {};
     started_ = false;
 }
 
@@ -262,7 +256,7 @@ Http3ParseStatus Http3FrameVarintParser::parse(mem::IoBufChain &in) noexcept {
 void Http3FrameVarintParser::reset() noexcept {
     value_ = 0;
     payload_length_ = 0;
-    error_ = {.h3_error = Http3ErrorCode::FrameError};
+    io_error_ = common::IoErr::None;
     target_len_ = 0;
     read_len_ = 0;
     started_ = false;
@@ -270,7 +264,7 @@ void Http3FrameVarintParser::reset() noexcept {
 }
 
 Http3ParseStatus Http3FrameVarintParser::fail(common::IoErr io_error) noexcept {
-    error_ = {.h3_error = Http3ErrorCode::FrameError, .io_error = io_error};
+    io_error_ = io_error;
     started_ = true;
     complete_ = false;
     return Http3ParseStatus::Error;
@@ -318,7 +312,9 @@ Http3ParseStatus Http3SettingsParser::parse(mem::IoBufChain &in) noexcept {
             }
             case State::Done:
                 return Http3ParseStatus::Done;
-            case State::Error:
+            case State::ErrorSettingsInvalid:
+            case State::ErrorSettingsAlready:
+            case State::ErrorFrame:
                 return Http3ParseStatus::Error;
         }
     }
@@ -326,7 +322,6 @@ Http3ParseStatus Http3SettingsParser::parse(mem::IoBufChain &in) noexcept {
 
 void Http3SettingsParser::reset() noexcept {
     settings_ = {};
-    error_ = {.h3_error = Http3ErrorCode::SettingsError};
     state_ = State::Done;
     remaining_ = 0;
     id_ = 0;
@@ -397,15 +392,14 @@ Http3ParseStatus Http3SettingsParser::parse_limited_varint(mem::IoBufChain &in, 
 }
 
 Http3ParseStatus Http3SettingsParser::fail(common::IoErr io_error) noexcept {
-    error_ = {.h3_error = Http3ErrorCode::SettingsError, .io_error = io_error};
-    state_ = State::Error;
+    FIBER_ASSERT(io_error == common::IoErr::Invalid || io_error == common::IoErr::Already);
+    state_ = io_error == common::IoErr::Already ? State::ErrorSettingsAlready : State::ErrorSettingsInvalid;
     return Http3ParseStatus::Error;
 }
 
 Http3ParseStatus Http3SettingsParser::fail_frame() noexcept {
     // RFC 9114 section 7.1: a payload that ends before its identified fields is H3_FRAME_ERROR.
-    error_ = {.h3_error = Http3ErrorCode::FrameError, .io_error = common::IoErr::Invalid};
-    state_ = State::Error;
+    state_ = State::ErrorFrame;
     return Http3ParseStatus::Error;
 }
 
@@ -515,14 +509,14 @@ Http3ParseStatus Http3QpackPrefixIntParser::parse(mem::IoBufChain &in) noexcept 
 
 void Http3QpackPrefixIntParser::reset() noexcept {
     value_ = 0;
-    error_ = {};
+    io_error_ = common::IoErr::None;
     shift_ = 0;
     started_ = false;
     complete_ = false;
 }
 
 Http3ParseStatus Http3QpackPrefixIntParser::fail(common::IoErr io_error) noexcept {
-    error_ = {.h3_error = Http3ErrorCode::GeneralProtocolError, .io_error = io_error};
+    io_error_ = io_error;
     started_ = true;
     complete_ = false;
     return Http3ParseStatus::Error;

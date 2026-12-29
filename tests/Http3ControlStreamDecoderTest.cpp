@@ -162,7 +162,7 @@ TEST(Http3ControlStreamDecoderTest, RejectsMalformedGoawayPayload) {
 }
 
 TEST(Http3ControlStreamDecoderTest, CompactUnionLayoutAndResetAcrossStates) {
-    static_assert(sizeof(fiber::http::Http3ControlStreamDecoder) <= 160);
+    static_assert(sizeof(fiber::http::Http3ControlStreamDecoder) <= 96);
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
         std::vector<std::uint8_t> bytes;
         append_frame(bytes, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Settings));

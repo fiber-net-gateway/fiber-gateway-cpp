@@ -541,7 +541,6 @@ TEST(Http3ControlStreamsTest, ToleratesUniStreamClosedMidStreamHeader) {
 TEST(Http3ControlStreamsTest, ClampsLocalQpackDynamicTableSettingsToZero) {
     fiber::quic::QuicConnection::Options quic_options{};
     fiber::quic::QuicConnection quic(fiber::test::quic_endpoint(), quic_options);
-    fiber::quic::QuicLocalStreamGate gate(quic);
     fiber::http::Http3Settings local{};
     local.qpack_max_table_capacity = 4096;
     local.qpack_blocked_streams = 16;
@@ -556,7 +555,7 @@ TEST(Http3ControlStreamsTest, ClampsLocalQpackDynamicTableSettingsToZero) {
             .on_push_stream = [](void *) noexcept { return fiber::http::Http3ErrorCode::StreamCreationError; },
             .on_error = [](void *, fiber::http::Http3ErrorCode) noexcept {},
     };
-    fiber::http::Http3ControlStreams control(quic, gate, local, &quic, ops);
+    fiber::http::Http3ControlStreams control(quic, local, &quic, ops);
     EXPECT_EQ(control.local_settings().qpack_max_table_capacity, 0U);
     EXPECT_EQ(control.local_settings().qpack_blocked_streams, 0U);
     EXPECT_EQ(control.local_settings().max_field_section_size, 2048U);
@@ -770,6 +769,87 @@ TEST(Http3ControlStreamsTest, GreaseStreamInInlineSlotDoesNotBreakSubsequentCrit
 
     ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
     h3.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ControlStreamsTest, StartWaitsForPeerUnidirectionalCreditAndCancelsOnStop) {
+    static_assert(sizeof(fiber::http::Http3ControlStreams) <= 1040);
+
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    // 1. start() parks when initial_max_streams_uni == 0 and resumes once MAX_STREAMS arrives.
+    {
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ControlFixture h3(endpoint.get(), quic_options);
+        auto &quic = h3.quic();
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto params = valid_peer_transport_params(quic_options);
+            params.initial_max_streams_uni = 0;
+            EXPECT_TRUE(quic.apply_peer_transport_params(params));
+            EXPECT_TRUE(quic.mark_established());
+
+            fiber::async::LocalWaitGroup started;
+            started.add();
+            fiber::common::IoResult<void> start_result = std::unexpected(fiber::common::IoErr::Unknown);
+            fiber::async::spawn(fiber::event::EventLoop::current(), [&]() -> fiber::async::DetachedTask {
+                start_result = co_await h3.start();
+                started.done();
+            });
+            co_await fiber::async::sleep(5ms);
+            EXPECT_FALSE(h3.local_control_stream_available());
+
+            EXPECT_TRUE(quic.recv_max_streams_frame({.limit = 3, .bidirectional = false}).has_value());
+            co_await started.join();
+            EXPECT_TRUE(start_result.has_value());
+            EXPECT_TRUE(h3.local_control_stream_available());
+            done.set_value();
+        });
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        h3.finish();
+    }
+
+    // 2. stop() cancels a parked start() waiter cleanly with IoErr::Canceled.
+    {
+        fiber::quic::QuicConnection::Options quic_options{};
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        ControlFixture h3(endpoint.get(), quic_options);
+        auto &quic = h3.quic();
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto params = valid_peer_transport_params(quic_options);
+            params.initial_max_streams_uni = 0;
+            EXPECT_TRUE(quic.apply_peer_transport_params(params));
+            EXPECT_TRUE(quic.mark_established());
+
+            fiber::async::LocalWaitGroup started;
+            started.add();
+            fiber::common::IoResult<void> start_result{};
+            fiber::async::spawn(fiber::event::EventLoop::current(), [&]() -> fiber::async::DetachedTask {
+                start_result = co_await h3.start();
+                started.done();
+            });
+            co_await fiber::async::sleep(5ms);
+            EXPECT_FALSE(h3.local_control_stream_available());
+
+            h3.stop_readers_only();
+            co_await started.join();
+            EXPECT_FALSE(start_result.has_value());
+            EXPECT_EQ(start_result.error(), fiber::common::IoErr::Canceled);
+            EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::NoError);
+            done.set_value();
+        });
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        h3.finish();
+    }
+
     group.stop();
     group.join();
 }
