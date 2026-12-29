@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4、P2 3.5、P2 4.1 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4、P2 3.5、P2 4.1–4.2 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -52,7 +52,7 @@
 | **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；~~丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s~~**[已修复，`33c45959`]**；~~服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险~~**[已修复，`1a0a0c24`]** |
 | **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；~~DATA 帧头每块独立堆分配 + 两次 `stream_.write`~~**[已落地，`746cd40d`]** |
 | **P2** | CPU 深度优化 | ~~`ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB~~**[已落地，`b76df3ab`]** |
-| **P2** | 内存瘦身 | ~~`Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化 + 双端连接壳层与解码器瘦身~~**[已落地，`a05d00e8` / `debe0a55` / `93cdb340`]**；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
+| **P2** | 内存瘦身 | ~~`Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化 + 双端连接壳层与解码器瘦身~~**[已落地，`a05d00e8` / `debe0a55` / `93cdb340`]**；~~`ServerHttp3Request`（1,224 B → 1,024 B，含 `HttpExchange` 624 B → 512 B）与 `ClientHttp3Request`（712 B → 576 B）去重复配置、死字段、常驻解析器与帧头解析器压缩~~**[已落地，`0a403706`]**；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
 
 ---
 
@@ -534,7 +534,13 @@ Http3Endpoint (options_, tls_param_, handler_)
    - 重排 `allow_insecure_` / `identity_error_` / `state_` / `peer_goaway_received_` 紧邻，消除 **27 B padding**（省 24 B）；
    - 将仅握手期使用的 `handshake_timeout_` / `allow_insecure_` / `keylog_` / `keylog_ctx_` / `identity_error_`（及缓存键字符串）做紧凑管理，去掉 2×`std::string`（64 B + 堆分配），同时一并解决 §1.8 `noexcept` 抛异常问题。
 
-### 4.2 单请求内存瘦身
+### 4.2 单请求内存瘦身 —— **[已落地，commit `0a403706`]**
+- **修复与验证**：
+  - **`Http3FrameHeaderParser` 压缩（40 B → 24 B）**：抽取内部共享 `parse_varint_into()`，直接向 `header_.type`/`header_.length` 解码，移除内嵌 `Http3VarintParser` 与尾部 padding。
+  - **`HttpExchange` 跨协议瘦身（624 B → 512 B，-112 B；同步令 `ServerHttp2Request` 984 B → 872 B）**：删除全仓库未写入的死成员 `trailer_bufs_`（-48 B）；将仅 H1 使用的 `header_bufs_`（-48 B）外置至 `Http1Connection::run()` 局部循环体（声明在 `HttpExchange` 之前保证析构顺序安全）并透传给 `parse_request()`；将 `method_`/`version_` 移至 `pool_` 之前消除 8 B 空基类碰撞 padding，将 `request_trailers_complete_` 移入尾部标志区消除 7 B padding。
+  - **`ServerHttp3Request` 瘦身（1,224 B → 1,024 B，-200 B，精准落入 1 KiB 尺寸类）**：`conn_` 改为构造期非空引用，移除 `handler_`（-8 B）、5 个重复配置副本（-32 B + 1 B）、`current_frame_`（-16 B，改为 `parse_frame_header_once()` 出参）、重复 `response_content_length_`（-8 B）与死成员 `handler_done_`（1 B），将 `body_recv_state_` 移入 `bool` 区消除 7 B padding，叠合 `Http3FrameHeaderParser` (-16 B) 与 `HttpExchange` (-112 B)。
+  - **`ClientHttp3Request` 瘦身（712 B → 576 B，-136 B）**：将常驻 `Http3QpackDecoder`（56 B）与头解码期状态（`current_head_`、`pending_name_`、`pending_name_hash_`、`current_field_section_size_` 及 6 个单字节标志）重构为局部 `HeaderBlockParser`（同步快路径落栈、慢路径在 `[[gnu::noinline]] parse_header_block_slow()` 协程帧内随作用域 RAII 自动释放 `scratch_`，并清理死函数 `copy_to_pool()`）；移除 `current_frame_`（-16 B）并将 `request_method_` 移至尾部消除 4 B padding，叠合 `Http3FrameHeaderParser` (-16 B)。
+  - **测试与验证**：在 `Http3CodecTest`、`Http3ServerConnectionTest`、`Http3ClientConnectionTest` 锁定 `static_assert(sizeof(...))` 布局边界并补充跨 `IoBuf` 帧头切分及跨包头帧超时清理回归用例；常规全量 `ctest` 3443/3443 通过、`build-asan` HTTP/1/2/3/Exchange 724/724 通过、`build-qlog` 编译通过、`./run_tidy.sh -j 4` 覆盖全部 94 个受影响 TU 0 finding。
 
 1. **`ServerHttp3Request`（1,240 B → ~1,128 B，省 ~112 B / 请求；配合 `HttpExchange` 可至 ~1,024 B）**
    - 移除 `handler_owner_`（16 B）与 `handler_`（8 B，直接经 `conn_` 访问）→ **-24 B**（且去 2 次原子 CAS）；
