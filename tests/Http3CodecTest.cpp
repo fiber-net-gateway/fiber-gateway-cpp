@@ -292,3 +292,133 @@ TEST(Http3CodecTest, BuildDataFrameSingleAllocationSupportsFullAndPartialCopy) {
         EXPECT_EQ(partial_chain.readable_bytes(), 25U);
     });
 }
+
+TEST(Http3CodecTest, BatchVarintAndFrameHeaderParsersMatchSplitInputAcrossAllWidths) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        constexpr std::array<std::uint64_t, 8> kValues{0ULL,     63ULL,         64ULL,         16383ULL,
+                                                       16384ULL, 1073741823ULL, 1073741824ULL, (1ULL << 62U) - 1ULL};
+
+        // 1) Http3VarintParser: contiguous fast path vs 1-byte split slow path.
+        for (std::uint64_t v: kValues) {
+            std::vector<std::uint8_t> encoded;
+            append_varint(encoded, v);
+
+            fiber::mem::IoBufChain single;
+            append_bytes(single, encoded, 0, encoded.size());
+            fiber::http::Http3VarintParser fast_parser;
+            EXPECT_EQ(fast_parser.parse(single), fiber::http::Http3ParseStatus::Done) << v;
+            EXPECT_EQ(fast_parser.value(), v);
+            EXPECT_EQ(single.readable_bytes(), 0U);
+
+            fiber::mem::IoBufChain split;
+            fiber::http::Http3VarintParser split_parser;
+            for (std::size_t i = 0; i < encoded.size(); ++i) {
+                append_bytes(split, encoded, i, 1);
+                const auto status = split_parser.parse(split);
+                if (i + 1 < encoded.size()) {
+                    EXPECT_EQ(status, fiber::http::Http3ParseStatus::NeedMore) << v;
+                } else {
+                    EXPECT_EQ(status, fiber::http::Http3ParseStatus::Done) << v;
+                }
+            }
+            EXPECT_EQ(split_parser.value(), v);
+            EXPECT_EQ(split.readable_bytes(), 0U);
+        }
+
+        // 2) Http3FrameHeaderParser: single-buf both-varints fast path, split between type and length, and 1-byte
+        // split.
+        for (std::uint64_t type: {0ULL, 1ULL, 16384ULL, (1ULL << 30U) + 7ULL}) {
+            for (std::uint64_t length: {0ULL, 63ULL, 16383ULL, (1ULL << 30U) + 19ULL}) {
+                std::vector<std::uint8_t> encoded;
+                append_varint(encoded, type);
+                const std::size_t type_len = encoded.size();
+                append_varint(encoded, length);
+                encoded.push_back(0xaa); // trailing payload byte must remain untouched
+
+                // Contiguous single IoBuf.
+                fiber::mem::IoBufChain single;
+                append_bytes(single, encoded, 0, encoded.size());
+                fiber::http::Http3FrameHeaderParser fast_parser;
+                EXPECT_EQ(fast_parser.parse(single), fiber::http::Http3ParseStatus::Done);
+                EXPECT_EQ(fast_parser.header().type, type);
+                EXPECT_EQ(fast_parser.header().length, length);
+                EXPECT_EQ(single.readable_bytes(), 1U);
+
+                // Split right between type and length across two IoBufs in one chain.
+                fiber::mem::IoBufChain boundary;
+                append_bytes(boundary, encoded, 0, type_len);
+                append_bytes(boundary, encoded, type_len, encoded.size() - type_len);
+                fiber::http::Http3FrameHeaderParser boundary_parser;
+                EXPECT_EQ(boundary_parser.parse(boundary), fiber::http::Http3ParseStatus::Done);
+                EXPECT_EQ(boundary_parser.header().type, type);
+                EXPECT_EQ(boundary_parser.header().length, length);
+                EXPECT_EQ(boundary.readable_bytes(), 1U);
+
+                // Incremental 1-byte delivery.
+                fiber::mem::IoBufChain inc;
+                fiber::http::Http3FrameHeaderParser inc_parser;
+                for (std::size_t i = 0; i < encoded.size() - 1; ++i) {
+                    append_bytes(inc, encoded, i, 1);
+                    const auto status = inc_parser.parse(inc);
+                    if (i + 1 < encoded.size() - 1) {
+                        EXPECT_EQ(status, fiber::http::Http3ParseStatus::NeedMore);
+                    } else {
+                        EXPECT_EQ(status, fiber::http::Http3ParseStatus::Done);
+                    }
+                }
+                EXPECT_EQ(inc_parser.header().type, type);
+                EXPECT_EQ(inc_parser.header().length, length);
+            }
+        }
+
+        // 3) Http3FrameVarintParser: contiguous vs split and mismatched payload_length error.
+        {
+            std::vector<std::uint8_t> encoded;
+            append_varint(encoded, 1073741824ULL); // 8-byte varint
+
+            fiber::mem::IoBufChain single;
+            append_bytes(single, encoded, 0, encoded.size());
+            fiber::http::Http3FrameVarintParser fast;
+            fast.start(encoded.size());
+            EXPECT_EQ(fast.parse(single), fiber::http::Http3ParseStatus::Done);
+            EXPECT_EQ(fast.value(), 1073741824ULL);
+            EXPECT_EQ(single.readable_bytes(), 0U);
+
+            fiber::mem::IoBufChain split;
+            append_bytes(split, encoded, 0, 3);
+            append_bytes(split, encoded, 3, 5);
+            fiber::http::Http3FrameVarintParser chunked;
+            chunked.start(encoded.size());
+            EXPECT_EQ(chunked.parse(split), fiber::http::Http3ParseStatus::Done);
+            EXPECT_EQ(chunked.value(), 1073741824ULL);
+
+            fiber::mem::IoBufChain bad;
+            append_bytes(bad, encoded, 0, encoded.size());
+            fiber::http::Http3FrameVarintParser bad_parser;
+            bad_parser.start(4);
+            EXPECT_EQ(bad_parser.parse(bad), fiber::http::Http3ParseStatus::Error);
+            EXPECT_EQ(bad_parser.error().h3_error, fiber::http::Http3ErrorCode::FrameError);
+        }
+
+        // 4) Http3QpackPrefixIntParser: contiguous multi-byte continuation vs split and overflow.
+        {
+            const std::vector<std::uint8_t> cont{0x81, 0x02}; // 1 + (2 << 7) = 257; + 31 prefix = 288
+            fiber::mem::IoBufChain single;
+            append_bytes(single, cont, 0, cont.size());
+            fiber::http::Http3QpackPrefixIntParser fast;
+            fast.start(0x1f, 5);
+            EXPECT_EQ(fast.parse(single), fiber::http::Http3ParseStatus::Done);
+            EXPECT_EQ(fast.value(), 288U);
+            EXPECT_EQ(single.readable_bytes(), 0U);
+
+            fiber::mem::IoBufChain split;
+            fiber::http::Http3QpackPrefixIntParser split_parser;
+            split_parser.start(0x1f, 5);
+            append_bytes(split, cont, 0, 1);
+            EXPECT_EQ(split_parser.parse(split), fiber::http::Http3ParseStatus::NeedMore);
+            append_bytes(split, cont, 1, 1);
+            EXPECT_EQ(split_parser.parse(split), fiber::http::Http3ParseStatus::Done);
+            EXPECT_EQ(split_parser.value(), 288U);
+        }
+    });
+}

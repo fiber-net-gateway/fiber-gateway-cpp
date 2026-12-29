@@ -2963,7 +2963,7 @@ TEST(Http3ServerConnectionTest, ServerRequestReleasesBufferedInputAndPoolMemoryA
                 EXPECT_NE(req, nullptr);
                 if (req != nullptr) {
                     EXPECT_EQ(req->buffered_inbound_bytes(), 0U);
-                    EXPECT_FALSE(req->has_handler_owner());
+                    EXPECT_FALSE(req->has_handler());
                     EXPECT_EQ(req->exchange().request_headers().size(), 0U);
                     EXPECT_TRUE(req->exchange().uri().path.empty());
                     EXPECT_FALSE(stream->has_send_aborted_callback());
@@ -3906,6 +3906,102 @@ TEST(Http3ServerConnectionTest, ServerWriteRawSmallCoalesceAndLargePartialResume
         EXPECT_EQ(out.large_second, 100U);
 
         fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, SharedPtrHandlerConnectionDoesNotBumpHandlerRefCountPerRequest) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+        fiber::http::Http3ServerOptions http_options;
+
+        std::atomic<long> observed_use_count{0};
+        std::atomic<int> handled{0};
+        std::promise<void> all_done;
+        auto all_done_future = all_done.get_future();
+
+        std::shared_ptr<const fiber::http::HttpHandler> shared_handler;
+        shared_handler = std::make_shared<const fiber::http::HttpHandler>(
+                [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                    observed_use_count.store(shared_handler.use_count(), std::memory_order_release);
+                    EXPECT_EQ(exchange.request_headers().get("content-type"), "application/json");
+                    EXPECT_EQ(exchange.request_headers().get("content-length"), "0");
+                    EXPECT_TRUE(exchange.request_body_spec().is_content_length());
+                    EXPECT_EQ(exchange.request_body_spec().content_length(), 0U);
+                    auto hdr = co_await exchange.send_header({
+                            .kind = fiber::http::OutgoingHeaderKind::Final,
+                            .status_code = 200,
+                            .headers = nullptr,
+                            .body = fiber::http::HttpBodySpec::ContentLength(0),
+                            .end_stream = true,
+                    });
+                    EXPECT_TRUE(hdr.has_value());
+                    if (handled.fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
+                        all_done.set_value();
+                    }
+                    co_return;
+                });
+
+        std::promise<void> closed;
+        auto closed_future = closed.get_future();
+        const fiber::http::Http3ServerConnection::Ops ops{
+                .on_closed =
+                        [](void *owner, fiber::http::Http3ServerConnection &) noexcept {
+                            static_cast<std::promise<void> *>(owner)->set_value();
+                        },
+        };
+        auto *conn = fiber::http::Http3ServerConnection::create(endpoint.get(), options, shared_handler, http_options,
+                                                                &closed, ops);
+        ASSERT_NE(conn, nullptr);
+        // Only this test variable + Http3ServerConnection::handler_owner_ hold the handler.
+        EXPECT_EQ(shared_handler.use_count(), 2L);
+
+        auto start = start_h3_on_loop(group.at(0), conn->quic(), options, *conn);
+        ASSERT_TRUE(start.ok);
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            // Exercises static indexed fields: content-type: application/json (@46) and content-length: 0 (@4).
+            auto req1 = headers_frame({
+                    {":method", "POST"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/refcount-1"},
+                    {"content-type", "application/json"},
+                    {"content-length", "0"},
+            });
+            auto req2 = headers_frame({
+                    {":method", "POST"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/refcount-2"},
+                    {"content-type", "application/json"},
+                    {"content-length", "0"},
+            });
+            feed_stream(conn->quic(), 0, req1, true, 0);
+            feed_stream(conn->quic(), 4, req2, true, 0);
+            co_return;
+        });
+
+        ASSERT_EQ(all_done_future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(observed_use_count.load(std::memory_order_acquire), 2L);
+
+        std::promise<void> close_done;
+        auto close_done_future = close_done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            conn->close();
+            conn->quic().mark_closed();
+            co_await conn->wait_closed();
+            fiber::http::Http3ServerConnectionTestAccess::notify_detached(*conn);
+            close_done.set_value();
+        });
+        ASSERT_EQ(close_done_future.wait_for(5s), std::future_status::ready);
+        ASSERT_EQ(closed_future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(shared_handler.use_count(), 1L);
+
         group.stop();
         group.join();
     });

@@ -286,7 +286,7 @@ common::IoErr Http3QpackDecoder::handle_indexed_name(std::uint64_t index) noexce
         return common::IoErr::Invalid;
     }
     have_literal_name_ = true;
-    common::IoErr err = ops_->on_indexed_name(ctx_, entry.name, entry.name_hash);
+    common::IoErr err = ops_->on_indexed_name(ctx_, entry);
     if (err != common::IoErr::None) {
         return err;
     }

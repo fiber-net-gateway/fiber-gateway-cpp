@@ -126,9 +126,7 @@ quic::QuicPeerStreamResult Http3ServerConnection::create_peer_stream(void *owner
     if (self.closing()) {
         return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::RequestRejected));
     }
-    ServerHttp3Request *request = self.handler_owner_
-                                          ? ServerHttp3Request::create(id, self, self.options_, self.handler_owner_)
-                                          : ServerHttp3Request::create(id, self, self.options_, *self.handler_);
+    ServerHttp3Request *request = ServerHttp3Request::create(id, self, self.options_, *self.handler_);
     if (request == nullptr) {
         return quic::QuicPeerStreamResult::fail_no_mem();
     }

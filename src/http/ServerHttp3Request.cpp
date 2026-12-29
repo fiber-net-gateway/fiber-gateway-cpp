@@ -228,10 +228,9 @@ enum class ServerHttp3Request::RequestHeaderResume : std::uint8_t {
 };
 
 ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                       const Http3ServerOptions &http_options, const HttpHandler &handler,
-                                       std::shared_ptr<const HttpHandler> handler_owner) noexcept :
+                                       const Http3ServerOptions &http_options, const HttpHandler &handler) noexcept :
     stream_(this, &ServerHttp3Request::on_stream_detached), exchange_(conn.quic().remote_addr()), handler_(&handler),
-    handler_owner_(std::move(handler_owner)), max_header_field_size_(http_options.max_header_field_size),
+    max_header_field_size_(http_options.max_header_field_size),
     max_header_list_size_(http_options.max_header_list_size),
     max_qpack_string_size_(
             http_options.max_header_field_size == 0
@@ -266,16 +265,6 @@ ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3Ser
                                                const Http3ServerOptions &http_options,
                                                const HttpHandler &handler) noexcept {
     return new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, handler);
-}
-
-ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                               const Http3ServerOptions &http_options,
-                                               std::shared_ptr<const HttpHandler> handler) noexcept {
-    if (!handler) {
-        return nullptr;
-    }
-    const HttpHandler *handler_ptr = handler.get();
-    return new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, *handler_ptr, std::move(handler));
 }
 
 ServerHttp3Request *ServerHttp3Request::from_stream(quic::QuicStream &stream) noexcept {
@@ -361,7 +350,7 @@ private:
     [[nodiscard]] static const HeaderMap<PseudoHeaderRule> &pseudo_header_map() noexcept;
     [[nodiscard]] static const HeaderMap<RegularHeaderHandler> &regular_header_handler_map() noexcept;
     static common::IoErr on_indexed_field(void *owner, Http3QpackDecoder::TableEntryView entry) noexcept;
-    static common::IoErr on_indexed_name(void *owner, std::string_view name, std::uint64_t name_hash) noexcept;
+    static common::IoErr on_indexed_name(void *owner, Http3QpackDecoder::TableEntryView entry) noexcept;
     static common::IoErr on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
     static common::IoErr on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
     static common::IoErr on_value_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
@@ -372,6 +361,7 @@ private:
     [[nodiscard]] common::IoErr qpack_decode_failed(common::IoErr reason) noexcept;
     [[nodiscard]] common::IoErr account_field(std::string_view name, std::string_view value) noexcept;
     [[nodiscard]] common::IoErr validate_field(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] common::IoErr validate_value(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr finalize_pseudo_headers() noexcept;
     [[nodiscard]] common::IoErr materialize_name_raw(const std::uint8_t *data, std::size_t len, std::string_view &out,
                                                      std::uint64_t &name_hash) noexcept;
@@ -383,10 +373,12 @@ private:
                                                           std::string_view &out) noexcept;
     // name/value must remain valid for the HttpExchange lifetime. They either
     // reference static storage or memory owned by exchange_.pool_.
-    [[nodiscard]] common::IoErr commit_field(std::string_view name, std::uint64_t name_hash,
-                                             std::string_view value) noexcept;
+    [[nodiscard]] common::IoErr commit_field(std::string_view name, std::uint64_t name_hash, std::string_view value,
+                                             std::uint8_t field_flags = 0) noexcept;
     [[nodiscard]] common::IoErr commit_regular_header(std::string_view name, std::uint64_t name_hash,
-                                                      std::string_view value) noexcept;
+                                                      std::string_view value, std::uint8_t field_flags = 0) noexcept;
+    [[nodiscard]] common::IoErr store_regular_header(std::string_view name, std::uint64_t name_hash,
+                                                     std::string_view value) noexcept;
     [[nodiscard]] common::IoErr apply_regular_header_policy(std::string_view name, std::uint64_t name_hash,
                                                             std::string_view value) noexcept;
     [[nodiscard]] common::IoErr handle_pseudo_header(std::string_view name, std::string_view value) noexcept;
@@ -398,7 +390,6 @@ private:
     [[nodiscard]] common::IoErr handle_content_length(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr handle_forbidden_regular_header(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr handle_te(std::string_view value) noexcept;
-    [[nodiscard]] std::string_view copy_to_pool(const std::uint8_t *data, std::size_t len) noexcept;
 
     ServerHttp3Request &request_;
     HeaderBlockTarget target_ = HeaderBlockTarget::Request;
@@ -409,6 +400,7 @@ private:
     bool saw_regular_header_in_block_ = false;
     bool te_seen_ = false;
     std::uint8_t pseudo_seen_ = 0;
+    std::uint8_t pending_name_flags_ = 0;
     std::string_view path_;
     std::string_view authority_;
     HttpUriParseState uri_state_{};
@@ -466,6 +458,7 @@ bool ServerHttp3Request::HeaderBlockParser::init() noexcept {
     }
     pending_name_ = {};
     pending_name_hash_ = 0;
+    pending_name_flags_ = 0;
     current_field_section_size_ = 0;
     saw_regular_header_in_block_ = false;
     qpack_decoder_.begin_block(this, &decoder_ops());
@@ -541,6 +534,15 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::account_field(std::string_v
     return common::IoErr::None;
 }
 
+common::IoErr ServerHttp3Request::HeaderBlockParser::validate_value(std::string_view value) noexcept {
+    for (char ch: value) {
+        if (ch == '\0' || ch == '\r' || ch == '\n') {
+            return fail(Http3ErrorCode::MessageError);
+        }
+    }
+    return common::IoErr::None;
+}
+
 common::IoErr ServerHttp3Request::HeaderBlockParser::validate_field(std::string_view name,
                                                                     std::string_view value) noexcept {
     if (name.empty()) {
@@ -557,13 +559,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::validate_field(std::string_
         }
     }
 
-    for (char ch: value) {
-        if (ch == '\0' || ch == '\r' || ch == '\n') {
-            return fail(Http3ErrorCode::MessageError);
-        }
-    }
-
-    return common::IoErr::None;
+    return validate_value(value);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() noexcept {
@@ -608,7 +604,8 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() n
                 return fail(Http3ErrorCode::MessageError);
             }
         } else {
-            err = commit_regular_header("host", http_header_name_hash("host"), authority_);
+            static constexpr std::uint64_t kHostHeaderHash = http_header_name_hash("host");
+            err = store_regular_header("host", kHostHeaderHash, authority_);
             if (err != common::IoErr::None) {
                 return err;
             }
@@ -631,14 +628,16 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() n
 common::IoErr
 ServerHttp3Request::HeaderBlockParser::on_indexed_field(void *owner, Http3QpackDecoder::TableEntryView entry) noexcept {
     auto *parser = static_cast<HeaderBlockParser *>(owner);
-    return parser->commit_field(entry.name, entry.name_hash, entry.value);
+    return parser->commit_field(entry.name, entry.name_hash, entry.value, entry.flags);
 }
 
-common::IoErr ServerHttp3Request::HeaderBlockParser::on_indexed_name(void *owner, std::string_view name,
-                                                                     std::uint64_t name_hash) noexcept {
+common::IoErr ServerHttp3Request::HeaderBlockParser::on_indexed_name(void *owner,
+                                                                     Http3QpackDecoder::TableEntryView entry) noexcept {
     auto *parser = static_cast<HeaderBlockParser *>(owner);
-    parser->pending_name_ = name;
-    parser->pending_name_hash_ = name_hash;
+    parser->pending_name_ = entry.name;
+    parser->pending_name_hash_ = entry.name_hash;
+    // The value for a static-name reference is literal, so only the name flags carry over.
+    parser->pending_name_flags_ = static_cast<std::uint8_t>(entry.flags & ~Http3QpackTableEntryView::kFlagValidValue);
     return common::IoErr::None;
 }
 
@@ -653,6 +652,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::on_name_raw(void *owner, co
     }
     parser->pending_name_ = name;
     parser->pending_name_hash_ = name_hash;
+    parser->pending_name_flags_ = 0;
     return common::IoErr::None;
 }
 
@@ -667,6 +667,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::on_name_huffman(void *owner
     }
     parser->pending_name_ = name;
     parser->pending_name_hash_ = name_hash;
+    parser->pending_name_flags_ = 0;
     return common::IoErr::None;
 }
 
@@ -683,9 +684,11 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::on_value_raw(void *owner, c
     }
     std::string_view pending_name = parser->pending_name_;
     std::uint64_t pending_name_hash = parser->pending_name_hash_;
+    const std::uint8_t pending_flags = parser->pending_name_flags_;
     parser->pending_name_ = {};
     parser->pending_name_hash_ = 0;
-    return parser->commit_field(pending_name, pending_name_hash, value);
+    parser->pending_name_flags_ = 0;
+    return parser->commit_field(pending_name, pending_name_hash, value, pending_flags);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::on_value_huffman(void *owner, const std::uint8_t *data,
@@ -701,20 +704,17 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::on_value_huffman(void *owne
     }
     std::string_view pending_name = parser->pending_name_;
     std::uint64_t pending_name_hash = parser->pending_name_hash_;
+    const std::uint8_t pending_flags = parser->pending_name_flags_;
     parser->pending_name_ = {};
     parser->pending_name_hash_ = 0;
-    return parser->commit_field(pending_name, pending_name_hash, value);
+    parser->pending_name_flags_ = 0;
+    return parser->commit_field(pending_name, pending_name_hash, value, pending_flags);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_name_raw(const std::uint8_t *data, std::size_t len,
                                                                           std::string_view &out,
                                                                           std::uint64_t &name_hash) noexcept {
-    out = copy_to_pool(data, len);
-    if (!out.data() && len != 0) {
-        return common::IoErr::NoMem;
-    }
-    name_hash = http_header_name_hash(out);
-    return common::IoErr::None;
+    return detail::materialize_name_raw(request_.exchange_.pool_, data, len, out, name_hash);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_name_huffman(const std::uint8_t *data, std::size_t len,
@@ -722,38 +722,19 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_name_huffman(co
                                                                               std::uint64_t &name_hash) noexcept {
     out = {};
     bool ok = false;
-    std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+    const std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
     if (!ok) {
         return common::IoErr::Invalid;
     }
     if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
         return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
-    if (decoded_len != 0) {
-        auto *mem = static_cast<char *>(request_.exchange_.pool_.alloc(decoded_len));
-        if (!mem) {
-            return common::IoErr::NoMem;
-        }
-
-        HpackHuffmanDecodeState state;
-        HpackHuffmanDecodeResult result =
-                hpack_huffman_decode_exact(state, data, len, reinterpret_cast<std::uint8_t *>(mem), true);
-        if (result.code != HpackHuffmanCode::Ok || result.written != decoded_len) {
-            return common::IoErr::Invalid;
-        }
-        out = std::string_view(mem, decoded_len);
-    }
-    name_hash = http_header_name_hash(out);
-    return common::IoErr::None;
+    return detail::materialize_name_huffman(request_.exchange_.pool_, data, len, decoded_len, out, name_hash);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_raw(const std::uint8_t *data, std::size_t len,
                                                                            std::string_view &out) noexcept {
-    out = copy_to_pool(data, len);
-    if (!out.data() && len != 0) {
-        return common::IoErr::NoMem;
-    }
-    return common::IoErr::None;
+    return detail::materialize_value_raw(request_.exchange_.pool_, data, len, out);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_huffman(const std::uint8_t *data,
@@ -761,39 +742,48 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_huffman(c
                                                                                std::string_view &out) noexcept {
     out = {};
     bool ok = false;
-    std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+    const std::size_t decoded_len = hpack_huffman_decoded_length(data, len, &ok);
     if (!ok) {
         return common::IoErr::Invalid;
     }
     if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
         return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
-    if (decoded_len == 0) {
-        return common::IoErr::None;
-    }
-
-    auto *mem = static_cast<char *>(request_.exchange_.pool_.alloc(decoded_len));
-    if (!mem) {
-        return common::IoErr::NoMem;
-    }
-
-    HpackHuffmanDecodeState state;
-    HpackHuffmanDecodeResult result =
-            hpack_huffman_decode_exact(state, data, len, reinterpret_cast<std::uint8_t *>(mem), true);
-    if (result.code != HpackHuffmanCode::Ok || result.written != decoded_len) {
-        return common::IoErr::Invalid;
-    }
-
-    out = std::string_view(mem, decoded_len);
-    return common::IoErr::None;
+    return detail::materialize_value_huffman(request_.exchange_.pool_, data, len, decoded_len, out);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::commit_field(std::string_view name, std::uint64_t name_hash,
-                                                                  std::string_view value) noexcept {
+                                                                  std::string_view value,
+                                                                  std::uint8_t field_flags) noexcept {
     common::IoErr err = account_field(name, value);
     if (err != common::IoErr::None) {
         return err;
     }
+
+    if ((field_flags & Http3QpackTableEntryView::kFlagValidRegularName) != 0) {
+        if ((field_flags & Http3QpackTableEntryView::kFlagValidValue) == 0) {
+            err = validate_value(value);
+            if (err != common::IoErr::None) {
+                return err;
+            }
+        }
+        saw_regular_header_in_block_ = true;
+        return commit_regular_header(name, name_hash, value, field_flags);
+    }
+
+    if ((field_flags & Http3QpackTableEntryView::kFlagPseudoHeader) != 0) {
+        if ((field_flags & Http3QpackTableEntryView::kFlagValidValue) == 0) {
+            err = validate_value(value);
+            if (err != common::IoErr::None) {
+                return err;
+            }
+        }
+        if (target_ == HeaderBlockTarget::Trailer || saw_regular_header_in_block_) {
+            return fail(Http3ErrorCode::MessageError);
+        }
+        return handle_pseudo_header(name, value);
+    }
+
     err = validate_field(name, value);
     if (err != common::IoErr::None) {
         return err;
@@ -807,17 +797,44 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::commit_field(std::string_vi
     }
 
     saw_regular_header_in_block_ = true;
-    return commit_regular_header(name, name_hash, value);
+    return commit_regular_header(name, name_hash, value, 0);
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::commit_regular_header(std::string_view name,
                                                                            std::uint64_t name_hash,
-                                                                           std::string_view value) noexcept {
-    common::IoErr err = apply_regular_header_policy(name, name_hash, value);
-    if (err != common::IoErr::None) {
-        return err;
+                                                                           std::string_view value,
+                                                                           std::uint8_t field_flags) noexcept {
+    if ((field_flags & Http3QpackTableEntryView::kFlagValidRegularName) != 0) {
+        constexpr std::uint8_t kPolicyMask = Http3QpackTableEntryView::kFlagForbiddenConnectionName |
+                                             Http3QpackTableEntryView::kFlagIsTeName |
+                                             Http3QpackTableEntryView::kFlagIsContentLength;
+        const std::uint8_t policy_flags = field_flags & kPolicyMask;
+        if (policy_flags != 0) {
+            common::IoErr err = common::IoErr::None;
+            if ((policy_flags & Http3QpackTableEntryView::kFlagIsContentLength) != 0) {
+                err = handle_content_length(value);
+            } else if ((policy_flags & Http3QpackTableEntryView::kFlagForbiddenConnectionName) != 0) {
+                err = handle_forbidden_regular_header(value);
+            } else {
+                err = handle_te(value);
+            }
+            if (err != common::IoErr::None) {
+                return err;
+            }
+        }
+    } else {
+        common::IoErr err = apply_regular_header_policy(name, name_hash, value);
+        if (err != common::IoErr::None) {
+            return err;
+        }
     }
 
+    return store_regular_header(name, name_hash, value);
+}
+
+common::IoErr ServerHttp3Request::HeaderBlockParser::store_regular_header(std::string_view name,
+                                                                          std::uint64_t name_hash,
+                                                                          std::string_view value) noexcept {
     HttpHeaders &target = target_ == HeaderBlockTarget::Trailer ? request_.exchange_.request_trailers_
                                                                 : request_.exchange_.request_headers_;
     char *lowcase_name = name.empty() ? nullptr : const_cast<char *>(name.data());
@@ -938,25 +955,11 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_te(std::string_view 
     return common::IoErr::None;
 }
 
-std::string_view ServerHttp3Request::HeaderBlockParser::copy_to_pool(const std::uint8_t *data,
-                                                                     std::size_t len) noexcept {
-    if (len == 0) {
-        return {};
-    }
-    auto *mem = static_cast<char *>(request_.exchange_.pool_.alloc(len));
-    if (!mem) {
-        return {};
-    }
-    std::memcpy(mem, data, len);
-    return {mem, len};
-}
-
 void ServerHttp3Request::release_after_read_loop() noexcept {
     FIBER_ASSERT(!stream_.has_send_aborted_callback());
     stream_.reset_send_aborted_callback();
     inbound_buf_.clear();
     handler_ = nullptr;
-    handler_owner_.reset();
     exchange_.release_request_memory();
 }
 

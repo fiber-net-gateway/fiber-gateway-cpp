@@ -25,6 +25,7 @@ public:
     [[nodiscard]] Http3ParseStatus parse(mem::IoBufChain &in) noexcept;
     [[nodiscard]] std::uint64_t value() const noexcept { return value_; }
     [[nodiscard]] Http3ParseError error() const noexcept { return error_; }
+    [[nodiscard]] bool idle() const noexcept { return read_len_ == 0 && !complete_; }
     void reset() noexcept;
 
 private:

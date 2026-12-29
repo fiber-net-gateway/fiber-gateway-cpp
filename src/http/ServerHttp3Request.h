@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -30,9 +29,6 @@ public:
     [[nodiscard]] static ServerHttp3Request *create(std::uint64_t stream_id, Http3ServerConnection &conn,
                                                     const Http3ServerOptions &http_options,
                                                     const HttpHandler &handler) noexcept;
-    [[nodiscard]] static ServerHttp3Request *create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                                    const Http3ServerOptions &http_options,
-                                                    std::shared_ptr<const HttpHandler> handler) noexcept;
 
     [[nodiscard]] static ServerHttp3Request *from_stream(quic::QuicStream &stream) noexcept;
     [[nodiscard]] static const ServerHttp3Request *from_stream(const quic::QuicStream &stream) noexcept;
@@ -44,7 +40,7 @@ public:
     [[nodiscard]] HttpExchange &exchange() noexcept { return exchange_; }
     [[nodiscard]] const HttpExchange &exchange() const noexcept { return exchange_; }
     [[nodiscard]] std::size_t buffered_inbound_bytes() const noexcept { return inbound_buf_.readable_bytes(); }
-    [[nodiscard]] bool has_handler_owner() const noexcept { return handler_owner_ != nullptr; }
+    [[nodiscard]] bool has_handler() const noexcept { return handler_ != nullptr; }
 
     void start_read_loop(event::EventLoop &loop, Http3ServerConnection &conn) noexcept;
 
@@ -78,7 +74,7 @@ private:
     class HeaderBlockParser;
 
     ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn, const Http3ServerOptions &http_options,
-                       const HttpHandler &handler, std::shared_ptr<const HttpHandler> handler_owner = {}) noexcept;
+                       const HttpHandler &handler) noexcept;
 
     static void on_stream_detached(void *owner, quic::QuicStream &stream) noexcept;
     void maybe_destroy() noexcept;
@@ -132,7 +128,6 @@ private:
     mem::IoBufChain inbound_buf_;
     HttpExchange exchange_;
     const HttpHandler *handler_ = nullptr;
-    std::shared_ptr<const HttpHandler> handler_owner_{};
     std::size_t max_header_field_size_ = 0;
     std::size_t max_header_list_size_ = 0;
     std::uint32_t max_qpack_string_size_ = 0;

@@ -103,7 +103,7 @@ private:
     static void on_connection_close(void *owner, Http3ErrorCode error) noexcept;
     static const Http3QpackDecoder::Ops &decoder_ops() noexcept;
     static common::IoErr on_indexed_field(void *owner, Http3QpackDecoder::TableEntryView entry) noexcept;
-    static common::IoErr on_indexed_name(void *owner, std::string_view name, std::uint64_t name_hash) noexcept;
+    static common::IoErr on_indexed_name(void *owner, Http3QpackDecoder::TableEntryView entry) noexcept;
     static common::IoErr on_name_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
     static common::IoErr on_name_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
     static common::IoErr on_value_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
@@ -115,7 +115,7 @@ private:
                                                                WriteOperationGuard &guard) noexcept;
     [[nodiscard]] common::IoResult<bool> try_write_bytes_all(const std::uint8_t *data, std::size_t len,
                                                              std::size_t &offset, bool end_stream = false) noexcept;
-    [[nodiscard]] common::IoErr try_read_more_input() noexcept;
+    [[nodiscard]] common::IoErr try_read_more_input(std::size_t max_read = 128U << 10U) noexcept;
     [[nodiscard]] bool try_skip_buffered_payload(std::uint64_t &remaining) noexcept;
     [[nodiscard]] common::IoResult<void> parse_header_block_sync(bool trailer, std::uint64_t payload_length) noexcept;
 #if defined(__clang__) || defined(__GNUC__)
@@ -133,9 +133,10 @@ private:
     [[nodiscard]] common::IoErr begin_header_block(bool trailer) noexcept;
     [[nodiscard]] common::IoErr complete_header_block() noexcept;
     [[nodiscard]] common::IoErr commit_field(std::string_view name, std::uint64_t name_hash, std::string_view value,
-                                             bool stable) noexcept;
+                                             bool stable, std::uint8_t field_flags = 0) noexcept;
     [[nodiscard]] common::IoErr commit_regular_header(std::string_view name, std::uint64_t name_hash,
-                                                      std::string_view value, bool stable) noexcept;
+                                                      std::string_view value, bool stable,
+                                                      std::uint8_t field_flags = 0) noexcept;
     [[nodiscard]] common::IoErr handle_status(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr handle_content_length(std::string_view value) noexcept;
     [[nodiscard]] common::IoErr account_field(std::string_view name, std::string_view value) noexcept;
@@ -173,6 +174,7 @@ private:
     common::IoErr terminal_error_ = common::IoErr::None;
     Http3RequestOutcome outcome_ = Http3RequestOutcome::NotSent;
     RecvState recv_state_ = RecvState::FrameHeader;
+    std::uint8_t pending_name_flags_ = 0;
     bool pending_name_stable_ = false;
     bool current_block_trailer_ = false;
     bool current_block_has_status_ = false;

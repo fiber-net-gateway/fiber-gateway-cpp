@@ -50,10 +50,10 @@ struct DecodeRecorder {
         return IoErr::None;
     }
 
-    static IoErr on_indexed_name(void *ctx, std::string_view name, std::uint64_t name_hash) noexcept {
+    static IoErr on_indexed_name(void *ctx, Http3QpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
-        self->pending_name = std::string(name);
-        self->pending_name_hash = name_hash;
+        self->pending_name = std::string(entry.name);
+        self->pending_name_hash = entry.name_hash;
         return IoErr::None;
     }
 
@@ -601,4 +601,90 @@ TEST(Http3QpackEncoderTest, EncodesRootPathAsIndexedField) {
         // "/" -> QPACK static index 1; 0xc0 | 1 = 0xc1.
         EXPECT_EQ(chain_to_bytes(std::move(block)), (std::vector<std::uint8_t>{0x00, 0x00, 0xc1}));
     });
+}
+
+TEST(Http3QpackEncoderTest, BatchesOutputCommitsPerChunkAndOnFinish) {
+    struct CountingSink {
+        std::size_t chunk_size = 256;
+        std::size_t acquire_calls = 0;
+        std::size_t commit_calls = 0;
+        std::vector<std::uint8_t> staging;
+        std::vector<std::uint8_t> committed;
+
+        static IoErr acquire(void *ctx, std::size_t min_bytes, std::uint8_t *&dst, std::size_t &len) noexcept {
+            auto *self = static_cast<CountingSink *>(ctx);
+            self->acquire_calls++;
+            self->staging.resize(std::max(self->chunk_size, min_bytes));
+            dst = self->staging.data();
+            len = self->staging.size();
+            return IoErr::None;
+        }
+
+        static void commit(void *ctx, std::size_t written) noexcept {
+            auto *self = static_cast<CountingSink *>(ctx);
+            self->commit_calls++;
+            self->committed.insert(self->committed.end(), self->staging.begin(),
+                                   self->staging.begin() + static_cast<std::ptrdiff_t>(written));
+        }
+
+        static const Http3QpackEncoder::OutputOps &ops() noexcept {
+            static constexpr Http3QpackEncoder::OutputOps kOps{
+                    .acquire = &CountingSink::acquire,
+                    .commit = &CountingSink::commit,
+            };
+            return kOps;
+        }
+    };
+
+    // Single chunk covering 10 headers: must acquire once and commit once at finish().
+    {
+        CountingSink sink{.chunk_size = 512};
+        Http3QpackEncoder encoder(&sink, CountingSink::ops(), Http3QpackEncoder::Options{.huffman_threshold = 8});
+        ASSERT_EQ(encoder.encode_status(200), IoErr::None);
+        ASSERT_EQ(encoder.encode_field("content-type", fiber::http::http_header_name_hash("content-type"),
+                                       "application/json"),
+                  IoErr::None);
+        ASSERT_EQ(encoder.encode_field("server", fiber::http::http_header_name_hash("server"), "fiber-h3-test"),
+                  IoErr::None);
+        ASSERT_EQ(
+                encoder.encode_field("cache-control", fiber::http::http_header_name_hash("cache-control"), "no-cache"),
+                IoErr::None);
+        ASSERT_EQ(encoder.encode_field("x-custom-one", fiber::http::http_header_name_hash("x-custom-one"),
+                                       "value-number-one"),
+                  IoErr::None);
+        ASSERT_EQ(encoder.encode_field("x-custom-two", fiber::http::http_header_name_hash("x-custom-two"), "short"),
+                  IoErr::None);
+        EXPECT_EQ(sink.acquire_calls, 1U);
+        EXPECT_EQ(sink.commit_calls, 0U);
+        ASSERT_EQ(encoder.finish(), IoErr::None);
+        EXPECT_EQ(sink.acquire_calls, 1U);
+        EXPECT_EQ(sink.commit_calls, 1U);
+
+        DecodeRecorder recorder;
+        decode_all(sink.committed, recorder);
+        ASSERT_EQ(recorder.fields.size(), 6U);
+        EXPECT_EQ(recorder.fields[0], ":status=200");
+        EXPECT_EQ(recorder.fields[1], "content-type=application/json");
+        EXPECT_EQ(recorder.fields[2], "server=fiber-h3-test");
+        EXPECT_EQ(recorder.fields[3], "cache-control=no-cache");
+        EXPECT_EQ(recorder.fields[4], "x-custom-one=value-number-one");
+        EXPECT_EQ(recorder.fields[5], "x-custom-two=short");
+    }
+
+    // Small chunks (4 B) forcing flushes before re-acquire on both raw and Huffman output.
+    {
+        CountingSink sink{.chunk_size = 4};
+        Http3QpackEncoder encoder(&sink, CountingSink::ops(), Http3QpackEncoder::Options{.huffman_threshold = 1});
+        ASSERT_EQ(encoder.encode_field("x-long-header-name", fiber::http::http_header_name_hash("x-long-header-name"),
+                                       "a-long-compressible-header-value"),
+                  IoErr::None);
+        ASSERT_EQ(encoder.finish(), IoErr::None);
+        EXPECT_GT(sink.acquire_calls, 1U);
+        EXPECT_EQ(sink.commit_calls, sink.acquire_calls);
+
+        DecodeRecorder recorder;
+        decode_all(sink.committed, recorder);
+        ASSERT_EQ(recorder.fields.size(), 1U);
+        EXPECT_EQ(recorder.fields[0], "x-long-header-name=a-long-compressible-header-value");
+    }
 }

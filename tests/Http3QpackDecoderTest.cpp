@@ -24,10 +24,11 @@ struct DecodeRecorder {
         return IoErr::None;
     }
 
-    static IoErr on_indexed_name(void *ctx, std::string_view name, std::uint64_t name_hash) noexcept {
+    static IoErr on_indexed_name(void *ctx, Http3QpackDecoder::TableEntryView entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
-        self->pending_name = std::string(name);
-        self->pending_name_hash = name_hash;
+        self->pending_name = std::string(entry.name);
+        self->pending_name_hash = entry.name_hash;
+        self->last_indexed_name_flags = entry.flags;
         return IoErr::None;
     }
 
@@ -99,6 +100,7 @@ struct DecodeRecorder {
     std::vector<std::string> fields;
     std::string pending_name;
     std::uint64_t pending_name_hash = 0;
+    std::uint8_t last_indexed_name_flags = 0;
 };
 
 void append_prefixed_integer(std::vector<std::uint8_t> &out, std::uint8_t prefix_mask, std::uint8_t prefix_bits,
@@ -288,7 +290,7 @@ TEST(Http3QpackDecoderTest, ZeroCopyFastPathAvoidsScratchAndHeapAllocations) {
         static IoErr on_indexed_field(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
-        static IoErr on_indexed_name(void * /*ctx*/, std::string_view /*name*/, std::uint64_t /*name_hash*/) noexcept {
+        static IoErr on_indexed_name(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
 
@@ -388,7 +390,7 @@ TEST(Http3QpackDecoderTest, ChunkBoundaryBeforeStringPayloadStillUsesZeroCopyFas
         static IoErr on_indexed_field(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
-        static IoErr on_indexed_name(void * /*ctx*/, std::string_view /*name*/, std::uint64_t /*name_hash*/) noexcept {
+        static IoErr on_indexed_name(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
         static IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
@@ -457,7 +459,7 @@ TEST(Http3QpackDecoderTest, SplitStringsGrowScratchExponentiallyWithoutChurn) {
         static IoErr on_indexed_field(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
-        static IoErr on_indexed_name(void * /*ctx*/, std::string_view /*name*/, std::uint64_t /*name_hash*/) noexcept {
+        static IoErr on_indexed_name(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
         static IoErr on_name_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept {
@@ -599,7 +601,7 @@ TEST(Http3QpackDecoderTest, ContiguousStringAfterSplitStringDoesNotGrowScratch) 
         static IoErr on_indexed_field(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
-        static IoErr on_indexed_name(void * /*ctx*/, std::string_view /*name*/, std::uint64_t /*name_hash*/) noexcept {
+        static IoErr on_indexed_name(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
         static IoErr on_name_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept {
@@ -680,7 +682,7 @@ TEST(Http3QpackDecoderTest, RetryingDecodeAfterCallbackFailureReturnsInvalid) {
         static IoErr on_indexed_field(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
-        static IoErr on_indexed_name(void * /*ctx*/, std::string_view /*name*/, std::uint64_t /*name_hash*/) noexcept {
+        static IoErr on_indexed_name(void * /*ctx*/, Http3QpackDecoder::TableEntryView /*entry*/) noexcept {
             return IoErr::None;
         }
         static IoErr on_name_raw(void *ctx, const std::uint8_t *data, std::size_t len) noexcept {
@@ -727,4 +729,80 @@ TEST(Http3QpackDecoderTest, RetryingDecodeAfterCallbackFailureReturnsInvalid) {
     const std::uint8_t trailing = 0x00;
     EXPECT_EQ(decoder.decode(&trailing, 1, true), IoErr::Invalid);
     EXPECT_EQ(recorder.calls, 1U);
+}
+
+TEST(Http3QpackDecoderTest, StaticTableCompileTimeIndexAndPrecomputedFlags) {
+    using fiber::http::Http3QpackStaticTable;
+    using fiber::http::Http3QpackTableEntryView;
+
+    for (std::uint32_t i = 0; i < Http3QpackStaticTable::kEntryCount; ++i) {
+        Http3QpackTableEntryView entry;
+        ASSERT_TRUE(Http3QpackStaticTable::get_by_index(i, entry)) << i;
+        EXPECT_EQ(entry.name_hash, fiber::http::http_header_name_hash(entry.name)) << i;
+        EXPECT_TRUE(entry.valid_value()) << i;
+        EXPECT_NE(entry.is_pseudo_header(), entry.valid_regular_name()) << i;
+
+        const auto exact = Http3QpackStaticTable::find(entry.name, entry.name_hash, entry.value);
+        EXPECT_EQ(exact.kind, Http3QpackStaticTable::FindKind::EntryMatch) << i;
+        EXPECT_EQ(exact.index, i) << i;
+        EXPECT_EQ(exact.entry.flags, entry.flags) << i;
+
+        // Non-matching value must return the lowest static index with the same name.
+        std::uint32_t first_for_name = i;
+        for (std::uint32_t j = 0; j < i; ++j) {
+            Http3QpackTableEntryView earlier;
+            ASSERT_TRUE(Http3QpackStaticTable::get_by_index(j, earlier));
+            if (earlier.name == entry.name) {
+                first_for_name = j;
+                break;
+            }
+        }
+        const auto name_only =
+                Http3QpackStaticTable::find(entry.name, entry.name_hash, "__fiber_nonexistent_static_value__");
+        EXPECT_EQ(name_only.kind, Http3QpackStaticTable::FindKind::NameMatch) << i;
+        EXPECT_EQ(name_only.index, first_for_name) << i;
+    }
+
+    // Explicitly verify non-contiguous repeated names (:status @24..28,63..71 and
+    // access-control-allow-headers @33..34,75) plus special content-length flag (@4).
+    const auto status_miss =
+            Http3QpackStaticTable::find(":status", fiber::http::http_header_name_hash(":status"), "418");
+    EXPECT_EQ(status_miss.kind, Http3QpackStaticTable::FindKind::NameMatch);
+    EXPECT_EQ(status_miss.index, 24U);
+    EXPECT_TRUE(status_miss.entry.is_pseudo_header());
+
+    const auto status_500 =
+            Http3QpackStaticTable::find(":status", fiber::http::http_header_name_hash(":status"), "500");
+    EXPECT_EQ(status_500.kind, Http3QpackStaticTable::FindKind::EntryMatch);
+    EXPECT_EQ(status_500.index, 71U);
+
+    const auto acah_star = Http3QpackStaticTable::find(
+            "access-control-allow-headers", fiber::http::http_header_name_hash("access-control-allow-headers"), "*");
+    EXPECT_EQ(acah_star.kind, Http3QpackStaticTable::FindKind::EntryMatch);
+    EXPECT_EQ(acah_star.index, 75U);
+    EXPECT_TRUE(acah_star.entry.is_plain_regular_field());
+
+    const auto acah_miss = Http3QpackStaticTable::find(
+            "access-control-allow-headers", fiber::http::http_header_name_hash("access-control-allow-headers"), "x-a");
+    EXPECT_EQ(acah_miss.kind, Http3QpackStaticTable::FindKind::NameMatch);
+    EXPECT_EQ(acah_miss.index, 33U);
+
+    Http3QpackTableEntryView content_length_entry;
+    ASSERT_TRUE(Http3QpackStaticTable::get_by_index(4, content_length_entry));
+    EXPECT_EQ(content_length_entry.name, "content-length");
+    EXPECT_EQ(content_length_entry.value, "0");
+    EXPECT_TRUE(content_length_entry.valid_regular_name());
+    EXPECT_TRUE(content_length_entry.valid_value());
+    EXPECT_TRUE(content_length_entry.is_content_length());
+    EXPECT_FALSE(content_length_entry.is_plain_regular_name());
+    EXPECT_FALSE(content_length_entry.is_plain_regular_field());
+
+    // Decoder must forward precomputed static flags through on_indexed_name.
+    std::vector<std::uint8_t> bytes{0x00, 0x00, 0x54}; // literal with static name index 4 (content-length)
+    append_raw_string(bytes, "42");
+    DecodeRecorder recorder;
+    decode_all(bytes, recorder);
+    ASSERT_EQ(recorder.fields.size(), 1U);
+    EXPECT_EQ(recorder.fields[0], "content-length=42");
+    EXPECT_NE(recorder.last_indexed_name_flags & Http3QpackTableEntryView::kFlagIsContentLength, 0U);
 }

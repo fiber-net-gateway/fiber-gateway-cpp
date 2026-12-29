@@ -8,6 +8,7 @@
 #include <type_traits>
 #include "Http3ConnectionTestSupport.h"
 #include "http/ClientHttp3Request.h"
+#include "http/Http3FrameWriter.h"
 #include "support/AllocFailure.h"
 
 namespace {
@@ -2194,6 +2195,223 @@ TEST(Http3ClientConnectionTest, ClientWriteRawSmallAndLargeSingleBlockPartialRes
         auto second = co_await large_ex.write_all(reinterpret_cast<const std::uint8_t *>(large_body.data() + *first),
                                                   large_body.size() - *first, true, 1s);
         EXPECT_TRUE(second && *second == 100U);
+
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientReadBodyLargeSingleCallReturnsUpTo64KiB) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.recv_flow.conn_recv_limit = 256ULL * 1024ULL;
+    options.recv_flow.stream_buffer_limit = 256UL * 1024UL;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+    auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3, 256ULL * 1024ULL, 256ULL * 1024ULL);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/large-body",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        constexpr std::size_t kBodyLen = std::size_t{64U} * 1024U;
+        const std::string payload(kBodyLen, 'R');
+        auto resp = headers_frame({
+                {":status", "200"},
+                {"content-type", "application/json"},
+                {"content-length", std::to_string(kBodyLen)},
+        });
+        auto body = data_frame(payload);
+        resp.insert(resp.end(), body.begin(), body.end());
+        feed_stream(h3.quic(), exchange.stream_id(), resp, true);
+
+        auto head = co_await exchange.read_header(1s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (head && *head != nullptr) {
+            EXPECT_EQ((*head)->status_code, 200);
+            EXPECT_EQ((*head)->headers.get("content-type"), "application/json");
+        }
+
+        // Single default read_body(64 KiB) must drain all 64 KiB in one call instead of 4 x 16 KiB chunks.
+        auto chunk = co_await exchange.read_body(kBodyLen, 1s);
+        EXPECT_TRUE(chunk.has_value());
+        if (chunk) {
+            EXPECT_EQ(chunk->readable_bytes(), kBodyLen);
+            EXPECT_TRUE(chunk->complete());
+        }
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientHuffmanHeadersAndSinglePassRequestHeaderValidation) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+    fiber::http::Http3Client::Options client_options;
+    client_options.max_header_field_size = 64;
+    ClientFixture fixture(endpoint.get(), options, client_options);
+    auto &h3 = fixture.connection();
+    auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        fiber::mem::BufPool pool;
+
+        // 1) Single-pass validation rejects forbidden header and non-zero Content-Length with end_stream cleanly.
+        {
+            fiber::http::HttpHeaders bad_headers(pool);
+            EXPECT_NE(bad_headers.add("x-ok", "1"), nullptr);
+            EXPECT_NE(bad_headers.add("connection", "keep-alive"), nullptr);
+            auto ex = h3.open_exchange(pool);
+            auto res = co_await ex.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/bad-header",
+                            .headers = &bad_headers,
+                    },
+                    true, 1s);
+            EXPECT_FALSE(res.has_value());
+            EXPECT_EQ(res.error(), fiber::common::IoErr::Invalid);
+        }
+        {
+            fiber::http::HttpHeaders cl_headers(pool);
+            EXPECT_NE(cl_headers.add("content-length", "5"), nullptr);
+            auto ex = h3.open_exchange(pool);
+            auto res = co_await ex.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Post,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/bad-cl",
+                            .headers = &cl_headers,
+                    },
+                    true, 1s);
+            EXPECT_FALSE(res.has_value());
+            EXPECT_EQ(res.error(), fiber::common::IoErr::Invalid);
+        }
+
+        // 2) Huffman-encoded response headers within max_header_field_size decode cleanly.
+        {
+            auto ex = h3.open_exchange(pool);
+            EXPECT_TRUE(co_await ex.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/huffman-ok",
+                    },
+                    true, 1s));
+
+            fiber::http::Http3QpackEncoderIoBufWriter writer(
+                    fiber::http::Http3QpackEncoder::Options{.huffman_threshold = 1}, 512,
+                    fiber::http::kHttp3FrameHeaderReserve);
+            EXPECT_EQ(writer.encode_status(200), fiber::common::IoErr::None);
+            EXPECT_EQ(writer.encode_field("content-length", fiber::http::http_header_name_hash("content-length"), "0"),
+                      fiber::common::IoErr::None);
+            EXPECT_EQ(writer.encode_field("x-custom-huffman-name",
+                                          fiber::http::http_header_name_hash("x-custom-huffman-name"),
+                                          "huffman-response-value"),
+                      fiber::common::IoErr::None);
+            fiber::mem::IoBufChain frame;
+            EXPECT_TRUE(fiber::http::http3_finish_headers_frame(writer, frame, true).has_value());
+            feed_stream(h3.quic(), ex.stream_id(), chain_to_bytes(std::move(frame)), true);
+
+            auto head = co_await ex.read_header(1s);
+            EXPECT_TRUE(head && *head != nullptr);
+            if (head && *head != nullptr) {
+                EXPECT_EQ((*head)->status_code, 200);
+                EXPECT_EQ((*head)->headers.get("content-length"), "0");
+                EXPECT_EQ((*head)->headers.get("x-custom-huffman-name"), "huffman-response-value");
+                EXPECT_TRUE((*head)->end_stream);
+            }
+        }
+
+        // 3) Huffman-encoded response value exceeding max_header_field_size (64) fails with MessageTooLarge.
+        {
+            auto ex = h3.open_exchange(pool);
+            EXPECT_TRUE(co_await ex.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/huffman-too-large",
+                    },
+                    true, 1s));
+
+            fiber::http::Http3QpackEncoderIoBufWriter writer(
+                    fiber::http::Http3QpackEncoder::Options{.huffman_threshold = 1}, 512,
+                    fiber::http::kHttp3FrameHeaderReserve);
+            EXPECT_EQ(writer.encode_status(200), fiber::common::IoErr::None);
+            const std::string oversized(70, 'a');
+            EXPECT_EQ(writer.encode_field("x-big", fiber::http::http_header_name_hash("x-big"), oversized),
+                      fiber::common::IoErr::None);
+            fiber::mem::IoBufChain frame;
+            EXPECT_TRUE(fiber::http::http3_finish_headers_frame(writer, frame, true).has_value());
+            feed_stream(h3.quic(), ex.stream_id(), chain_to_bytes(std::move(frame)), true);
+
+            auto head = co_await ex.read_header(1s);
+            EXPECT_FALSE(head.has_value());
+            EXPECT_EQ(head.error(), fiber::common::IoErr::MessageTooLarge);
+        }
+
+        // 4) Static indexed content-length: 0 in response trailers must still be rejected.
+        {
+            auto ex = h3.open_exchange(pool);
+            EXPECT_TRUE(co_await ex.send_request_header(
+                    {
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/trailer-cl",
+                    },
+                    true, 1s));
+            auto resp = headers_frame({{":status", "200"}});
+            auto trailer = headers_frame({{"content-length", "0"}});
+            resp.insert(resp.end(), trailer.begin(), trailer.end());
+            feed_stream(h3.quic(), ex.stream_id(), resp, true);
+
+            auto head = co_await ex.read_header(1s);
+            EXPECT_TRUE(head && *head != nullptr);
+            auto body = co_await ex.read_body(1024, 1s);
+            EXPECT_FALSE(body.has_value());
+            EXPECT_EQ(body.error(), fiber::common::IoErr::Invalid);
+        }
 
         done.set_value();
     });
