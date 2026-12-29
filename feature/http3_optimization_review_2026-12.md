@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4、P2 3.5 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4、P2 3.5、P2 4.1 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -52,7 +52,7 @@
 | **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；~~丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s~~**[已修复，`33c45959`]**；~~服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险~~**[已修复，`1a0a0c24`]** |
 | **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；~~DATA 帧头每块独立堆分配 + 两次 `stream_.write`~~**[已落地，`746cd40d`]** |
 | **P2** | CPU 深度优化 | ~~`ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB~~**[已落地，`b76df3ab`]** |
-| **P2** | 内存瘦身 | `Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化（省 1–1.5 KiB/连接）；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
+| **P2** | 内存瘦身 | ~~`Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化 + 双端连接壳层与解码器瘦身~~**[已落地，`a05d00e8` / `debe0a55` / `93cdb340`]**；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
 
 ---
 
@@ -499,7 +499,15 @@ Http3Endpoint (options_, tls_param_, handler_)
 
 ## 四、内存占用与结构体布局瘦身
 
-### 4.1 单连接常驻内存瘦身（每连接可省 ~1.4–1.8 KiB）
+### 4.1 单连接常驻内存瘦身（每连接可省 ~1.4–1.8 KiB） —— **[已落地，commit `a05d00e8` / `debe0a55` / `93cdb340`]**
+- **修复与验证**：
+  - **事件化与控制流内联（`a05d00e8`、`debe0a55`）**：对端单向流改由 `QuicStream::set_read_callback` 驱动，彻底消除最多 `3×512 B` 常驻 `run_peer_uni_stream` 协程帧；`Http3ControlStreams` 内联 `local_control_stream_` 与首条 `PeerUniStream`，将 3 个单向流解码器提升为每连接唯一实例并将 `Http3ControlStreamDecoder` 子解析器 `union` 化。
+  - **Codec 与控制流解码器瘦身（`93cdb340`）**：移除 `Http3VarintParser` / `Http3FrameHeaderParser` / `Http3PayloadSkipParser` 死 `error_` 成员与死状态；`Http3FrameVarintParser` / `Http3QpackPrefixIntParser` 及两个 QPACK 控制流解码器改为仅存 2 B `io_error_`；`Http3SettingsParser` 用细化 `State` 错误态替代 16 B `error_` 并消除 7 B padding（88 B → 64 B）；`Http3ControlStreamDecoder` 拆包错误码与状态字节（128 B → 96 B）。实测 `Http3VarintParser`/`Http3PayloadSkipParser`/`Http3QpackPrefixIntParser` 32 B → 16 B、`Http3FrameHeaderParser` 72 B → 40 B、`Http3FrameVarintParser` 40 B → 24 B、`Http3Qpack{Encoder,Decoder}StreamDecoder` 56 B → 24 B、`PeerUniStream` 464 B → 448 B。
+  - **`Http3ControlStreams` 与双端连接壳层瘦身（`93cdb340`）**：
+    - `Http3ControlStreams` 去 `QuicLocalStreamGate &` 依赖（`start()` 优先直调 `try_attach_local_stream`，仅 `Busy` 慢路径进入 `[[gnu::noinline]]` 单等待者 `StartWaiter`，由 `on_local_stream_change()` 唤醒、`stop()` 取消），`ops_` 改为 `const Ops &`（-16 B），`local_settings_` 压缩为有效字段（-24 B，`local_settings()` 按值返回），总计 1,192 B → **1,040 B**（-152 B）；
+    - `Http3ServerConnection` 移除 56 B `local_stream_gate_`、16 B `handler_owner_`（`handler_` 改为非空引用）、8 B 冗余 `live_server_requests_`（复用 `server_request_group_.count()`）并重排尾部字段消除 7 B padding，实测 7,504 B → **7,264 B**（-240 B，含对端 2 条 QPACK 流堆内存合计 -272 B）；
+    - `Http3ClientConnection` 由 `Http3Client` 构造期钳制 `local_settings` QPACK 字段为 0 以保留 `const Http3Settings &local_settings()`，移除 4 个重复配置副本（-32 B），保持 `identity_error_` 位于 `quic_` 之前并重排小字段消除 24 B padding，无缓存存储回调时在 `connect()` 成功后释放 `name_storage_` 堆缓冲，实测 7,456 B → **7,248 B**（-208 B）。
+  - **测试与验证**：在 `Http3CodecTest`、`Http3ControlStreamDecoderTest`、`Http3QpackControlStreamDecoderTest`、`Http3ControlStreamsTest`、`Http3ServerConnectionTest`、`Http3ClientConnectionTest` 补充全套 `static_assert(sizeof(...))` 布局锁定与 `StartWaitsForPeerUnidirectionalCreditAndCancelsOnStop` 回归用例；全量 `ctest` 3442/3442 通过、`build-asan` HTTP/3 290/290 通过、`build-qlog` 编译通过、`./run_tidy.sh -j 4` 23 TU 0 finding。
 
 当前单条空闲服务端 HTTP/3 连接实际常驻内存由以下部分组成：
 - `Http3ServerConnection` 本体：**6,440 B**（其中 `QuicConnection` 5,976 B + H3 层 464 B）
