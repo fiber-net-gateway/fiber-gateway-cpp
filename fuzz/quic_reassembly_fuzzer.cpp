@@ -332,7 +332,10 @@ void run_stream(const Config &config, FuzzInput &in) {
                 case 2:
                     if ((kind & 0x04) != 0) {
                         const std::uint64_t final_reset = in.u16();
-                        const bool must_fail = received_end > final_reset || (has_final && final_reset != final_size);
+                        // RFC 9000 4.5: the final size can neither move nor be
+                        // exceeded, and flow control bounds it as well.
+                        const bool must_fail = received_end > final_reset ||
+                                               (has_final ? final_reset != final_size : final_reset > max_stream_data);
                         auto reset = Access::reset(queue, final_reset);
                         if (must_fail) {
                             FIBER_FUZZ_CHECK(!reset.has_value());
