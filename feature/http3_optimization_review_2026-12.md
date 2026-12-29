@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-28（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.2 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.3 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -50,7 +50,7 @@
 | **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；~~服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头~~**[已修复，`6935eece`]** |
 | **P0** | 超时 / 异常安全 | ~~`ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时~~**[已修复，`7c8fbf4c`]**；~~`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配~~**[已修复，`d26ab9ba`]**；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；~~丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s~~**[已修复，`33c45959`]**；~~服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险~~**[已修复，`1a0a0c24`]** |
-| **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧；DATA 帧头每块独立堆分配 + 两次 `stream_.write` |
+| **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；DATA 帧头每块独立堆分配 + 两次 `stream_.write`（其中 `write()` 栈编码帧头已随 §3.3 落地） |
 | **P2** | CPU 深度优化 | `ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB |
 | **P2** | 内存瘦身 | `Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化（省 1–1.5 KiB/连接）；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
 
@@ -411,12 +411,19 @@ Http3Endpoint (options_, tls_param_, handler_)
 
 ---
 
-### 3.3 多层嵌套协程帧分配与缺少 `try_read`/`try_write` 同步快路径
+### 3.3 多层嵌套协程帧分配与缺少 `try_read`/`try_write` 同步快路径 —— **[已落地，commit `de9be09f`]**
 - **类别**：CPU / 堆分配热路径
 - **位置**：
-  - `src/http/ClientHttp3Exchange.cpp:58-149`
-  - `src/http/ServerHttp3Request.cpp:976-984, 1020-1155, 1473-1630`
-  - `src/http/ClientHttp3Request.cpp:290-330, 845-930`
+  - `include/fiber/http/ClientHttp3Exchange.h`、`src/http/ClientHttp3Exchange.cpp`
+  - `src/http/Http3FrameWriter.h`、`src/http/Http3FrameWriter.cpp`
+  - `src/http/ServerHttp3Request.h`、`src/http/ServerHttp3Request.cpp`
+  - `src/http/ClientHttp3Request.h`、`src/http/ClientHttp3Request.cpp`
+- **修复与验证**：
+  - **`ClientHttp3Exchange` 零包装转发与 `send_request_header` 压平**：7 个读/写方法（含下沉到 `ClientHttp3Request` 的 `write_all(buf, len)`）均改为非协程直接转发（仅空指针冷路径走 `make_error_task`），常规路径 0 包装帧；`send_request_header()` 移除 `ensure_request_opened()` 并先走 `local_stream_gate().try_attach()` 快路径与内联 `try_write_chain_all()` + `WritableAwaiter`，配合栈上 `prepare_request_header()` 与 RAII `WriteOperationGuard`，将 5 层嵌套压平为单层 296 B 协程帧且严格保持懒求值语义。
+  - **消除双端中间 I/O 子协程与 `write()` 栈编码 DATA 帧头**：移除双端 `read_more_input()`、`write_data_frame_header()` 及客户端 `write_frame()` 协程，统一改用 `try_read_more_input()`、`try_write_chain_all()`、`try_write_bytes_all()` + 直接 `ReadableAwaiter`/`WritableAwaiter`；新增 `http3_encode_data_frame_header()` 让双端 `write()` 直接在栈缓冲编码 2–9 B DATA 帧头并走 `stream_.try_write(hdr, len, false)`（零 `IoBuf`/`IoBufChain` 分配）；双端 `write_all(buf, len)` 与 `*_data_frame_active_` 续写分支均改为单层协程；双端 `send_header`/`write_trailer` 将 152 B `Http3QpackEncoderIoBufWriter` 抽入同步栈辅助函数。
+  - **未知/GREASE 帧同步短路与头解析快慢路径分离**：全部 5 处 `skip_frame_payload` 先走 `try_skip_buffered_payload()`（0 字节及单包已缓冲未知帧 0 协程分配）；双端 `parse_header_block` 与服务端 `parse_request_header` 拆分为栈上同步快路径 + `[[gnu::noinline]]` 冷路径协程，避免 `HeaderBlockParser` 内联膨胀调用方帧（同时保留半截损坏头 + 提前 FIN 的精确错误码优先级）。
+  - **Release (`-O3 -DNDEBUG`) 协程帧实测对比**：`ServerHttp3Request::run_read_loop` 从 **720 B → 80 B**（-88.9%）；`ServerHttp3Request::read_body` 从 **672 B → 392 B**（-41.7%）；`ServerHttp3Request::send_header` 从 **312 B → 288 B**；`ClientHttp3Request::read_body` 从 **424 B → 368 B**；`ClientHttp3Exchange` 7 个读/写入口热路径从 **192 B → 0 B**；`ClientHttp3Exchange::send_request_header` 5 层嵌套 → **单层 296 B**。
+  - 已在 `tests/Http3ServerConnectionTest.cpp` 与 `tests/Http3ClientConnectionTest.cpp` 新增 8 项回归用例（常规 HTTP/3 全套 280/280 通过，ASan 139/139 通过，`build-qlog` 编译通过，`./run_tidy.sh -j 4` 0 finding）。
 - **问题分析**：
   1. **`ClientHttp3Exchange` 6 个接口均为 192 B 纯转发协程**：
      `write_all` / `write` / `write_trailer` / `read_header` / `read_body` 仅仅检查 `req == nullptr` 后 `co_return co_await req->...`，导致单次客户端 `write()` 叠出 **5 层堆上协程帧**（`Exchange::write` 192 B → `Request::write` → `write_data_frame_header` → `write_frame` → `QuicStream::write`）；单次 `read_body()` 叠出 **4 层堆上协程帧**（192 B + 424 B + `read_more_input` + `QuicStream::read`）。
