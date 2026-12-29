@@ -2473,10 +2473,12 @@ TEST(Http3ServerConnectionTest, ServerRequestValidatesAuthorityAsteriskAndNginxV
         {
             SCOPED_TRACE("invalid :authority characters and port");
             for (const std::string_view bad_auth: {"bad host", "example.com:99999", "a..b"}) {
+                // Named on purpose: the header list only holds views and the encoder reads them below.
+                const std::string authority(bad_auth);
                 HeaderList headers{
                         {":method", "GET"},
                         {":scheme", "https"},
-                        {":authority", std::string(bad_auth)},
+                        {":authority", authority},
                         {":path", "/"},
                 };
                 Http3RequestRunResult result = run_http3_request_headers(headers, false);
