@@ -123,7 +123,7 @@ private:
                                                              bool end_stream) noexcept;
     [[nodiscard]] common::IoResult<bool> try_write_chain_all(mem::IoBufChain &frame) noexcept;
     [[nodiscard]] common::IoResult<bool> try_write_bytes_all(const std::uint8_t *data, std::size_t len,
-                                                             std::size_t &offset) noexcept;
+                                                             std::size_t &offset, bool end_stream = false) noexcept;
 
     // Set when the read loop starts; Http3ServerConnection joins
     // server_request_group_ before destroying itself.

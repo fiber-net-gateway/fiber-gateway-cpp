@@ -3678,3 +3678,235 @@ TEST(Http3ServerConnectionTest, ServerWriteDataFrameHeaderPartialFlowControlAndR
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, ServerWriteChainHeadroomPartialFlowControlAndResume) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        struct Outcome {
+            bool header_ok = false;
+            std::size_t first_written = 0;
+            std::size_t remaining_after_first = 0;
+            bool complete_after_first = false;
+            std::size_t second_written = 0;
+            bool ok = false;
+        };
+        auto first_done = std::make_shared<std::atomic<bool>>(false);
+        auto promise = std::make_shared<std::promise<Outcome>>();
+        auto future = promise->get_future();
+
+        ServerRequestContext ctx;
+        ctx.handler = [first_done, promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            Outcome out{};
+            constexpr std::size_t kBodyLen = 100;
+            auto hdr = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .headers = nullptr,
+                    .body = fiber::http::HttpBodySpec::ContentLength(kBodyLen),
+                    .end_stream = false,
+            });
+            out.header_ok = hdr.has_value();
+            if (!hdr) {
+                promise->set_value(out);
+                co_return;
+            }
+
+            fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(128);
+            if (!buf) {
+                promise->set_value(out);
+                co_return;
+            }
+            std::memset(buf.writable_data(), 'h', 16);
+            std::memset(buf.writable_data() + 16, 'b', kBodyLen);
+            buf.commit(16 + kBodyLen);
+            buf.consume(16);
+
+            fiber::mem::IoBufChain chunk;
+            if (!chunk.append(std::move(buf))) {
+                promise->set_value(out);
+                co_return;
+            }
+            chunk.mark_complete();
+
+            // Credit leaves 23 bytes after the 5-byte HEADERS frame: 3-byte DATA header + 20 body bytes.
+            auto first = co_await exchange.write(chunk, 2s);
+            if (!first) {
+                promise->set_value(out);
+                co_return;
+            }
+            out.first_written = *first;
+            out.remaining_after_first = chunk.readable_bytes();
+            out.complete_after_first = chunk.complete();
+            first_done->store(true, std::memory_order_release);
+
+            auto second = co_await exchange.write_all(std::move(chunk), 2s);
+            if (second) {
+                out.second_written = *second;
+                out.ok = true;
+            }
+            promise->set_value(out);
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        // 5-byte HEADERS + 3-byte DATA header + 20-byte partial body = 28 bytes.
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3, 28, 1024);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto req = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/headroom-partial"},
+            });
+            feed_stream(quic, 0, req, true, 0);
+
+            for (int i = 0; i < 100 && !first_done->load(std::memory_order_acquire); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_TRUE(quic.recv_max_stream_data_frame({.id = 0, .limit = 512}).has_value());
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        const auto out = future.get();
+        EXPECT_TRUE(out.header_ok);
+        EXPECT_TRUE(out.ok);
+        EXPECT_EQ(out.first_written, 20U);
+        EXPECT_EQ(out.remaining_after_first, 80U);
+        EXPECT_TRUE(out.complete_after_first);
+        EXPECT_EQ(out.second_written, 80U);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerWriteRawSmallCoalesceAndLargePartialResume) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        struct Outcome {
+            bool small_ok = false;
+            std::size_t small_written = 0;
+            bool large_ok = false;
+            std::size_t large_first = 0;
+            std::size_t large_second = 0;
+        };
+        auto large_first_done = std::make_shared<std::atomic<bool>>(false);
+        auto small_promise = std::make_shared<std::promise<std::pair<bool, std::size_t>>>();
+        auto small_future = small_promise->get_future();
+        auto large_promise = std::make_shared<std::promise<Outcome>>();
+        auto large_future = large_promise->get_future();
+
+        ServerRequestContext ctx;
+        ctx.handler = [large_first_done, small_promise,
+                       large_promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            if (exchange.uri().path == "/small") {
+                auto hdr = co_await exchange.send_header({
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 200,
+                        .headers = nullptr,
+                        .body = fiber::http::HttpBodySpec::ContentLength(11),
+                        .end_stream = false,
+                });
+                if (!hdr) {
+                    small_promise->set_value({false, 0});
+                    co_return;
+                }
+                const std::string body = "hello-world";
+                auto written = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(body.data()),
+                                                           body.size(), true, 2s);
+                small_promise->set_value({written.has_value(), written.value_or(0)});
+                co_return;
+            }
+
+            Outcome out{};
+            constexpr std::size_t kLargeLen = 700;
+            auto hdr = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .headers = nullptr,
+                    .body = fiber::http::HttpBodySpec::ContentLength(kLargeLen),
+                    .end_stream = false,
+            });
+            if (!hdr) {
+                large_promise->set_value(out);
+                co_return;
+            }
+
+            const std::string body(kLargeLen, 'L');
+            // 5-byte HEADERS + 3-byte DATA header + 600 bytes body = 608 bytes initial credit.
+            auto first =
+                    co_await exchange.write(reinterpret_cast<const std::uint8_t *>(body.data()), body.size(), true, 2s);
+            if (!first) {
+                large_promise->set_value(out);
+                co_return;
+            }
+            out.large_first = *first;
+            large_first_done->store(true, std::memory_order_release);
+
+            auto second = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(body.data() + *first),
+                                                      body.size() - *first, true, 2s);
+            if (second) {
+                out.large_second = *second;
+                out.large_ok = true;
+            }
+            large_promise->set_value(out);
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3, 608, 1024);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto req1 = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/small"},
+            });
+            auto req2 = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/large"},
+            });
+            feed_stream(quic, 0, req1, true, 0);
+            feed_stream(quic, 4, req2, true, 0);
+
+            for (int i = 0; i < 100 && !large_first_done->load(std::memory_order_acquire); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_TRUE(quic.recv_max_stream_data_frame({.id = 4, .limit = 2048}).has_value());
+        });
+
+        ASSERT_EQ(small_future.wait_for(5s), std::future_status::ready);
+        const auto [small_ok, small_written] = small_future.get();
+        EXPECT_TRUE(small_ok);
+        EXPECT_EQ(small_written, 11U);
+
+        ASSERT_EQ(large_future.wait_for(5s), std::future_status::ready);
+        const auto out = large_future.get();
+        EXPECT_TRUE(out.large_ok);
+        EXPECT_EQ(out.large_first, 600U);
+        EXPECT_EQ(out.large_second, 100U);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}

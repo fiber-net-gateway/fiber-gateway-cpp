@@ -468,6 +468,22 @@ void IoBufChain::commit_tailroom(std::size_t bytes) noexcept {
     readable_bytes_ += bytes;
 }
 
+std::uint8_t *IoBufChain::try_prepend_headroom(std::size_t bytes) noexcept {
+    if (bytes == 0) {
+        return nullptr;
+    }
+    drop_empty_front();
+    if (head_ == nullptr) {
+        return nullptr;
+    }
+    std::uint8_t *dst = head_->buf.prepend_headroom(bytes);
+    if (dst == nullptr) {
+        return nullptr;
+    }
+    readable_bytes_ += bytes;
+    return dst;
+}
+
 void IoBufChain::mark_complete() noexcept { complete_ = true; }
 
 void IoBufChain::clear_complete() noexcept { complete_ = false; }

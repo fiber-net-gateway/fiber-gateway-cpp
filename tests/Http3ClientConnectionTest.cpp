@@ -2027,3 +2027,179 @@ TEST(Http3ClientConnectionTest, ClientResponseSlowPathSplitHeadersAndZeroAndBuff
         EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
     });
 }
+
+TEST(Http3ClientConnectionTest, ClientWriteChainHeadroomPartialFlowControlAndRollbackOnError) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+    auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3, 1024, 1024);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Post,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/headroom-upload",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, false, 1s));
+
+        const std::size_t avail = exchange.stream()->write_available();
+        EXPECT_GT(avail, 40U);
+        // Send a padding DATA frame to shrink write_available() to exactly 23 bytes
+        // (3-byte DATA header + 20 payload bytes for the next 100-byte frame).
+        const std::size_t pad_len = avail - 23U - 3U;
+        const std::string pad(pad_len, 'p');
+        auto padded =
+                co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(pad.data()), pad.size(), false, 1s);
+        EXPECT_TRUE(padded && *padded == pad_len);
+        EXPECT_EQ(exchange.stream()->write_available(), 23U);
+
+        constexpr std::size_t kBodyLen = 100;
+        fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(128);
+        EXPECT_TRUE(buf);
+        std::memset(buf.writable_data(), 'h', 16);
+        std::memset(buf.writable_data() + 16, 'c', kBodyLen);
+        buf.commit(16 + kBodyLen);
+        buf.consume(16);
+
+        fiber::mem::IoBufChain chunk;
+        EXPECT_TRUE(chunk.append(std::move(buf)));
+        chunk.mark_complete();
+
+        auto first = co_await exchange.write(chunk, 1s);
+        EXPECT_TRUE(first && *first == 20U);
+        EXPECT_EQ(chunk.readable_bytes(), 80U);
+        EXPECT_TRUE(chunk.complete());
+
+        EXPECT_TRUE(h3.quic().recv_max_stream_data_frame({.id = exchange.stream_id(), .limit = 4096}).has_value());
+        auto second = co_await exchange.write_all(std::move(chunk), 1s);
+        EXPECT_TRUE(second && *second == 80U);
+
+        // Verify headroom fast path rolls back chunk cleanly if stream_.try_write(chunk) fails with NoMem.
+        auto exchange2 = h3.open_exchange(pool);
+        EXPECT_TRUE(co_await exchange2.send_request_header(req, false, 1s));
+        const std::size_t avail2 = exchange2.stream()->write_available();
+        EXPECT_GT(avail2, 40U);
+        const std::size_t pad_len2 = avail2 - 23U - 3U;
+        const std::string pad2(pad_len2, 'r');
+        auto padded2 = co_await exchange2.write_all(reinterpret_cast<const std::uint8_t *>(pad2.data()), pad2.size(),
+                                                    false, 1s);
+        EXPECT_TRUE(padded2 && *padded2 == pad_len2);
+        EXPECT_EQ(exchange2.stream()->write_available(), 23U);
+
+        fiber::mem::IoBuf buf2 = fiber::mem::IoBuf::allocate(128);
+        EXPECT_TRUE(buf2);
+        std::memset(buf2.writable_data(), 'x', 16);
+        std::memset(buf2.writable_data() + 16, 'm', 100);
+        buf2.commit(116);
+        buf2.consume(16);
+
+        fiber::mem::IoBufChain chunk2;
+        EXPECT_TRUE(chunk2.append(std::move(buf2)));
+        chunk2.mark_complete();
+
+        if constexpr (fiber::test::kAllocFailureAvailable) {
+            fiber::event::EventLoop::current().io_buf_node_pool().clear();
+            fiber::common::IoResult<std::size_t> failed;
+            {
+                fiber::test::ScopedNothrowAllocFailure fail_split_node(0);
+                failed = co_await exchange2.write(chunk2, 1s);
+            }
+            EXPECT_FALSE(failed.has_value());
+            EXPECT_EQ(failed.error(), fiber::common::IoErr::NoMem);
+            EXPECT_EQ(chunk2.readable_bytes(), 100U);
+            EXPECT_TRUE(chunk2.complete());
+            auto bytes = chain_to_bytes(std::move(chunk2));
+            EXPECT_EQ(std::string(bytes.begin(), bytes.end()), std::string(100, 'm'));
+        }
+
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientWriteRawSmallAndLargeSingleBlockPartialResume) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+    auto start = start_h3_on_loop(group.at(0), h3.quic(), options, h3, 1024, 1024);
+    ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        fiber::mem::BufPool pool;
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Post,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/raw-fast-paths",
+        };
+
+        auto small_ex = h3.open_exchange(pool);
+        EXPECT_TRUE(co_await small_ex.send_request_header(req, false, 1s));
+        const std::string small_body = "small-payload";
+        fiber::common::IoResult<std::size_t> small_written;
+        {
+            // Coalesces directly into the HEADERS frame's tail IoBuf: zero nothrow allocations.
+            fiber::test::ScopedNothrowAllocFailure no_nothrow_alloc(0);
+            small_written = co_await small_ex.write_all(reinterpret_cast<const std::uint8_t *>(small_body.data()),
+                                                        small_body.size(), true, 1s);
+        }
+        EXPECT_TRUE(small_written && *small_written == small_body.size());
+
+        auto large_ex = h3.open_exchange(pool);
+        EXPECT_TRUE(co_await large_ex.send_request_header(req, false, 1s));
+        const std::size_t avail = large_ex.stream()->write_available();
+        EXPECT_GT(avail, 700U);
+        // Shrink window so a 700-byte write() accepts exactly 600 payload bytes + 3-byte DATA header.
+        const std::size_t pad_len = avail - 603U - 3U;
+        const std::string pad(pad_len, 'q');
+        auto padded =
+                co_await large_ex.write_all(reinterpret_cast<const std::uint8_t *>(pad.data()), pad.size(), false, 1s);
+        EXPECT_TRUE(padded && *padded == pad_len);
+        EXPECT_EQ(large_ex.stream()->write_available(), 603U);
+
+        const std::string large_body(700, 'B');
+        auto first = co_await large_ex.write(reinterpret_cast<const std::uint8_t *>(large_body.data()),
+                                             large_body.size(), true, 1s);
+        EXPECT_TRUE(first && *first == 600U);
+
+        EXPECT_TRUE(h3.quic().recv_max_stream_data_frame({.id = large_ex.stream_id(), .limit = 4096}).has_value());
+        auto second = co_await large_ex.write_all(reinterpret_cast<const std::uint8_t *>(large_body.data() + *first),
+                                                  large_body.size() - *first, true, 1s);
+        EXPECT_TRUE(second && *second == 100U);
+
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}

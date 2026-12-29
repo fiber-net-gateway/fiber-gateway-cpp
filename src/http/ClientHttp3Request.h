@@ -114,7 +114,7 @@ private:
     [[nodiscard]] common::IoResult<void> prepare_trailer_frame(const HttpHeaders &headers, mem::IoBufChain &frame,
                                                                WriteOperationGuard &guard) noexcept;
     [[nodiscard]] common::IoResult<bool> try_write_bytes_all(const std::uint8_t *data, std::size_t len,
-                                                             std::size_t &offset) noexcept;
+                                                             std::size_t &offset, bool end_stream = false) noexcept;
     [[nodiscard]] common::IoErr try_read_more_input() noexcept;
     [[nodiscard]] bool try_skip_buffered_payload(std::uint64_t &remaining) noexcept;
     [[nodiscard]] common::IoResult<void> parse_header_block_sync(bool trailer, std::uint64_t payload_length) noexcept;

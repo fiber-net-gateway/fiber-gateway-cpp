@@ -208,4 +208,77 @@ TEST(IoBufTest, UncommitShrinksReadableTailRestoringWritable) {
     EXPECT_EQ(readable_view(buf), "hello!!!");
 }
 
+TEST(IoBufTest, PrependHeadroomReusesViewHeadroomWhenUnique) {
+    IoBuf buf = IoBuf::allocate(32);
+    ASSERT_TRUE(buf);
+    std::memcpy(buf.writable_data(), "012345payload", 13);
+    buf.commit(13);
+    buf.consume(6);
+
+    EXPECT_EQ(buf.headroom(), 6U);
+    EXPECT_EQ(buf.storage_headroom(), 6U);
+    EXPECT_EQ(buf.writable(), 19U);
+
+    std::uint8_t *dst = buf.prepend_headroom(4);
+    ASSERT_NE(dst, nullptr);
+    constexpr std::string_view kHdr = "HDR:";
+    std::memcpy(dst, kHdr.data(), kHdr.size());
+
+    EXPECT_EQ(readable_view(buf), "HDR:payload");
+    EXPECT_EQ(buf.headroom(), 2U);
+    EXPECT_EQ(buf.storage_headroom(), 2U);
+    EXPECT_EQ(buf.writable(), 19U);
+}
+
+TEST(IoBufTest, PrependHeadroomExpandsSliceStorageHeadroomWhenUnique) {
+    IoBuf slice;
+    {
+        IoBuf backing = IoBuf::allocate(32);
+        ASSERT_TRUE(backing);
+        std::memcpy(backing.writable_data(), "0123456789body", 14);
+        backing.commit(14);
+        slice = backing.retain_slice(10, 4);
+        ASSERT_TRUE(slice);
+        EXPECT_FALSE(slice.unique());
+        EXPECT_EQ(slice.prepend_headroom(2), nullptr);
+    }
+
+    ASSERT_TRUE(slice.unique());
+    EXPECT_EQ(slice.headroom(), 0U);
+    EXPECT_EQ(slice.storage_headroom(), 10U);
+    EXPECT_EQ(slice.writable(), 0U);
+
+    std::uint8_t *dst = slice.prepend_headroom(9);
+    ASSERT_NE(dst, nullptr);
+    constexpr std::string_view kPrefix = "123456789";
+    std::memcpy(dst, kPrefix.data(), kPrefix.size());
+
+    EXPECT_EQ(readable_view(slice), "123456789body");
+    EXPECT_EQ(slice.headroom(), 0U);
+    EXPECT_EQ(slice.storage_headroom(), 1U);
+    EXPECT_EQ(slice.writable(), 0U);
+    EXPECT_EQ(slice.prepend_headroom(2), nullptr);
+    EXPECT_EQ(readable_view(slice), "123456789body");
+}
+
+TEST(IoBufTest, PrependHeadroomRejectsSharedOrInsufficientStorage) {
+    IoBuf empty;
+    EXPECT_EQ(empty.prepend_headroom(1), nullptr);
+    EXPECT_EQ(empty.storage_headroom(), 0U);
+
+    IoBuf buf = IoBuf::allocate(16);
+    ASSERT_TRUE(buf);
+    std::memcpy(buf.writable_data(), "abcd", 4);
+    buf.commit(4);
+    buf.consume(2);
+
+    EXPECT_EQ(buf.prepend_headroom(3), nullptr);
+    EXPECT_EQ(readable_view(buf), "cd");
+
+    IoBuf copy(buf);
+    EXPECT_EQ(buf.prepend_headroom(2), nullptr);
+    EXPECT_EQ(readable_view(buf), "cd");
+    EXPECT_EQ(readable_view(copy), "cd");
+}
+
 } // namespace
