@@ -41,27 +41,30 @@ struct QuicPath {
     net::SocketAddress local{};
     QuicConnectionId remote_connection_id{};
     std::uint64_t remote_connection_id_sequence = 0;
-    QuicPathState state = QuicPathState::Idle;
     QuicTime expires{0};
-    std::uint32_t tries = 0;
-    QuicPathTag tag = QuicPathTag::Probe;
-    std::size_t mtu = kQuicCongestionMinInitialSize;
-    std::size_t mtud = 0;
-    std::size_t max_mtu = 0;
     std::uint64_t sent = 0;
     std::uint64_t received = 0;
-    QuicEcnState ecn_state = QuicEcnState::Testing;
+    std::uint64_t seqnum = 0;
+    static_assert(kQuicPathRetries == 3);
+    std::uint64_t mtu_packet_numbers[kQuicPathRetries]{
+            UINT64_MAX,
+            UINT64_MAX,
+            UINT64_MAX,
+    };
+    QuicOutputFrameList pending_frames{};
     std::uint32_t ecn_validation_sent = 0;
     std::uint32_t ecn_validation_acked = 0;
     std::uint32_t ecn_validation_lost = 0;
-    std::uint8_t challenge[2][8]{};
-    std::uint64_t seqnum = 0;
-    std::uint64_t mtu_packet_numbers[kQuicPathRetries]{};
-    QuicOutputFrameList pending_frames{};
+    std::uint16_t mtu = static_cast<std::uint16_t>(kQuicCongestionMinInitialSize);
+    std::uint16_t mtud = 0;
+    std::uint16_t max_mtu = 0;
+    std::uint8_t challenge[8]{};
+    QuicPathState state = QuicPathState::Idle;
+    QuicPathTag tag = QuicPathTag::Probe;
+    QuicEcnState ecn_state = QuicEcnState::Testing;
+    std::uint8_t tries = 0;
     bool allocated = false;
     bool validated = false;
-    bool mtu_unvalidated = false;
-    bool used = false;
 };
 
 } // namespace fiber::quic

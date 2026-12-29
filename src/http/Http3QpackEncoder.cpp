@@ -270,6 +270,7 @@ common::IoErr Http3QpackEncoder::finish() noexcept {
     if (err != common::IoErr::None) {
         return err;
     }
+    flush_output();
     finished_ = true;
     return common::IoErr::None;
 }
@@ -278,11 +279,8 @@ common::IoErr Http3QpackEncoder::ensure_prefix() noexcept {
     if (prefix_written_) {
         return common::IoErr::None;
     }
-    common::IoErr err = append_byte(0x00U);
-    if (err != common::IoErr::None) {
-        return err;
-    }
-    err = append_byte(0x00U);
+    static constexpr std::array<std::uint8_t, 2> kPrefix{0x00U, 0x00U};
+    common::IoErr err = append_bytes(kPrefix.data(), kPrefix.size());
     if (err != common::IoErr::None) {
         return err;
     }
@@ -363,7 +361,7 @@ common::IoErr Http3QpackEncoder::append_prefixed_string(std::string_view value, 
         }
         output_dst_ += written;
         output_len_ -= written;
-        output_ops_.commit(output_ctx_, written);
+        output_pending_ += written;
         return common::IoErr::None;
     }
 
@@ -382,7 +380,7 @@ common::IoErr Http3QpackEncoder::append_prefixed_string(std::string_view value, 
         consumed += result.consumed;
         output_dst_ += result.written;
         output_len_ -= result.written;
-        output_ops_.commit(output_ctx_, result.written);
+        output_pending_ += result.written;
         if (result.code == HpackHuffmanCode::Ok) {
             return consumed == value.size() ? common::IoErr::None : common::IoErr::Invalid;
         }
@@ -394,14 +392,20 @@ common::IoErr Http3QpackEncoder::append_prefixed_string(std::string_view value, 
 
 common::IoErr Http3QpackEncoder::append_integer(std::uint8_t first_byte_mask, std::uint8_t prefix_bits,
                                                 std::uint64_t value) noexcept {
-    std::array<std::uint8_t, kIntegerScratchCap> scratch{};
     const std::uint64_t prefix_max = (1ULL << prefix_bits) - 1ULL;
-    std::size_t used = 0;
     if (value < prefix_max) {
-        scratch[used++] = static_cast<std::uint8_t>(first_byte_mask | value);
-        return append_bytes(scratch.data(), used);
+        const auto byte = static_cast<std::uint8_t>(first_byte_mask | value);
+        if (output_len_ != 0) {
+            *output_dst_++ = byte;
+            --output_len_;
+            ++output_pending_;
+            return common::IoErr::None;
+        }
+        return append_byte(byte);
     }
 
+    std::array<std::uint8_t, kIntegerScratchCap> scratch{};
+    std::size_t used = 0;
     scratch[used++] = static_cast<std::uint8_t>(first_byte_mask | prefix_max);
     value -= prefix_max;
     while (value >= 128U) {
@@ -425,6 +429,13 @@ common::IoErr Http3QpackEncoder::append_bytes(const std::uint8_t *data, std::siz
     if (data == nullptr) {
         return common::IoErr::Invalid;
     }
+    if (output_len_ >= len) {
+        std::memcpy(output_dst_, data, len);
+        output_dst_ += len;
+        output_len_ -= len;
+        output_pending_ += len;
+        return common::IoErr::None;
+    }
 
     std::size_t offset = 0;
     while (offset < len) {
@@ -436,7 +447,7 @@ common::IoErr Http3QpackEncoder::append_bytes(const std::uint8_t *data, std::siz
         std::memcpy(output_dst_, data + offset, writable);
         output_dst_ += writable;
         output_len_ -= writable;
-        output_ops_.commit(output_ctx_, writable);
+        output_pending_ += writable;
         offset += writable;
     }
     return common::IoErr::None;
@@ -448,6 +459,7 @@ common::IoErr Http3QpackEncoder::ensure_output(std::size_t min_bytes) noexcept {
     if (min_bytes == 0 || output_len_ >= min_bytes) {
         return common::IoErr::None;
     }
+    flush_output();
     output_dst_ = nullptr;
     output_len_ = 0;
     common::IoErr err = output_ops_.acquire(output_ctx_, min_bytes, output_dst_, output_len_);
@@ -455,6 +467,13 @@ common::IoErr Http3QpackEncoder::ensure_output(std::size_t min_bytes) noexcept {
         return err;
     }
     return (output_dst_ != nullptr && output_len_ > 0) ? common::IoErr::None : common::IoErr::Invalid;
+}
+
+void Http3QpackEncoder::flush_output() noexcept {
+    if (output_pending_ != 0) {
+        output_ops_.commit(output_ctx_, output_pending_);
+        output_pending_ = 0;
+    }
 }
 
 bool Http3QpackEncoder::should_huffman_encode(std::string_view value) const noexcept {

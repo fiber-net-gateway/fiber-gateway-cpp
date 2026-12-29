@@ -145,8 +145,23 @@ TEST(HttpHostTest, RejectsInvalidHosts) {
         std::string_view normalized = "stale";
         std::uint16_t port = 1234;
         EXPECT_EQ(http_normalize_host(input, normalized, &pool, &port), IoErr::Invalid) << "input=" << input;
+        EXPECT_FALSE(fiber::http::http_validate_host(input)) << "input=" << input;
         EXPECT_TRUE(normalized.empty()) << "input=" << input;
         EXPECT_EQ(port, 0) << "input=" << input;
+    }
+}
+
+TEST(HttpHostTest, ValidateHostAcceptsValidHostsWithoutAllocation) {
+    constexpr std::string_view kValid[] = {
+            "example.com",        "Api.Example.COM:8443",
+            "example.com.",       "Example.COM.:443",
+            "example.com:",       "example.com:65535",
+            "[::1]:8080",         "[2001:DB8::1]:443",
+            "[::ffff:127.0.0.1]", "a_b~c!$&'()*+,;=%20.example:80",
+    };
+
+    for (std::string_view input: kValid) {
+        EXPECT_TRUE(fiber::http::http_validate_host(input)) << "input=" << input;
     }
 }
 

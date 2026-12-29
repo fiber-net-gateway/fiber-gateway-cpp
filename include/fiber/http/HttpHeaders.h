@@ -52,7 +52,9 @@ public:
     HeaderField *set(std::string_view name, std::string_view value) noexcept;
     HeaderField *set(std::string_view name, std::string_view value, const char *lowcase_name, uint64_t hash) noexcept;
     // add_view/set_view keep external pointers; caller guarantees lifetime.
-    // For correct lowcase-key lookups, prefer add_view with lowcase_name or pass lowercase name.
+    // The two-argument overloads keep the name view as-is but derive a lowercase name
+    // (pool-allocated only when the name contains uppercase ASCII). Overloads taking
+    // lowcase_name require it to be the lowercase form of name.
     HeaderField *add_view(std::string_view name, std::string_view value) noexcept;
     HeaderField *add_view(std::string_view name, std::string_view value, const char *lowcase_name,
                           uint64_t hash) noexcept;
@@ -204,6 +206,8 @@ private:
     bool unlink_field(HeaderField *field) noexcept;
     void unlink_field(HeaderField *field, HeaderField *prev_bucket) noexcept;
     const char *copy_to_pool(std::string_view data) noexcept;
+    // Returns name.data() when name has no ASCII uppercase, otherwise a pool-owned lowercase copy.
+    const char *view_lowcase_name(std::string_view name) noexcept;
     HeaderField *prepare_owned_field(std::string_view name, std::string_view value, const char *lowcase_name,
                                      uint64_t hash, bool hash_ready) noexcept;
     HeaderField *prepare_view_field(std::string_view name, std::string_view value, const char *lowcase_name,

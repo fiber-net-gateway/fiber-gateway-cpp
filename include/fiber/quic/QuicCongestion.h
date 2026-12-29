@@ -23,6 +23,9 @@ struct QuicRttState {
     QuicTime min_rtt{QuicTime::max()};
     QuicTime rttvar{static_cast<std::int64_t>(kQuicCongestionInitialRttMs / 2)};
     QuicTime first_rtt{QuicTime::max()};
+    // Sub-millisecond microsecond remainders [0, 999] for EWMA updates without truncation stalls.
+    std::uint16_t avg_rtt_rem_us = 0;
+    std::uint16_t rttvar_rem_us = 0;
 };
 
 struct QuicCongestionState {
@@ -36,7 +39,15 @@ struct QuicCongestionState {
     QuicTime recovery_start{-1};
     QuicTime idle_start{0};
     QuicTime k{0};
+    // Fractional byte accumulator for w_est in units of 2^-32 bytes.
+    std::uint32_t w_est_frac = 0;
     bool idle = false;
+};
+
+struct QuicCubicAckCache {
+    std::size_t mtu = 0;
+    std::size_t w_cubic = 0;
+    bool valid = false;
 };
 
 struct QuicAckSample {
@@ -76,8 +87,8 @@ void quic_congestion_on_packet_sent(QuicCongestionState &cg, std::size_t packet_
 void quic_congestion_on_packet_discarded(QuicCongestionState &cg, std::uint64_t packet_number, std::size_t packet_len,
                                          std::uint64_t reset_packet_number) noexcept;
 [[nodiscard]] bool quic_congestion_on_ack(QuicCongestionState &cg, const QuicAckSample &sample,
-                                          std::uint64_t reset_packet_number, QuicTime now,
-                                          QuicTime oldest_sent_time) noexcept;
+                                          std::uint64_t reset_packet_number, QuicTime now, QuicTime oldest_sent_time,
+                                          QuicCubicAckCache *cubic_cache = nullptr) noexcept;
 [[nodiscard]] bool quic_congestion_on_loss(QuicCongestionState &cg, const QuicLossSample &sample,
                                            std::uint64_t reset_packet_number, QuicTime now,
                                            std::size_t path_mtu) noexcept;

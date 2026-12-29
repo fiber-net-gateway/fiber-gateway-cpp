@@ -41,11 +41,10 @@ public:
                                    const QuicConnectionId &remote_connection_id, QuicPathTag tag) noexcept;
     void free(QuicPath &path) noexcept;
     [[nodiscard]] bool set_active(QuicPath &path) noexcept;
-    // Rebind every path currently pointing at `from_sequence` to `to`. Updates
-    // the active-path cached `options_.remote_connection_id` when applicable.
-    // Used when retiring a peer-issued CID that is still bound to a path
-    // (RFC 9000 §5.1.2 / nginx ngx_quic_retire_client_id) — caller has already
-    // checked that some unused CID is available.
+    // Rebind every path currently pointing at `from_sequence` to `to`. Used
+    // when retiring a peer-issued CID that is still bound to a path (RFC 9000
+    // §5.1.2 / nginx ngx_quic_retire_client_id) — caller has already checked
+    // that some unused CID is available.
     [[nodiscard]] std::size_t rebind_paths_to_cid(std::uint64_t from_sequence,
                                                   const QuicRemoteConnectionIdSlot &to) noexcept;
     // Find any path bound to `sequence` via its remote_connection_id_sequence.
@@ -98,6 +97,7 @@ private:
     std::array<QuicPath, kQuicMaxPaths> paths_{};
     QuicPath *active_ = nullptr;
     std::uint64_t next_seqnum_ = 0;
+    QuicTime armed_expires_{0};
     event::EventLoop::TimerEntry validation_timer_entry_{};
 };
 

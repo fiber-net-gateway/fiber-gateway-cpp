@@ -11,7 +11,6 @@
 #include <string_view>
 
 #include "../common/NonCopyable.h"
-#include "../common/NonMovable.h"
 #include "TlsVersion.h"
 #include "handshake/TlsCipherSuites.h"
 
@@ -26,12 +25,51 @@ inline constexpr std::size_t kTlsMaxSniLen = 255;
 // entire storage object into one 64-byte cache line (saving ~452 B per
 // steady-state TlsConnection and QuicTlsSession). Longer names spill into a
 // single exact-sized heap allocation.
-class TlsMetadataStorage final : public common::NonCopyable, public common::NonMovable {
+class TlsMetadataStorage final : public common::NonCopyable {
 public:
     static constexpr std::size_t kInlineCap = 56;
     static constexpr std::size_t kMaxAlpnLen = 255;
 
     TlsMetadataStorage() noexcept : inline_buf_{} {}
+
+    TlsMetadataStorage(TlsMetadataStorage &&other) noexcept :
+        inline_buf_{}, alpn_len_(other.alpn_len_), sni_len_(other.sni_len_), on_heap_(other.on_heap_) {
+        if (on_heap_) {
+            heap_buf_ = other.heap_buf_;
+            other.heap_buf_ = nullptr;
+            other.on_heap_ = false;
+        } else {
+            const std::size_t total = static_cast<std::size_t>(alpn_len_) + sni_len_;
+            if (total > 0) {
+                std::memcpy(inline_buf_.data(), other.inline_buf_.data(), total);
+            }
+        }
+        other.alpn_len_ = 0;
+        other.sni_len_ = 0;
+    }
+
+    TlsMetadataStorage &operator=(TlsMetadataStorage &&other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        release_heap();
+        alpn_len_ = other.alpn_len_;
+        sni_len_ = other.sni_len_;
+        on_heap_ = other.on_heap_;
+        if (on_heap_) {
+            heap_buf_ = other.heap_buf_;
+            other.heap_buf_ = nullptr;
+            other.on_heap_ = false;
+        } else {
+            const std::size_t total = static_cast<std::size_t>(alpn_len_) + sni_len_;
+            if (total > 0) {
+                std::memcpy(inline_buf_.data(), other.inline_buf_.data(), total);
+            }
+        }
+        other.alpn_len_ = 0;
+        other.sni_len_ = 0;
+        return *this;
+    }
 
     ~TlsMetadataStorage() noexcept { release_heap(); }
 

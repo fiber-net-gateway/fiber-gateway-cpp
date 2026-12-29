@@ -17,17 +17,17 @@
 
 namespace {
 
-struct CallbackState {};
-
-void destroy_test_stream(void * /*owner*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
+struct CallbackState {
+    fiber::quic::QuicStream stream;
+};
 
 fiber::quic::QuicConnection::Options server_options(CallbackState &state) noexcept {
     fiber::quic::QuicConnection::Options options{};
     options.role = fiber::quic::QuicConnectionRole::Server;
     options.owner = &state;
-    options.ops.create_stream = [](void *owner, std::uint64_t /*stream_id*/) noexcept {
-        return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                             fiber::quic::QuicStream(owner, destroy_test_stream));
+    options.ops.create_peer_stream = [](void *owner, std::uint64_t /*stream_id*/,
+                                        fiber::quic::QuicConnection & /*conn*/) noexcept {
+        return fiber::quic::QuicPeerStreamResult::accept(static_cast<CallbackState *>(owner)->stream);
     };
     // Keep idle timeout out of the way; teardown is always explicit here.
     options.transport.max_idle_timeout = std::chrono::seconds(60);
@@ -70,14 +70,14 @@ ReadResult to_read_result(fiber::common::IoResult<std::size_t> result) {
 }
 
 fiber::async::DetachedTask write_one(fiber::quic::QuicStream *stream, std::promise<WriteResult> *done) {
-    auto result = co_await stream->write(iobuf_of("!"));
+    auto result = co_await fiber::test::quic_stream_write(*stream, iobuf_of("!"));
     done->set_value(to_write_result(result));
     fiber::event::EventLoop::current().stop();
 }
 
 fiber::async::DetachedTask read_one(fiber::quic::QuicStream *stream, std::promise<ReadResult> *done) {
     fiber::mem::IoBufChain out;
-    auto result = co_await stream->read(64, out);
+    auto result = co_await fiber::test::quic_stream_read(*stream, 64, out);
     done->set_value(to_read_result(result));
     fiber::event::EventLoop::current().stop();
 }
@@ -97,20 +97,24 @@ struct LateIoErrors {
     fiber::common::IoErr read_err = fiber::common::IoErr::None;
 };
 
-// Factory pair counting destroys, for asserting exactly when the destroy
-// callback runs relative to stream retirement.
-struct DestroyCount {
-    std::uint32_t destroyed = 0;
+// Owner tracking on_detached, for asserting when QUIC detaches a retired
+// stream while the caller still owns the stream storage across a parked read.
+struct DetachCount {
+    std::uint32_t detached = 0;
+    fiber::quic::QuicStream stream;
+
+    DetachCount() noexcept : stream(this, &DetachCount::on_detached) {}
+
+    static void on_detached(void *owner, fiber::quic::QuicStream &stream) noexcept {
+        EXPECT_FALSE(stream.attached_to_connection());
+        EXPECT_EQ(stream.dispatch_depth(), 0U);
+        ++static_cast<DetachCount *>(owner)->detached;
+    }
 };
 
-void destroy_counting_stream(void *owner, fiber::quic::QuicStream &stream) noexcept {
-    ++static_cast<DestroyCount *>(owner)->destroyed;
-    delete &stream;
-}
-
-fiber::quic::QuicStream::Lease create_counting_stream(void *owner, std::uint64_t /*stream_id*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(owner, destroy_counting_stream));
+fiber::quic::QuicPeerStreamResult create_counting_stream(void *owner, std::uint64_t /*stream_id*/,
+                                                         fiber::quic::QuicConnection & /*conn*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(static_cast<DetachCount *>(owner)->stream);
 }
 
 // Reads a stream to completion (the interop client's drain_response loop)
@@ -125,7 +129,7 @@ struct ParkedReadOutcome {
 fiber::async::DetachedTask parked_reader(fiber::quic::QuicStream *stream, ParkedReadOutcome *outcome) {
     fiber::mem::IoBufChain out;
     for (;;) {
-        const auto result = co_await stream->read(64, out);
+        const auto result = co_await fiber::test::quic_stream_read(*stream, 64, out);
         if (!result || out.complete()) {
             break;
         }
@@ -147,36 +151,35 @@ TEST(QuicStreamTeardownIoError, LateIoAfterLocalTeardownReportsCanceled) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         conn.close(fiber::quic::QuicErrorCode::NoError);
         conn.mark_closed();
         ASSERT_EQ(conn.state(), fiber::quic::QuicConnectionState::Closed);
 
-        auto written = lease->try_write(iobuf_of("x"));
+        auto written = state.stream.try_write(iobuf_of("x"));
         ASSERT_FALSE(written.has_value());
         EXPECT_EQ(written.error(), fiber::common::IoErr::Canceled);
 
         const char raw = 'x';
-        auto raw_written = lease->try_write(&raw, 1);
+        auto raw_written = state.stream.try_write(&raw, 1);
         ASSERT_FALSE(raw_written.has_value());
         EXPECT_EQ(raw_written.error(), fiber::common::IoErr::Canceled);
 
         fiber::mem::IoBufChain chain;
-        auto chain_written = lease->try_write(chain);
+        auto chain_written = state.stream.try_write(chain);
         ASSERT_FALSE(chain_written.has_value());
         EXPECT_EQ(chain_written.error(), fiber::common::IoErr::Canceled);
 
         fiber::mem::IoBufChain out;
-        auto read = lease->try_read(64, out);
+        auto read = state.stream.try_read(64, out);
         ASSERT_FALSE(read.has_value());
         EXPECT_EQ(read.error(), fiber::common::IoErr::Canceled);
 
-        auto stopped = lease->stop_read(0);
+        auto stopped = state.stream.stop_read(0);
         ASSERT_FALSE(stopped.has_value());
         EXPECT_EQ(stopped.error(), fiber::common::IoErr::Canceled);
 
-        auto reset = lease->reset(0);
+        auto reset = state.stream.reset(0);
         ASSERT_FALSE(reset.has_value());
         EXPECT_EQ(reset.error(), fiber::common::IoErr::Canceled);
     });
@@ -192,14 +195,12 @@ TEST(QuicStreamTeardownIoError, ParkedWriterWakesCanceledAfterLocalClose) {
         fiber::quic::QuicConnection conn(endpoint.get(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
         // No flow-control grants: the write parks on the zero window.
 
         std::promise<WriteResult> done;
         auto future = done.get_future();
         group.start();
-        fiber::async::spawn(group.at(0),
-                            [stream = std::move(lease), &done]() { return write_one(stream.get(), &done); });
+        fiber::async::spawn(group.at(0), [&state, &done]() { return write_one(&state.stream, &done); });
         fiber::async::spawn(group.at(0), [&conn]() { return close_after_delay(&conn, std::chrono::milliseconds(20)); });
 
         ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -220,13 +221,11 @@ TEST(QuicStreamTeardownIoError, ParkedReaderWakesCanceledAfterLocalClose) {
         fiber::quic::QuicConnection conn(endpoint.get(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         std::promise<ReadResult> done;
         auto future = done.get_future();
         group.start();
-        fiber::async::spawn(group.at(0),
-                            [stream = std::move(lease), &done]() { return read_one(stream.get(), &done); });
+        fiber::async::spawn(group.at(0), [&state, &done]() { return read_one(&state.stream, &done); });
         fiber::async::spawn(group.at(0), [&conn]() { return close_after_delay(&conn, std::chrono::milliseconds(20)); });
 
         ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -237,29 +236,16 @@ TEST(QuicStreamTeardownIoError, ParkedReaderWakesCanceledAfterLocalClose) {
     });
 }
 
-// Retirement must not free a stream whose reader is only POSTED, not yet
-// resumed. Distilled from the interop-client crash against nginx
-// (multiplexing over hq-interop): after the response DATA was drained the
-// parked reader waits for more; the server then puts the ACK of the request
-// and the response's FIN into one datagram. Processing that datagram acks the
-// send side (emptying the send queue), then the FIN finishes the recv side
-// and posts the parked reader's resumption — deferred via post_local — and
-// try_release_stream retires the stream inside the same recv_stream_frame
-// callback, before the reader runs again. A caller that parks on read without
-// holding a QuicStream::Lease lets the table's lease be the last reference:
-// the destroy callback then deletes the stream with the recv queue's
-// read_waiter_ still registered (FIBER_ASSERT in ~QuicStreamRecvQueue; a
-// use-after-free on resume without asserts). The lease pin below is the
-// contract every in-tree caller follows. The request's data extents are
-// collapsed to a fin-only write here; queue-level acking of data extents is
-// covered by QuicStreamSendQueueTest.
+// Retirement detaches the stream from the connection and fires on_detached once
+// recv_stream_frame's DispatchGuard exits, while the owner keeps the stream
+// storage alive until the posted reader resumption finishes draining the fin.
 TEST(QuicStreamTeardownIoError, AckedFinDatagramRetiresStreamWhileReaderParked) {
     ::fiber::test::run_in_quic_loop_task([&](fiber::event::EventLoop &loop) -> fiber::async::Task<void> {
-        DestroyCount count{};
+        DetachCount count{};
         fiber::quic::QuicConnection::Options options{};
         options.role = fiber::quic::QuicConnectionRole::Server;
         options.owner = &count;
-        options.ops.create_stream = create_counting_stream;
+        options.ops.create_peer_stream = create_counting_stream;
         options.transport.max_idle_timeout = std::chrono::seconds(60);
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
 
@@ -271,18 +257,15 @@ TEST(QuicStreamTeardownIoError, AckedFinDatagramRetiresStreamWhileReaderParked) 
         if (!stream.has_value()) {
             co_return;
         }
-        // The lease pin under test: without it the table's lease is the last
-        // reference and the destroy callback fires inside recv_stream_frame.
-        fiber::quic::QuicStream::Lease pin = (*stream)->lease();
 
         // Local fin queued and on the wire: the send ticket is dropped when
         // the pending STREAM frame leaves for a datagram.
-        EXPECT_TRUE((*stream)->try_write(fiber::mem::IoBuf{}, true).has_value());
+        EXPECT_TRUE(count.stream.try_write(fiber::mem::IoBuf{}, true).has_value());
         conn.drop_stream_send_ticket(0);
 
         // Park the reader (the interop client's drain_response read loop).
         ParkedReadOutcome outcome{};
-        fiber::async::spawn(loop, [&]() { return parked_reader(pin.get(), &outcome); });
+        fiber::async::spawn(loop, [&]() { return parked_reader(&count.stream, &outcome); });
         co_await fiber::async::sleep(std::chrono::milliseconds(1));
         EXPECT_FALSE(outcome.finished);
 
@@ -304,23 +287,20 @@ TEST(QuicStreamTeardownIoError, AckedFinDatagramRetiresStreamWhileReaderParked) 
         fin.fin = true;
         EXPECT_TRUE(conn.recv_stream_frame(fin, fiber::mem::IoBuf{}).has_value());
 
-        // Retired inside recv_stream_frame, with the reader's resumption still
-        // posted: the pin is all that kept the storage alive.
+        // Retired inside recv_stream_frame and on_detached ran once its
+        // DispatchGuard exited, while count.stream stays alive for the posted
+        // reader resumption.
         EXPECT_EQ(conn.find_stream(0), nullptr);
         EXPECT_EQ(conn.active_stream_count(), 0U);
-        EXPECT_EQ(count.destroyed, 0U);
-        EXPECT_EQ(pin->ref_count(), 1U);
+        EXPECT_EQ(count.detached, 1U);
+        EXPECT_TRUE(count.stream.detached());
 
         // The posted resumption now runs and completes the read.
         co_await fiber::async::sleep(std::chrono::milliseconds(1));
         EXPECT_TRUE(outcome.finished);
         EXPECT_EQ(outcome.bytes, 3U);
         EXPECT_TRUE(outcome.complete);
-        EXPECT_EQ(count.destroyed, 0U);
-
-        // Releasing the pin is what finally destroys the stream.
-        pin.reset();
-        EXPECT_EQ(count.destroyed, 1U);
+        EXPECT_EQ(count.detached, 1U);
         co_return;
     });
 }
@@ -336,16 +316,15 @@ TEST(QuicStreamTeardownIoError, LateCoroutineReadAfterTeardownReportsCanceled) {
         fiber::quic::QuicConnection conn(endpoint.get(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         std::promise<ReadResult> done;
         auto future = done.get_future();
         group.start();
-        fiber::async::spawn(group.at(0), [&, stream = std::move(lease)]() -> fiber::async::DetachedTask {
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
             conn.close(fiber::quic::QuicErrorCode::NoError);
             conn.mark_closed();
             fiber::mem::IoBufChain out;
-            auto result = co_await stream->read(64, out);
+            auto result = co_await fiber::test::quic_stream_read(state.stream, 64, out);
             done.set_value(to_read_result(result));
             fiber::event::EventLoop::current().stop();
         });
@@ -361,7 +340,7 @@ TEST(QuicStreamTeardownIoError, LateCoroutineReadAfterTeardownReportsCanceled) {
 // The queue-initialization guard keeps reporting Invalid for a stream that was
 // never attached to a connection.
 TEST(QuicStreamTeardownIoError, UninitializedStreamIoStillInvalid) {
-    fiber::quic::QuicStream stream(nullptr, destroy_test_stream);
+    fiber::quic::QuicStream stream;
 
     auto written = stream.try_write(iobuf_of("x"));
     ASSERT_FALSE(written.has_value());
@@ -439,35 +418,34 @@ TEST(QuicStreamTeardownIoError, PeerCloseTeardownReportsConnReset) {
         fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         conn.begin_draining(fiber::quic::QuicErrorCode::InternalError);
         ASSERT_EQ(conn.state(), fiber::quic::QuicConnectionState::Draining);
 
-        auto written = lease->try_write(iobuf_of("x"));
+        auto written = state.stream.try_write(iobuf_of("x"));
         ASSERT_FALSE(written.has_value());
         EXPECT_EQ(written.error(), fiber::common::IoErr::ConnReset);
 
         fiber::mem::IoBufChain out;
-        auto read = lease->try_read(64, out);
+        auto read = state.stream.try_read(64, out);
         ASSERT_FALSE(read.has_value());
         EXPECT_EQ(read.error(), fiber::common::IoErr::ConnReset);
 
-        auto stopped = lease->stop_read(0);
+        auto stopped = state.stream.stop_read(0);
         ASSERT_FALSE(stopped.has_value());
         EXPECT_EQ(stopped.error(), fiber::common::IoErr::ConnReset);
 
-        auto reset = lease->reset(0);
+        auto reset = state.stream.reset(0);
         ASSERT_FALSE(reset.has_value());
         EXPECT_EQ(reset.error(), fiber::common::IoErr::ConnReset);
 
         // Same label after the full teardown detaches the stream.
         conn.mark_closed();
         ASSERT_EQ(conn.state(), fiber::quic::QuicConnectionState::Closed);
-        written = lease->try_write(iobuf_of("x"));
+        written = state.stream.try_write(iobuf_of("x"));
         ASSERT_FALSE(written.has_value());
         EXPECT_EQ(written.error(), fiber::common::IoErr::ConnReset);
-        read = lease->try_read(64, out);
+        read = state.stream.try_read(64, out);
         ASSERT_FALSE(read.has_value());
         EXPECT_EQ(read.error(), fiber::common::IoErr::ConnReset);
     });
@@ -483,13 +461,11 @@ TEST(QuicStreamTeardownIoError, ParkedWriterWakesConnResetOnPeerClose) {
         fiber::quic::QuicConnection conn(endpoint.get(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         std::promise<WriteResult> done;
         auto future = done.get_future();
         group.start();
-        fiber::async::spawn(group.at(0),
-                            [stream = std::move(lease), &done]() { return write_one(stream.get(), &done); });
+        fiber::async::spawn(group.at(0), [&state, &done]() { return write_one(&state.stream, &done); });
         fiber::async::spawn(group.at(0), [&conn]() { return drain_after_delay(&conn, std::chrono::milliseconds(20)); });
 
         ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -511,13 +487,11 @@ TEST(QuicStreamTeardownIoError, ParkedReaderWakesConnResetOnPeerClose) {
         fiber::quic::QuicConnection conn(endpoint.get(), server_options(state));
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream::Lease lease{*stream};
 
         std::promise<ReadResult> done;
         auto future = done.get_future();
         group.start();
-        fiber::async::spawn(group.at(0),
-                            [stream = std::move(lease), &done]() { return read_one(stream.get(), &done); });
+        fiber::async::spawn(group.at(0), [&state, &done]() { return read_one(&state.stream, &done); });
         fiber::async::spawn(group.at(0), [&conn]() { return drain_after_delay(&conn, std::chrono::milliseconds(20)); });
 
         ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -540,9 +514,6 @@ TEST(QuicStreamTeardownIoError, IdleTimeoutTeardownReportsTimedOut) {
         fiber::quic::QuicConnection conn(endpoint.get(), options);
         auto stream = conn.get_or_create_peer_stream(0);
         ASSERT_TRUE(stream.has_value());
-        fiber::quic::QuicStream *raw = *stream;
-        fiber::quic::QuicStream::Lease writer_lease{raw};
-        fiber::quic::QuicStream::Lease late_lease{raw};
 
         std::promise<WriteResult> writer_done;
         auto writer_future = writer_done.get_future();
@@ -551,19 +522,18 @@ TEST(QuicStreamTeardownIoError, IdleTimeoutTeardownReportsTimedOut) {
         group.start();
         // Inline writer without the loop-stopping write_one(): the late-IO
         // orchestrator below owns stopping the loop once both results are in.
-        fiber::async::spawn(group.at(0),
-                            [stream = std::move(writer_lease), &writer_done]() -> fiber::async::DetachedTask {
-                                auto result = co_await stream->write(iobuf_of("!"));
-                                writer_done.set_value(to_write_result(result));
-                            });
-        fiber::async::spawn(group.at(0), [&, stream = std::move(late_lease)]() -> fiber::async::DetachedTask {
+        fiber::async::spawn(group.at(0), [&state, &writer_done]() -> fiber::async::DetachedTask {
+            auto result = co_await fiber::test::quic_stream_write(state.stream, iobuf_of("!"));
+            writer_done.set_value(to_write_result(result));
+        });
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
             conn.arm_idle_timer();
             co_await fiber::async::sleep(std::chrono::milliseconds(50));
             LateIoErrors errors{};
-            auto written = stream->try_write(iobuf_of("x"));
+            auto written = state.stream.try_write(iobuf_of("x"));
             errors.write_err = written.has_value() ? fiber::common::IoErr::None : written.error();
             fiber::mem::IoBufChain out;
-            auto read = stream->try_read(64, out);
+            auto read = state.stream.try_read(64, out);
             errors.read_err = read.has_value() ? fiber::common::IoErr::None : read.error();
             late_done.set_value(errors);
             fiber::event::EventLoop::current().stop();

@@ -857,8 +857,7 @@ fiber::common::IoErr TlsStreamFd::handshake_step(Engine &engine, fiber::event::I
         if constexpr (kServer) {
             early_data = engine.take_early_data();
         }
-        install_connection(kServer ? tls::TlsConnectionRole::Server : tls::TlsConnectionRole::Client, std::move(state),
-                           std::move(early_data));
+        install_connection(std::move(state), std::move(early_data));
     }
 }
 
@@ -925,9 +924,8 @@ fiber::common::IoErr TlsStreamFd::feed_handshake_records(Engine &engine) noexcep
     return fiber::common::IoErr::None;
 }
 
-void TlsStreamFd::install_connection(tls::TlsConnectionRole role, tls::TlsConnectedState &&state,
-                                     mem::IoBufChain &&early_data) noexcept {
-    conn_.emplace(role, std::move(state));
+void TlsStreamFd::install_connection(tls::TlsConnectedState &&state, mem::IoBufChain &&early_data) noexcept {
+    conn_.emplace(std::move(state));
     if (!early_data.empty()) {
         conn_->prepend_plaintext(std::move(early_data));
     }

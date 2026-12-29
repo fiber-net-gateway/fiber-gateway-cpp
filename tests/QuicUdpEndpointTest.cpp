@@ -27,6 +27,7 @@
 #include <fiber/net/IpAddress.h>
 #include <fiber/net/SocketAddress.h>
 #include <fiber/net/UdpSocket.h>
+#include <fiber/quic/QuicClientConnect.h>
 #include <fiber/quic/QuicToken.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include "http/Http3ControlStreamEncoder.h"
@@ -41,13 +42,61 @@
 namespace fiber::quic {
 
 struct QuicUdpEndpointTestAccess {
-    static common::IoResult<void> attach(QuicUdpEndpoint &endpoint, QuicConnection::Lease lease) noexcept {
-        return endpoint.attach_client_connection(std::move(lease));
+    static common::IoResult<void> attach(QuicUdpEndpoint &endpoint, QuicConnection &connection) noexcept {
+        return endpoint.attach_client_connection(connection);
     }
     static void socket_error(QuicUdpEndpoint &endpoint, event::IoEvent event) noexcept {
         endpoint.handle_socket_ready(event, common::IoErr::ConnReset);
     }
-    static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_->fd(); }
+    static int socket_fd(const QuicUdpEndpoint &endpoint) noexcept { return endpoint.socket_.fd(); }
+    static common::IoResult<QuicBuildSendResult> build_send_datagram(QuicUdpEndpoint &endpoint,
+                                                                     QuicConnection &connection,
+                                                                     QuicSendDatagram &datagram,
+                                                                     QuicSendBuildState &build_state) noexcept {
+        return endpoint.build_send_datagram(connection, datagram, build_state);
+    }
+    static common::IoResult<void> create_stateless_reset_token(const QuicUdpEndpoint &endpoint,
+                                                               const QuicConnectionId &cid,
+                                                               std::uint8_t out[kStatelessResetTokenLength]) noexcept {
+        return endpoint.create_stateless_reset_token(cid, out);
+    }
+    static std::size_t dcid_bucket_count(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.dcid_bucket_count_;
+    }
+    static std::size_t reset_token_bucket_count(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.reset_token_bucket_count_;
+    }
+    static common::IoResult<void> register_connection_id(QuicUdpEndpoint &endpoint, QuicConnection &connection,
+                                                         QuicConnectionIdIndex &index,
+                                                         const QuicConnectionId &cid) noexcept {
+        return endpoint.register_connection_id(connection, index, cid);
+    }
+    static void unregister_connection_id(QuicUdpEndpoint &endpoint, QuicConnectionIdIndex &index) noexcept {
+        endpoint.unregister_connection_id(index);
+    }
+    static void register_stateless_reset_token(QuicUdpEndpoint &endpoint, QuicConnection &connection,
+                                               QuicRemoteConnectionIdSlot &slot) noexcept {
+        endpoint.register_stateless_reset_token(connection, slot);
+    }
+    static void unregister_stateless_reset_token(QuicUdpEndpoint &endpoint, QuicRemoteConnectionIdSlot &slot) noexcept {
+        endpoint.unregister_stateless_reset_token(slot);
+    }
+    static bool handle_peer_stateless_reset(QuicUdpEndpoint &endpoint, const std::uint8_t *packet_data,
+                                            std::size_t packet_len) noexcept {
+        return endpoint.handle_peer_stateless_reset(packet_data, packet_len);
+    }
+    static bool has_stateless_rate(const QuicUdpEndpoint &endpoint) noexcept {
+        return endpoint.stateless_rate_ != nullptr;
+    }
+    static bool allow_stateless_reset(QuicUdpEndpoint &endpoint, const net::SocketAddress &peer,
+                                      std::chrono::steady_clock::time_point now) noexcept {
+        return endpoint.allow_stateless_response(QuicUdpEndpoint::QuicStatelessResponseKind::StatelessReset, peer, now);
+    }
+    static common::IoResult<QuicUdpReceiveResult> process_datagram(QuicUdpEndpoint &endpoint, std::uint8_t *data,
+                                                                   net::UdpPacketRecvResult recv,
+                                                                   std::chrono::steady_clock::time_point now) noexcept {
+        return endpoint.process_datagram(data, recv, now);
+    }
 };
 
 } // namespace fiber::quic
@@ -254,23 +303,22 @@ fiber::net::SocketAddress loopback(std::uint16_t port) { return {fiber::net::IpA
 
 void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease make_test_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_test_stream));
+fiber::quic::QuicPeerStreamResult make_test_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                   fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_test_stream));
 }
 
 void destroy_heap_connection(void * /*unused*/, fiber::quic::QuicConnection &connection) noexcept {
     delete &connection;
 }
 
-fiber::quic::QuicConnection::Lease
-create_heap_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
-                       const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_heap_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
+                                                    const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned_options = options;
-    owned_options.destroy_owner = nullptr;
-    owned_options.on_destroy = destroy_heap_connection;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow)
-                                                             fiber::quic::QuicConnection(endpoint, owned_options));
+    owned_options.detach_owner = nullptr;
+    owned_options.on_detached = destroy_heap_connection;
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned_options);
 }
 
 fiber::quic::QuicUdpEndpoint::EndpointOptions make_endpoint_options() noexcept {
@@ -299,20 +347,56 @@ void destroy_embedded_connection(void *owner, fiber::quic::QuicConnection &conne
     state->connection = nullptr;
 }
 
-fiber::quic::QuicConnection::Lease
-create_embedded_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
-                           const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_embedded_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
+                                                        const fiber::quic::QuicConnection::Options &options) noexcept {
     auto *state = static_cast<EmbeddedConnectionFactoryState *>(owner);
     ++state->create_calls;
     if (state->connection != nullptr) {
-        return {};
+        return nullptr;
     }
 
     fiber::quic::QuicConnection::Options owned_options = options;
-    owned_options.destroy_owner = state;
-    owned_options.on_destroy = destroy_embedded_connection;
+    owned_options.detach_owner = state;
+    owned_options.on_detached = destroy_embedded_connection;
     state->connection = new (static_cast<void *>(state->storage)) fiber::quic::QuicConnection(endpoint, owned_options);
-    return fiber::quic::QuicConnection::Lease::adopt(state->connection);
+    return state->connection;
+}
+
+struct DeferredEmbeddedConnectionState {
+    alignas(fiber::quic::QuicConnection) std::byte storage[sizeof(fiber::quic::QuicConnection)]{};
+    fiber::quic::QuicConnection *connection = nullptr;
+    std::uint32_t create_calls = 0;
+    std::uint32_t detach_calls = 0;
+    std::uint32_t destroy_calls = 0;
+
+    void destroy() noexcept {
+        if (connection != nullptr) {
+            ++destroy_calls;
+            connection->~QuicConnection();
+            connection = nullptr;
+        }
+    }
+};
+
+void on_deferred_embedded_detached(void *owner, fiber::quic::QuicConnection & /*connection*/) noexcept {
+    auto *state = static_cast<DeferredEmbeddedConnectionState *>(owner);
+    ++state->detach_calls;
+}
+
+fiber::quic::QuicConnection *
+create_deferred_embedded_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
+                                    const fiber::quic::QuicConnection::Options &options) noexcept {
+    auto *state = static_cast<DeferredEmbeddedConnectionState *>(owner);
+    ++state->create_calls;
+    if (state->connection != nullptr) {
+        return nullptr;
+    }
+
+    fiber::quic::QuicConnection::Options owned_options = options;
+    owned_options.detach_owner = state;
+    owned_options.on_detached = on_deferred_embedded_detached;
+    state->connection = new (static_cast<void *>(state->storage)) fiber::quic::QuicConnection(endpoint, owned_options);
+    return state->connection;
 }
 
 fiber::mem::IoBuf iobuf_of(std::string_view value) {
@@ -331,12 +415,7 @@ void fill_new_token_test_secret(std::array<std::uint8_t, fiber::quic::kQuicMaxSe
 }
 
 std::size_t sent_frame_count(const fiber::quic::QuicPacketNumberSpace &space) noexcept {
-    std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        ++count;
-    }
-    return count;
+    return space.sent_packets.live_count();
 }
 
 fiber::common::IoResult<void> prepare_paced_handshake_output(fiber::quic::QuicConnection &connection) noexcept {
@@ -356,9 +435,8 @@ fiber::common::IoResult<void> prepare_paced_handshake_output(fiber::quic::QuicCo
     for (std::size_t i = 0; i < 32; ++i) {
         handshake_secret[i] = static_cast<std::uint8_t>(0xc0U + i);
     }
-    auto write_secret =
-            fiber::quic::quic_set_encryption_secret(connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
-                                                    true, suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto write_secret = connection.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                             handshake_secret.data(), 32);
     if (!write_secret) {
         return std::unexpected(write_secret.error());
     }
@@ -367,7 +445,11 @@ fiber::common::IoResult<void> prepare_paced_handshake_output(fiber::quic::QuicCo
     for (std::size_t i = 0; i < crypto_data.size(); ++i) {
         crypto_data[i] = static_cast<std::uint8_t>(i);
     }
-    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto *space_ptr = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    if (space_ptr == nullptr) {
+        return std::unexpected(fiber::common::IoErr::NotFound);
+    }
+    auto &space = *space_ptr;
     fiber::quic::QuicOutputFrame *crypto = space.alloc_frame();
     if (crypto == nullptr) {
         return std::unexpected(fiber::common::IoErr::NoMem);
@@ -396,7 +478,7 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
     auto payload_len = fiber::quic::quic_create_output_frame(&payload_out, frame);
     ASSERT_TRUE(payload_len.has_value());
 
-    fiber::quic::QuicCryptoState crypto{};
+    fiber::quic::QuicHandshakeCrypto crypto{};
     ASSERT_TRUE(fiber::quic::quic_init_initial_crypto(crypto, fiber::quic::QuicConnectionRole::Server, dcid,
                                                       fiber::quic::kQuicV1Spec));
 
@@ -428,11 +510,11 @@ void build_initial_datagram(std::array<std::uint8_t, fiber::quic::kMinInitialDat
     packet.ciphertext_len = payload_out.offset() + fiber::quic::kAeadTagLength;
 
     auto sealed = fiber::quic::quic_encrypt_packet_payload(
-            packet, crypto.initial_read(), payload.data(), payload_out.offset(), pn + packet.pn_len,
+            packet, crypto.initial_read_keys(), payload.data(), payload_out.offset(), pn + packet.pn_len,
             datagram.size() - static_cast<std::size_t>(pn + packet.pn_len - datagram.data()));
     ASSERT_TRUE(sealed.has_value());
     packet.packet_len = static_cast<std::size_t>(pn + packet.pn_len - datagram.data()) + *sealed;
-    ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, crypto.initial_read(), datagram.data(),
+    ASSERT_TRUE(fiber::quic::quic_apply_header_protection(packet, crypto.initial_read_keys(), datagram.data(),
                                                           packet.packet_len));
 }
 
@@ -473,12 +555,10 @@ exercise_delayed_application_ack(fiber::event::EventLoop *loop, fiber::quic::Qui
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x30U + i);
     }
-    auto server_read =
-            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    false, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
-    auto server_write =
-            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_read = connection->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false,
+                                                             suite, secret.data(), 32);
+    auto server_write = connection->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true,
+                                                              suite, secret.data(), 32);
     if (!server_read || !server_write) {
         done_promise->set_value(std::unexpected(!server_read ? server_read.error() : server_write.error()));
         co_return;
@@ -488,12 +568,10 @@ exercise_delayed_application_ack(fiber::event::EventLoop *loop, fiber::quic::Qui
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    auto peer_write =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, true,
-                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
-    auto peer_read =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_write = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                     secret.data(), 32);
+    auto peer_read = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                    secret.data(), 32);
     if (!peer_write || !peer_read) {
         done_promise->set_value(std::unexpected(!peer_write ? peer_write.error() : peer_read.error()));
         co_return;
@@ -606,9 +684,8 @@ exercise_separate_pto_probe_packets(fiber::event::EventLoop *loop, fiber::quic::
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x60U + i);
     }
-    auto server_write =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_write = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                         secret.data(), 32);
     if (!server_write) {
         done_promise->set_value(std::unexpected(server_write.error()));
         co_return;
@@ -622,15 +699,14 @@ exercise_separate_pto_probe_packets(fiber::event::EventLoop *loop, fiber::quic::
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    auto peer_read =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_read = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                    secret.data(), 32);
     if (!peer_read) {
         done_promise->set_value(std::unexpected(peer_read.error()));
         co_return;
     }
 
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    auto &space = server.application_space();
     for (std::size_t i = 0; i < 2; ++i) {
         fiber::quic::QuicOutputFrame *probe = space.alloc_frame();
         if (probe == nullptr) {
@@ -725,9 +801,8 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x60U + i);
     }
-    auto server_write =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
-                                                    suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_write = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                         secret.data(), 32);
     if (!server_write) {
         done_promise->set_value(std::unexpected(server_write.error()));
         co_return;
@@ -735,8 +810,8 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    auto peer_read = fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
-                                                             false, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_read = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, false, suite,
+                                                    secret.data(), 32);
     if (!peer_read) {
         done_promise->set_value(std::unexpected(peer_read.error()));
         co_return;
@@ -746,17 +821,22 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
     // frames (123/407/79/36 bytes) carried by one packet, whose in-flight
     // charge sits on the first ack-eliciting frame — the shape commit_send_
     // datagram produces.
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     constexpr std::array<std::size_t, 4> chunk_lens{123, 407, 79, 36};
     std::array<std::uint8_t, chunk_lens[0] + chunk_lens[1] + chunk_lens[2] + chunk_lens[3]> flight{};
     for (std::size_t i = 0; i < flight.size(); ++i) {
         flight[i] = static_cast<std::uint8_t>(i);
     }
     std::size_t flight_offset = 0;
-    bool charged = false;
+    fiber::quic::QuicSentPacket pkt{};
+    pkt.packet_number = 0;
+    pkt.send_time = fiber::quic::QuicTime{0};
+    pkt.packet_len = 1200;
+    pkt.set_ack_eliciting(true);
     for (std::size_t chunk_len: chunk_lens) {
         fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
         if (frame == nullptr) {
+            space.release_sidecar(pkt.sidecar);
             done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
             co_return;
         }
@@ -765,16 +845,17 @@ exercise_pto_crypto_coalesces(fiber::event::EventLoop *loop, fiber::quic::QuicUd
         auto owned = fiber::quic::quic_output_frame_set_owned_data(*frame, flight.data() + flight_offset, chunk_len);
         if (!owned) {
             space.release_frame(*frame);
+            space.release_sidecar(pkt.sidecar);
             done_promise->set_value(std::unexpected(owned.error()));
             co_return;
         }
-        frame->packet_number = 0;
-        frame->send_time = fiber::quic::QuicTime{0};
-        frame->packet_ack_eliciting = true;
-        frame->packet_len = charged ? 0 : 1200;
-        charged = true;
-        space.sent_frames.push_back(*frame);
+        pkt.sidecar.push_back(*frame);
         flight_offset += chunk_len;
+    }
+    if (!space.sent_packets.push_back(pkt)) {
+        space.release_sidecar(pkt.sidecar);
+        done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
+        co_return;
     }
     space.next_packet_number = 1;
     fiber::quic::quic_congestion_on_packet_sent(server.congestion(), 1200, true, false);
@@ -1078,42 +1159,6 @@ DetachedTask send_initial_then_retry_initial(fiber::event::EventLoop *loop, std:
     client.close();
 }
 
-DetachedTask send_two_datagrams_from_distinct_clients(
-        fiber::event::EventLoop *loop, std::uint16_t port, const std::uint8_t *first, std::size_t first_len,
-        const std::uint8_t *second, std::size_t second_len,
-        std::promise<fiber::common::IoResult<std::array<std::uint16_t, 2>>> *done_promise) {
-    fiber::net::UdpSocket first_client(*loop);
-    auto first_bound = first_client.bind(loopback(0), {});
-    if (!first_bound) {
-        done_promise->set_value(std::unexpected(first_bound.error()));
-        co_return;
-    }
-
-    fiber::net::UdpSocket second_client(*loop);
-    auto second_bound = second_client.bind(loopback(0), {});
-    if (!second_bound) {
-        done_promise->set_value(std::unexpected(second_bound.error()));
-        first_client.close();
-        co_return;
-    }
-
-    std::array<std::uint16_t, 2> ports{first_client.local_addr().port(), second_client.local_addr().port()};
-
-    auto first_sent = co_await first_client.send_to(first, first_len, loopback(port));
-    if (!first_sent) {
-        done_promise->set_value(std::unexpected(first_sent.error()));
-        first_client.close();
-        second_client.close();
-        co_return;
-    }
-
-    auto second_sent = co_await second_client.send_to(second, second_len, loopback(port));
-    done_promise->set_value(second_sent ? fiber::common::IoResult<std::array<std::uint16_t, 2>>{ports}
-                                        : std::unexpected(second_sent.error()));
-    first_client.close();
-    second_client.close();
-}
-
 DetachedTask close_endpoint(fiber::quic::QuicUdpEndpoint *endpoint, std::promise<void> *done_promise) {
     co_await endpoint->shutdown();
     done_promise->set_value();
@@ -1125,50 +1170,36 @@ DetachedTask remove_connection(fiber::quic::QuicUdpEndpoint *endpoint, fiber::qu
     co_return;
 }
 
-DetachedTask release_lease(fiber::quic::QuicConnection::Lease lease, std::promise<void> *done_promise) {
-    lease.reset();
-    done_promise->set_value();
-    co_return;
-}
+struct BlockedWriteStream {
+    fiber::quic::QuicStream stream;
+    bool stream_detached = false;
+    bool writer_done = false;
 
-// Observations taken on the loop while a connection lease outlives the
-// endpoint's shutdown() call.
-struct ShutdownWithLeaseSummary {
-    bool closed_after_shutdown_started = false;
-    bool detached_after_shutdown_started = false;
-    std::uint32_t destroy_calls_while_leased = 0;
-    bool shutdown_completed_while_leased = false;
-    std::uint32_t destroy_calls_after_release = 0;
-    bool shutdown_completed_after_release = false;
+    BlockedWriteStream() noexcept : stream(this, &BlockedWriteStream::on_detached) {}
+
+    static void on_detached(void *owner, fiber::quic::QuicStream & /*unused*/) noexcept {
+        auto *self = static_cast<BlockedWriteStream *>(owner);
+        self->stream_detached = true;
+        self->maybe_destroy();
+    }
+
+    void finish_writer() noexcept {
+        writer_done = true;
+        maybe_destroy();
+    }
+
+    void maybe_destroy() noexcept {
+        if (stream_detached && writer_done) {
+            delete this;
+        }
+    }
 };
 
-DetachedTask shutdown_with_lease_held(fiber::quic::QuicUdpEndpoint *endpoint, fiber::quic::QuicConnection::Lease lease,
-                                      EmbeddedConnectionFactoryState *state,
-                                      std::promise<ShutdownWithLeaseSummary> *done_promise) {
-    ShutdownWithLeaseSummary summary{};
-    bool shutdown_completed = false;
-    fiber::async::spawn(fiber::event::EventLoop::current(), [endpoint, &shutdown_completed]() -> DetachedTask {
-        co_await endpoint->shutdown();
-        shutdown_completed = true;
-    });
-    // The immediate close lands Closed on the next loop turn.
-    co_await fiber::async::sleep(std::chrono::milliseconds(20));
-    summary.closed_after_shutdown_started = lease->closed();
-    summary.detached_after_shutdown_started = lease->detached_from_endpoint();
-    summary.destroy_calls_while_leased = state->destroy_calls;
-    summary.shutdown_completed_while_leased = shutdown_completed;
-
-    lease.reset();
-    summary.destroy_calls_after_release = state->destroy_calls;
-    // The join resumes on a posted notification.
-    co_await fiber::async::sleep(std::chrono::milliseconds(20));
-    summary.shutdown_completed_after_release = shutdown_completed;
-    done_promise->set_value(summary);
-}
-
-DetachedTask write_stream_once(fiber::quic::QuicStream::Lease stream,
+DetachedTask write_stream_once(BlockedWriteStream *owner,
                                std::promise<fiber::common::IoResult<std::size_t>> *done_promise) {
-    done_promise->set_value(co_await stream->write(iobuf_of("!")));
+    auto written = co_await fiber::test::quic_stream_write(owner->stream, iobuf_of("!"));
+    owner->finish_writer();
+    done_promise->set_value(written);
 }
 
 DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *endpoint,
@@ -1187,7 +1218,14 @@ DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *e
     }
 
     fiber::quic::QuicConnection::Ops ops{};
-    ops.create_stream = make_test_stream;
+    ops.create_peer_stream = [](void * /*unused*/, std::uint64_t /*unused*/,
+                                fiber::quic::QuicConnection & /*unused*/) noexcept {
+        auto *owner = new (std::nothrow) BlockedWriteStream();
+        if (owner == nullptr) {
+            return fiber::quic::QuicPeerStreamResult::fail_no_mem();
+        }
+        return fiber::quic::QuicPeerStreamResult::accept(owner->stream);
+    };
     auto ops_set = connection->set_app_ops(nullptr, ops);
     if (!ops_set) {
         fail(ops_set.error());
@@ -1209,10 +1247,9 @@ DetachedTask detach_with_blocked_peer_data_write(fiber::quic::QuicUdpEndpoint *e
         co_return;
     }
 
+    auto *owner = static_cast<BlockedWriteStream *>(stream->owner());
     fiber::event::EventLoop &loop = fiber::event::EventLoop::current();
-    fiber::async::spawn(loop, [stream = stream->lease(), write_promise]() mutable {
-        return write_stream_once(std::move(stream), write_promise);
-    });
+    fiber::async::spawn(loop, [owner, write_promise]() { return write_stream_once(owner, write_promise); });
 
     // Let the writer run first and link its WriteAwaiter into the connection's
     // peer-data list. Stream credit is available, while connection MAX_DATA is
@@ -1273,16 +1310,14 @@ DetachedTask prepare_connection_for_new_token(fiber::quic::QuicConnection *conne
     std::array<std::uint8_t, fiber::quic::kQuicMaxSecretLength> app_secret{};
     fill_new_token_test_secret(app_secret);
 
-    auto read_secret =
-            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    false, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto read_secret = connection->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false,
+                                                             suite, app_secret.data(), 32);
     if (!read_secret) {
         done_promise->set_value(std::unexpected(read_secret.error()));
         co_return;
     }
-    auto write_secret =
-            fiber::quic::quic_set_encryption_secret(connection->crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto write_secret = connection->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true,
+                                                              suite, app_secret.data(), 32);
     if (!write_secret) {
         done_promise->set_value(std::unexpected(write_secret.error()));
         co_return;
@@ -1313,7 +1348,7 @@ DetachedTask prepare_connection_for_new_token(fiber::quic::QuicConnection *conne
     connection->paths().clear_frames(*path, fiber::quic::QuicFrameType::PathChallenge);
 
     PathChallengeBytes challenge{};
-    std::memcpy(challenge.data(), path->challenge[0], challenge.size());
+    std::memcpy(challenge.data(), path->challenge, challenge.size());
     done_promise->set_value(challenge);
     co_return;
 }
@@ -1357,15 +1392,14 @@ recv_coalesced_initial_handshake(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(initial_ready.error()));
         co_return;
     }
-    auto server_handshake_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_handshake_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                                    suite, handshake_secret.data(), 32);
     if (!server_handshake_secret) {
         done_promise->set_value(std::unexpected(server_handshake_secret.error()));
         co_return;
     }
 
-    auto &initial_space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    auto &initial_space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
     fiber::quic::QuicOutputFrame *initial_ping = initial_space.alloc_frame();
     if (initial_ping == nullptr) {
         done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
@@ -1374,7 +1408,7 @@ recv_coalesced_initial_handshake(fiber::event::EventLoop *loop, fiber::quic::Qui
     initial_ping->type = fiber::quic::QuicFrameType::Ping;
     initial_space.pending_frames.push_back(*initial_ping);
 
-    auto &handshake_space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &handshake_space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     fiber::quic::QuicOutputFrame *handshake_ping = handshake_space.alloc_frame();
     if (handshake_ping == nullptr) {
         done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
@@ -1391,9 +1425,8 @@ recv_coalesced_initial_handshake(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(peer_initial_ready.error()));
         co_return;
     }
-    auto peer_handshake_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_handshake_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, false,
+                                                                suite, handshake_secret.data(), 32);
     if (!peer_handshake_secret) {
         done_promise->set_value(std::unexpected(peer_handshake_secret.error()));
         co_return;
@@ -1486,15 +1519,14 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
     }
     path->validated = true;
 
-    auto server_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                          handshake_secret.data(), 32);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
     }
 
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     space.send_ack = true;
     space.pending_ack = 3;
     for (std::size_t i = 0; i < 12; ++i) {
@@ -1510,9 +1542,8 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, false, suite,
+                                                      handshake_secret.data(), 32);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1543,23 +1574,18 @@ recv_handshake_packet_with_many_frames(fiber::event::EventLoop *loop, fiber::qui
         co_return;
     }
 
-    std::size_t sent_count = 0;
-    for (fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        ++sent_count;
-    }
-
-    const fiber::quic::QuicOutputFrame *first_sent = space.sent_frames.front();
+    const std::size_t sent_count = space.sent_packets.live_count();
+    const fiber::quic::QuicSentPacket *first_sent = space.sent_packets.front();
     done_promise->set_value(ManyFramePacketSummary{
             .decoded_frame_count = decoded_summary->frame_count,
             .sent_frame_count = sent_count,
             .ecn = received->ecn,
             .pending_empty = space.pending_frames.empty(),
-            .sending_empty = space.sending_frames.empty(),
+            .sending_empty = true,
             .ack_frame_available = !space.ack_frame.hook.linked(),
-            .packet_accounted_by_ack_eliciting_frame = first_sent != nullptr &&
-                                                       fiber::quic::quic_output_frame_ack_eliciting(first_sent->type) &&
-                                                       first_sent->packet_len != 0,
+            .packet_accounted_by_ack_eliciting_frame = first_sent != nullptr && first_sent->is_ack_eliciting() &&
+                                                       first_sent->packet_len != 0 && first_sent->has_ack() &&
+                                                       first_sent->sidecar.empty(),
     });
     client.close();
 }
@@ -1598,9 +1624,8 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
     path->validated = true;
     server.congestion().window = fiber::quic::kQuicCongestionMinInitialSize;
 
-    auto server_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                          handshake_secret.data(), 32);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1610,7 +1635,7 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
     for (std::size_t i = 0; i < crypto_data.size(); ++i) {
         crypto_data[i] = static_cast<std::uint8_t>(i);
     }
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     fiber::quic::QuicOutputFrame *crypto = space.alloc_frame();
     if (crypto == nullptr) {
         done_promise->set_value(std::unexpected(fiber::common::IoErr::NoMem));
@@ -1629,9 +1654,8 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, false, suite,
+                                                      handshake_secret.data(), 32);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1662,14 +1686,15 @@ recv_split_handshake_crypto_frame(fiber::event::EventLoop *loop, fiber::quic::Qu
         co_return;
     }
 
-    const fiber::quic::QuicOutputFrame *sent = space.sent_frames.front();
+    const fiber::quic::QuicSentPacket *sent_pkt = space.sent_packets.front();
+    const fiber::quic::QuicOutputFrame *sent = sent_pkt != nullptr ? sent_pkt->sidecar.front() : nullptr;
     const fiber::quic::QuicOutputFrame *pending = space.pending_frames.front();
     done_promise->set_value(SplitFramePacketSummary{
             .decoded_frame_count = decoded_summary->frame_count,
             .sent_crypto_len = sent != nullptr && sent->data ? sent->data.readable() : 0,
             .pending_crypto_len = pending != nullptr && pending->data ? pending->data.readable() : 0,
             .pending_owned = pending != nullptr && pending->data,
-            .sending_empty = space.sending_frames.empty(),
+            .sending_empty = true,
             .in_flight = server.congestion().in_flight,
             .shares_storage = sent != nullptr && pending != nullptr && sent->data.same_storage(pending->data),
             .payload_matches =
@@ -1717,15 +1742,14 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
     server.congestion().window = fiber::quic::kQuicCongestionMinInitialSize;
     server.congestion().in_flight = server.congestion().window;
 
-    auto server_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, true,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                          handshake_secret.data(), 32);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
     }
 
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     space.send_ack = true;
     space.pending_ack = 3;
     space.largest_received_packet_number = 3;
@@ -1741,9 +1765,8 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Handshake, false,
-                                                    suite, handshake_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, false, suite,
+                                                      handshake_secret.data(), 32);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -1781,8 +1804,8 @@ DetachedTask recv_handshake_ack_only_when_congestion_full(
             .decoded_frame_count = decoded_summary->frame_count,
             .ack_eliciting = decoded_summary->ack_eliciting,
             .data_pending = space.pending_frames.front() == ping,
-            .sending_empty = space.sending_frames.empty(),
-            .sent_empty = space.sent_frames.empty(),
+            .sending_empty = true,
+            .sent_empty = space.sent_packets.empty(),
             .loss_timer_none = loss_timer.mode == fiber::quic::QuicLossTimerMode::None,
             .in_flight = server.congestion().in_flight,
     });
@@ -1828,8 +1851,7 @@ recv_initial_ack_only_datagram(fiber::event::EventLoop *loop, fiber::quic::QuicU
     }
     path->validated = true;
 
-    auto sender_keys =
-            fiber::quic::quic_init_initial_crypto(sender.crypto(), sender_role, dcid, fiber::quic::kQuicV1Spec);
+    auto sender_keys = sender.init_initial_crypto(dcid);
     if (!sender_keys) {
         done_promise->set_value(std::unexpected(sender_keys.error()));
         co_return;
@@ -1838,7 +1860,7 @@ recv_initial_ack_only_datagram(fiber::event::EventLoop *loop, fiber::quic::QuicU
     // ACK-only Initial: the ACK frame is generated at datagram-build time, so
     // the pending frame queue is empty when the padding decision is made —
     // the exact shape §14.1's client rule must cover.
-    auto &space = sender.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    auto &space = *sender.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
     space.send_ack = true;
     space.pending_ack = 3;
 
@@ -1846,8 +1868,7 @@ recv_initial_ack_only_datagram(fiber::event::EventLoop *loop, fiber::quic::QuicU
     decoder_options.role =
             sender_is_client ? fiber::quic::QuicConnectionRole::Server : fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection decoder(host.get(), decoder_options);
-    auto decoder_keys = fiber::quic::quic_init_initial_crypto(decoder.crypto(), decoder_options.role, dcid,
-                                                              fiber::quic::kQuicV1Spec);
+    auto decoder_keys = decoder.init_initial_crypto(dcid);
     if (!decoder_keys) {
         done_promise->set_value(std::unexpected(decoder_keys.error()));
         co_return;
@@ -1920,7 +1941,7 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     server_options.remote_addr = client.local_addr();
     server_options.local_connection_id = server_cid;
     server_options.remote_connection_id = client_cid;
-    server_options.ops.create_stream = make_test_stream;
+    server_options.ops.create_peer_stream = make_test_stream;
     fiber::quic::QuicConnection server(peer_host.get(), server_options);
     auto *path = server.active_path();
     if (path == nullptr) {
@@ -1929,9 +1950,8 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     }
     path->validated = true;
 
-    auto server_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                          app_secret.data(), 32);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -1966,9 +1986,8 @@ DetachedTask recv_application_stream_frame(fiber::event::EventLoop *loop, fiber:
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-                                                    suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                      app_secret.data(), 32);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -2047,7 +2066,7 @@ void run_application_stream_packet_test(F &&body) {
         options.role = fiber::quic::QuicConnectionRole::Server;
         options.local_addr = host.get().local_addr();
         options.remote_addr = client.local_addr();
-        options.ops.create_stream = make_test_stream;
+        options.ops.create_peer_stream = make_test_stream;
         fiber::quic::QuicConnection server(host.get(), options);
         fiber::quic::QuicConnection::Options peer_options{};
         peer_options.role = fiber::quic::QuicConnectionRole::Client;
@@ -2058,10 +2077,8 @@ void run_application_stream_packet_test(F &&body) {
             std::array<std::uint8_t, 32> secret{};
             constexpr auto suite = fiber::quic::QuicCryptoSuite::Aes128GcmSha256;
             constexpr auto level = fiber::quic::QuicEncryptionLevel::Application;
-            ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(server.crypto(), level, true, suite, secret.data(),
-                                                                secret.size(), fiber::quic::kQuicV1Spec));
-            ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), level, false, suite, secret.data(),
-                                                                secret.size(), fiber::quic::kQuicV1Spec));
+            ASSERT_TRUE(server.install_encryption_secret(level, true, suite, secret.data(), secret.size()));
+            ASSERT_TRUE(peer.install_encryption_secret(level, false, suite, secret.data(), secret.size()));
             ASSERT_TRUE(server.recv_max_data_frame({.max_data = 65536}));
             for (std::uint64_t id: {0ULL, 4ULL}) {
                 ASSERT_TRUE(server.get_or_create_peer_stream(id));
@@ -2112,7 +2129,7 @@ void test_fin_packet(FinPacketScenario scenario) {
         EXPECT_TRUE(stream.try_write(fiber::mem::IoBuf{}, true));
         const bool ping = scenario == FinPacketScenario::Ping || scenario == FinPacketScenario::Retransmit;
         if (ping) {
-            auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+            auto &space = server.application_space();
             auto *frame = space.alloc_frame();
             EXPECT_NE(frame, nullptr);
             if (frame == nullptr) {
@@ -2197,9 +2214,8 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
     }
     path->validated = true;
 
-    auto server_secret =
-            fiber::quic::quic_set_encryption_secret(server.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                    true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto server_secret = server.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                                          app_secret.data(), 32);
     if (!server_secret) {
         done_promise->set_value(std::unexpected(server_secret.error()));
         co_return;
@@ -2224,8 +2240,7 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
         co_return;
     }
 
-    auto stream = fiber::http::Http3ControlStreams::create_stream();
-    auto attached = server.try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Unidirectional);
+    auto attached = fiber::test::attach_test_local_stream(server, fiber::quic::QuicStreamType::Unidirectional);
     if (!attached) {
         done_promise->set_value(std::unexpected(attached.error()));
         co_return;
@@ -2235,7 +2250,7 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
         done_promise->set_value(std::unexpected(preface.error()));
         co_return;
     }
-    auto started = co_await (*attached)->write(*preface);
+    auto started = co_await fiber::test::quic_stream_write(**attached, *preface);
     if (!started) {
         done_promise->set_value(std::unexpected(started.error()));
         co_return;
@@ -2244,9 +2259,8 @@ recv_http3_control_preface_frame(fiber::event::EventLoop *loop, fiber::quic::Qui
     fiber::quic::QuicConnection::Options client_options{};
     client_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), client_options);
-    auto peer_secret =
-            fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application, false,
-                                                    suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto peer_secret = peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                                      app_secret.data(), 32);
     if (!peer_secret) {
         done_promise->set_value(std::unexpected(peer_secret.error()));
         co_return;
@@ -2338,7 +2352,7 @@ DetachedTask recv_initial_ack_only_without_min_initial_padding(
         co_return;
     }
 
-    auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    auto &space = *server.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
     space.send_ack = true;
     space.pending_ack = 9;
     space.largest_received_packet_number = 9;
@@ -2384,8 +2398,8 @@ DetachedTask recv_initial_ack_only_without_min_initial_padding(
             .decoded_frame_count = decoded_summary->frame_count,
             .ack_eliciting = decoded_summary->ack_eliciting,
             .data_pending = !space.pending_frames.empty(),
-            .sending_empty = space.sending_frames.empty(),
-            .sent_empty = space.sent_frames.empty(),
+            .sending_empty = true,
+            .sent_empty = space.sent_packets.empty(),
             .loss_timer_none = loss_timer.mode == fiber::quic::QuicLossTimerMode::None,
             .in_flight = server.congestion().in_flight,
     });
@@ -2435,23 +2449,54 @@ TwoEndpointResultsWithPorts
 recv_twice_after_send_from_distinct_clients(fiber::event::EventLoopGroup &group, fiber::quic::QuicUdpEndpoint &endpoint,
                                             const std::uint8_t *first, std::size_t first_len,
                                             const std::uint8_t *second, std::size_t second_len) {
-    std::promise<TwoEndpointResults> recv_promise;
-    std::promise<fiber::common::IoResult<std::array<std::uint16_t, 2>>> send_promise;
-    auto recv_future = recv_promise.get_future();
-    auto send_future = send_promise.get_future();
+    // Receive the first datagram before sending the second from a distinct
+    // socket so kernel UDP_GRO flow-list flushing on loopback cannot reorder
+    // the two independent flows.
+    std::promise<TwoEndpointResultsWithPorts> done_promise;
+    auto done_future = done_promise.get_future();
 
-    fiber::async::spawn(group.at(0), [&]() { return recv_endpoint_twice(&endpoint, &recv_promise); });
-    fiber::async::spawn(group.at(0), [&]() {
-        return send_two_datagrams_from_distinct_clients(&group.at(0), endpoint.local_addr().port(), first, first_len,
-                                                        second, second_len, &send_promise);
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        TwoEndpointResultsWithPorts out{};
+        fiber::net::UdpSocket first_client(group.at(0));
+        fiber::net::UdpSocket second_client(group.at(0));
+        auto first_bound = first_client.bind(loopback(0), {});
+        auto second_bound = second_client.bind(loopback(0), {});
+        if (!first_bound || !second_bound) {
+            first_client.close();
+            second_client.close();
+            out.results.first = std::unexpected(first_bound ? second_bound.error() : first_bound.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.ports = {first_client.local_addr().port(), second_client.local_addr().port()};
+
+        auto first_sent = co_await first_client.send_to(first, first_len, loopback(endpoint.local_addr().port()));
+        if (!first_sent) {
+            first_client.close();
+            second_client.close();
+            out.results.first = std::unexpected(first_sent.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.results.first = co_await endpoint.recv_once();
+
+        auto second_sent = co_await second_client.send_to(second, second_len, loopback(endpoint.local_addr().port()));
+        if (!second_sent) {
+            first_client.close();
+            second_client.close();
+            out.results.second = std::unexpected(second_sent.error());
+            done_promise.set_value(std::move(out));
+            co_return;
+        }
+        out.results.second = co_await endpoint.recv_once();
+
+        first_client.close();
+        second_client.close();
+        done_promise.set_value(std::move(out));
     });
 
-    EXPECT_EQ(send_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_EQ(recv_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    auto send_result = send_future.get();
-    EXPECT_TRUE(send_result.has_value()) << static_cast<int>(send_result.error());
-    return TwoEndpointResultsWithPorts{.results = recv_future.get(),
-                                       .ports = send_result.value_or(std::array<std::uint16_t, 2>{})};
+    EXPECT_EQ(done_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    return done_future.get();
 }
 
 void close_endpoint_on_loop(fiber::event::EventLoopGroup &group, fiber::quic::QuicUdpEndpoint &endpoint) {
@@ -2471,11 +2516,14 @@ fiber::common::IoResult<void> remove_connection_on_loop(fiber::event::EventLoopG
     return future.get();
 }
 
-void release_lease_on_loop(fiber::event::EventLoopGroup &group, fiber::quic::QuicConnection::Lease lease) {
+void destroy_deferred_connection_on_loop(fiber::event::EventLoopGroup &group, DeferredEmbeddedConnectionState &state) {
     std::promise<void> promise;
     auto future = promise.get_future();
-    fiber::async::spawn(group.at(0),
-                        [&, lease = std::move(lease)]() mutable { return release_lease(std::move(lease), &promise); });
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        state.destroy();
+        promise.set_value();
+        co_return;
+    });
     EXPECT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 }
 
@@ -2505,7 +2553,7 @@ fiber::common::IoResult<bool> retire_connection_id_on_loop(fiber::event::EventLo
 std::size_t collect_pending_new_connection_ids(
         const fiber::quic::QuicConnection &connection,
         std::array<fiber::quic::QuicNewConnectionIdFrame, fiber::quic::kQuicLocalConnectionIdSlotCount> &frames) {
-    const auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    const auto &space = connection.application_space();
     std::size_t count = 0;
     for (const fiber::quic::QuicOutputFrame *frame = space.pending_frames.front(); frame != nullptr;
          frame = space.pending_frames.next_of(*frame)) {
@@ -2521,7 +2569,7 @@ std::size_t collect_pending_new_connection_ids(
 }
 
 void clear_pending_new_connection_ids(fiber::quic::QuicConnection &connection) {
-    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    auto &space = connection.application_space();
     fiber::quic::QuicOutputFrame *frame = space.pending_frames.front();
     while (frame != nullptr) {
         fiber::quic::QuicOutputFrame *next = space.pending_frames.next_of(*frame);
@@ -2673,7 +2721,7 @@ DetachedTask observe_pacing_timer(fiber::quic::QuicUdpEndpoint *endpoint, fiber:
         co_return;
     }
 
-    auto &space = connection->packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *connection->find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     endpoint->schedule_send(*connection);
     co_await fiber::async::sleep(std::chrono::milliseconds(20));
 
@@ -2714,7 +2762,7 @@ DetachedTask observe_ack_bypasses_pacing(fiber::quic::QuicUdpEndpoint *endpoint,
         co_return;
     }
 
-    auto &space = connection->packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto &space = *connection->find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
     endpoint->schedule_send(*connection);
     co_await fiber::async::sleep(std::chrono::milliseconds(20));
 
@@ -2894,7 +2942,7 @@ TEST(QuicUdpEndpointTest, CustomConnectionFactoryCanEmbedConnection) {
     group.join();
 }
 
-TEST(QuicUdpEndpointTest, ShutdownWaitsForLastLeaseOfDetachedConnection) {
+TEST(QuicUdpEndpointTest, DispatchGuardDefersOnDetachedUntilOutermostGuardExits) {
     fiber::event::EventLoopGroup group(1);
     group.start();
 
@@ -2911,29 +2959,94 @@ TEST(QuicUdpEndpointTest, ShutdownWaitsForLastLeaseOfDetachedConnection) {
     build_initial_datagram(datagram, dcid, scid);
 
     auto result = recv_after_send(group, endpoint, datagram.data(), datagram.size());
-
     ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
     ASSERT_NE(result->connection, nullptr);
-    auto lease = result->connection->lease();
     EXPECT_EQ(state.create_calls, 1U);
     EXPECT_EQ(state.destroy_calls, 0U);
 
-    std::promise<ShutdownWithLeaseSummary> promise;
-    auto future = promise.get_future();
-    fiber::async::spawn(group.at(0),
-                        [&]() { return shutdown_with_lease_held(&endpoint, std::move(lease), &state, &promise); });
-    ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    auto summary = future.get();
+    struct GuardSummary {
+        bool closed_in_guard = false;
+        bool detached_in_guard = false;
+        bool detached_pred_in_guard = false;
+        std::uint16_t depth_in_guard = 0;
+        std::uint32_t destroy_calls_in_guard = 0;
+        std::uint32_t destroy_calls_after_guard = 0;
+    };
 
-    EXPECT_TRUE(summary.closed_after_shutdown_started);
-    EXPECT_TRUE(summary.detached_after_shutdown_started);
-    EXPECT_EQ(summary.destroy_calls_while_leased, 0U);
-    EXPECT_FALSE(summary.shutdown_completed_while_leased);
-    EXPECT_EQ(summary.destroy_calls_after_release, 1U);
-    EXPECT_TRUE(summary.shutdown_completed_after_release);
+    std::promise<GuardSummary> promise;
+    auto future = promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        GuardSummary summary{};
+        fiber::quic::QuicConnection *conn = result->connection;
+        {
+            fiber::quic::QuicConnection::DispatchGuard outer(*conn);
+            {
+                fiber::quic::QuicConnection::DispatchGuard inner(*conn);
+                EXPECT_TRUE(endpoint.remove_connection(dcid).has_value());
+                summary.closed_in_guard = conn->closed();
+                summary.detached_in_guard = conn->detached_from_endpoint();
+                summary.detached_pred_in_guard = conn->detached();
+                summary.depth_in_guard = conn->dispatch_depth();
+                summary.destroy_calls_in_guard = state.destroy_calls;
+            }
+            EXPECT_EQ(state.destroy_calls, 0U);
+        }
+        summary.destroy_calls_after_guard = state.destroy_calls;
+        promise.set_value(summary);
+        co_return;
+    });
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const GuardSummary summary = future.get();
+
+    EXPECT_TRUE(summary.closed_in_guard);
+    EXPECT_TRUE(summary.detached_in_guard);
+    EXPECT_FALSE(summary.detached_pred_in_guard);
+    EXPECT_EQ(summary.depth_in_guard, 2U);
+    EXPECT_EQ(summary.destroy_calls_in_guard, 0U);
+    EXPECT_EQ(summary.destroy_calls_after_guard, 1U);
     EXPECT_EQ(endpoint.active_connection_count(), 0U);
     EXPECT_EQ(state.connection, nullptr);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, ShutdownCompletesOnDetachWhileOwnerDestroysDetachedConnection) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    DeferredEmbeddedConnectionState state{};
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_deferred_embedded_connection;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
+
+    const auto dcid = cid_from_hex("8394c8f03e515708");
+    const auto scid = cid_from_hex("11223344");
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> datagram{};
+    build_initial_datagram(datagram, dcid, scid);
+
+    auto result = recv_after_send(group, endpoint, datagram.data(), datagram.size());
+    ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
+    ASSERT_NE(result->connection, nullptr);
+    EXPECT_EQ(state.create_calls, 1U);
+    EXPECT_EQ(state.detach_calls, 0U);
+
+    close_endpoint_on_loop(group, endpoint);
+
+    EXPECT_EQ(endpoint.active_connection_count(), 0U);
     EXPECT_FALSE(endpoint.valid());
+    EXPECT_EQ(state.detach_calls, 1U);
+    ASSERT_NE(state.connection, nullptr);
+    EXPECT_TRUE(state.connection->closed());
+    EXPECT_TRUE(state.connection->detached_from_endpoint());
+    EXPECT_TRUE(state.connection->detached());
+
+    destroy_deferred_connection_on_loop(group, state);
+    EXPECT_EQ(state.destroy_calls, 1U);
+    EXPECT_EQ(state.connection, nullptr);
 
     group.stop();
     group.join();
@@ -3072,11 +3185,11 @@ TEST(QuicUdpEndpointTest, DetachCancelsPeerDataWaiterBeforeDestroy) {
     fiber::event::EventLoopGroup group(1);
     group.start();
 
-    EmbeddedConnectionFactoryState state{};
+    DeferredEmbeddedConnectionState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
     fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
     server_options.connection_owner = &state;
-    server_options.create_connection = create_embedded_connection;
+    server_options.create_connection = create_deferred_embedded_connection;
     ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
@@ -3088,14 +3201,14 @@ TEST(QuicUdpEndpointTest, DetachCancelsPeerDataWaiterBeforeDestroy) {
     ASSERT_TRUE(received.has_value()) << static_cast<int>(received.error());
     ASSERT_NE(received->connection, nullptr);
 
-    auto lease = received->connection->lease();
+    fiber::quic::QuicConnection *connection = received->connection;
     std::promise<fiber::common::IoResult<std::size_t>> write_promise;
     std::promise<fiber::common::IoResult<void>> close_promise;
     auto write_future = write_promise.get_future();
     auto close_future = close_promise.get_future();
 
     fiber::async::spawn(group.at(0), [&]() {
-        return detach_with_blocked_peer_data_write(&endpoint, lease.get(), dcid, &write_promise, &close_promise);
+        return detach_with_blocked_peer_data_write(&endpoint, connection, dcid, &write_promise, &close_promise);
     });
 
     ASSERT_EQ(close_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -3107,13 +3220,14 @@ TEST(QuicUdpEndpointTest, DetachCancelsPeerDataWaiterBeforeDestroy) {
     ASSERT_FALSE(written.has_value());
     EXPECT_EQ(written.error(), fiber::common::IoErr::Canceled);
     EXPECT_EQ(endpoint.active_connection_count(), 0U);
-    EXPECT_TRUE(lease->closed());
-    EXPECT_FALSE(lease->attached_to_endpoint());
-    EXPECT_TRUE(lease->detached_from_endpoint());
+    EXPECT_TRUE(connection->closed());
+    EXPECT_FALSE(connection->attached_to_endpoint());
+    EXPECT_TRUE(connection->detached_from_endpoint());
+    EXPECT_EQ(state.detach_calls, 1U);
     EXPECT_EQ(state.destroy_calls, 0U);
-    EXPECT_EQ(state.connection, lease.get());
+    EXPECT_EQ(state.connection, connection);
 
-    release_lease_on_loop(group, std::move(lease));
+    destroy_deferred_connection_on_loop(group, state);
     EXPECT_EQ(state.destroy_calls, 1U);
     EXPECT_EQ(state.connection, nullptr);
 
@@ -3126,8 +3240,12 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     fiber::event::EventLoopGroup group(1);
     group.start();
 
+    DeferredEmbeddedConnectionState state{};
     fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
-    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
+    fiber::quic::QuicUdpEndpoint::ServerAdmissionOptions server_options = make_server_options();
+    server_options.connection_owner = &state;
+    server_options.create_connection = create_deferred_embedded_connection;
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
 
     const auto dcid = cid_from_hex("8394c8f03e515708");
     const auto scid = cid_from_hex("11223344");
@@ -3138,9 +3256,8 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
 
     ASSERT_TRUE(result.has_value()) << static_cast<int>(result.error());
     ASSERT_NE(result->connection, nullptr);
-    auto lease = result->connection->lease();
-    fiber::quic::QuicConnection *connection = lease.get();
-    auto &space = connection->packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+    fiber::quic::QuicConnection *connection = result->connection;
+    auto &space = connection->application_space();
 
     fiber::quic::QuicOutputFrame *pending = space.alloc_frame();
     fiber::quic::QuicOutputFrame *sending = space.alloc_frame();
@@ -3167,8 +3284,12 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     auto frames_pushed = frames_pushed_promise.get_future();
     fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
         space.pending_frames.push_back(*pending);
-        space.sending_frames.push_back(*sending);
-        space.sent_frames.push_back(*sent);
+        space.release_frame(*sending);
+        fiber::quic::QuicSentPacket pkt{};
+        pkt.packet_number = 1;
+        pkt.set_ack_eliciting(true);
+        pkt.sidecar.push_back(*sent);
+        EXPECT_TRUE(space.sent_packets.push_back(pkt));
         path->pending_frames.push_back(*path_pending);
         frames_pushed_promise.set_value();
         co_return;
@@ -3182,8 +3303,7 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     EXPECT_FALSE(connection->attached_to_endpoint());
     EXPECT_TRUE(connection->detached_from_endpoint());
     EXPECT_TRUE(space.pending_frames.empty());
-    EXPECT_TRUE(space.sending_frames.empty());
-    EXPECT_TRUE(space.sent_frames.empty());
+    EXPECT_TRUE(space.sent_packets.empty());
     EXPECT_TRUE(path->pending_frames.empty());
 
     const std::array<std::uint8_t, 8> response_data{1, 2, 3, 4, 5, 6, 7, 8};
@@ -3191,7 +3311,7 @@ TEST(QuicUdpEndpointTest, DetachClearsFramesAndSuppressesNewPendingFrames) {
     EXPECT_FALSE(queued.has_value());
     EXPECT_TRUE(path->pending_frames.empty());
 
-    release_lease_on_loop(group, std::move(lease));
+    destroy_deferred_connection_on_loop(group, state);
     close_endpoint_on_loop(group, endpoint);
     group.stop();
     group.join();
@@ -3659,10 +3779,10 @@ TEST(QuicUdpEndpointTest, SendsNewTokenWhenPathValidationCompletes) {
     fiber::quic::QuicConnection::Options peer_options{};
     peer_options.role = fiber::quic::QuicConnectionRole::Client;
     fiber::quic::QuicConnection peer(peer_host.get(), peer_options);
-    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        true, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec));
-    ASSERT_TRUE(fiber::quic::quic_set_encryption_secret(peer.crypto(), fiber::quic::QuicEncryptionLevel::Application,
-                                                        false, suite, app_secret.data(), 32, fiber::quic::kQuicV1Spec));
+    ASSERT_TRUE(peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true, suite,
+                                               app_secret.data(), 32));
+    ASSERT_TRUE(peer.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, false, suite,
+                                               app_secret.data(), 32));
 
     fiber::quic::QuicOutputFrame path_response{};
     path_response.type = fiber::quic::QuicFrameType::PathResponse;
@@ -3902,7 +4022,7 @@ TEST(QuicUdpEndpointTest, EncodesMoreThanEightFramesInOnePacket) {
     auto response = response_future.get();
     ASSERT_TRUE(response.has_value()) << static_cast<int>(response.error());
     EXPECT_GE(response->decoded_frame_count, 13U);
-    EXPECT_EQ(response->sent_frame_count, 12U);
+    EXPECT_EQ(response->sent_frame_count, 1U);
     EXPECT_EQ(response->ecn, fiber::net::UdpEcn::Ect0);
     EXPECT_TRUE(response->pending_empty);
     EXPECT_TRUE(response->sending_empty);
@@ -4089,7 +4209,7 @@ TEST(QuicUdpEndpointTest, LengthlessStreamFillsPacketAndLeavesFollowingFrameForN
         // STREAM must fill its packet; PING must remain a separate frame.
         const std::string body(1400, 'x');
         EXPECT_TRUE(server.find_stream(0)->try_write(iobuf_of(body), true));
-        auto &space = server.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+        auto &space = server.application_space();
         auto *ping = space.alloc_frame();
         EXPECT_NE(ping, nullptr);
         if (ping == nullptr) {
@@ -4704,18 +4824,19 @@ TEST(QuicUdpEndpointTest, StatelessResetIsRateLimited) {
 
 class QuicUdpEndpointSocketErrorTest : public testing::TestWithParam<std::tuple<fiber::event::IoEvent, bool>> {};
 
-TEST_P(QuicUdpEndpointSocketErrorTest, DetachesConnectionsAndWaitsForOutstandingLease) {
+TEST_P(QuicUdpEndpointSocketErrorTest, DetachesConnectionsAndAllowsReinitAfterDestroy) {
     fiber::event::EventLoop loop;
     fiber::quic::QuicUdpEndpoint endpoint(loop);
     auto options = make_endpoint_options();
     ASSERT_TRUE(endpoint.init(options));
-    EmbeddedConnectionFactoryState state{};
+    DeferredEmbeddedConnectionState state{};
     fiber::async::spawn(loop, [&]() -> DetachedTask {
         fiber::quic::QuicConnection::Options connection_options{};
         connection_options.role = fiber::quic::QuicConnectionRole::Client;
         connection_options.local_connection_id = cid_from_hex("1122334455667788");
-        auto lease = create_embedded_connection(&state, endpoint, connection_options);
-        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, lease->lease()));
+        fiber::quic::QuicConnection *conn = create_deferred_embedded_connection(&state, endpoint, connection_options);
+        EXPECT_NE(conn, nullptr);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
         EXPECT_TRUE(endpoint.start());
         bool stopped = false;
         auto shutdown = [&]() -> fiber::async::Task<void> {
@@ -4731,31 +4852,29 @@ TEST_P(QuicUdpEndpointSocketErrorTest, DetachesConnectionsAndWaitsForOutstanding
         }
         fiber::quic::QuicUdpEndpointTestAccess::socket_error(endpoint, std::get<0>(GetParam()));
         if (!shutdown_started) {
-            EXPECT_EQ(lease->close_info().error_code,
+            EXPECT_EQ(conn->close_info().error_code,
                       static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::InternalError));
             // NOLINTNEXTLINE(bugprone-use-after-move) manual awaiter drive; single use of task
             std::move(task).operator co_await().await_suspend(std::noop_coroutine()).resume();
         }
         EXPECT_FALSE(endpoint.valid());
         EXPECT_FALSE(endpoint.running());
-        EXPECT_TRUE(lease->closed());
-        EXPECT_TRUE(lease->detached_from_endpoint());
+        EXPECT_TRUE(conn->closed());
+        EXPECT_TRUE(conn->detached_from_endpoint());
         EXPECT_EQ(endpoint.active_connection_count(), 0U);
         EXPECT_EQ(endpoint.find_connection(connection_options.local_connection_id), nullptr);
+        EXPECT_EQ(state.detach_calls, 1U);
         EXPECT_EQ(state.destroy_calls, 0U);
-        EXPECT_FALSE(endpoint.init(options));
-        // The endpoint's frame pool remains usable until this lease is gone.
-        auto &space = lease->packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+        // The endpoint's frame pool remains usable while the detached connection lives.
+        auto &space = conn->application_space();
         auto *frame = space.alloc_frame();
         EXPECT_NE(frame, nullptr);
         if (frame != nullptr) {
             space.release_frame(*frame);
         }
         co_await fiber::async::sleep(std::chrono::milliseconds(1));
-        EXPECT_FALSE(stopped);
-        lease.reset();
-        co_await fiber::async::sleep(std::chrono::milliseconds(1));
         EXPECT_TRUE(stopped);
+        state.destroy();
         EXPECT_EQ(state.destroy_calls, 1U);
         EXPECT_TRUE(endpoint.init(options));
         co_await endpoint.shutdown();
@@ -4782,12 +4901,720 @@ TEST(QuicUdpEndpointTest, RejectsConnectionConstructedOnAnotherEndpoint) {
                     fiber::quic::QuicConnection::Options connection_options{};
                     connection_options.role = fiber::quic::QuicConnectionRole::Client;
                     connection_options.local_connection_id = cid_from_hex("1122334455667788");
-                    auto lease = create_embedded_connection(&state, first, connection_options);
-                    (void) fiber::quic::QuicUdpEndpointTestAccess::attach(second, std::move(lease));
+                    fiber::quic::QuicConnection *conn = create_embedded_connection(&state, first, connection_options);
+                    (void) fiber::quic::QuicUdpEndpointTestAccess::attach(second, *conn);
                     loop.stop();
                     co_return;
                 });
                 loop.run();
             },
-            "connection->endpoint\\(\\) == this");
+            "&connection\\.endpoint\\(\\) == this");
+}
+
+TEST(QuicUdpEndpointTest, StartPumpsWhenSocketAlreadyReadReadyAfterRecvOnce) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
+
+    fiber::net::UdpSocket client(loop);
+    ASSERT_TRUE(client.bind(loopback(0), {}));
+
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        const std::array<std::uint8_t, 32> probe{};
+        auto first = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(first.has_value());
+        auto second = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(second.has_value());
+
+        // recv_once() consumes one packet without draining to EAGAIN, leaving the socket Ready.
+        auto once = co_await endpoint.recv_once();
+        EXPECT_FALSE(once.has_value());
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 1U);
+
+        // start() must schedule the IO pump when sync_socket_callbacks() marks io_pump_again_
+        // for an already-Ready socket, otherwise the endpoint deadlocks without a read callback.
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 2U);
+
+        // After draining to EAGAIN, the read callback must also deliver subsequent packets.
+        auto third = co_await client.send_to(probe.data(), probe.size(), endpoint.local_addr());
+        EXPECT_TRUE(third.has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(endpoint.dropped_datagram_count(), 3U);
+
+        client.close();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, BuildSendDatagramRollsBackPriorLevelWhenAckGenerationFails) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    EmbeddedConnectionFactoryState state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("1122334455667788");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = loopback(4433);
+        fiber::quic::QuicConnection *conn = create_embedded_connection(&state, endpoint, connection_options);
+        EXPECT_NE(conn, nullptr);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
+
+        std::array<std::uint8_t, 32> secret{};
+        secret.fill(0x42U);
+        EXPECT_TRUE(conn->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true,
+                                                    fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(),
+                                                    secret.size()));
+        EXPECT_TRUE(conn->install_encryption_secret(fiber::quic::QuicEncryptionLevel::Application, true,
+                                                    fiber::quic::QuicCryptoSuite::Aes128GcmSha256, secret.data(),
+                                                    secret.size()));
+
+        // Queue a frame in Handshake so level 1 moves it into sending_frames first.
+        auto &hs_space = *conn->find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        auto *ping = hs_space.alloc_frame();
+        EXPECT_NE(ping, nullptr);
+        if (ping != nullptr) {
+            ping->type = fiber::quic::QuicFrameType::Ping;
+            hs_space.pending_frames.push_back(*ping);
+        }
+
+        // Trigger a deterministic quic_prepare_ack_frame failure in Application (level 2).
+        auto &app_space = conn->application_space();
+        app_space.send_ack = true;
+        app_space.send_ack_count = fiber::quic::kQuicMaxAckGap;
+        app_space.pending_ack = 1;
+        app_space.largest_range = 10;
+        app_space.ack_range_count = 1;
+        app_space.ack_ranges[0].gap = fiber::quic::kMaxVarint + 1;
+        app_space.ack_ranges[0].range = 0;
+
+        std::array<std::uint8_t, 1500> wire{};
+        fiber::quic::QuicSendDatagram datagram{};
+        datagram.data = wire.data();
+        datagram.capacity = wire.size();
+        fiber::quic::QuicSendBuildState build_state{};
+        build_state.congestion = conn->congestion();
+        build_state.paths[0].path = conn->active_path();
+
+        auto built =
+                fiber::quic::QuicUdpEndpointTestAccess::build_send_datagram(endpoint, *conn, datagram, build_state);
+        EXPECT_FALSE(built.has_value());
+        EXPECT_EQ(datagram.length, 0U);
+        EXPECT_EQ(datagram.packet_count, 0U);
+        EXPECT_TRUE(datagram.packets[0].staged_frames.empty());
+        EXPECT_FALSE(hs_space.pending_frames.empty());
+
+        conn->close_immediately(fiber::quic::QuicErrorCode::NoError);
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, InitFailureOnBindRollsBackStateAndAllowsRetry) {
+    fiber::event::EventLoop loop;
+    fiber::net::UdpSocket blocker(loop);
+    fiber::net::UdpBindOptions blocker_opts{};
+    blocker_opts.reuse_addr = false;
+    blocker_opts.reuse_port = false;
+    ASSERT_TRUE(blocker.bind(loopback(0), blocker_opts));
+
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto colliding_opts = make_endpoint_options();
+    colliding_opts.bind_addr = blocker.local_addr();
+    colliding_opts.udp.reuse_addr = false;
+    colliding_opts.udp.reuse_port = false;
+    auto failed = endpoint.init(colliding_opts, make_server_options());
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_FALSE(endpoint.valid());
+
+    // After failed init_internal(), buffers and server_admission_enabled_ must
+    // be rolled back cleanly so a subsequent client-only init succeeds.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()).has_value());
+    EXPECT_TRUE(endpoint.valid());
+
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        blocker.close();
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, DuplicatePeerStatelessResetWhileDrainingIsNotReflected) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto opts = make_endpoint_options();
+    opts.stateless_reset_secret_set = true;
+    opts.stateless_reset_secret.fill(0x77U);
+    ASSERT_TRUE(endpoint.init(opts));
+
+    fiber::net::UdpSocket peer(loop);
+    ASSERT_TRUE(peer.bind(loopback(0), {}));
+
+    EmbeddedConnectionFactoryState state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("1122334455667788");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = peer.local_addr();
+        fiber::quic::QuicConnection *conn = create_embedded_connection(&state, endpoint, connection_options);
+        EXPECT_NE(conn, nullptr);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
+
+        std::array<std::uint8_t, fiber::quic::kStatelessResetTokenLength> token{};
+        token.fill(0xabU);
+        fiber::quic::QuicNewConnectionIdFrame ncid{};
+        ncid.sequence_number = 1;
+        ncid.retire_prior_to = 0;
+        ncid.cid_len = 8;
+        std::memset(ncid.cid, 0x55, 8);
+        std::memcpy(ncid.stateless_reset_token, token.data(), token.size());
+        EXPECT_TRUE(conn->recv_new_connection_id_frame(ncid).has_value());
+
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        // Send a valid peer Stateless Reset twice; the first transitions the
+        // connection to Draining and the duplicate must NOT trigger a reflected
+        // Stateless Reset back to the peer.
+        std::array<std::uint8_t, 64> reset_pkt{};
+        reset_pkt[0] = 0x40U;
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - token.size(), token.data(), token.size());
+
+        EXPECT_TRUE((co_await peer.send_to(reset_pkt.data(), reset_pkt.size(), endpoint.local_addr())).has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(5));
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Draining);
+
+        EXPECT_TRUE((co_await peer.send_to(reset_pkt.data(), reset_pkt.size(), endpoint.local_addr())).has_value());
+        std::array<std::uint8_t, 128> reply{};
+        auto reflected = co_await peer.recv_from(reply.data(), reply.size(), std::chrono::milliseconds(30));
+        EXPECT_FALSE(reflected.has_value());
+        EXPECT_EQ(reflected.error(), fiber::common::IoErr::TimedOut);
+
+        peer.close();
+        conn->close_immediately(fiber::quic::QuicErrorCode::NoError);
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, ShutdownCompletesWhenStateCallbackRemovesConnection) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    struct ReentrantRemoveState {
+        fiber::quic::QuicUdpEndpoint *endpoint = nullptr;
+        std::size_t state_calls = 0;
+    };
+
+    ReentrantRemoveState cb_state{.endpoint = &endpoint};
+    auto on_state_change = [](void *owner, fiber::quic::QuicConnection &conn) noexcept {
+        auto *state = static_cast<ReentrantRemoveState *>(owner);
+        ++state->state_calls;
+        if (conn.state() == fiber::quic::QuicConnectionState::Closing && conn.attached_to_endpoint()) {
+            (void) state->endpoint->remove_connection(conn.local_connection_id());
+        }
+    };
+
+    std::array<EmbeddedConnectionFactoryState, 2> factory_states{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        constexpr std::array<const char *, 2> cids{"1011121314151617", "2021222324252627"};
+        for (std::size_t i = 0; i < cids.size(); ++i) {
+            fiber::quic::QuicConnection::Options connection_options{};
+            connection_options.role = fiber::quic::QuicConnectionRole::Client;
+            connection_options.local_connection_id = cid_from_hex(cids[i]);
+            connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+            connection_options.remote_addr = loopback(4433);
+            connection_options.owner = &cb_state;
+            connection_options.ops.on_state_change = on_state_change;
+            fiber::quic::QuicConnection *conn =
+                    create_embedded_connection(&factory_states[i], endpoint, connection_options);
+            EXPECT_NE(conn, nullptr);
+            EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
+        }
+        EXPECT_EQ(endpoint.active_connection_count(), 2U);
+
+        co_await endpoint.shutdown();
+        EXPECT_EQ(endpoint.active_connection_count(), 0U);
+        EXPECT_GE(cb_state.state_calls, 2U);
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, FailIoHandlesReentrantStateCallbackRemovingConnection) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+
+    struct ReentrantFailState {
+        fiber::quic::QuicUdpEndpoint *endpoint = nullptr;
+        std::size_t closed_callbacks = 0;
+        fiber::quic::QuicErrorCode observed_error = fiber::quic::QuicErrorCode::NoError;
+    };
+
+    ReentrantFailState cb_state{.endpoint = &endpoint};
+    auto on_state_change = [](void *owner, fiber::quic::QuicConnection &conn) noexcept {
+        auto *state = static_cast<ReentrantFailState *>(owner);
+        if (conn.state() == fiber::quic::QuicConnectionState::Closed) {
+            ++state->closed_callbacks;
+            state->observed_error = conn.close_error();
+        }
+        if (conn.attached_to_endpoint()) {
+            (void) state->endpoint->remove_connection(conn.local_connection_id());
+        }
+    };
+
+    EmbeddedConnectionFactoryState factory_state{};
+    fiber::async::spawn(loop, [&]() -> DetachedTask {
+        fiber::quic::QuicConnection::Options connection_options{};
+        connection_options.role = fiber::quic::QuicConnectionRole::Client;
+        connection_options.local_connection_id = cid_from_hex("3031323334353637");
+        connection_options.remote_connection_id = cid_from_hex("8877665544332211");
+        connection_options.remote_addr = loopback(4433);
+        connection_options.owner = &cb_state;
+        connection_options.ops.on_state_change = on_state_change;
+        fiber::quic::QuicConnection *conn = create_embedded_connection(&factory_state, endpoint, connection_options);
+        EXPECT_NE(conn, nullptr);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
+        EXPECT_TRUE(endpoint.start().has_value());
+
+        fiber::quic::QuicUdpEndpointTestAccess::socket_error(endpoint, fiber::event::IoEvent::Read);
+
+        EXPECT_EQ(endpoint.active_connection_count(), 0U);
+        EXPECT_EQ(cb_state.closed_callbacks, 1U);
+        EXPECT_EQ(cb_state.observed_error, fiber::quic::QuicErrorCode::InternalError);
+
+        co_await endpoint.shutdown();
+        loop.stop();
+    });
+    loop.run();
+}
+
+TEST(QuicUdpEndpointTest, StatelessResetTokenMatchesOneShotHmacSha256) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto opts = make_endpoint_options();
+    opts.stateless_reset_secret_set = true;
+    for (std::size_t i = 0; i < opts.stateless_reset_secret.size(); ++i) {
+        opts.stateless_reset_secret[i] = static_cast<std::uint8_t>(0xa0U + i);
+    }
+    ASSERT_TRUE(endpoint.init(opts));
+
+    const auto cid = cid_from_hex("0102030405060708");
+    std::uint8_t actual[fiber::quic::kStatelessResetTokenLength]{};
+    ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::create_stateless_reset_token(endpoint, cid, actual));
+
+    std::uint8_t msg[1 + fiber::quic::kMaxConnectionIdLength]{};
+    msg[0] = cid.size();
+    std::memcpy(msg + 1, cid.data(), cid.size());
+    std::uint8_t expected[32]{};
+    unsigned int expected_len = 0;
+    ASSERT_NE(HMAC(EVP_sha256(), opts.stateless_reset_secret.data(),
+                   static_cast<int>(opts.stateless_reset_secret.size()), msg, 1 + cid.size(), expected, &expected_len),
+              nullptr);
+    ASSERT_GE(expected_len, fiber::quic::kStatelessResetTokenLength);
+    EXPECT_EQ(std::memcmp(actual, expected, fiber::quic::kStatelessResetTokenLength), 0);
+
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, ForgedInitialDoesNotInvokeCreateConnectionCallback) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    struct CountingFactory {
+        std::size_t calls = 0;
+    } factory_state{};
+
+    auto server_options = make_server_options();
+    server_options.retry = false;
+    server_options.connection_owner = &factory_state;
+    server_options.create_connection = [](void *owner, fiber::quic::QuicUdpEndpoint &ep,
+                                          const fiber::quic::QuicConnection::Options &options) noexcept {
+        ++static_cast<CountingFactory *>(owner)->calls;
+        return create_heap_connection(nullptr, ep, options);
+    };
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_options));
+
+    const auto dcid = cid_from_hex("0a0b0c0d0e0f1011");
+    const auto scid = cid_from_hex("11223344");
+
+    // 1. Forged AEAD tag (corrupt the last byte inside the Initial packet's AEAD tag).
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> bad_tag{};
+    build_initial_datagram(bad_tag, dcid, scid, 1);
+    fiber::quic::QuicPacketHeader hdr{};
+    ASSERT_TRUE(fiber::quic::quic_parse_packet_header(bad_tag.data(), bad_tag.size(),
+                                                      static_cast<std::uint8_t>(fiber::quic::kQuicConnectionIdLength),
+                                                      hdr)
+                        .has_value());
+    ASSERT_GT(hdr.packet_len, 0U);
+    bad_tag[hdr.packet_len - 1] ^= 0xffU;
+
+    auto bad_res = recv_after_send(group, endpoint, bad_tag.data(), bad_tag.size());
+    EXPECT_FALSE(bad_res.has_value());
+    EXPECT_EQ(factory_state.calls, 0U);
+    EXPECT_EQ(endpoint.active_connection_count(), 0U);
+    EXPECT_EQ(endpoint.dropped_datagram_count(), 1U);
+
+    // 2. Valid Initial allocates exactly one connection.
+    std::array<std::uint8_t, fiber::quic::kMinInitialDatagramSize> good{};
+    build_initial_datagram(good, dcid, scid, 1);
+    auto good_res = recv_after_send(group, endpoint, good.data(), good.size());
+    ASSERT_TRUE(good_res.has_value()) << static_cast<int>(good_res.error());
+    EXPECT_TRUE(good_res->created);
+    EXPECT_EQ(factory_state.calls, 1U);
+    EXPECT_EQ(endpoint.active_connection_count(), 1U);
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, RecvSlotStrideBreaksPowerOfTwoAliasingAndSupportsCustomSlotSize) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+
+    // Out-of-range slot sizes are rejected.
+    auto bad_small = make_endpoint_options();
+    bad_small.recv_buffer_slot_size = fiber::quic::kMinInitialDatagramSize - 1;
+    EXPECT_FALSE(endpoint.init(bad_small).has_value());
+
+    auto bad_large = make_endpoint_options();
+    bad_large.recv_buffer_slot_size = fiber::quic::kQuicUdpReadBufferSize + 1;
+    EXPECT_FALSE(endpoint.init(bad_large).has_value());
+
+    // Default 64 KiB slot gets +64 B stride to break 2^N L1d set aliasing.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+    EXPECT_EQ(endpoint.recv_slot_capacity(), fiber::quic::kQuicUdpReadBufferSize);
+    EXPECT_EQ(endpoint.recv_slot_stride(), fiber::quic::kQuicUdpReadBufferSize + 64U);
+    EXPECT_EQ((endpoint.recv_slot_stride() / 64U) % 2U, 1U);
+    endpoint.close();
+
+    // Custom 2048 B slot gets 2112 B stride and keeps UDP_GRO off to avoid truncation.
+    auto small_opts = make_endpoint_options();
+    small_opts.recv_buffer_slot_size = 2048;
+    small_opts.enable_udp_gro = true;
+    ASSERT_TRUE(endpoint.init(small_opts));
+    EXPECT_EQ(endpoint.recv_slot_capacity(), 2048U);
+    EXPECT_EQ(endpoint.recv_slot_stride(), 2112U);
+    EXPECT_FALSE(endpoint.udp_gro_enabled());
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, GroCoalescedTrainSplitsIntoIndividualQuicDatagrams) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+
+    fiber::quic::QuicUdpEndpoint endpoint(group.at(0));
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), make_server_options()));
+
+    const std::array<fiber::quic::QuicConnectionId, 3> dcids{
+            cid_from_hex("1011121314151617"),
+            cid_from_hex("2021222324252627"),
+            cid_from_hex("3031323334353637"),
+    };
+    const auto scid = cid_from_hex("aabbccdd");
+
+    constexpr std::size_t kPktSize = fiber::quic::kMinInitialDatagramSize;
+    std::array<std::uint8_t, kPktSize * 3> train{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        std::array<std::uint8_t, kPktSize> pkt{};
+        build_initial_datagram(pkt, dcids[i], scid, 1);
+        std::memcpy(train.data() + (i * kPktSize), pkt.data(), kPktSize);
+    }
+
+    std::promise<bool> done_promise;
+    auto done_future = done_promise.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        fiber::net::UdpSocket client(group.at(0));
+        if (!client.bind(loopback(0), {})) {
+            done_promise.set_value(false);
+            co_return;
+        }
+        fiber::net::UdpPacketSendSpec spec{};
+        spec.buf = train.data();
+        spec.len = train.size();
+        spec.peer = loopback(endpoint.local_addr().port());
+        spec.gso_segment_size = static_cast<std::uint16_t>(kPktSize);
+        if (!client.try_send_packet(spec)) {
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!(co_await client.send_to(train.data() + (i * kPktSize), kPktSize, spec.peer))) {
+                    client.close();
+                    done_promise.set_value(false);
+                    co_return;
+                }
+            }
+        }
+        bool ok = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            auto r = co_await endpoint.recv_once();
+            ok = ok && r.has_value() && r->created;
+        }
+        client.close();
+        done_promise.set_value(ok);
+    });
+
+    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_TRUE(done_future.get());
+    EXPECT_EQ(endpoint.active_connection_count(), 3U);
+    for (const auto &dcid: dcids) {
+        EXPECT_NE(endpoint.find_connection(dcid), nullptr);
+    }
+
+    close_endpoint_on_loop(group, endpoint);
+    group.stop();
+    group.join();
+}
+
+TEST(QuicUdpEndpointTest, DcidHashTableRehashesAndPreservesLookupAndUnlink) {
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+    auto ep_opts = make_endpoint_options();
+    ep_opts.max_connections = 512;
+    ASSERT_TRUE(endpoint.init(ep_opts, make_server_options()));
+
+    const std::size_t initial_buckets = fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint);
+    EXPECT_LE(initial_buckets, 256U);
+    EXPECT_GT(initial_buckets, 0U);
+
+    fiber::quic::QuicConnection conn(endpoint, fiber::test::quic_options());
+
+    constexpr std::size_t kCidCount = 320;
+    auto indexes = std::make_unique<fiber::quic::QuicConnectionIdIndex[]>(kCidCount);
+    std::array<fiber::quic::QuicConnectionId, kCidCount> cids{};
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        std::array<std::uint8_t, 8> raw{};
+        raw[0] = static_cast<std::uint8_t>(i & 0xffU);
+        raw[1] = static_cast<std::uint8_t>((i >> 8U) & 0xffU);
+        raw[2] = 0x5aU;
+        raw[7] = static_cast<std::uint8_t>(i ^ 0xa5U);
+        auto cid = fiber::quic::QuicConnectionId::from_bytes(raw.data(), raw.size());
+        ASSERT_TRUE(cid.has_value());
+        cids[i] = *cid;
+        ASSERT_TRUE(
+                fiber::quic::QuicUdpEndpointTestAccess::register_connection_id(endpoint, conn, indexes[i], cids[i]));
+    }
+
+    EXPECT_GT(fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint), initial_buckets);
+    EXPECT_GE(fiber::quic::QuicUdpEndpointTestAccess::dcid_bucket_count(endpoint), 512U);
+
+    // Duplicate registration is rejected cleanly after rehash.
+    fiber::quic::QuicConnectionIdIndex dup{};
+    auto dup_res = fiber::quic::QuicUdpEndpointTestAccess::register_connection_id(endpoint, conn, dup, cids[42]);
+    EXPECT_FALSE(dup_res.has_value());
+    EXPECT_EQ(dup_res.error(), fiber::common::IoErr::Already);
+
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        EXPECT_EQ(endpoint.find_connection(cids[i]), &conn);
+    }
+
+    // Unlink odd entries in O(1); even entries must still resolve.
+    for (std::size_t i = 1; i < kCidCount; i += 2) {
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_connection_id(endpoint, indexes[i]);
+    }
+    for (std::size_t i = 0; i < kCidCount; ++i) {
+        if ((i % 2U) == 0U) {
+            EXPECT_EQ(endpoint.find_connection(cids[i]), &conn);
+        } else {
+            EXPECT_EQ(endpoint.find_connection(cids[i]), nullptr);
+        }
+    }
+    for (std::size_t i = 0; i < kCidCount; i += 2) {
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_connection_id(endpoint, indexes[i]);
+    }
+    endpoint.close();
+}
+
+TEST(QuicUdpEndpointTest, ResetTokenHashTableRehashesDetectsAndUnregistersInO1) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        auto &loop = fiber::event::EventLoop::current();
+        fiber::quic::QuicUdpEndpoint endpoint(loop);
+        auto ep_opts = make_endpoint_options();
+        ep_opts.max_connections = 512;
+        ASSERT_TRUE(endpoint.init(ep_opts, make_server_options()));
+
+        const std::size_t initial_buckets = fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint);
+        EXPECT_LE(initial_buckets, 256U);
+        EXPECT_GT(initial_buckets, 0U);
+
+        // Attach a live client connection so handle_peer_stateless_reset observes attached_to_endpoint().
+        auto client_id = endpoint.allocate_client_identity();
+        ASSERT_TRUE(client_id.has_value());
+        fiber::quic::QuicConnection::Options opts = fiber::test::quic_options();
+        opts.role = fiber::quic::QuicConnectionRole::Client;
+        opts.local_connection_id = client_id->local_connection_id;
+        opts.remote_connection_id = client_id->original_destination_connection_id;
+        opts.original_destination_connection_id = client_id->original_destination_connection_id;
+        opts.initial_destination_connection_id = client_id->original_destination_connection_id;
+        fiber::quic::QuicConnection *conn = create_heap_connection(nullptr, endpoint, opts);
+        ASSERT_NE(conn, nullptr);
+        ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn));
+        ASSERT_TRUE(conn->mark_established().has_value());
+
+        constexpr std::size_t kTokenCount = 300;
+        auto slots = std::make_unique<fiber::quic::QuicRemoteConnectionIdSlot[]>(kTokenCount);
+        for (std::size_t i = 0; i < kTokenCount; ++i) {
+            slots[i].in_use = true;
+            slots[i].has_stateless_reset_token = true;
+            slots[i].sequence_number = i + 1;
+            for (std::size_t b = 0; b < fiber::quic::kStatelessResetTokenLength; ++b) {
+                slots[i].stateless_reset_token[b] =
+                        static_cast<std::uint8_t>(((i * 17U) ^ ((i >> 8U) * 131U) ^ (b * 31U)) & 0xffU);
+            }
+            slots[i].stateless_reset_token[0] = static_cast<std::uint8_t>(i & 0xffU);
+            slots[i].stateless_reset_token[1] = static_cast<std::uint8_t>((i >> 8U) & 0xffU);
+            fiber::quic::QuicUdpEndpointTestAccess::register_stateless_reset_token(endpoint, *conn, slots[i]);
+        }
+
+        EXPECT_GT(fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint), initial_buckets);
+        EXPECT_GE(fiber::quic::QuicUdpEndpointTestAccess::reset_token_bucket_count(endpoint), 512U);
+
+        // Unregister slot 10 and verify it no longer matches.
+        std::array<std::uint8_t, 48> reset_pkt{};
+        reset_pkt[0] = fiber::quic::kPacketFlagFixed;
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - fiber::quic::kStatelessResetTokenLength,
+                    slots[10].stateless_reset_token, fiber::quic::kStatelessResetTokenLength);
+        fiber::quic::QuicUdpEndpointTestAccess::unregister_stateless_reset_token(endpoint, slots[10]);
+        EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::handle_peer_stateless_reset(endpoint, reset_pkt.data(),
+                                                                                         reset_pkt.size()));
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Established);
+
+        // Matching a remaining token after rehash drains the connection.
+        std::memcpy(reset_pkt.data() + reset_pkt.size() - fiber::quic::kStatelessResetTokenLength,
+                    slots[250].stateless_reset_token, fiber::quic::kStatelessResetTokenLength);
+        EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::handle_peer_stateless_reset(endpoint, reset_pkt.data(),
+                                                                                        reset_pkt.size()));
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Draining);
+
+        for (std::size_t i = 0; i < kTokenCount; ++i) {
+            fiber::quic::QuicUdpEndpointTestAccess::unregister_stateless_reset_token(endpoint, slots[i]);
+        }
+        EXPECT_TRUE(endpoint.remove_connection(client_id->local_connection_id).has_value());
+        endpoint.close();
+    });
+}
+
+TEST(QuicUdpEndpointTest, CompactHeaderCacheKeyAndServerOnlyStatelessRateState) {
+    static_assert(sizeof(fiber::quic::QuicPacketHeader) == 144);
+    static_assert(sizeof(fiber::quic::QuicClientCacheKey) == 80);
+    EXPECT_LE(sizeof(fiber::quic::QuicUdpEndpoint), std::size_t{40960});
+
+    fiber::event::EventLoop loop;
+    fiber::quic::QuicUdpEndpoint endpoint(loop);
+
+    // Client-only endpoint does not allocate server stateless rate limiter state.
+    ASSERT_TRUE(endpoint.init(make_endpoint_options()));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+    endpoint.close();
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+
+    // Server endpoint allocates stateless_rate_ and enforces limits even at epoch 0.
+    auto server_opts = make_server_options();
+    server_opts.stateless_response_limits.stateless_reset = {.endpoint_per_second = 4, .peer_per_second = 2};
+    ASSERT_TRUE(endpoint.init(make_endpoint_options(), server_opts));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+
+    const fiber::net::SocketAddress peer_a(fiber::net::IpAddress::loopback_v4(), 50001);
+    const fiber::net::SocketAddress peer_b(fiber::net::IpAddress::v4({127, 0, 0, 2}), 50002);
+    const auto epoch_zero = std::chrono::steady_clock::time_point{};
+
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_zero));
+
+    // A second peer can still consume remaining endpoint quota in epoch 0.
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_b, epoch_zero));
+
+    // Advancing to the next second resets both global and per-peer buckets.
+    const auto epoch_one = epoch_zero + std::chrono::seconds(1);
+    EXPECT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::allow_stateless_reset(endpoint, peer_a, epoch_one));
+
+    endpoint.close();
+    EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+}
+
+// RFC 9000 §17.2.5.2: an oversized Retry packet (> ~1512 bytes without tag)
+// whose integrity tag cannot be validated must be silently discarded rather
+// than killing the client's handshaking connection via fail_client_connect.
+TEST(QuicUdpEndpointTest, OversizedRetryPacketIsDiscardedWithoutFailingClientConnect) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoop &loop = fiber::event::EventLoop::current();
+        fiber::quic::QuicUdpEndpoint endpoint(loop);
+        ASSERT_TRUE(endpoint.init(make_endpoint_options()).has_value());
+
+        auto client_id = endpoint.allocate_client_identity();
+        ASSERT_TRUE(client_id.has_value());
+
+        const fiber::net::SocketAddress server_addr(fiber::net::IpAddress::loopback_v4(), 4433);
+        const fiber::net::SocketAddress local_addr = endpoint.local_addr();
+
+        fiber::quic::QuicConnection::Options opts = fiber::test::quic_options();
+        opts.role = fiber::quic::QuicConnectionRole::Client;
+        opts.local_addr = local_addr;
+        opts.remote_addr = server_addr;
+        opts.original_destination_connection_id = client_id->original_destination_connection_id;
+        opts.local_connection_id = client_id->local_connection_id;
+        opts.remote_connection_id = client_id->original_destination_connection_id;
+
+        auto conn = std::make_unique<fiber::quic::QuicConnection>(endpoint, opts);
+        ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn).has_value());
+        ASSERT_TRUE(conn->start_handshake().has_value());
+        ASSERT_EQ(conn->state(), fiber::quic::QuicConnectionState::Handshaking);
+
+        // Build an oversized Retry packet: 1-byte flags + 4-byte v1 + DCID (8B)
+        // + SCID (8B) + 1600-byte token + 16-byte tag = 1639 bytes (> 1528 B).
+        const auto retry_scid =
+                fiber::quic::QuicConnectionId::from_bytes(reinterpret_cast<const std::uint8_t *>("retrycid"), 8);
+        ASSERT_TRUE(retry_scid.has_value());
+
+        std::array<std::uint8_t, 1664> wire{};
+        fiber::quic::QuicWriteCursor cursor(wire.data(), wire.size());
+        ASSERT_TRUE(cursor.write_u8(fiber::quic::kPacketFlagLong | fiber::quic::kPacketFlagFixed |
+                                    fiber::quic::kQuicV1Spec.retry_type_bits)
+                            .has_value());
+        ASSERT_TRUE(cursor.write_be32(fiber::quic::kQuicVersion1).has_value());
+        ASSERT_TRUE(cursor.write_u8(client_id->local_connection_id.size()).has_value());
+        ASSERT_TRUE(cursor.write_bytes(client_id->local_connection_id.data(), client_id->local_connection_id.size())
+                            .has_value());
+        ASSERT_TRUE(cursor.write_u8(retry_scid->size()).has_value());
+        ASSERT_TRUE(cursor.write_bytes(retry_scid->data(), retry_scid->size()).has_value());
+        ASSERT_TRUE(cursor.fill(0xab, 1600).has_value());
+        ASSERT_TRUE(cursor.fill(0xcd, fiber::quic::kAeadTagLength).has_value());
+
+        const std::size_t dropped_before = endpoint.dropped_datagram_count();
+        fiber::net::UdpPacketRecvResult recv{};
+        recv.size = cursor.offset();
+        recv.peer = server_addr;
+        recv.local = local_addr;
+
+        auto processed =
+                fiber::quic::QuicUdpEndpointTestAccess::process_datagram(endpoint, wire.data(), recv, loop.now());
+        ASSERT_FALSE(processed.has_value());
+        EXPECT_EQ(processed.error(), fiber::common::IoErr::WouldBlock);
+        EXPECT_EQ(endpoint.dropped_datagram_count(), dropped_before + 1);
+
+        // Connection must remain alive in Handshaking with no connect failure.
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Handshaking);
+        EXPECT_EQ(conn->connect_failure(), fiber::common::IoErr::None);
+        EXPECT_FALSE(conn->retry_processed());
+        EXPECT_TRUE(conn->attached_to_endpoint());
+
+        EXPECT_TRUE(endpoint.remove_connection(client_id->local_connection_id).has_value());
+        endpoint.close();
+    });
 }

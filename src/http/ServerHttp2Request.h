@@ -167,8 +167,10 @@ private:
     bool discard_request_body_ = false;
     bool response_channel_closed_ = false;
     std::uint8_t pseudo_seen_ = 0;
+    bool path_is_asterisk_ = false;
     bool response_raw_ = false;
     ResponseConnectionMode response_connection_mode_ = ResponseConnectionMode::Auto;
+    std::string_view authority_;
     std::string_view pending_name_;
     std::uint64_t pending_name_hash_ = 0;
     std::size_t pending_name_len_ = 0;

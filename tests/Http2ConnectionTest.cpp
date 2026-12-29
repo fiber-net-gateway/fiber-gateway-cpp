@@ -4819,6 +4819,184 @@ TEST(Http2ConnectionTest, ServerRejectsMissingOrRepeatedPseudoHeaders) {
     });
 }
 
+TEST(Http2ConnectionTest, ServerValidatesHeaderValuesAndPseudoHeaders) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        const std::string long_prefix(24, 'a');
+
+        {
+            SCOPED_TRACE("NUL in header value");
+            std::string val = long_prefix;
+            val.push_back('\0');
+            val.append("tail");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "example.com"},
+                                                                           {"x-test", val},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("CR in header value");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "example.com"},
+                                                                           {"x-test", long_prefix + "\rbad"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("LF in header value");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "example.com"},
+                                                                           {"x-test", "ok\nInjected: 1"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("empty and invalid :method");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", ""},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                   },
+                                                                   true)));
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET BAD"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("invalid :scheme");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "1https"},
+                                                                           {":path", "/"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("invalid :authority with userinfo or bad port");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "user@example.com"},
+                                                                   },
+                                                                   true)));
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "example.com:99999"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("mismatched :authority and host");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/"},
+                                                                           {":authority", "a.example.com"},
+                                                                           {"host", "b.example.com"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("GET * rejected");
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "GET"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "*"},
+                                                                           {":authority", "example.com"},
+                                                                   },
+                                                                   true)));
+        }
+        {
+            SCOPED_TRACE("invalid :protocol");
+            fiber::http::Http2Connection::Options options{};
+            options.enable_connect_protocol = true;
+            expect_server_request_reset_with_protocol_error(
+                    server_request_bytes(build_headers_frame_bytes(1,
+                                                                   {
+                                                                           {":method", "CONNECT"},
+                                                                           {":scheme", "https"},
+                                                                           {":path", "/ws"},
+                                                                           {":authority", "example.com"},
+                                                                           {":protocol", "bad proto"},
+                                                                   })),
+                    options);
+        }
+        {
+            SCOPED_TRACE("Nginx-permissive values, OPTIONS *, and matching :authority/host accepted");
+            std::string captured_val;
+            std::string captured_path;
+            std::size_t host_count = 0;
+            fiber::http::HttpHandler handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                captured_val = std::string(exchange.request_headers().get("x-nginx"));
+                captured_path = std::string(exchange.uri().path);
+                for (const auto &field: exchange.request_headers()) {
+                    if (field.lowcase_view() == "host") {
+                        ++host_count;
+                    }
+                }
+                (void) co_await exchange.send_header({
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 200,
+                        .body = fiber::http::HttpBodySpec::None(),
+                        .end_stream = true,
+                });
+                co_return;
+            };
+            ServerHeaderRunOutcome outcome = execute_server_request(
+                    {server_request_bytes(build_headers_frame_bytes(1,
+                                                                    {
+                                                                            {":method", "OPTIONS"},
+                                                                            {":scheme", "https"},
+                                                                            {":path", "*"},
+                                                                            {":authority", "example.com"},
+                                                                            {"host", "example.com"},
+                                                                            {"x-nginx", " \tval\x7f\x80\xff "},
+                                                                    },
+                                                                    true))},
+                    std::move(handler));
+            ASSERT_TRUE(outcome.result.has_value());
+            EXPECT_EQ(captured_path, "*");
+            EXPECT_EQ(captured_val, " \tval\x7f\x80\xff ");
+            EXPECT_EQ(host_count, 1U);
+        }
+    });
+}
+
 TEST(Http2ConnectionTest, ServerRejectsTrailersOnConnectStream) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         std::string request =

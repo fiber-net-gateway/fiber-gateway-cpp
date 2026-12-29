@@ -91,7 +91,7 @@ private:
     bool cr_sigalgs_present_ = false; // the CR carried a list at all
     std::array<std::uint8_t, 255> alpn_{};
     std::uint8_t alpn_len_ = 0;
-    TlsCertificateChain peer_chain_;
+    TlsCertificate peer_leaf_; // kept only until SKE signature verification
 
     // ---- helpers ----
 

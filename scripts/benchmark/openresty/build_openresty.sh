@@ -96,7 +96,9 @@ download_tarball() {
     local partial="${dest}.part"
     echo "Downloading $url -> $dest"
     if command -v curl >/dev/null 2>&1; then
-        curl --fail --location --retry 3 --output "$partial" "$url"
+        # Stream to stdout so the shell owns the target file: snap-confined curl
+        # cannot create files outside $HOME.
+        curl --fail --location --retry 3 --output - "$url" >"$partial"
     elif command -v wget >/dev/null 2>&1; then
         wget --output-document="$partial" "$url"
     else
@@ -203,10 +205,16 @@ else
     fi
     [[ -f "$boringssl_src/include/openssl/ssl.h" ]] || fail "BoringSSL headers missing at $boringssl_src/include"
 
+    # C++ runtime required by BoringSSL's static archives. libstdc++ by default;
+    # set BORINGSSL_CXX_RUNTIME="-lc++ -lc++abi" when the BoringSSL build is a
+    # libc++ build (FIBER_USE_LIBCXX=ON), otherwise the link fails on std::__1::*
+    # and __cxa_* symbols.
+    boringssl_cxx_runtime="${BORINGSSL_CXX_RUNTIME:--lstdc++}"
+
     # Disable encrypted-session if BoringSSL API diverges; core proxy + LuaJIT remain enabled.
     configure_args+=(
         "--with-cc-opt=-O2 -I$boringssl_src/include"
-        "--with-ld-opt=-L$boringssl_build -Wl,--no-as-needed -lstdc++"
+        "--with-ld-opt=-L$boringssl_build -Wl,--no-as-needed $boringssl_cxx_runtime"
         --without-http_encrypted_session_module
     )
 fi

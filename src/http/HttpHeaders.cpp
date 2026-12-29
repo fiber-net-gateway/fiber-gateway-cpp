@@ -24,6 +24,10 @@ void init_field(HttpHeaders::HeaderField *field, const char *name_ptr, uint32_t 
     field->prev_all = nullptr;
 }
 
+bool has_ascii_uppercase(std::string_view name) noexcept {
+    return std::ranges::any_of(name, [](char ch) noexcept { return ch >= 'A' && ch <= 'Z'; });
+}
+
 } // namespace
 
 HttpHeaders::HttpHeaders(mem::BufPool &pool) noexcept : pool_(pool) {}
@@ -96,7 +100,10 @@ HttpHeaders::HeaderField *HttpHeaders::add_view(std::string_view name, std::stri
         return nullptr;
     }
     uint64_t hash = http_header_name_hash(name);
-    const char *lowcase_name = name.empty() ? "" : name.data();
+    const char *lowcase_name = view_lowcase_name(name);
+    if (!lowcase_name) {
+        return nullptr;
+    }
     HeaderField *field = prepare_view_field(name, value, lowcase_name, hash);
     if (!field) {
         return nullptr;
@@ -124,7 +131,10 @@ HttpHeaders::HeaderField *HttpHeaders::set_view(std::string_view name, std::stri
         return nullptr;
     }
     uint64_t hash = http_header_name_hash(name);
-    const char *lowcase_name = name.empty() ? "" : name.data();
+    const char *lowcase_name = view_lowcase_name(name);
+    if (!lowcase_name) {
+        return nullptr;
+    }
     HeaderField *field = prepare_view_field(name, value, lowcase_name, hash);
     if (!field) {
         return nullptr;
@@ -411,6 +421,21 @@ void HttpHeaders::unlink_field(HeaderField *field, HeaderField *prev_bucket) noe
     --size_;
 }
 
+const char *HttpHeaders::view_lowcase_name(std::string_view name) noexcept {
+    if (name.empty()) {
+        return "";
+    }
+    if (!has_ascii_uppercase(name)) {
+        return name.data();
+    }
+    char *lowercase = static_cast<char *>(pool_.alloc(name.size(), alignof(char)));
+    if (!lowercase) {
+        return nullptr;
+    }
+    to_lowercase(name, lowercase);
+    return lowercase;
+}
+
 const char *HttpHeaders::copy_to_pool(std::string_view data) noexcept {
     if (data.empty()) {
         return "";
@@ -484,6 +509,7 @@ HttpHeaders::HeaderField *HttpHeaders::prepare_view_field(std::string_view name,
     const char *name_ptr = name_len == 0 ? "" : name.data();
     const char *value_ptr = value_len == 0 ? "" : value.data();
     const char *lowcase_ptr = name_len == 0 ? "" : lowcase_name;
+    assert(!has_ascii_uppercase({lowcase_ptr, name_len}));
     init_field(field, name_ptr, name_len, lowcase_ptr, value_ptr, value_len, hash);
     return field;
 }

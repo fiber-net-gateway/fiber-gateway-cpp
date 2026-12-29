@@ -979,7 +979,7 @@ TEST(Http1ConnectionTest, RequestTrailersGrowAtLineBoundaryAndMidLine) {
 }
 
 TEST(Http1ConnectionTest, EnforcesPerLineLargeSizeAndTotalHeaderBudgetIndependently) {
-    auto run_case = [](std::string raw_request) -> std::size_t {
+    auto run_case = [](std::string raw_request, std::string *written_out = nullptr) -> std::size_t {
         fiber::event::EventLoopGroup group(1);
         group.start();
         TransportMetrics metrics;
@@ -1008,12 +1008,17 @@ TEST(Http1ConnectionTest, EnforcesPerLineLargeSizeAndTotalHeaderBudgetIndependen
         EXPECT_EQ(future.wait_for(3s), std::future_status::ready);
         group.stop();
         group.join();
+        if (written_out != nullptr) {
+            *written_out = metrics.written;
+        }
         return metrics.handler_calls;
     };
 
-    // Single header line > header_large_size (128) is rejected even though total
+    // Single header line > header_large_size (128) is rejected with 431 even though total
     // request size is well below 64 + 4 * 128 = 576.
-    EXPECT_EQ(run_case("GET / HTTP/1.1\r\nHost: h\r\nX-Too-Long: " + std::string(120, 'a') + "\r\n\r\n"), 0U);
+    std::string written;
+    EXPECT_EQ(run_case("GET / HTTP/1.1\r\nHost: h\r\nX-Too-Long: " + std::string(120, 'a') + "\r\n\r\n", &written), 0U);
+    EXPECT_NE(written.find("HTTP/1.1 431 Request Header Fields Too Large\r\n"), std::string::npos);
 
     // Multiple lines each <= 128 bytes fitting inside 64 + 4 * 128 bytes succeed.
     std::string ok_req = "GET / HTTP/1.1\r\nHost: h\r\n";
@@ -1023,13 +1028,15 @@ TEST(Http1ConnectionTest, EnforcesPerLineLargeSizeAndTotalHeaderBudgetIndependen
     ok_req += "\r\n";
     EXPECT_EQ(run_case(std::move(ok_req)), 1U);
 
-    // Multiple lines each <= 128 bytes but exhausting total budget (64 + 4 * 128) fail.
+    // Multiple lines each <= 128 bytes but exhausting total budget (64 + 4 * 128) fail with 431.
     std::string too_many_req = "GET / HTTP/1.1\r\nHost: h\r\n";
     for (int i = 0; i < 7; ++i) {
         too_many_req += "X-H" + std::to_string(i) + ": " + std::string(90, 'c') + "\r\n";
     }
     too_many_req += "\r\n";
-    EXPECT_EQ(run_case(std::move(too_many_req)), 0U);
+    written.clear();
+    EXPECT_EQ(run_case(std::move(too_many_req), &written), 0U);
+    EXPECT_NE(written.find("HTTP/1.1 431 Request Header Fields Too Large\r\n"), std::string::npos);
 }
 
 } // namespace

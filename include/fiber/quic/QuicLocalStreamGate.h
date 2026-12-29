@@ -39,28 +39,37 @@ public:
     ~QuicLocalStreamGate();
 
     // Immediate attempt. Returns Busy while other requests of this type are
-    // queued: a newcomer must not barge ahead of them. The lease is consumed
-    // only on success, so a caller may retry with the same stream.
+    // queued: a newcomer must not barge ahead of them. The caller keeps
+    // ownership of `stream` and may retry on Busy.
     [[nodiscard]] common::IoResult<QuicStream *>
-    try_attach(QuicStream::Lease &&stream, QuicStreamType type,
+    try_attach(QuicStream &stream, QuicStreamType type,
                QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
 
     // Suspends while the connection has no credit for this type, resuming in
     // arrival order. Timeout zero is a poll, timeout max waits indefinitely.
     // Closure, or a cancel_all from the owner, cancels every waiter. A
     // ReplaySafe caller never waits: it wants 0-RTT or an answer, so it gets
-    // Busy rather than a wait for the handshake to finish.
+    // Busy rather than a wait for the handshake to finish. `stream` must
+    // outlive this call.
     [[nodiscard]] async::Task<common::IoResult<QuicStream *>>
-    attach(QuicStream::Lease stream, QuicStreamType type,
+    attach(QuicStream &stream, QuicStreamType type,
            std::chrono::milliseconds timeout = std::chrono::milliseconds::max(),
            QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
 
     void cancel_all(common::IoErr reason) noexcept;
     void cancel_all(QuicStreamType type, common::IoErr reason) noexcept;
-    void on_capacity_change() noexcept;
-    void on_state_change() noexcept;
+    void on_capacity_change() noexcept {
+        if (has_waiters()) [[unlikely]] {
+            handle_waiters_change();
+        }
+    }
+    void on_state_change() noexcept {
+        if (has_waiters()) [[unlikely]] {
+            handle_waiters_change();
+        }
+    }
 
-    [[nodiscard]] QuicConnection &connection() const noexcept { return *connection_; }
+    [[nodiscard]] QuicConnection &connection() const noexcept { return connection_; }
     [[nodiscard]] std::size_t waiter_count() const noexcept { return bidi_.count + uni_.count; }
     [[nodiscard]] std::size_t waiter_count(QuicStreamType type) const noexcept;
     [[nodiscard]] bool has_waiters() const noexcept { return waiter_count() != 0; }
@@ -81,13 +90,14 @@ private:
         return type == QuicStreamType::Bidirectional ? bidi_ : uni_;
     }
 
+    void handle_waiters_change() noexcept;
     void handle_change(QuicStreamType type) noexcept;
     void wake_waiters(QuicStreamType type) noexcept;
     void link_waiter(Waiter &waiter) noexcept;
     void unlink_waiter(Waiter &waiter) noexcept;
     void detach_waiter(Waiter &waiter) noexcept;
 
-    QuicConnection *connection_ = nullptr;
+    QuicConnection &connection_;
     Queue bidi_{};
     Queue uni_{};
 };

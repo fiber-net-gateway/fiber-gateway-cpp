@@ -16,7 +16,15 @@
 set -euo pipefail
 
 zlib_version="1.3.2"
-zlib_url="https://zlib.net/zlib-${zlib_version}.tar.gz"
+# zlib.net moves a release to /fossils/ as soon as a newer version ships, so try
+# both locations. ZLIB_URL overrides the list with a single URL.
+zlib_urls=(
+    "https://zlib.net/zlib-${zlib_version}.tar.gz"
+    "https://zlib.net/fossils/zlib-${zlib_version}.tar.gz"
+)
+if [[ -n "${ZLIB_URL:-}" ]]; then
+    zlib_urls=("$ZLIB_URL")
+fi
 zlib_sha256="bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,14 +59,28 @@ cached_sources_valid() {
 download_archive() {
     local partial_path="$archive_path.part"
 
-    echo "Downloading $zlib_url"
-    if command -v curl >/dev/null 2>&1; then
-        curl --fail --location --retry 3 --output "$partial_path" "$zlib_url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget --output-document="$partial_path" "$zlib_url"
-    else
-        fail "curl or wget is required to download zlib"
-    fi
+    local zlib_url fetched=0
+    for zlib_url in "${zlib_urls[@]}"; do
+        echo "Downloading $zlib_url"
+        rm -f "$partial_path"
+        # curl writes to stdout so the shell owns the target file: snap-confined
+        # curl cannot create files outside $HOME.
+        if command -v curl >/dev/null 2>&1; then
+            if curl --fail --location --retry 3 --output - "$zlib_url" >"$partial_path"; then
+                fetched=1
+            fi
+        elif command -v wget >/dev/null 2>&1; then
+            if wget --output-document="$partial_path" "$zlib_url"; then
+                fetched=1
+            fi
+        else
+            fail "curl or wget is required to download zlib"
+        fi
+        if [[ "$fetched" -eq 1 ]]; then
+            break
+        fi
+    done
+    [[ "$fetched" -eq 1 ]] || fail "failed to download zlib from: ${zlib_urls[*]}"
 
     verify_archive "$partial_path" || fail "SHA-256 mismatch for the downloaded zlib archive"
     mv "$partial_path" "$archive_path"

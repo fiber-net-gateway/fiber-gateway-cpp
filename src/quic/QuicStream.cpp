@@ -1,18 +1,17 @@
 #include <fiber/quic/QuicStream.h>
 
 #include <algorithm>
-#include <coroutine>
 #include <cstddef>
 #include <cstring>
 #include <expected>
 #include <limits>
 #include <utility>
 
-#include <fiber/async/WaitAwaiter.h>
 #include <fiber/common/Assert.h>
-#include <fiber/event/EventLoop.h>
 #include <fiber/quic/QuicConnection.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 
@@ -40,114 +39,8 @@ constexpr std::uint64_t kStreamTypeMask = 0x02;
 
 } // namespace
 
-class QuicStream::WriteAwaiter : public async::WaitAwaiter {
-public:
-    WriteAwaiter(QuicStream &stream, std::chrono::steady_clock::time_point deadline) noexcept :
-        WaitAwaiter(deadline, &WriteAwaiter::detach_from_connection_window), stream_(&stream) {}
-
-    ~WriteAwaiter() {
-        detach();
-        if (stream_ != nullptr) {
-            stream_->cancel_write_waiter(this);
-        }
-    }
-
-    bool await_ready() noexcept {
-        if (stream_ == nullptr || should_resume()) {
-            return true;
-        }
-        if (timed_out(std::chrono::steady_clock::now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return true;
-        }
-        return false;
-    }
-
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        if (stream_ == nullptr || should_resume()) {
-            return false;
-        }
-        event::EventLoop *loop = event::EventLoop::current_or_null();
-        FIBER_ASSERT(loop != nullptr);
-        if (timed_out(loop->now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return false;
-        }
-        if (stream_->write_waiter_ != nullptr) {
-            set_result(common::IoErr::Busy);
-            mark_completed();
-            return false;
-        }
-
-        stream_->write_waiter_ = this;
-        maybe_wait_for_connection_window();
-        begin_wait(handle, *loop);
-        return true;
-    }
-
-    common::IoErr await_resume() noexcept {
-        const common::IoErr outcome = result();
-        end_wait();
-        detach();
-        if (stream_ != nullptr && stream_->write_waiter_ == this) {
-            stream_->write_waiter_ = nullptr;
-        }
-        stream_ = nullptr;
-        return outcome;
-    }
-
-    [[nodiscard]] bool should_resume() const noexcept {
-        return stream_ == nullptr || stream_->terminal_write_error() != common::IoErr::None ||
-               stream_->write_available() > 0;
-    }
-
-    void maybe_wait_for_connection_window() noexcept {
-        if (completed() || stream_ == nullptr) {
-            return;
-        }
-        if (!stream_->blocked_by_connection_window()) {
-            detach();
-            return;
-        }
-        stream_->conn_->wait_for_peer_data(*this);
-    }
-
-private:
-    // The connection-wide send window queue is the only link this awaiter can
-    // still be on once it completes; the stream's single write_waiter_ slot is
-    // released by await_resume or the destructor, whichever the caller reaches.
-    static void detach_from_connection_window(async::WaitAwaiter &base) noexcept {
-        auto &self = static_cast<WriteAwaiter &>(base);
-        if (self.stream_ == nullptr || self.stream_->conn_ == nullptr || !self.peer_data_wait_link_.linked()) {
-            return;
-        }
-        self.stream_->conn_->cancel_peer_data_wait(self);
-    }
-
-    // WriteAwaiter is not standard-layout, but it is non-polymorphic, which
-    // is what container_of actually needs.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-    [[nodiscard]] static WriteAwaiter *from_peer_data_wait_link(common::IntrusiveListHook *hook) noexcept {
-        if (hook == nullptr) {
-            return nullptr;
-        }
-        return reinterpret_cast<WriteAwaiter *>(reinterpret_cast<std::uint8_t *>(hook) -
-                                                offsetof(WriteAwaiter, peer_data_wait_link_));
-    }
-#pragma GCC diagnostic pop
-
-    QuicStream *stream_ = nullptr;
-    common::IntrusiveListHook peer_data_wait_link_{};
-
-    friend class QuicConnection;
-};
-
-void QuicConnection::wait_for_peer_data(QuicStream::WriteAwaiter &awaiter) noexcept {
-    FIBER_ASSERT(!awaiter.completed());
-    common::IntrusiveListHook &hook = awaiter.peer_data_wait_link_;
+void QuicConnection::wait_for_peer_data(QuicStream &stream) noexcept {
+    common::IntrusiveListHook &hook = stream.peer_data_wait_link_;
     if (hook.linked()) {
         return;
     }
@@ -155,37 +48,55 @@ void QuicConnection::wait_for_peer_data(QuicStream::WriteAwaiter &awaiter) noexc
     hook.insert_before(peer_data_wait_anchor_);
 }
 
-void QuicConnection::cancel_peer_data_wait(QuicStream::WriteAwaiter &awaiter) noexcept {
-    awaiter.peer_data_wait_link_.unlink_self();
-}
+void QuicConnection::cancel_peer_data_wait(QuicStream &stream) noexcept { stream.peer_data_wait_link_.unlink_self(); }
 
 void QuicConnection::notify_peer_data_waiters(common::IoErr result) noexcept {
-    // Advance the queue explicitly; completion is idempotent and must not be
-    // responsible for making this walk progress.
     common::IntrusiveListHook &anchor = peer_data_wait_anchor_;
-    while (anchor.next != &anchor) {
-        auto *awaiter = QuicStream::WriteAwaiter::from_peer_data_wait_link(anchor.next);
-        cancel_peer_data_wait(*awaiter);
-        awaiter->complete(result);
-    }
-    FIBER_ASSERT(anchor.next == &anchor);
-}
-
-void QuicStream::Lease::reset() noexcept {
-    if (!stream_) {
+    if (!anchor.linked()) {
         return;
     }
-    QuicStream *stream = stream_;
-    stream_ = nullptr;
-    stream->release();
+
+    common::IntrusiveListHook pending{};
+    pending.next = anchor.next;
+    pending.prev = anchor.prev;
+    pending.next->prev = &pending;
+    pending.prev->next = &pending;
+    anchor.prev = &anchor;
+    anchor.next = &anchor;
+
+    while (pending.linked()) {
+        if (result == common::IoErr::None && peer_data_available() == 0) {
+            common::IntrusiveListHook *first = pending.next;
+            common::IntrusiveListHook *last = pending.prev;
+            first->prev = &anchor;
+            last->next = anchor.next;
+            anchor.next->prev = last;
+            anchor.next = first;
+            pending.prev = &pending;
+            pending.next = &pending;
+            break;
+        }
+        QuicStream *stream = QuicStream::from_peer_data_wait_link(pending.next);
+        stream->peer_data_wait_link_.unlink_self();
+        QuicStream::DispatchGuard guard(*stream);
+        stream->notify_writable(result);
+    }
+    FIBER_ASSERT(!pending.linked());
 }
 
-QuicStream::QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept :
-    destroy_owner_(destroy_owner), on_destroy_(on_destroy) {
-    FIBER_ASSERT(on_destroy_ != nullptr);
+QuicStream::QuicStream(void *owner, DetachCallback on_detached) noexcept : owner_(owner), on_detached_(on_detached) {
+    FIBER_ASSERT(on_detached_ != nullptr || owner_ == nullptr);
 }
 
-QuicStream::~QuicStream() { FIBER_ASSERT(send_aborted_callback_ == nullptr); }
+QuicStream::~QuicStream() {
+    FIBER_ASSERT(!attached_to_connection_);
+    FIBER_ASSERT(dispatch_depth_ == 0);
+    FIBER_ASSERT(!detach_pending_);
+    FIBER_ASSERT(read_callback_ == nullptr);
+    FIBER_ASSERT(write_callback_ == nullptr);
+    FIBER_ASSERT(send_aborted_callback_ == nullptr);
+    FIBER_ASSERT(!peer_data_wait_link_.linked());
+}
 
 std::uint64_t QuicStream::sequence() const noexcept {
     FIBER_ASSERT(stream_id_assigned());
@@ -207,6 +118,32 @@ bool QuicStream::unidirectional() const noexcept {
     return is_unidirectional_stream_id(stream_id_);
 }
 
+bool QuicStream::read_ready() const noexcept {
+    if (!recv_queue_.initialized()) {
+        return terminal_error_ != common::IoErr::None;
+    }
+    return recv_queue_.can_take_now();
+}
+
+bool QuicStream::write_ready() const noexcept {
+    if (!send_queue_.initialized()) {
+        return terminal_error_ != common::IoErr::None;
+    }
+    if (terminal_write_error() != common::IoErr::None) {
+        return true;
+    }
+    return attached_to_connection_ && send_queue_.can_append() && write_available() > 0;
+}
+
+common::IoErr QuicStream::terminal_read_error() const noexcept {
+    if (recv_queue_.initialized()) {
+        if (const common::IoErr err = recv_queue_.terminal_read_error(); err != common::IoErr::None) {
+            return err;
+        }
+    }
+    return terminal_error_;
+}
+
 common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::IoBufChain &out) noexcept {
     if (!recv_queue_.initialized()) {
         return std::unexpected(common::IoErr::Invalid);
@@ -215,6 +152,12 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
         return std::unexpected(terminal);
     }
     if (!attached_to_connection_) {
+        if (recv_queue_.finished()) {
+            if (max_bytes > 0) {
+                out.mark_complete();
+            }
+            return 0;
+        }
         return std::unexpected(common::IoErr::Invalid);
     }
     auto taken = recv_queue_.try_take(max_bytes, out);
@@ -223,27 +166,13 @@ common::IoResult<std::size_t> QuicStream::try_read(std::size_t max_bytes, mem::I
     }
     sync_recv_state_from_queue();
     maybe_extend_recv_flow_control();
-    return *taken;
-}
-
-async::Task<common::IoResult<std::size_t>> QuicStream::read(std::size_t max_bytes, mem::IoBufChain &out,
-                                                            std::chrono::milliseconds timeout) noexcept {
-    if (!recv_queue_.initialized()) {
-        co_return std::unexpected(common::IoErr::Invalid);
+    sync_conn_recv_data_consumed(recv_queue_.next_read_offset());
+    const std::size_t result = *taken;
+    if (conn_ != nullptr && !conn_->terminal_closing()) {
+        DispatchGuard guard(*this);
+        conn_->try_release_stream(*this);
     }
-    if (const common::IoErr terminal = recv_queue_.terminal_read_error(); terminal != common::IoErr::None) {
-        co_return std::unexpected(terminal);
-    }
-    if (!attached_to_connection_) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    auto taken = co_await recv_queue_.take(max_bytes, out, timeout);
-    if (!taken) {
-        co_return std::unexpected(taken.error());
-    }
-    sync_recv_state_from_queue();
-    maybe_extend_recv_flow_control();
-    co_return *taken;
+    return result;
 }
 
 common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool fin) noexcept {
@@ -258,27 +187,30 @@ common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool 
     }
     const std::size_t bytes = buf.readable();
 
-    mem::IoBuf append_buf = buf;
-    bool append_fin = fin;
     bool report_flow_blocked = false;
-    if (bytes > 0) {
+    common::IoResult<std::size_t> appended{};
+    if (bytes == 0) {
+        appended = send_queue_.try_append(mem::IoBuf{}, fin);
+    } else {
         const std::size_t available = write_available();
         if (available == 0) {
             maybe_report_write_flow_blocked();
+            sync_peer_data_wait();
             return std::unexpected(common::IoErr::WouldBlock);
         }
         const std::size_t append_bytes = std::min(bytes, available);
-        append_fin = fin && append_bytes == bytes;
         report_flow_blocked = append_bytes < bytes;
-        if (append_bytes < bytes) {
-            append_buf = buf.retain_slice(0, append_bytes);
-            if (!append_buf) {
+        if (append_bytes == bytes) {
+            appended = send_queue_.try_append(buf, fin);
+        } else {
+            mem::IoBuf slice = buf.retain_slice(0, append_bytes);
+            if (!slice) {
                 return std::unexpected(common::IoErr::NoMem);
             }
+            appended = send_queue_.try_append(std::move(slice), false);
         }
     }
 
-    auto appended = send_queue_.try_append(append_buf, append_fin);
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -288,6 +220,61 @@ common::IoResult<std::size_t> QuicStream::try_write(const mem::IoBuf &buf, bool 
     }
     if (appended && report_flow_blocked) {
         maybe_report_write_flow_blocked();
+    }
+    if (write_callback_ != nullptr) {
+        sync_peer_data_wait();
+    }
+    return appended;
+}
+
+common::IoResult<std::size_t> QuicStream::try_write(mem::IoBuf &&buf, bool fin) noexcept {
+    if (!send_queue_.initialized()) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (const common::IoErr terminal = terminal_write_error(); terminal != common::IoErr::None) {
+        return std::unexpected(terminal);
+    }
+    if (!attached_to_connection_) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    const std::size_t bytes = buf.readable();
+
+    bool report_flow_blocked = false;
+    common::IoResult<std::size_t> appended{};
+    if (bytes == 0) {
+        appended = send_queue_.try_append(mem::IoBuf{}, fin);
+    } else {
+        const std::size_t available = write_available();
+        if (available == 0) {
+            maybe_report_write_flow_blocked();
+            sync_peer_data_wait();
+            return std::unexpected(common::IoErr::WouldBlock);
+        }
+        const std::size_t append_bytes = std::min(bytes, available);
+        report_flow_blocked = append_bytes < bytes;
+        if (append_bytes == bytes) {
+            appended = send_queue_.try_append(std::move(buf), fin);
+        } else {
+            mem::IoBuf slice = buf.retain_slice(0, append_bytes);
+            if (!slice) {
+                return std::unexpected(common::IoErr::NoMem);
+            }
+            appended = send_queue_.try_append(std::move(slice), false);
+        }
+    }
+
+    if (appended && *appended > 0 && conn_ != nullptr) {
+        const bool reserved = conn_->reserve_peer_data(*appended);
+        FIBER_ASSERT(reserved);
+    }
+    if (appended && conn_ != nullptr && has_send_work()) {
+        (void) conn_->queue_stream_frame(*this);
+    }
+    if (appended && report_flow_blocked) {
+        maybe_report_write_flow_blocked();
+    }
+    if (write_callback_ != nullptr) {
+        sync_peer_data_wait();
     }
     return appended;
 }
@@ -312,17 +299,12 @@ common::IoResult<std::size_t> QuicStream::try_write(const void *buf, std::size_t
     const std::size_t available = write_available();
     if (available == 0) {
         maybe_report_write_flow_blocked();
+        sync_peer_data_wait();
         return std::unexpected(common::IoErr::WouldBlock);
     }
     const std::size_t append_bytes = std::min(len, available);
-    mem::IoBuf owned = mem::IoBuf::allocate(append_bytes);
-    if (!owned) {
-        return std::unexpected(common::IoErr::NoMem);
-    }
-    std::memcpy(owned.writable_data(), buf, append_bytes);
-    owned.commit(append_bytes);
 
-    auto appended = send_queue_.try_append(owned, fin && append_bytes == len);
+    auto appended = send_queue_.try_append_bytes(buf, append_bytes, fin && append_bytes == len);
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -332,6 +314,9 @@ common::IoResult<std::size_t> QuicStream::try_write(const void *buf, std::size_t
     }
     if (appended && append_bytes < len) {
         maybe_report_write_flow_blocked();
+    }
+    if (write_callback_ != nullptr) {
+        sync_peer_data_wait();
     }
     return appended;
 }
@@ -348,27 +333,27 @@ common::IoResult<std::size_t> QuicStream::try_write(mem::IoBufChain &chain) noex
     }
 
     const std::size_t bytes = chain.readable_bytes();
+    if (!send_queue_.can_append()) {
+        if (send_queue_.fin_acked() || bytes > 0 || chain.complete()) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        return 0;
+    }
 
-    mem::IoBufChain *append_chain = &chain;
-    mem::IoBufChain prefix;
+    std::size_t append_bytes = bytes;
     bool report_flow_blocked = false;
     if (bytes > 0) {
         const std::size_t available = write_available();
         if (available == 0) {
             maybe_report_write_flow_blocked();
+            sync_peer_data_wait();
             return std::unexpected(common::IoErr::WouldBlock);
         }
-        const std::size_t append_bytes = std::min(bytes, available);
+        append_bytes = std::min(bytes, available);
         report_flow_blocked = append_bytes < bytes;
-        if (append_bytes < bytes) {
-            if (!chain.take_prefix(append_bytes, prefix)) {
-                return std::unexpected(common::IoErr::NoMem);
-            }
-            append_chain = &prefix;
-        }
     }
 
-    auto appended = send_queue_.try_append_chain(*append_chain);
+    auto appended = send_queue_.try_append_chain(chain, append_bytes);
     if (appended && *appended > 0 && conn_ != nullptr) {
         const bool reserved = conn_->reserve_peer_data(*appended);
         FIBER_ASSERT(reserved);
@@ -379,100 +364,10 @@ common::IoResult<std::size_t> QuicStream::try_write(mem::IoBufChain &chain) noex
     if (appended && report_flow_blocked) {
         maybe_report_write_flow_blocked();
     }
+    if (write_callback_ != nullptr) {
+        sync_peer_data_wait();
+    }
     return appended;
-}
-
-async::Task<common::IoResult<std::size_t>> QuicStream::write(const void *buf, std::size_t len, bool fin,
-                                                             std::chrono::milliseconds timeout) noexcept {
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
-    }
-
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
-    bool deadline_set = timeout == std::chrono::milliseconds::max();
-
-    for (;;) {
-        auto written = try_write(buf, len, fin);
-        if (written || written.error() != common::IoErr::WouldBlock) {
-            co_return written;
-        }
-        if (timeout == std::chrono::milliseconds::zero()) {
-            co_return std::unexpected(common::IoErr::TimedOut);
-        }
-        if (!deadline_set) {
-            auto *loop = event::EventLoop::current_or_null();
-            FIBER_ASSERT(loop != nullptr);
-            deadline = loop->now() + timeout;
-            deadline_set = true;
-        }
-
-        common::IoErr wait_result = co_await WriteAwaiter(*this, deadline);
-        if (wait_result != common::IoErr::None) {
-            co_return std::unexpected(wait_result);
-        }
-    }
-}
-
-async::Task<common::IoResult<std::size_t>> QuicStream::write(mem::IoBuf buf, bool fin,
-                                                             std::chrono::milliseconds timeout) noexcept {
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
-    }
-
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
-    bool deadline_set = timeout == std::chrono::milliseconds::max();
-
-    for (;;) {
-        auto written = try_write(buf, fin);
-        if (written || written.error() != common::IoErr::WouldBlock) {
-            co_return written;
-        }
-        if (timeout == std::chrono::milliseconds::zero()) {
-            co_return std::unexpected(common::IoErr::TimedOut);
-        }
-        if (!deadline_set) {
-            auto *loop = event::EventLoop::current_or_null();
-            FIBER_ASSERT(loop != nullptr);
-            deadline = loop->now() + timeout;
-            deadline_set = true;
-        }
-
-        common::IoErr wait_result = co_await WriteAwaiter(*this, deadline);
-        if (wait_result != common::IoErr::None) {
-            co_return std::unexpected(wait_result);
-        }
-    }
-}
-
-async::Task<common::IoResult<std::size_t>> QuicStream::write(mem::IoBufChain &chain,
-                                                             std::chrono::milliseconds timeout) noexcept {
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
-    }
-
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
-    bool deadline_set = timeout == std::chrono::milliseconds::max();
-
-    for (;;) {
-        auto written = try_write(chain);
-        if (written || written.error() != common::IoErr::WouldBlock) {
-            co_return written;
-        }
-        if (timeout == std::chrono::milliseconds::zero()) {
-            co_return std::unexpected(common::IoErr::TimedOut);
-        }
-        if (!deadline_set) {
-            auto *loop = event::EventLoop::current_or_null();
-            FIBER_ASSERT(loop != nullptr);
-            deadline = loop->now() + timeout;
-            deadline_set = true;
-        }
-
-        common::IoErr wait_result = co_await WriteAwaiter(*this, deadline);
-        if (wait_result != common::IoErr::None) {
-            co_return std::unexpected(wait_result);
-        }
-    }
 }
 
 common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept {
@@ -486,8 +381,12 @@ common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept 
         return {};
     }
     if (!attached_to_connection_) {
+        if (recv_queue_.finished() || recv_queue_.reset_received()) {
+            return {};
+        }
         return std::unexpected(common::IoErr::Invalid);
     }
+    DispatchGuard guard(*this);
     if (conn_ != nullptr) {
         auto queued = conn_->queue_stop_sending_frame(stream_id_, error_code);
         if (!queued) {
@@ -496,6 +395,8 @@ common::IoResult<void> QuicStream::stop_read(std::uint64_t error_code) noexcept 
     }
     recv_queue_.stop_receiving(error_code);
     sync_recv_state_from_queue();
+    sync_conn_recv_data_consumed(recv_queue_.received_end_offset());
+    notify_readable(common::IoErr::Canceled);
     return {};
 }
 
@@ -516,6 +417,7 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
     if (!attached_to_connection_) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    DispatchGuard guard(*this);
     auto final_size = send_queue_.reset(error_code);
     if (!final_size) {
         return std::unexpected(final_size.error());
@@ -523,12 +425,68 @@ common::IoResult<void> QuicStream::reset(std::uint64_t error_code) noexcept {
 #if FIBER_ENABLE_QLOG
     transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::ResetSent));
 #endif
-    mark_send_aborted();
-    notify_write_waiter(common::IoErr::BrokenPipe);
-    if (conn_ == nullptr) {
-        return {};
+    common::IoResult<void> queued{};
+    if (conn_ != nullptr) {
+        queued = conn_->queue_reset_stream_frame(stream_id_, error_code, *final_size);
     }
-    return conn_->queue_reset_stream_frame(stream_id_, error_code, *final_size);
+    mark_send_aborted();
+    notify_writable(common::IoErr::BrokenPipe);
+    if (conn_ != nullptr && !conn_->terminal_closing()) {
+        conn_->try_release_stream(*this);
+    }
+    return queued;
+}
+
+common::IoErr QuicStream::set_read_callback(ReadyCallback callback, void *ctx) noexcept {
+    if (callback == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    if (read_callback_ != nullptr) {
+        return common::IoErr::Busy;
+    }
+    read_callback_ = callback;
+    read_callback_ctx_ = ctx;
+    return common::IoErr::None;
+}
+
+common::IoErr QuicStream::clear_read_callback(ReadyCallback callback, void *ctx) noexcept {
+    if (callback == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    if (read_callback_ == callback && read_callback_ctx_ == ctx) {
+        read_callback_ = nullptr;
+        read_callback_ctx_ = nullptr;
+    }
+    return common::IoErr::None;
+}
+
+common::IoErr QuicStream::set_write_callback(ReadyCallback callback, void *ctx) noexcept {
+    if (callback == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    if (write_callback_ != nullptr) {
+        return common::IoErr::Busy;
+    }
+    write_callback_ = callback;
+    write_callback_ctx_ = ctx;
+    sync_peer_data_wait();
+    return common::IoErr::None;
+}
+
+common::IoErr QuicStream::clear_write_callback(ReadyCallback callback, void *ctx) noexcept {
+    if (callback == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    if (write_callback_ == callback && write_callback_ctx_ == ctx) {
+        reset_write_callback();
+    }
+    return common::IoErr::None;
+}
+
+void QuicStream::reset_write_callback() noexcept {
+    write_callback_ = nullptr;
+    write_callback_ctx_ = nullptr;
+    unlink_peer_data_wait();
 }
 
 common::IoErr QuicStream::set_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept {
@@ -562,6 +520,7 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
     if (closed_) {
         return;
     }
+    DispatchGuard guard(*this);
     closed_ = true;
     terminal_error_ = terminal;
 
@@ -573,9 +532,11 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
 
     recv_queue_.stop_receiving(error_code, terminal);
     sync_recv_state_from_queue();
+    sync_conn_recv_data_consumed(recv_queue_.received_end_offset());
 
+    bool abort_send = false;
     if (send_queue_.reset_sent()) {
-        mark_send_aborted();
+        abort_send = true;
     } else if (!send_queue_.fin_acked()) {
         auto final_size = send_queue_.reset(error_code);
         if (can_send_control && final_size) {
@@ -585,11 +546,15 @@ void QuicStream::close(std::uint64_t error_code, common::IoErr terminal) noexcep
 #if FIBER_ENABLE_QLOG
             transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::ResetSent));
 #endif
-            mark_send_aborted();
+            abort_send = true;
         }
     }
 
-    notify_write_waiter(terminal);
+    notify_readable(terminal);
+    if (abort_send) {
+        mark_send_aborted();
+    }
+    notify_writable(terminal);
     if (conn_ != nullptr && !conn_->terminal_closing()) {
         conn_->try_release_stream(*this);
     }
@@ -635,11 +600,19 @@ void QuicStream::mark_send_aborted() noexcept {
     }
 }
 
-void QuicStream::on_max_stream_data(std::uint64_t limit) noexcept {
+void QuicStream::update_max_stream_data(std::uint64_t limit) noexcept {
     max_stream_data_ = std::max(limit, max_stream_data_);
-    notify_write_waiter();
     if (conn_ != nullptr && has_send_work()) {
         (void) conn_->queue_stream_frame(*this);
+    }
+}
+
+void QuicStream::on_max_stream_data(std::uint64_t limit) noexcept {
+    DispatchGuard guard(*this);
+    const bool was_writable = write_ready();
+    update_max_stream_data(limit);
+    if (!was_writable) {
+        notify_writable();
     }
 }
 
@@ -689,7 +662,6 @@ common::IoResult<void> QuicStream::mark_send_acked(std::size_t offset, std::size
             transition_qlog_send_state(static_cast<std::uint8_t>(QuicQlogStreamState::DataReceived));
         }
 #endif
-        notify_write_waiter();
     }
     return acked;
 }
@@ -706,6 +678,17 @@ void QuicStream::maybe_extend_recv_flow_control() noexcept {
     auto queued = conn_->queue_max_stream_data_frame(stream_id_, limit);
     if (queued) {
         recv_queue_.update_max_stream_data(limit);
+    }
+}
+
+void QuicStream::sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept {
+    if (target_offset <= conn_recv_consumed_offset_) {
+        return;
+    }
+    const std::uint64_t delta = target_offset - conn_recv_consumed_offset_;
+    conn_recv_consumed_offset_ = target_offset;
+    if (conn_ != nullptr) {
+        conn_->consume_recv_data(delta);
     }
 }
 
@@ -731,8 +714,6 @@ bool QuicStream::ready_for_connection_release() const noexcept {
     // 单向流：只有适用方向需要结束。local 发起看 send，peer 发起看 recv。
     return local_initiated_ ? send_done : recv_done;
 }
-
-bool QuicStream::ready_for_destruction() const noexcept { return !attached_to_connection_ && ref_count_ == 0; }
 
 std::uint64_t QuicStream::stream_sequence(std::uint64_t stream_id) noexcept { return stream_id >> 2U; }
 
@@ -761,6 +742,7 @@ void QuicStream::assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id,
     send_queue_.init(conn.recv_extent_pool());
     attached_to_connection_ = true;
     max_stream_data_ = std::max(max_stream_data_, conn.initial_stream_send_limit(stream_id_));
+    sync_peer_data_wait();
 #if FIBER_ENABLE_QLOG
     qlog_send_state_ = static_cast<std::uint8_t>(QuicQlogStreamState::Ready);
     if (bidirectional() || local_initiated_) {
@@ -777,42 +759,49 @@ void QuicStream::assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id,
 }
 
 void QuicStream::detach_from_connection() noexcept {
+    DispatchGuard guard(*this);
+    const common::IoErr terminal = terminal_error_ != common::IoErr::None ? terminal_error_ : common::IoErr::Canceled;
+    const bool abort_recv = recv_queue_.initialized() && !recv_queue_.finished() && !recv_queue_.reset_received() &&
+                            !recv_queue_.stop_sending();
+    if (abort_recv) {
+        recv_queue_.stop_receiving(0, terminal);
+        sync_recv_state_from_queue();
+    }
+    const bool abort_send = send_queue_.initialized() && !send_queue_.fin_acked();
+    if (abort_send && !send_queue_.reset_sent()) {
+        (void) send_queue_.reset(0);
+    }
+    unlink_peer_data_wait();
     conn_ = nullptr;
     attached_to_connection_ = false;
     stream_send_pending_ = false;
     stream_data_blocked_reported_ = false;
-    // 兜底：退役瞬间若发送侧尚未关闭，显式 reset 释放缓冲，避免悬挂。
-    if (send_queue_.initialized() && !send_queue_.reset_sent()) {
-        (void) send_queue_.reset(0);
+    detach_pending_ = true;
+    if (abort_recv) {
+        notify_readable(terminal);
+    }
+    if (abort_send) {
+        mark_send_aborted();
+    }
+    notify_writable(terminal);
+}
+
+void QuicStream::notify_detached_without_attach() noexcept {
+    FIBER_ASSERT(!attached_to_connection_);
+    if (dispatch_depth_ != 0) {
+        detach_pending_ = true;
+        return;
+    }
+    if (on_detached_ != nullptr) {
+        on_detached_(owner_, *this);
     }
 }
 
-void QuicStream::retain() noexcept { ++ref_count_; }
-
-void QuicStream::release() noexcept {
-    FIBER_ASSERT(ref_count_ > 0);
-    --ref_count_;
-    if (ready_for_destruction()) {
-        on_destroy_(destroy_owner_, *this);
-    }
-}
-
+#if FIBER_ENABLE_QLOG
 void QuicStream::sync_recv_state_from_queue() noexcept {
-    QuicStreamRecvState next_state = QuicStreamRecvState::Open;
-    if (recv_queue_.reset_received()) {
-        next_state = QuicStreamRecvState::ResetRecvd;
-    } else if (recv_queue_.stop_sending()) {
-        next_state = QuicStreamRecvState::Stopped;
-    } else if (recv_queue_.finished()) {
-        next_state = QuicStreamRecvState::Closed;
-    } else if (recv_queue_.has_final_size()) {
-        next_state = QuicStreamRecvState::SizeKnown;
-    }
-#if FIBER_ENABLE_QLOG
-    const QuicStreamRecvState prev_state = recv_state_;
-#endif
-    recv_state_ = next_state;
-#if FIBER_ENABLE_QLOG
+    const QuicStreamRecvState next_state = recv_state();
+    const QuicStreamRecvState prev_state = qlog_recv_state_;
+    qlog_recv_state_ = next_state;
     if (prev_state != next_state && conn_ != nullptr && stream_id_assigned()) {
         if (QuicQlogTrace *qlog = conn_->qlog(); qlog != nullptr) {
             (void) qlog->emit_stream_state_updated(conn_->loop().now(), stream_id_, bidirectional(),
@@ -820,10 +809,8 @@ void QuicStream::sync_recv_state_from_queue() noexcept {
                                                    map_qlog_recv_state(next_state));
         }
     }
-#endif
 }
 
-#if FIBER_ENABLE_QLOG
 void QuicStream::transition_qlog_send_state(std::uint8_t next_state) noexcept {
     if (qlog_send_state_ == next_state) {
         return;
@@ -897,22 +884,75 @@ common::IoErr QuicStream::terminal_write_error() const noexcept {
     return common::IoErr::None;
 }
 
-void QuicStream::notify_write_waiter(common::IoErr result) noexcept {
-    WriteAwaiter *waiter = write_waiter_;
-    if (waiter == nullptr || waiter->completed()) {
+void QuicStream::notify_readable(common::IoErr err) noexcept {
+    if (read_callback_ == nullptr) {
         return;
     }
-    if (result != common::IoErr::None || waiter->should_resume()) {
-        waiter->complete(result);
+    if (err != common::IoErr::None) {
+        ReadyCallback callback = read_callback_;
+        void *ctx = read_callback_ctx_;
+        read_callback_ = nullptr;
+        read_callback_ctx_ = nullptr;
+        callback(ctx, err);
         return;
     }
-    waiter->maybe_wait_for_connection_window();
+    if (read_ready()) {
+        ReadyCallback callback = read_callback_;
+        void *ctx = read_callback_ctx_;
+        callback(ctx, common::IoErr::None);
+    }
 }
 
-void QuicStream::cancel_write_waiter(WriteAwaiter *awaiter) noexcept {
-    if (write_waiter_ == awaiter) {
-        write_waiter_ = nullptr;
+void QuicStream::notify_writable(common::IoErr err) noexcept {
+    if (write_callback_ == nullptr) {
+        unlink_peer_data_wait();
+        return;
+    }
+    if (err != common::IoErr::None) {
+        ReadyCallback callback = write_callback_;
+        void *ctx = write_callback_ctx_;
+        write_callback_ = nullptr;
+        write_callback_ctx_ = nullptr;
+        unlink_peer_data_wait();
+        callback(ctx, err);
+        return;
+    }
+    if (write_ready()) {
+        unlink_peer_data_wait();
+        ReadyCallback callback = write_callback_;
+        void *ctx = write_callback_ctx_;
+        callback(ctx, common::IoErr::None);
+        sync_peer_data_wait();
+        return;
+    }
+    sync_peer_data_wait();
+}
+
+void QuicStream::sync_peer_data_wait() noexcept {
+    if (write_callback_ != nullptr && attached_to_connection_ && conn_ != nullptr && blocked_by_connection_window()) {
+        conn_->wait_for_peer_data(*this);
+        return;
+    }
+    unlink_peer_data_wait();
+}
+
+void QuicStream::unlink_peer_data_wait() noexcept {
+    if (peer_data_wait_link_.linked()) {
+        peer_data_wait_link_.unlink_self();
     }
 }
+
+// QuicStream is not standard-layout, but it is non-polymorphic, which is what
+// container_of actually needs.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+QuicStream *QuicStream::from_peer_data_wait_link(common::IntrusiveListHook *hook) noexcept {
+    if (hook == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<QuicStream *>(reinterpret_cast<std::uint8_t *>(hook) -
+                                          offsetof(QuicStream, peer_data_wait_link_));
+}
+#pragma GCC diagnostic pop
 
 } // namespace fiber::quic

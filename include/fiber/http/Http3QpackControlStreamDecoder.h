@@ -10,7 +10,9 @@ namespace fiber::http {
 class Http3QpackEncoderStreamDecoder {
 public:
     [[nodiscard]] Http3ParseStatus parse(mem::IoBufChain &in) noexcept;
-    [[nodiscard]] Http3ParseError error() const noexcept { return error_; }
+    [[nodiscard]] Http3ParseError error() const noexcept {
+        return {.h3_error = Http3ErrorCode::QpackEncoderStreamError, .io_error = io_error_};
+    }
     void reset() noexcept;
 
 private:
@@ -23,7 +25,7 @@ private:
     [[nodiscard]] Http3ParseStatus fail(common::IoErr io_error = common::IoErr::Invalid) noexcept;
 
     Http3QpackPrefixIntParser prefix_parser_{};
-    Http3ParseError error_{.h3_error = Http3ErrorCode::QpackEncoderStreamError};
+    common::IoErr io_error_ = common::IoErr::None;
     State state_ = State::Instruction;
 };
 
@@ -40,7 +42,9 @@ struct Http3QpackDecoderStreamEvent {
 class Http3QpackDecoderStreamDecoder {
 public:
     [[nodiscard]] Http3ParseStatus parse(mem::IoBufChain &in, Http3QpackDecoderStreamEvent &event) noexcept;
-    [[nodiscard]] Http3ParseError error() const noexcept { return error_; }
+    [[nodiscard]] Http3ParseError error() const noexcept {
+        return {.h3_error = Http3ErrorCode::QpackDecoderStreamError, .io_error = io_error_};
+    }
     void reset() noexcept;
 
 private:
@@ -53,7 +57,7 @@ private:
     [[nodiscard]] Http3ParseStatus fail(common::IoErr io_error = common::IoErr::Invalid) noexcept;
 
     Http3QpackPrefixIntParser prefix_parser_{};
-    Http3ParseError error_{.h3_error = Http3ErrorCode::QpackDecoderStreamError};
+    common::IoErr io_error_ = common::IoErr::None;
     State state_ = State::Instruction;
 };
 

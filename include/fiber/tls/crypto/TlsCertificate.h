@@ -126,6 +126,7 @@ public:
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
     [[nodiscard]] const TlsCertificate &leaf() const noexcept; // asserts non-empty
+    [[nodiscard]] TlsCertificate take_leaf() noexcept; // asserts non-empty; empties the chain
     [[nodiscard]] std::span<const TlsCertificate> intermediates() const noexcept;
 
 private:

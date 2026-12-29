@@ -310,11 +310,35 @@ rss_kb = 0
 for rec in (all_units if proxy != "lite" else [all_units[0]] if all_units else []):
     rss_kb += rec["rss_pages"] * (os.sysconf("SC_PAGE_SIZE") // 1024)
 
+# Proportional Set Size summed over the distinct processes of the service
+# (one for lite_nginx, master + workers for OpenResty). Unlike the RSS sum it
+# does not double-count pages shared between processes, so it is the fair
+# memory fallback on hosts without a delegated memory cgroup.
+def read_pss_kb(pid):
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+process_ids = [main_pid] if proxy == "lite" else [rec["id"] for rec in all_units]
+pss_kb = 0
+for pid in process_ids:
+    value = read_pss_kb(pid)
+    if value is None:
+        pss_kb = None
+        break
+    pss_kb += value
+
 payload = {
     "proxy": proxy,
     "main_pid": main_pid,
     "clk_tck": os.sysconf("SC_CLK_TCK"),
     "rss_kb": rss_kb,
+    "pss_kb": pss_kb,
     "workers": workers,
     "all_units": all_units,
 }

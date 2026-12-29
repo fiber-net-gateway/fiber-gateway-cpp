@@ -17,11 +17,17 @@
 
 namespace fiber::http {
 
+[[nodiscard]] constexpr quic::QuicTransportSettings default_http3_server_transport_settings() noexcept {
+    quic::QuicTransportSettings settings{};
+    settings.initial_max_streams_uni = kHttp3DefaultMaxPeerUnidirectionalStreams;
+    return settings;
+}
+
 // HTTP/3 endpoint, QUIC transport and request policy.
 struct Http3ServerOptions {
     // One QuicUdpEndpoint is bound per worker loop (SO_REUSEPORT), so this is
     // a per-shard ceiling rather than a server-wide one.
-    std::size_t max_connections_per_shard = 1024;
+    std::size_t max_connections_per_shard = std::size_t{16} * 1024;
     // Wire versions the sharded QUIC endpoints accept and advertise
     // (feature/quic_v2.md §5.6). Zero count keeps the endpoint default
     // {v1, v2}; narrowing to v1 serves legacy-only deployments.
@@ -30,7 +36,7 @@ struct Http3ServerOptions {
     std::size_t retained_storage_limit = quic::kQuicDefaultEndpointRetainedStorageLimit;
     net::UdpBindOptions udp{};
     quic::QuicSendScheduler::Options send{};
-    quic::QuicTransportSettings transport{};
+    quic::QuicTransportSettings transport = default_http3_server_transport_settings();
     quic::QuicRecvFlowControlSettings recv_flow{};
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     quic::QuicQlogFactory qlog{};
@@ -61,7 +67,6 @@ struct Http3ServerOptions {
     bool enable_connect_protocol = false;
     bool retry = false;
     bool issue_new_token = false;
-    bool enable_early_data = false;
 };
 
 } // namespace fiber::http

@@ -1,10 +1,10 @@
 #ifndef FIBER_QUIC_QUIC_STREAM_H
 #define FIBER_QUIC_QUIC_STREAM_H
 
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
 
-#include "../async/Task.h"
+#include "../common/Assert.h"
 #include "../common/IntrusiveList.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
@@ -47,57 +47,43 @@ inline constexpr std::uint64_t kQuicUnassignedStreamId = UINT64_MAX;
 
 class QuicStream : public common::NonCopyable, public common::NonMovable {
 public:
-    using DestroyCallback = void (*)(void *owner, QuicStream &stream) noexcept;
+    using DetachCallback = void (*)(void *owner, QuicStream &stream) noexcept;
+    using ReadyCallback = void (*)(void *ctx, common::IoErr err) noexcept;
     using SendAbortedCallback = void (*)(void *ctx) noexcept;
 
-    class Lease {
+    // Synchronous stack-only re-entrancy guard. While dispatch_depth_ > 0,
+    // detaching from the connection marks detach_pending_ and defers
+    // on_detached until the outermost guard exits.
+    class DispatchGuard final {
     public:
-        Lease() noexcept = default;
-        explicit Lease(QuicStream *stream) noexcept : stream_(stream) {
-            if (stream_) {
-                stream_->retain();
+        explicit DispatchGuard(QuicStream &stream) noexcept : stream_(stream) { ++stream_.dispatch_depth_; }
+        ~DispatchGuard() {
+            FIBER_ASSERT(stream_.dispatch_depth_ > 0);
+            if (--stream_.dispatch_depth_ == 0 && stream_.detach_pending_) {
+                stream_.detach_pending_ = false;
+                if (stream_.on_detached_ != nullptr) {
+                    stream_.on_detached_(stream_.owner_, stream_);
+                }
             }
         }
 
-        Lease(const Lease &) = delete;
-        Lease &operator=(const Lease &) = delete;
-
-        Lease(Lease &&other) noexcept : stream_(other.stream_) { other.stream_ = nullptr; }
-
-        Lease &operator=(Lease &&other) noexcept {
-            if (this == &other) {
-                return *this;
-            }
-            reset();
-            stream_ = other.stream_;
-            other.stream_ = nullptr;
-            return *this;
-        }
-
-        ~Lease() { reset(); }
-
-        void reset() noexcept;
-        [[nodiscard]] QuicStream *release_raw() noexcept {
-            QuicStream *stream = stream_;
-            stream_ = nullptr;
-            return stream;
-        }
-        [[nodiscard]] QuicStream *get() const noexcept { return stream_; }
-        [[nodiscard]] QuicStream &operator*() const noexcept { return *stream_; }
-        [[nodiscard]] QuicStream *operator->() const noexcept { return stream_; }
-        [[nodiscard]] explicit operator bool() const noexcept { return stream_ != nullptr; }
-
-        [[nodiscard]] static Lease adopt(QuicStream *stream) noexcept {
-            Lease lease;
-            lease.stream_ = stream;
-            return lease;
-        }
+        DispatchGuard(const DispatchGuard &) = delete;
+        DispatchGuard &operator=(const DispatchGuard &) = delete;
+        DispatchGuard(DispatchGuard &&) = delete;
+        DispatchGuard &operator=(DispatchGuard &&) = delete;
+        static void *operator new(std::size_t) = delete;
+        static void *operator new[](std::size_t) = delete;
 
     private:
-        QuicStream *stream_ = nullptr;
+        QuicStream &stream_;
     };
 
-    QuicStream(void *destroy_owner, DestroyCallback on_destroy) noexcept;
+    // Non-owning stream state machine. `on_detached` (when non-null) is invoked
+    // at most once after the stream detaches from its connection and every
+    // synchronous DispatchGuard has exited. Embedded/stack streams may use the
+    // default constructor (both `owner` and `on_detached` null).
+    QuicStream() noexcept = default;
+    QuicStream(void *owner, DetachCallback on_detached) noexcept;
     ~QuicStream();
 
     [[nodiscard]] std::uint64_t stream_id() const noexcept { return stream_id_; }
@@ -128,36 +114,58 @@ public:
     [[nodiscard]] bool send_aborted() const noexcept { return send_aborted_; }
     [[nodiscard]] bool attached_to_connection() const noexcept { return attached_to_connection_; }
     [[nodiscard]] QuicConnection *connection() const noexcept { return conn_; }
-    [[nodiscard]] std::uint32_t ref_count() const noexcept { return ref_count_; }
+    [[nodiscard]] std::uint16_t dispatch_depth() const noexcept { return dispatch_depth_; }
+    [[nodiscard]] bool detached() const noexcept {
+        return !attached_to_connection_ && dispatch_depth_ == 0 && !detach_pending_;
+    }
     // NOLINTNEXTLINE(readability-make-member-function-const) non-const twin returns a mutable pointer
-    [[nodiscard]] void *owner() noexcept { return destroy_owner_; }
-    [[nodiscard]] const void *owner() const noexcept { return destroy_owner_; }
-    [[nodiscard]] DestroyCallback destroy_callback() const noexcept { return on_destroy_; }
-    [[nodiscard]] Lease lease() noexcept { return Lease(this); }
+    [[nodiscard]] void *owner() noexcept { return owner_; }
+    [[nodiscard]] const void *owner() const noexcept { return owner_; }
+    [[nodiscard]] DetachCallback detach_callback() const noexcept { return on_detached_; }
     [[nodiscard]] QuicStreamEarlyDataMode early_data_mode() const noexcept { return early_data_mode_; }
     [[nodiscard]] bool created_during_early_data() const noexcept { return created_during_early_data_; }
 
+    [[nodiscard]] bool read_ready() const noexcept;
+    [[nodiscard]] bool write_ready() const noexcept;
+    [[nodiscard]] std::size_t write_available() const noexcept;
+    [[nodiscard]] common::IoErr terminal_read_error() const noexcept;
+    [[nodiscard]] common::IoErr terminal_write_error() const noexcept;
+
     [[nodiscard]] common::IoResult<std::size_t> try_read(std::size_t max_bytes, mem::IoBufChain &out) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    read(std::size_t max_bytes, mem::IoBufChain &out,
-         std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const void *buf, std::size_t len, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(const mem::IoBuf &buf, bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBuf &&buf, bool fin = false) noexcept;
     [[nodiscard]] common::IoResult<std::size_t> try_write(mem::IoBufChain &chain) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(const void *buf, std::size_t len, bool fin = false,
-          std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(mem::IoBuf buf, bool fin = false,
-          std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
-    [[nodiscard]] async::Task<common::IoResult<std::size_t>>
-    write(mem::IoBufChain &chain, std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept;
     [[nodiscard]] common::IoResult<void> stop_read(std::uint64_t error_code = 0) noexcept;
     [[nodiscard]] common::IoResult<void> reset(std::uint64_t error_code = 0) noexcept;
+
+    // Persistent readiness callbacks, never invoked inline by the setters.
+    // Callbacks may be pre-registered before the stream attaches; on an
+    // attached stream callers advance ready directions with try_read/try_write
+    // first (or check read_ready/write_ready). Terminal outcomes (err != None)
+    // auto-clear the slot before invoking the callback (at-most-once).
+    common::IoErr set_read_callback(ReadyCallback callback, void *ctx) noexcept;
+    common::IoErr clear_read_callback(ReadyCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_read_callback() const noexcept { return read_callback_ != nullptr; }
+    void reset_read_callback() noexcept {
+        read_callback_ = nullptr;
+        read_callback_ctx_ = nullptr;
+    }
+
+    common::IoErr set_write_callback(ReadyCallback callback, void *ctx) noexcept;
+    common::IoErr clear_write_callback(ReadyCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_write_callback() const noexcept { return write_callback_ != nullptr; }
+    void reset_write_callback() noexcept;
+
     // Runs inline, including while the connection is closing all streams.
     // Observe or defer work; do not destroy or mutate the connection/stream.
     common::IoErr set_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept;
     common::IoErr clear_send_aborted_callback(SendAbortedCallback callback, void *ctx) noexcept;
+    [[nodiscard]] bool has_send_aborted_callback() const noexcept { return send_aborted_callback_ != nullptr; }
+    void reset_send_aborted_callback() noexcept {
+        send_aborted_callback_ = nullptr;
+        send_aborted_callback_ctx_ = nullptr;
+    }
     void close(std::uint64_t error_code = 0, common::IoErr terminal = common::IoErr::Canceled) noexcept;
 
     // Compatibility shim for callers that still use the old connection-close
@@ -165,24 +173,23 @@ public:
     void notify_connection_closing() noexcept { close(); }
 
     [[nodiscard]] bool ready_for_connection_release() const noexcept;
-    [[nodiscard]] bool ready_for_destruction() const noexcept;
 
     [[nodiscard]] static std::uint64_t stream_sequence(std::uint64_t stream_id) noexcept;
     [[nodiscard]] static bool is_bidirectional_stream_id(std::uint64_t stream_id) noexcept;
     [[nodiscard]] static bool is_unidirectional_stream_id(std::uint64_t stream_id) noexcept;
 
 private:
-    class WriteAwaiter;
-
     void assign_conn_ctx(QuicConnection &conn, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
                          bool local_initiated,
                          QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     void detach_from_connection() noexcept;
+    void notify_detached_without_attach() noexcept;
     [[nodiscard]] common::IoResult<std::uint64_t> on_stream_data_recv(mem::IoBuf data, std::uint64_t offset,
                                                                       bool fin) noexcept;
     [[nodiscard]] common::IoResult<std::uint64_t> on_remote_reset(std::uint64_t error_code,
                                                                   std::uint64_t final_size) noexcept;
     [[nodiscard]] common::IoResult<void> on_remote_stop_sending(std::uint64_t error_code) noexcept;
+    void update_max_stream_data(std::uint64_t limit) noexcept;
     void on_max_stream_data(std::uint64_t limit) noexcept;
     [[nodiscard]] bool has_send_work() const noexcept;
     [[nodiscard]] common::IoResult<QuicStreamFrameEncodeStatus>
@@ -190,37 +197,43 @@ private:
     [[nodiscard]] common::IoResult<void> mark_send_acked(std::size_t offset, std::size_t length, bool fin) noexcept;
     [[nodiscard]] common::IoResult<void> mark_send_failed(std::size_t offset, std::size_t length, bool fin) noexcept;
     void maybe_extend_recv_flow_control() noexcept;
-    void retain() noexcept;
-    void release() noexcept;
-    void sync_recv_state_from_queue() noexcept;
+    void sync_conn_recv_data_consumed(std::uint64_t target_offset) noexcept;
     [[nodiscard]] std::uint64_t stream_data_available() const noexcept;
-    [[nodiscard]] std::size_t write_available() const noexcept;
     [[nodiscard]] bool blocked_by_connection_window() const noexcept;
     void maybe_report_write_flow_blocked() noexcept;
     [[nodiscard]] bool should_retransmit_stream_data_blocked(std::uint64_t limit) const noexcept;
-    [[nodiscard]] common::IoErr terminal_write_error() const noexcept;
     void mark_send_aborted() noexcept;
-    void notify_write_waiter(common::IoErr result = common::IoErr::None) noexcept;
-    void cancel_write_waiter(WriteAwaiter *awaiter) noexcept;
+    void notify_readable(common::IoErr err = common::IoErr::None) noexcept;
+    void notify_writable(common::IoErr err = common::IoErr::None) noexcept;
+    void sync_peer_data_wait() noexcept;
+    void unlink_peer_data_wait() noexcept;
+    [[nodiscard]] static QuicStream *from_peer_data_wait_link(common::IntrusiveListHook *hook) noexcept;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    void sync_recv_state_from_queue() noexcept;
     void transition_qlog_send_state(std::uint8_t next_state) noexcept;
+#else
+    void sync_recv_state_from_queue() noexcept {}
 #endif
 
     std::uint64_t stream_id_ = kQuicUnassignedStreamId;
     QuicConnection *conn_ = nullptr;
     QuicStreamRecvQueue recv_queue_;
     QuicStreamSendQueue send_queue_;
-    QuicStreamRecvState recv_state_ = QuicStreamRecvState::Open;
-#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
-    std::uint8_t qlog_send_state_ = 0;
-#endif
     std::uint64_t max_stream_data_ = 0;
-    WriteAwaiter *write_waiter_ = nullptr;
+    std::uint64_t conn_recv_consumed_offset_ = 0;
     std::uint64_t last_stream_data_blocked_limit_ = 0;
-    std::uint32_t ref_count_ = 1;
-    common::IoErr terminal_error_ = common::IoErr::None;
+    ReadyCallback read_callback_ = nullptr;
+    void *read_callback_ctx_ = nullptr;
+    ReadyCallback write_callback_ = nullptr;
+    void *write_callback_ctx_ = nullptr;
+    common::IntrusiveListHook peer_data_wait_link_{};
     SendAbortedCallback send_aborted_callback_ = nullptr;
     void *send_aborted_callback_ctx_ = nullptr;
+    void *owner_ = nullptr;
+    DetachCallback on_detached_ = nullptr;
+    std::uint16_t dispatch_depth_ = 0;
+    common::IoErr terminal_error_ = common::IoErr::None;
+    bool detach_pending_ = false;
     bool attached_to_connection_ = false;
     bool local_initiated_ = false;
     QuicStreamEarlyDataMode early_data_mode_ = QuicStreamEarlyDataMode::OneRttOnly;
@@ -229,8 +242,10 @@ private:
     bool send_aborted_ = false;
     bool stream_send_pending_ = false;
     bool stream_data_blocked_reported_ = false;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
+    QuicStreamRecvState qlog_recv_state_ = QuicStreamRecvState::Open;
+    std::uint8_t qlog_send_state_ = 0;
+#endif
 
     friend class QuicConnection;
     friend class QuicUdpEndpoint;

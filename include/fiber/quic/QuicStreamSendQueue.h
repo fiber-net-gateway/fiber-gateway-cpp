@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
@@ -47,7 +48,11 @@ public:
     void init(mem::IoBufNodePool &pool, Options options) noexcept;
 
     [[nodiscard]] common::IoResult<std::size_t> try_append(const mem::IoBuf &buf, bool fin = false) noexcept;
-    [[nodiscard]] common::IoResult<std::size_t> try_append_chain(mem::IoBufChain &chain) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_append(mem::IoBuf &&buf, bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t> try_append_bytes(const void *data, std::size_t len,
+                                                                 bool fin = false) noexcept;
+    [[nodiscard]] common::IoResult<std::size_t>
+    try_append_chain(mem::IoBufChain &chain, std::size_t max_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 
     [[nodiscard]] common::IoResult<std::uint64_t> reset(std::uint64_t error_code = 0) noexcept;
 
@@ -59,7 +64,7 @@ public:
     [[nodiscard]] std::size_t buffered_bytes() const noexcept { return ready_bytes_ + inflight_bytes_; }
     [[nodiscard]] std::size_t active_extent_count() const noexcept { return active_extent_count_; }
     [[nodiscard]] std::uint64_t total_appended_bytes() const noexcept { return total_appended_bytes_; }
-    [[nodiscard]] std::uint64_t final_size() const noexcept { return final_size_; }
+    [[nodiscard]] std::uint64_t final_size() const noexcept { return has_final_size() ? total_appended_bytes_ : 0; }
     [[nodiscard]] std::uint64_t reset_error_code() const noexcept { return reset_error_code_; }
     [[nodiscard]] bool empty() const noexcept {
         return buffered_bytes() == 0 && (reset_sent_ || !fin_appended_ || fin_acked_);
@@ -82,7 +87,7 @@ private:
     [[nodiscard]] common::IoErr terminal_append_error() const noexcept;
     [[nodiscard]] common::IoResult<void> check_append_preconditions(std::size_t bytes) const noexcept;
     void clear_extents() noexcept;
-    void try_merge_with_next(mem::IoBufNode *extent) noexcept;
+    bool try_merge_with_next(mem::IoBufNode *extent) noexcept;
 
     mem::IoBufNodePool *pool_ = nullptr;
     mem::IoBufNode *head_ = nullptr;
@@ -91,10 +96,9 @@ private:
     std::size_t buffer_limit_ = 0;
     std::size_t ready_bytes_ = 0;
     std::size_t inflight_bytes_ = 0;
-    std::size_t active_extent_count_ = 0;
     std::uint64_t total_appended_bytes_ = 0;
-    std::uint64_t final_size_ = 0;
     std::uint64_t reset_error_code_ = 0;
+    std::uint32_t active_extent_count_ = 0;
     bool fin_appended_ = false;
     bool fin_inflight_ = false;
     bool fin_acked_ = false;

@@ -56,9 +56,8 @@ void install_handshake_write_keys(QuicConnection &connection) {
     for (std::size_t i = 0; i < 32; ++i) {
         secret[i] = static_cast<std::uint8_t>(0x70U + i);
     }
-    auto installed =
-            fiber::quic::quic_set_encryption_secret(connection.crypto(), fiber::quic::QuicEncryptionLevel::Handshake,
-                                                    true, suite, secret.data(), 32, fiber::quic::kQuicV1Spec);
+    auto installed = connection.install_encryption_secret(fiber::quic::QuicEncryptionLevel::Handshake, true, suite,
+                                                          secret.data(), 32);
     ASSERT_TRUE(installed.has_value()) << static_cast<int>(installed.error());
 }
 
@@ -66,7 +65,9 @@ void install_handshake_write_keys(QuicConnection &connection) {
 // the packet after each pto_probe frame, so every ping becomes its own
 // datagram — deterministic per-connection send work for the scheduler.
 void queue_probe_pings(QuicConnection &connection, std::size_t count) {
-    auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    auto space_result = connection.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    ASSERT_TRUE(space_result.has_value());
+    auto &space = **space_result;
     for (std::size_t i = 0; i < count; ++i) {
         fiber::quic::QuicOutputFrame *frame = space.alloc_frame();
         ASSERT_NE(frame, nullptr);
@@ -76,14 +77,9 @@ void queue_probe_pings(QuicConnection &connection, std::size_t count) {
     }
 }
 
-std::size_t sent_handshake_frame_count(const QuicConnection &connection) {
-    const auto &space = connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
-    std::size_t count = 0;
-    for (const fiber::quic::QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        ++count;
-    }
-    return count;
+std::size_t sent_handshake_packet_count(const QuicConnection &connection) {
+    const auto *space = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+    return space != nullptr ? space->sent_packets.live_count() : 0U;
 }
 
 } // namespace
@@ -160,7 +156,7 @@ TEST(QuicSendSchedulerTest, SubmitAndPumpBeforeInitAreInert) {
         EXPECT_EQ(result.packets_sent, 0U);
         EXPECT_FALSE(result.write_blocked);
         EXPECT_FALSE(result.needs_reschedule);
-        EXPECT_EQ(sent_handshake_frame_count(connection), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 0U);
 
         // remove() of a never-submitted connection is a no-op.
         scheduler.remove(connection);
@@ -192,7 +188,7 @@ TEST(QuicSendSchedulerTest, PumpSendsProbeDatagramsAndDrainsConnection) {
         EXPECT_FALSE(result.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
         EXPECT_FALSE(connection.send_queue_hook_.linked());
-        EXPECT_EQ(sent_handshake_frame_count(connection), 2U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 2U);
         EXPECT_GT(connection.congestion().in_flight, 0U);
 
         scheduler.close();
@@ -224,14 +220,14 @@ TEST(QuicSendSchedulerTest, PumpStopsAtPerWakeupBudget) {
         EXPECT_EQ(round1.packets_sent, kWakeupBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kWakeupBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), 0U); // untouched this round
+        EXPECT_EQ(sent_handshake_packet_count(first), kWakeupBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), 0U); // untouched this round
 
         const auto round2 = scheduler.pump();
         EXPECT_EQ(round2.packets_sent, 2U);
         EXPECT_FALSE(round2.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(second), 2U);
+        EXPECT_EQ(sent_handshake_packet_count(second), 2U);
 
         scheduler.close();
         socket.close();
@@ -265,8 +261,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round1.packets_sent, kConnBudget);
         EXPECT_TRUE(round1.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), 0U);
         EXPECT_TRUE(first.send_queue_hook_.linked());
         EXPECT_TRUE(second.send_queue_hook_.linked());
 
@@ -276,8 +272,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round2.packets_sent, kConnBudget);
         EXPECT_TRUE(round2.needs_reschedule);
         EXPECT_TRUE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget);
-        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget);
+        EXPECT_EQ(sent_handshake_packet_count(second), kConnBudget);
         EXPECT_TRUE(first.send_queue_hook_.linked());
         EXPECT_TRUE(second.send_queue_hook_.linked());
 
@@ -286,8 +282,8 @@ TEST(QuicSendSchedulerTest, PumpRotatesConnectionAtPerConnectionBudget) {
         EXPECT_EQ(round3.packets_sent, 2U);
         EXPECT_FALSE(round3.needs_reschedule);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(first), kConnBudget + 1);
-        EXPECT_EQ(sent_handshake_frame_count(second), kConnBudget + 1);
+        EXPECT_EQ(sent_handshake_packet_count(first), kConnBudget + 1);
+        EXPECT_EQ(sent_handshake_packet_count(second), kConnBudget + 1);
         EXPECT_FALSE(first.send_queue_hook_.linked());
         EXPECT_FALSE(second.send_queue_hook_.linked());
 
@@ -324,7 +320,7 @@ TEST(QuicSendSchedulerTest, CloseStopsPumpingAndKeepsFirstStopReason) {
         EXPECT_FALSE(result.needs_reschedule);
         scheduler.submit(connection);
         EXPECT_FALSE(scheduler.has_work());
-        EXPECT_EQ(sent_handshake_frame_count(connection), 0U);
+        EXPECT_EQ(sent_handshake_packet_count(connection), 0U);
 
         // close() dropped initialized_, so the scheduler can be re-armed.
         ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
@@ -332,6 +328,146 @@ TEST(QuicSendSchedulerTest, CloseStopsPumpingAndKeepsFirstStopReason) {
         EXPECT_EQ(scheduler.stop_reason(), fiber::common::IoErr::None);
 
         scheduler.close();
+        socket.close();
+    });
+}
+
+TEST(QuicSendSchedulerTest, PumpContinuesAcrossSendArenaRefillWhenBurstExceedsBufferSize) {
+    // When a single flush's payload exceeds kQuicSendBufferSize (64 KiB),
+    // build_send_datagram() may return Blocked/NoWork on the trailing partial
+    // arena slice (< path MTU). flush_connection() must not treat that as a
+    // connection-level block and must continue with a fresh arena.
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        fiber::net::UdpSocket socket(fiber::test::quic_loop());
+        ASSERT_TRUE(socket.bind(loopback(0), {}).has_value());
+        QuicSendScheduler scheduler(fiber::test::quic_endpoint());
+        ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
+
+        QuicConnection connection(fiber::test::quic_endpoint(), probe_connection_options(5597));
+        install_handshake_write_keys(connection);
+        connection.congestion().window = std::size_t{256} * 1024;
+
+        auto space_result = connection.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+        ASSERT_TRUE(space_result.has_value());
+        auto &space = **space_result;
+
+        constexpr std::size_t kPackets = 60;
+        for (std::size_t i = 0; i < kPackets; ++i) {
+            fiber::quic::QuicOutputFrame *pad = space.alloc_frame();
+            ASSERT_NE(pad, nullptr);
+            pad->type = fiber::quic::QuicFrameType::Padding;
+            pad->u.padding.length = 1100;
+            space.pending_frames.push_back(*pad);
+
+            fiber::quic::QuicOutputFrame *ping = space.alloc_frame();
+            ASSERT_NE(ping, nullptr);
+            ping->type = fiber::quic::QuicFrameType::Ping;
+            ping->pto_probe = true;
+            space.pending_frames.push_back(*ping);
+        }
+
+        scheduler.submit(connection);
+        const auto result = scheduler.pump();
+
+        EXPECT_EQ(result.packets_sent, kPackets);
+        EXPECT_FALSE(result.write_blocked);
+        EXPECT_FALSE(result.needs_reschedule);
+        EXPECT_FALSE(scheduler.has_work());
+        EXPECT_FALSE(connection.send_queue_hook_.linked());
+        EXPECT_TRUE(space.pending_frames.empty());
+        EXPECT_EQ(sent_handshake_packet_count(connection), kPackets);
+
+        scheduler.close();
+        socket.close();
+    });
+}
+
+TEST(QuicSendSchedulerTest, PumpExitsEarlyOnPacingDelayAndCongestionBlock) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        fiber::net::UdpSocket socket(fiber::test::quic_loop());
+        ASSERT_TRUE(socket.bind(loopback(0), {}).has_value());
+
+        // Case 1: Congestion window blocks after 2 packets -> scheduler removes
+        // the connection cleanly without stalling remaining queued frames.
+        {
+            QuicSendScheduler scheduler(fiber::test::quic_endpoint());
+            ASSERT_TRUE(scheduler.init(socket, flat_scheduler_options()).has_value());
+
+            QuicConnection connection(fiber::test::quic_endpoint(), probe_connection_options(5598));
+            install_handshake_write_keys(connection);
+            connection.congestion().window = 2200;
+
+            auto space_result = connection.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+            ASSERT_TRUE(space_result.has_value());
+            auto &space = **space_result;
+            for (std::size_t i = 0; i < 4; ++i) {
+                fiber::quic::QuicOutputFrame *pad = space.alloc_frame();
+                ASSERT_NE(pad, nullptr);
+                pad->type = fiber::quic::QuicFrameType::Padding;
+                pad->u.padding.length = 1100;
+                space.pending_frames.push_back(*pad);
+
+                fiber::quic::QuicOutputFrame *ping = space.alloc_frame();
+                ASSERT_NE(ping, nullptr);
+                ping->type = fiber::quic::QuicFrameType::Ping;
+                ping->pto_probe = true;
+                space.pending_frames.push_back(*ping);
+            }
+
+            scheduler.submit(connection);
+            const auto result = scheduler.pump();
+            EXPECT_EQ(result.packets_sent, 2U);
+            EXPECT_FALSE(result.write_blocked);
+            EXPECT_FALSE(scheduler.has_work());
+            EXPECT_FALSE(connection.send_queue_hook_.linked());
+            EXPECT_FALSE(space.pending_frames.empty());
+
+            scheduler.close();
+        }
+
+        // Case 2: Pacer burst limit reached -> scheduler removes connection and
+        // arms the pacing timer immediately after the sent batch.
+        {
+            QuicSendScheduler::Options paced_options = flat_scheduler_options();
+            paced_options.pacing.enabled = true;
+            paced_options.pacing.max_burst_packets = 2;
+            QuicSendScheduler scheduler(fiber::test::quic_endpoint());
+            ASSERT_TRUE(scheduler.init(socket, paced_options).has_value());
+
+            QuicConnection connection(fiber::test::quic_endpoint(), probe_connection_options(5599));
+            install_handshake_write_keys(connection);
+            connection.congestion().window = std::size_t{64} * 1024;
+            connection.rtt().avg_rtt = fiber::quic::QuicTime{200};
+
+            auto space_result = connection.ensure_packet_number_space(fiber::quic::QuicEncryptionLevel::Handshake);
+            ASSERT_TRUE(space_result.has_value());
+            auto &space = **space_result;
+            for (std::size_t i = 0; i < 4; ++i) {
+                fiber::quic::QuicOutputFrame *pad = space.alloc_frame();
+                ASSERT_NE(pad, nullptr);
+                pad->type = fiber::quic::QuicFrameType::Padding;
+                pad->u.padding.length = 1100;
+                space.pending_frames.push_back(*pad);
+
+                fiber::quic::QuicOutputFrame *ping = space.alloc_frame();
+                ASSERT_NE(ping, nullptr);
+                ping->type = fiber::quic::QuicFrameType::Ping;
+                ping->pto_probe = true;
+                space.pending_frames.push_back(*ping);
+            }
+
+            scheduler.submit(connection);
+            const auto result = scheduler.pump();
+            EXPECT_EQ(result.packets_sent, 2U);
+            EXPECT_FALSE(result.write_blocked);
+            EXPECT_FALSE(scheduler.has_work());
+            EXPECT_FALSE(connection.send_queue_hook_.linked());
+            EXPECT_LT(connection.pacer().budget_bytes, connection.active_path()->mtu);
+            EXPECT_FALSE(space.pending_frames.empty());
+
+            scheduler.close();
+        }
+
         socket.close();
     });
 }

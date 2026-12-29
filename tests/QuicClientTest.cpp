@@ -23,6 +23,7 @@
 #include <fiber/quic/QuicClientConnect.h>
 #include <fiber/quic/QuicUdpEndpoint.h>
 #include <fiber/tls/TlsTicketService.h>
+#include "QuicTestLoop.h"
 #include "QuicTestTlsCertificate.h"
 #include "TlsClientIdentityTestData.h"
 
@@ -36,28 +37,29 @@ void destroy_connection(void * /*unused*/, fiber::quic::QuicConnection &connecti
 
 void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+fiber::quic::QuicPeerStreamResult create_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_stream));
 }
 
-fiber::quic::QuicConnection::Lease
-create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
-                         const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_server_connection(void *owner, fiber::quic::QuicUdpEndpoint &endpoint,
+                                                      const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_connection;
+    owned.on_detached = destroy_connection;
     owned.owner = owner;
-    owned.ops.create_stream = create_stream;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    owned.ops.create_peer_stream = create_stream;
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
-fiber::quic::QuicConnection::Lease create_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
-                                                     const fiber::quic::QuicConnection::Options &options) noexcept {
+fiber::quic::QuicConnection *create_connection(void * /*unused*/, fiber::quic::QuicUdpEndpoint &endpoint,
+                                               const fiber::quic::QuicConnection::Options &options) noexcept {
     fiber::quic::QuicConnection::Options owned = options;
-    owned.on_destroy = destroy_connection;
-    return fiber::quic::QuicConnection::Lease::adopt(new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned));
+    owned.on_detached = destroy_connection;
+    return new (std::nothrow) fiber::quic::QuicConnection(endpoint, owned);
 }
 
-// Options for a caller-owned client connection (no on_destroy): the endpoint
+// Options for a caller-owned client connection (no on_detached): the endpoint
 // hosts it only until it detaches, and the coroutine frame that builds it
 // destroys it after wait_closed().
 fiber::common::IoResult<fiber::quic::QuicConnection::Options>
@@ -76,7 +78,7 @@ make_client_options(fiber::quic::QuicUdpEndpoint &endpoint, const fiber::net::So
     options.local_connection_id = identity->local_connection_id;
     options.max_local_bidirectional_streams = 0;
     options.max_local_unidirectional_streams = 0;
-    options.ops.create_stream = create_stream;
+    options.ops.create_peer_stream = create_stream;
     return options;
 }
 
@@ -226,10 +228,10 @@ fiber::async::DetachedTask start_client_attempt(fiber::quic::QuicUdpEndpoint *en
     summary.state = connection.state();
     summary.endpoint_connections = endpoint->active_connection_count();
     summary.tls_initialized = connection.tls().initialized();
-    summary.initial_keys_ready = connection.crypto().initial_ready();
+    summary.initial_keys_ready = connection.initial_keys_ready();
     summary.cid_registered = endpoint->find_connection(connection.local_connection_id()) == &connection;
-    summary.initial_output_queued =
-            !connection.packet_number_space(fiber::quic::QuicEncryptionLevel::Initial).pending_frames.empty();
+    const auto *initial_space = connection.find_packet_number_space(fiber::quic::QuicEncryptionLevel::Initial);
+    summary.initial_output_queued = initial_space != nullptr && !initial_space->pending_frames.empty();
 
     co_await close_and_wait(connection);
     summary.endpoint_connections_after_close = endpoint->active_connection_count();
@@ -552,12 +554,11 @@ fiber::async::DetachedTask connect_twice_with_cache(
             if (!connected) {
                 summary.error = connected.error();
             } else {
-                summary.early_write_ready = second.crypto().early_write().ready();
-                auto stream = fiber::quic::QuicStream::Lease::adopt(
-                        new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+                summary.early_write_ready = second.early_write_ready();
+                summary.token_reused = second.initial_token().readable() == cache->token.size();
                 auto attached =
-                        second.try_attach_local_stream(std::move(stream), fiber::quic::QuicStreamType::Bidirectional,
-                                                       fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+                        fiber::test::attach_test_local_stream(second, fiber::quic::QuicStreamType::Bidirectional,
+                                                              fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
                 if (attached) {
                     fiber::mem::IoBuf data = fiber::mem::IoBuf::allocate(4);
                     if (data) {
@@ -573,12 +574,11 @@ fiber::async::DetachedTask connect_twice_with_cache(
                     summary.error = established.error();
                 } else {
                     summary.session_reused = second.tls().session_reused();
-                    summary.token_reused = second.initial_token().readable() == cache->token.size();
                     summary.early_data_attempted = second.early_data_attempted();
                     summary.early_data_accepted = second.early_data_accepted();
                     summary.negotiated_version = second.version();
                     summary.version_transitioned = second.version_transitioned();
-                    summary.legacy_initial_live = second.crypto().has_legacy_initial();
+                    summary.legacy_initial_live = second.has_legacy_initial();
                 }
             }
             co_await close_and_wait(second);
@@ -606,7 +606,7 @@ void fill_connected(ConnectSummary &summary, const fiber::quic::QuicConnection &
     summary.negotiated_version = connection.version();
     summary.original_version = connection.original_version();
     summary.version_transitioned = connection.version_transitioned();
-    summary.legacy_initial_live = connection.crypto().has_legacy_initial();
+    summary.legacy_initial_live = connection.has_legacy_initial();
 }
 
 // Connects, waits for Established (or, with `confirmed`, for the handshake to
@@ -1637,11 +1637,10 @@ fiber::async::DetachedTask connect_twice_across_servers(fiber::quic::QuicUdpEndp
             if (!connected) {
                 summary.error = connected.error();
             } else {
-                summary.early_write_ready = second.crypto().early_write().ready();
-                auto attached = second.try_attach_local_stream(
-                        fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                                      fiber::quic::QuicStream(nullptr, destroy_stream)),
-                        fiber::quic::QuicStreamType::Bidirectional, fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+                summary.early_write_ready = second.early_write_ready();
+                auto attached =
+                        fiber::test::attach_test_local_stream(second, fiber::quic::QuicStreamType::Bidirectional,
+                                                              fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
                 if (attached) {
                     fiber::mem::IoBuf data = fiber::mem::IoBuf::allocate(4);
                     if (data) {
@@ -1661,7 +1660,7 @@ fiber::async::DetachedTask connect_twice_across_servers(fiber::quic::QuicUdpEndp
                     summary.early_data_accepted = second.early_data_accepted();
                     summary.negotiated_version = second.version();
                     summary.version_transitioned = second.version_transitioned();
-                    summary.legacy_initial_live = second.crypto().has_legacy_initial();
+                    summary.legacy_initial_live = second.has_legacy_initial();
                 }
             }
             co_await close_and_wait(second);

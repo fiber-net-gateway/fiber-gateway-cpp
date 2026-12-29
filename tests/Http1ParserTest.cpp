@@ -303,6 +303,26 @@ TEST(Http1ParserTest, HeaderLineLlparseComputesLowercaseHashAndInvalidNameFlag) 
     const HeaderParseSnapshot marked = parse_header_in_chunks(invalid_name, 1);
     EXPECT_EQ(marked.code, fiber::http::ParseCode::Ok);
     EXPECT_TRUE(marked.invalid_header);
+    std::uint32_t expected_invalid_hash = 0;
+    for (unsigned char ch: std::string_view{"x@test"}) {
+        expected_invalid_hash = expected_invalid_hash * 31 + ch;
+    }
+    EXPECT_EQ(marked.hash, expected_invalid_hash);
+    EXPECT_EQ(marked.lowcase_index, 6U);
+
+    constexpr std::string_view tchar_name = "X.Custom+Tag~1: value\r\n";
+    const HeaderParseSnapshot tchar_parsed = parse_header_in_chunks(tchar_name, 1);
+    EXPECT_EQ(tchar_parsed.code, fiber::http::ParseCode::Ok);
+    EXPECT_FALSE(tchar_parsed.invalid_header);
+    std::uint32_t expected_tchar_hash = 0;
+    for (unsigned char ch: std::string_view{"x.custom+tag~1"}) {
+        expected_tchar_hash = expected_tchar_hash * 31 + ch;
+    }
+    EXPECT_EQ(tchar_parsed.hash, expected_tchar_hash);
+    EXPECT_EQ(tchar_parsed.lowcase_index, 14U);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(tchar_parsed.lowcase_header.data()),
+                               tchar_parsed.lowcase_index),
+              "x.custom+tag~1");
 }
 
 TEST(Http1ParserTest, HeaderLineLlparseNulMatchesEveryBufferSplit) {

@@ -348,6 +348,16 @@ const TlsCertificate &TlsCertificateChain::leaf() const noexcept {
     return certs_[0];
 }
 
+TlsCertificate TlsCertificateChain::take_leaf() noexcept {
+    FIBER_ASSERT(count_ > 0);
+    TlsCertificate out = std::move(certs_[0]);
+    for (std::uint8_t i = 1; i < count_; ++i) {
+        certs_[i] = TlsCertificate{};
+    }
+    count_ = 0;
+    return out;
+}
+
 std::span<const TlsCertificate> TlsCertificateChain::intermediates() const noexcept {
     return {certs_.data() + 1, count_ > 0 ? static_cast<std::size_t>(count_ - 1) : 0};
 }

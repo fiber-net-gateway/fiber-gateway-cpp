@@ -1,5 +1,6 @@
 #include <fiber/http/Http3QpackDecoder.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -11,6 +12,8 @@ namespace fiber::http {
 namespace {
 
 constexpr std::uint64_t kMaxQpackInteger = (1ULL << 62U) - 1U;
+constexpr std::size_t kMinScratchCapacity = 256U;
+constexpr std::uint8_t kEmptyStringByte = 0;
 
 } // namespace
 
@@ -47,7 +50,6 @@ void Http3QpackDecoder::reset_block_state() noexcept {
     have_literal_name_ = false;
     string_limit_exceeded_ = false;
     integer_value_ = 0;
-    integer_prefix_max_ = 0;
     integer_shift_ = 0;
     string_length_ = 0;
     string_received_ = 0;
@@ -72,7 +74,6 @@ common::IoErr Http3QpackDecoder::decode(const std::uint8_t *data, std::size_t le
             case State::Ready:
                 err = parse_ready(pos, end);
                 break;
-            case State::PrefixRequiredInsertCountCont:
             case State::PrefixBaseCont:
             case State::IndexedCont:
             case State::LiteralNameIndexCont:
@@ -110,7 +111,6 @@ common::IoErr Http3QpackDecoder::parse_required_insert_count(const std::uint8_t 
         return common::IoErr::Invalid;
     }
 
-    integer_prefix_max_ = 0xffU;
     integer_value_ = 0;
     state_ = State::PrefixBaseFirst;
     return common::IoErr::None;
@@ -126,9 +126,9 @@ common::IoErr Http3QpackDecoder::parse_base_first(const std::uint8_t *&pos, cons
         return common::IoErr::Invalid;
     }
 
-    integer_prefix_max_ = 0x7fU;
-    integer_value_ = byte & integer_prefix_max_;
-    if (integer_value_ != integer_prefix_max_) {
+    constexpr std::uint8_t kPrefixMax = 0x7fU;
+    integer_value_ = byte & kPrefixMax;
+    if (integer_value_ != kPrefixMax) {
         state_ = State::Ready;
         return common::IoErr::None;
     }
@@ -148,9 +148,9 @@ common::IoErr Http3QpackDecoder::parse_ready(const std::uint8_t *&pos, const std
         if ((byte & 0x40U) == 0) {
             return common::IoErr::Invalid;
         }
-        integer_prefix_max_ = 0x3fU;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        constexpr std::uint8_t kPrefixMax = 0x3fU;
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             return handle_indexed_field(integer_value_);
         }
         integer_shift_ = 0;
@@ -162,9 +162,9 @@ common::IoErr Http3QpackDecoder::parse_ready(const std::uint8_t *&pos, const std
         if ((byte & 0x10U) == 0) {
             return common::IoErr::Invalid;
         }
-        integer_prefix_max_ = 0x0fU;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        constexpr std::uint8_t kPrefixMax = 0x0fU;
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             return handle_indexed_name(integer_value_);
         }
         integer_shift_ = 0;
@@ -174,9 +174,9 @@ common::IoErr Http3QpackDecoder::parse_ready(const std::uint8_t *&pos, const std
 
     if ((byte & 0xe0U) == 0x20U) {
         string_huffman_ = (byte & 0x08U) != 0;
-        integer_prefix_max_ = 0x07U;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        constexpr std::uint8_t kPrefixMax = 0x07U;
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             return prepare_string_accumulator(integer_value_, State::LiteralNameData);
         }
         integer_shift_ = 0;
@@ -201,12 +201,6 @@ common::IoErr Http3QpackDecoder::parse_integer_cont(const std::uint8_t *&pos, co
         integer_value_ += contribution;
         if ((byte & 0x80U) == 0) {
             switch (state_) {
-                case State::PrefixRequiredInsertCountCont:
-                    if (integer_value_ != 0) {
-                        return common::IoErr::Invalid;
-                    }
-                    state_ = State::PrefixBaseFirst;
-                    return common::IoErr::None;
                 case State::PrefixBaseCont:
                     state_ = State::Ready;
                     return common::IoErr::None;
@@ -238,9 +232,9 @@ common::IoErr Http3QpackDecoder::parse_value_length_first(const std::uint8_t *&p
 
     const std::uint8_t byte = *pos++;
     string_huffman_ = (byte & 0x80U) != 0;
-    integer_prefix_max_ = 0x7fU;
-    integer_value_ = byte & integer_prefix_max_;
-    if (integer_value_ != integer_prefix_max_) {
+    constexpr std::uint8_t kPrefixMax = 0x7fU;
+    integer_value_ = byte & kPrefixMax;
+    if (integer_value_ != kPrefixMax) {
         return prepare_string_accumulator(integer_value_, State::LiteralValueData);
     }
     integer_shift_ = 0;
@@ -250,19 +244,28 @@ common::IoErr Http3QpackDecoder::parse_value_length_first(const std::uint8_t *&p
 
 common::IoErr Http3QpackDecoder::parse_string_data(const std::uint8_t *&pos, const std::uint8_t *end) noexcept {
     const std::size_t remaining = string_length_ - string_received_;
+    if (remaining == 0) {
+        return common::IoErr::Invalid;
+    }
     const std::size_t available = static_cast<std::size_t>(end - pos);
-    const std::size_t take = remaining < available ? remaining : available;
-    if (take == 0) {
-        return handle_string_complete();
+    if (string_received_ == 0 && available >= remaining) {
+        const std::uint8_t *string_data = pos;
+        pos += remaining;
+        string_received_ = string_length_;
+        return handle_string_complete(string_data);
     }
 
+    const std::size_t take = remaining < available ? remaining : available;
     if (!ensure_scratch_capacity(string_length_)) {
         return common::IoErr::NoMem;
     }
     std::memcpy(scratch_.get() + string_received_, pos, take);
     pos += take;
     string_received_ += static_cast<std::uint32_t>(take);
-    return handle_string_complete();
+    if (string_received_ != string_length_) {
+        return common::IoErr::None;
+    }
+    return handle_string_complete(scratch_.get());
 }
 
 common::IoErr Http3QpackDecoder::handle_indexed_field(std::uint64_t index) noexcept {
@@ -283,21 +286,19 @@ common::IoErr Http3QpackDecoder::handle_indexed_name(std::uint64_t index) noexce
         return common::IoErr::Invalid;
     }
     have_literal_name_ = true;
-    common::IoErr err = ops_->on_indexed_name(ctx_, entry.name, entry.name_hash);
+    common::IoErr err = ops_->on_indexed_name(ctx_, entry);
     if (err != common::IoErr::None) {
         return err;
     }
     return handle_literal_value_start();
 }
 
-common::IoErr Http3QpackDecoder::handle_string_complete() noexcept {
-    if (string_received_ != string_length_) {
-        return common::IoErr::None;
-    }
+common::IoErr Http3QpackDecoder::handle_string_complete(const std::uint8_t *data) noexcept {
+    FIBER_ASSERT(string_received_ == string_length_);
 
     if (state_ == State::LiteralNameData) {
-        common::IoErr err = string_huffman_ ? ops_->on_name_huffman(ctx_, scratch_.get(), string_length_)
-                                            : ops_->on_name_raw(ctx_, scratch_.get(), string_length_);
+        common::IoErr err = string_huffman_ ? ops_->on_name_huffman(ctx_, data, string_length_)
+                                            : ops_->on_name_raw(ctx_, data, string_length_);
         if (err != common::IoErr::None) {
             return err;
         }
@@ -305,8 +306,8 @@ common::IoErr Http3QpackDecoder::handle_string_complete() noexcept {
         return handle_literal_value_start();
     }
 
-    common::IoErr err = string_huffman_ ? ops_->on_value_huffman(ctx_, scratch_.get(), string_length_)
-                                        : ops_->on_value_raw(ctx_, scratch_.get(), string_length_);
+    common::IoErr err = string_huffman_ ? ops_->on_value_huffman(ctx_, data, string_length_)
+                                        : ops_->on_value_raw(ctx_, data, string_length_);
     if (err != common::IoErr::None) {
         return err;
     }
@@ -331,7 +332,10 @@ common::IoErr Http3QpackDecoder::prepare_string_accumulator(std::uint64_t string
     string_length_ = static_cast<std::uint32_t>(string_length);
     string_received_ = 0;
     state_ = data_state;
-    return handle_string_complete();
+    if (string_length_ == 0) {
+        return handle_string_complete(&kEmptyStringByte);
+    }
+    return common::IoErr::None;
 }
 
 bool Http3QpackDecoder::resolve_static_index(std::uint64_t index, TableEntryView &entry) const noexcept {
@@ -345,10 +349,20 @@ bool Http3QpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
     if (size <= scratch_cap_) {
         return true;
     }
-    if (size > std::numeric_limits<std::uint32_t>::max()) {
+    if (size > max_string_size_) {
         return false;
     }
-    std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[size]);
+    std::size_t target = scratch_cap_ == 0 ? kMinScratchCapacity : static_cast<std::size_t>(scratch_cap_);
+    while (target < size) {
+        if (target >= max_string_size_ / 2U) {
+            target = max_string_size_;
+            break;
+        }
+        target <<= 1U;
+    }
+    target = std::min<std::size_t>(target, max_string_size_);
+
+    std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[target]);
     if (!next) {
         return false;
     }
@@ -356,7 +370,7 @@ bool Http3QpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
         std::memcpy(next.get(), scratch_.get(), string_received_);
     }
     scratch_ = std::move(next);
-    scratch_cap_ = static_cast<std::uint32_t>(size);
+    scratch_cap_ = static_cast<std::uint32_t>(target);
     return true;
 }
 

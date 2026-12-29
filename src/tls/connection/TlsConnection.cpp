@@ -48,22 +48,16 @@ const std::uint8_t *gather_small(const mem::IoBufChain &chain, std::span<std::ui
 
 } // namespace
 
-TlsConnection::TlsConnection(TlsConnectionRole role, TlsConnectedState &&state) noexcept :
+TlsConnection::TlsConnection(TlsConnectedState &&state) noexcept :
     read_cipher_(std::move(state.read_cipher)), write_cipher_(std::move(state.write_cipher)),
-    own_secret_(std::move(role == TlsConnectionRole::Client ? state.client_app_secret : state.server_app_secret)),
-    peer_secret_(std::move(role == TlsConnectionRole::Client ? state.server_app_secret : state.client_app_secret)),
-    version_(state.version), suite_(state.suite), session_resumed_(state.session_resumed),
-    early_data_accepted_(state.early_data_accepted) {
-    const std::string_view alpn{reinterpret_cast<const char *>(state.alpn.data()), state.alpn_len};
-    const std::string_view sni{state.sni.data(), state.sni_len};
-    // Fits inline up to 56 B; OOM on rare oversized metadata leaves it empty.
-    (void) metadata_.set(alpn, sni);
-    // Role picks which app secret is ours (write-side rekey base) — the
-    // ciphers themselves are already endpoint-oriented by the engines' move.
-    // Wipe the remaining handshake-output secrets that the steady-state
+    own_secret_(std::move(state.write_secret)), peer_secret_(std::move(state.read_secret)),
+    metadata_(std::move(state.metadata)), version_(state.version), suite_(state.suite),
+    session_resumed_(state.session_resumed), early_data_accepted_(state.early_data_accepted) {
+    // Wipe the remaining handshake-output secret that the steady-state
     // connection never retains.
-    state.resumption_master.wipe();
-    state.tls12_master.wipe();
+    if (!state.resumption_master.empty()) {
+        state.resumption_master.wipe();
+    }
 }
 
 TlsConnection::~TlsConnection() noexcept {

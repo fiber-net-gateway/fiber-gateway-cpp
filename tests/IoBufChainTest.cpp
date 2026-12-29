@@ -601,4 +601,69 @@ TEST(IoBufChainTest, FrontNodeWalksReadableSpansInOrder) {
     });
 }
 
+TEST(IoBufChainTest, TryPrependHeadroomDropsEmptyFrontAndUpdatesReadableAccounting) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        IoBuf empty = IoBuf::allocate(8);
+        IoBuf payload = IoBuf::allocate(32);
+        ASSERT_TRUE(empty);
+        ASSERT_TRUE(payload);
+
+        std::memcpy(empty.writable_data(), "xx", 2);
+        empty.commit(2);
+        std::memcpy(payload.writable_data(), "012345body", 10);
+        payload.commit(10);
+
+        IoBufChain chain;
+        ASSERT_TRUE(chain.append(std::move(empty)));
+        ASSERT_TRUE(chain.append(std::move(payload)));
+        chain.consume(8); // drains `empty` and creates 6 bytes headroom in `payload`
+        ASSERT_EQ(chain.size(), 2U);
+        ASSERT_EQ(chain.readable_bytes(), 4U);
+
+        const std::size_t writable_before = chain.writable_bytes();
+        std::uint8_t *dst = chain.try_prepend_headroom(4);
+        ASSERT_NE(dst, nullptr);
+        constexpr std::string_view kHdr = "HDR:";
+        std::memcpy(dst, kHdr.data(), kHdr.size());
+
+        EXPECT_EQ(chain.size(), 1U);
+        EXPECT_EQ(chain.readable_bytes(), 8U);
+        EXPECT_EQ(chain.writable_bytes(), writable_before - 6U); // empty node's 6 writable bytes dropped
+        EXPECT_EQ(readable_string(chain), "HDR:body");
+    });
+}
+
+TEST(IoBufChainTest, TryPrependHeadroomRejectsSharedOrInsufficientFrontNode) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        IoBuf buf = IoBuf::allocate(16);
+        ASSERT_TRUE(buf);
+        std::memcpy(buf.writable_data(), "0123body", 8);
+        buf.commit(8);
+        buf.consume(4);
+
+        IoBuf shared(buf);
+        IoBufChain chain;
+        ASSERT_TRUE(chain.append(std::move(buf)));
+        const std::size_t readable_before = chain.readable_bytes();
+        const std::size_t writable_before = chain.writable_bytes();
+
+        EXPECT_EQ(chain.try_prepend_headroom(2), nullptr);
+        EXPECT_EQ(chain.readable_bytes(), readable_before);
+        EXPECT_EQ(chain.writable_bytes(), writable_before);
+
+        shared = {};
+        EXPECT_EQ(chain.try_prepend_headroom(5), nullptr);
+        EXPECT_EQ(chain.readable_bytes(), readable_before);
+        EXPECT_EQ(chain.writable_bytes(), writable_before);
+
+        std::uint8_t *dst = chain.try_prepend_headroom(4);
+        ASSERT_NE(dst, nullptr);
+        constexpr std::string_view kHdr = "HDR:";
+        std::memcpy(dst, kHdr.data(), kHdr.size());
+        EXPECT_EQ(chain.readable_bytes(), readable_before + 4U);
+        EXPECT_EQ(chain.writable_bytes(), writable_before);
+        EXPECT_EQ(readable_string(chain), "HDR:body");
+    });
+}
+
 } // namespace

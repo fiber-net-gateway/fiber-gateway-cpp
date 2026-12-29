@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Task.h>
@@ -121,10 +122,67 @@ struct SessionStore {
     std::size_t token_len = 0;
 };
 
+struct InteropStream {
+    fiber::quic::QuicStream stream;
+    bool stream_detached = false;
+    bool app_done = false;
+
+    InteropStream() noexcept : stream(this, &InteropStream::on_detached) {}
+
+    static void on_detached(void *owner, fiber::quic::QuicStream & /*unused*/) noexcept {
+        auto *self = static_cast<InteropStream *>(owner);
+        self->stream_detached = true;
+        self->maybe_destroy();
+    }
+
+    void finish_app() noexcept {
+        app_done = true;
+        maybe_destroy();
+    }
+
+    void maybe_destroy() noexcept {
+        if (stream_detached && app_done) {
+            delete this;
+        }
+    }
+};
+
+struct InteropStreamHandle {
+    InteropStream *ptr = nullptr;
+
+    InteropStreamHandle() noexcept = default;
+    explicit InteropStreamHandle(InteropStream *p) noexcept : ptr(p) {}
+    InteropStreamHandle(const InteropStreamHandle &) = delete;
+    InteropStreamHandle &operator=(const InteropStreamHandle &) = delete;
+    InteropStreamHandle(InteropStreamHandle &&other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
+    InteropStreamHandle &operator=(InteropStreamHandle &&other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr = other.ptr;
+            other.ptr = nullptr;
+        }
+        return *this;
+    }
+    ~InteropStreamHandle() { reset(); }
+
+    void reset() noexcept {
+        if (ptr != nullptr) {
+            InteropStream *p = ptr;
+            ptr = nullptr;
+            p->finish_app();
+        }
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr != nullptr; }
+    [[nodiscard]] fiber::quic::QuicStream &stream() const noexcept { return ptr->stream; }
+};
+
 void destroy_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease create_stream(void * /*unused*/, std::uint64_t /*unused*/) noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
+fiber::quic::QuicPeerStreamResult create_peer_stream(void * /*unused*/, std::uint64_t /*unused*/,
+                                                     fiber::quic::QuicConnection & /*unused*/) noexcept {
+    return fiber::quic::QuicPeerStreamResult::accept(new (std::nothrow)
+                                                             fiber::quic::QuicStream(nullptr, destroy_stream));
 }
 
 // ---- shared plumbing -------------------------------------------------------
@@ -254,9 +312,19 @@ void on_capacity_change(void *owner, fiber::quic::QuicConnection & /*unused*/) n
 fiber::async::Task<bool> drain_response(fiber::quic::QuicStream &stream, std::FILE *file) noexcept {
     for (;;) {
         fiber::mem::IoBufChain chunk;
-        const auto read = co_await stream.read(kReadChunkBytes, chunk, kStreamIoTimeout);
-        if (!read) {
-            co_return false;
+        const auto deadline = fiber::async::detail::ready_deadline_from_timeout(kStreamIoTimeout);
+        for (;;) {
+            const auto read = stream.try_read(kReadChunkBytes, chunk);
+            if (read) {
+                break;
+            }
+            if (read.error() != fiber::common::IoErr::WouldBlock) {
+                co_return false;
+            }
+            const auto ready = co_await fiber::async::ReadableAwaiter<fiber::quic::QuicStream>(stream, deadline);
+            if (!ready) {
+                co_return false;
+            }
         }
         if (!write_chain(file, chunk)) {
             co_return false;
@@ -272,27 +340,21 @@ fiber::async::Task<bool> drain_response(fiber::quic::QuicStream &stream, std::FI
 // request, and drain the response.
 fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const interop::RequestTarget &target,
                                 const std::string &out_dir, std::string &error) noexcept {
-    auto lease =
-            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
-    if (!lease) {
+    std::unique_ptr<InteropStream> holder(new (std::nothrow) InteropStream());
+    if (!holder) {
         error = "stream allocation failed";
         co_return false;
     }
-    const auto attached = co_await gate.attach(std::move(lease), fiber::quic::QuicStreamType::Bidirectional,
+    const auto attached = co_await gate.attach(holder->stream, fiber::quic::QuicStreamType::Bidirectional,
                                                kStreamCreditStall, fiber::quic::QuicStreamEarlyDataMode::OneRttOnly);
     if (!attached || *attached == nullptr) {
         error = "cannot open stream for " + target.url;
         co_return false;
     }
-    fiber::quic::QuicStream &stream = **attached;
-    // The lease pins the stream storage across the parked response read.
-    // attach takes the adopt lease by move, so without this pin nothing else
-    // holds a reference — and the connection retires (and the destroy callback
-    // deletes) a finished stream inside the same receive callback that posted
-    // the reader's resumption. A peer that acks the request and finishes its
-    // response in one datagram then frees the stream before the reader
-    // coroutine runs again (fiber vs nginx multiplexing).
-    fiber::quic::QuicStream::Lease pin = stream.lease();
+    // Keep stream storage alive until both this coroutine finishes and QUIC
+    // detaches the stream.
+    InteropStreamHandle handle(holder.release());
+    fiber::quic::QuicStream &stream = handle.stream();
 
     // Open the output file only after stream credit is acquired so a 2000-URL
     // multiplexing fan-out never exceeds RLIMIT_NOFILE while queued.
@@ -304,15 +366,25 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const in
         co_return false;
     }
 
-    // QuicStream::write returns after the first payload batch; the fin goes
+    // QuicStream::try_write returns after the first payload batch; the fin goes
     // out with the final one. The request line is ~30 bytes against a 16 MiB
     // stream window, so the retry loop is formality, not hot path.
     const std::string request = "GET " + target.path + "\r\n";
     const auto *data = reinterpret_cast<const std::uint8_t *>(request.data());
     std::size_t remaining = request.size();
+    const auto write_deadline = fiber::async::detail::ready_deadline_from_timeout(kStreamIoTimeout);
     while (remaining > 0) {
-        const auto written = co_await stream.write(data, remaining, true, kStreamIoTimeout);
+        const auto written = stream.try_write(data, remaining, true);
         if (!written) {
+            if (written.error() == fiber::common::IoErr::WouldBlock) {
+                const auto ready =
+                        co_await fiber::async::WritableAwaiter<fiber::quic::QuicStream>(stream, write_deadline);
+                if (!ready) {
+                    error = "request write failed for " + target.url;
+                    co_return false;
+                }
+                continue;
+            }
             error = "request write failed for " + target.url;
             co_return false;
         }
@@ -333,28 +405,25 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const in
 
 // 0-RTT phase: opens the stream and queues the request BEFORE the handshake
 // completes (QuicStreamEarlyDataMode::ReplaySafe), so the GET line travels as
-// early data — which is what the zerortt testcase measures. Returns the lease
-// pinning the stream storage for the reader coroutine: without it the
-// connection deletes a finished stream inside the receive callback that posted
-// the reader's resumption (see hq_get). An empty lease means failure.
-[[nodiscard]] fiber::quic::QuicStream::Lease hq_get_early_write(fiber::quic::QuicConnection &connection,
-                                                                const interop::RequestTarget &target,
-                                                                std::string &error) noexcept {
-    auto lease =
-            fiber::quic::QuicStream::Lease::adopt(new (std::nothrow) fiber::quic::QuicStream(nullptr, destroy_stream));
-    if (!lease) {
+// early data — which is what the zerortt testcase measures. Returns a handle
+// keeping the stream storage alive until the reader finishes and QUIC detaches
+// it. An empty handle means failure.
+[[nodiscard]] InteropStreamHandle hq_get_early_write(fiber::quic::QuicConnection &connection,
+                                                     const interop::RequestTarget &target,
+                                                     std::string &error) noexcept {
+    std::unique_ptr<InteropStream> holder(new (std::nothrow) InteropStream());
+    if (!holder) {
         error = "stream allocation failed";
         return {};
     }
-    const auto attached =
-            connection.try_attach_local_stream(std::move(lease), fiber::quic::QuicStreamType::Bidirectional,
-                                               fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+    const auto attached = connection.try_attach_local_stream(holder->stream, fiber::quic::QuicStreamType::Bidirectional,
+                                                             fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
     if (!attached || *attached == nullptr) {
         error = "cannot open 0-RTT stream for " + target.url;
         return {};
     }
-    fiber::quic::QuicStream &stream = **attached;
-    fiber::quic::QuicStream::Lease pin = stream.lease();
+    InteropStreamHandle handle(holder.release());
+    fiber::quic::QuicStream &stream = handle.stream();
 
     const std::string request = "GET " + target.path + "\r\n";
     const auto *data = reinterpret_cast<const std::uint8_t *>(request.data());
@@ -363,16 +432,15 @@ fiber::async::Task<bool> hq_get(fiber::quic::QuicLocalStreamGate &gate, const in
         error = "0-RTT request write failed for " + target.url;
         return {};
     }
-    return pin;
+    return handle;
 }
 
 // Reads one already-written 0-RTT stream's response to a file. The stream
-// lease is by value on purpose: the coroutine frame must own it across the
-// parked read, or the connection may delete the stream mid-suspension.
+// handle is by value on purpose: the coroutine frame must own it across the
+// parked read, or QUIC may delete the stream on detach mid-suspension.
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
-fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream::Lease stream_lease,
-                                           const interop::RequestTarget &target, const std::string &out_dir,
-                                           std::string &error) noexcept {
+fiber::async::Task<bool> hq_get_early_read(InteropStreamHandle stream_handle, const interop::RequestTarget &target,
+                                           const std::string &out_dir, std::string &error) noexcept {
     const std::string out_path = out_dir + "/" + download_file_name(target);
     OutputFile out_file{std::fopen(out_path.c_str(), "wb")};
     if (out_file.file == nullptr) {
@@ -380,7 +448,7 @@ fiber::async::Task<bool> hq_get_early_read(fiber::quic::QuicStream::Lease stream
         co_return false;
     }
 
-    if (!co_await drain_response(*stream_lease, out_file.file)) {
+    if (!co_await drain_response(stream_handle.stream(), out_file.file)) {
         error = "response read failed for " + target.url;
         co_return false;
     }
@@ -430,7 +498,7 @@ struct HqClientContext {
     options.recv_flow.stream_buffer_limit = kStreamBufferLimit;
     options.max_local_bidirectional_streams = kMaxLocalStreams;
     options.max_local_unidirectional_streams = kMaxLocalStreams;
-    options.ops.create_stream = create_stream;
+    options.ops.create_peer_stream = create_peer_stream;
     options.ops.on_new_tls_session = on_new_tls_session;
     options.ops.on_new_token = on_new_token;
     options.ops.on_early_data_rejected = on_early_data_rejected;
@@ -514,10 +582,10 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
         // BEFORE waiting for the handshake — the GET lines then travel as
         // early data, which is what the zerortt testcase measures. The vector
         // holds the pinning leases; each entry is moved into its reader below.
-        std::vector<fiber::quic::QuicStream::Lease> early_streams;
+        std::vector<InteropStreamHandle> early_streams;
         early_streams.reserve(urls.size());
         for (const interop::RequestTarget *target: urls) {
-            fiber::quic::QuicStream::Lease stream = hq_get_early_write(*connection, *target, error);
+            InteropStreamHandle stream = hq_get_early_write(*connection, *target, error);
             if (!stream) {
                 ok = false;
                 break;
@@ -588,12 +656,11 @@ fiber::async::Task<bool> hq_connection_run(HqClientContext &ctx, fiber::quic::Qu
                 fiber::async::WaitGroup group;
                 group.add(urls.size());
                 std::string first_error;
-                for (std::size_t index = 0; index < urls.size(); ++index) {
+                for (const auto *url: urls) {
                     fiber::async::spawn(
-                            ctx.loop,
-                            [&group, &first_error, &gate, &urls, &ctx, index]() -> fiber::async::DetachedTask {
+                            ctx.loop, [&group, &first_error, &gate, &ctx, url]() -> fiber::async::DetachedTask {
                                 std::string local_error;
-                                const bool got = co_await hq_get(gate, *urls[index], ctx.config.out_dir, local_error);
+                                const bool got = co_await hq_get(gate, *url, ctx.config.out_dir, local_error);
                                 if (!got && first_error.empty()) {
                                     first_error = local_error;
                                 }

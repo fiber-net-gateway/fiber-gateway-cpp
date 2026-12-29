@@ -8,7 +8,6 @@
 #include "../async/Task.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
-#include "../common/NonMovable.h"
 #include "../common/mem/BufPool.h"
 #include "../quic/QuicStream.h"
 #include "ClientHttp3Types.h"
@@ -18,16 +17,17 @@ namespace fiber::http {
 class ClientHttp3Request;
 class Http3ClientConnection;
 
-class ClientHttp3Exchange : public common::NonCopyable, public common::NonMovable {
+class ClientHttp3Exchange : public common::NonCopyable {
 public:
     ClientHttp3Exchange() noexcept = default;
     ClientHttp3Exchange(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
     ClientHttp3Exchange(ClientHttp3Exchange &&other) noexcept;
     ClientHttp3Exchange &operator=(ClientHttp3Exchange &&other) noexcept;
-    ~ClientHttp3Exchange() = default;
+    ~ClientHttp3Exchange();
 
-    // The buffer pool and parent connection must outlive the exchange. Dropping an
-    // unfinished exchange does not cancel it; call abort() when abandoning a request.
+    // The buffer pool and parent connection must outlive the exchange. Destroying
+    // or move-assigning over an unfinished exchange automatically aborts it and
+    // detaches it from the connection and buffer pool.
 
     async::Task<common::IoResult<void>>
     send_request_header(const Http3RequestHead &head, bool end_stream,
@@ -60,22 +60,20 @@ public:
     common::IoResult<void> abort(common::IoErr reason = common::IoErr::Canceled) noexcept;
     void cancel(common::IoErr reason = common::IoErr::Canceled) noexcept;
 
-    [[nodiscard]] bool valid() const noexcept { return conn_ != nullptr || static_cast<bool>(stream_); }
+    [[nodiscard]] bool valid() const noexcept { return conn_ != nullptr || request_ != nullptr; }
     [[nodiscard]] Http3ExtendedConnectSupport extended_connect_support() const noexcept;
     [[nodiscard]] Http3RequestOutcome outcome() const noexcept;
     [[nodiscard]] std::uint64_t stream_id() const noexcept;
-    [[nodiscard]] quic::QuicStream *stream() noexcept { return stream_.get(); }
-    [[nodiscard]] const quic::QuicStream *stream() const noexcept { return stream_.get(); }
+    [[nodiscard]] quic::QuicStream *stream() noexcept;
+    [[nodiscard]] const quic::QuicStream *stream() const noexcept;
 
 private:
-    async::Task<common::IoResult<ClientHttp3Request *>>
-    ensure_request_opened(std::chrono::steady_clock::time_point deadline) noexcept;
-    [[nodiscard]] ClientHttp3Request *request() noexcept;
-    [[nodiscard]] const ClientHttp3Request *request() const noexcept;
+    [[nodiscard]] ClientHttp3Request *request() noexcept { return request_; }
+    [[nodiscard]] const ClientHttp3Request *request() const noexcept { return request_; }
 
     Http3ClientConnection *conn_ = nullptr;
     mem::BufPool *pool_ = nullptr;
-    quic::QuicStream::Lease stream_{};
+    ClientHttp3Request *request_ = nullptr;
 };
 
 } // namespace fiber::http

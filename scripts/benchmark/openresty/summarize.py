@@ -313,6 +313,7 @@ def compute_proc_delta(before_path: str, after_path: str, duration_sec: float) -
         "cpu_sec": None,
         "active_workers": 0,
         "rss_mib": None,
+        "pss_mib": None,
         "minflt": 0,
     }
     if not (os.path.isfile(before_path) and os.path.isfile(after_path)):
@@ -350,6 +351,8 @@ def compute_proc_delta(before_path: str, after_path: str, duration_sec: float) -
     out["cpu_sec"] = total_ticks / clk
     out["active_workers"] = active
     out["rss_mib"] = float(a.get("rss_kb", 0)) / 1024.0
+    if a.get("pss_kb") is not None:
+        out["pss_mib"] = float(a["pss_kb"]) / 1024.0
     out["minflt"] = total_minflt
     return out
 
@@ -403,7 +406,15 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
     cpu_usec = cg_cpu_usec if cg_cpu_usec is not None else (
         proc_d["cpu_sec"] * 1e6 if proc_d["cpu_sec"] is not None else None
     )
-    rss_peak_mib = cg_peak_mib if cg_peak_mib is not None else proc_d["rss_mib"]
+    cpu_source = "cgroup_cpu_stat" if cg_cpu_usec is not None else "proc_stat_ticks"
+    # Memory: prefer the cgroup peak; without a delegated memory cgroup use PSS
+    # (the /proc RSS sum double-counts pages shared by master + workers).
+    if cg_peak_mib is not None:
+        rss_peak_mib, mem_source = cg_peak_mib, "cgroup_memory_peak"
+    elif proc_d.get("pss_mib") is not None:
+        rss_peak_mib, mem_source = proc_d["pss_mib"], "proc_pss"
+    else:
+        rss_peak_mib, mem_source = proc_d["rss_mib"], "proc_rss_sum"
 
     # Compute CPU us/req accurately across each tool's measurement window:
     # - handshake mode: exact succeeded requests (no warmup)
@@ -471,6 +482,8 @@ def load_sample(meta_path: str) -> Dict[str, Any]:
         **perf,
         "cpu_us_per_req": cpu_us_per_req,
         "rss_peak_mib": rss_peak_mib,
+        "cpu_source": cpu_source,
+        "mem_source": mem_source,
         "active_workers": proc_d["active_workers"],
         "rps_per_worker": rps_per_worker,
         "minflt": proc_d["minflt"],

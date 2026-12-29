@@ -31,6 +31,12 @@ namespace fiber::http {
 [[nodiscard]] common::IoErr http_normalize_host(std::string_view raw, std::string_view &normalized,
                                                 mem::BufPool *pool = nullptr, std::uint16_t *port = nullptr) noexcept;
 
+// Zero-allocation read-only syntax check matching http_normalize_host() /
+// Nginx ngx_http_validate_host semantics (rejects empty input, userinfo '@',
+// whitespace, control chars, malformed IP-literals, '..', bare '.', and ports
+// outside 0..65535).
+[[nodiscard]] bool http_validate_host(std::string_view raw) noexcept;
+
 } // namespace fiber::http
 
 #endif // FIBER_HTTP_HTTP_HOST_H

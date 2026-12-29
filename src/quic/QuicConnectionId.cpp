@@ -1,26 +1,16 @@
 #include <fiber/quic/QuicConnectionId.h>
 
-#include <cstring>
+#include <type_traits>
 
 namespace fiber::quic {
 
-common::IoResult<QuicConnectionId> QuicConnectionId::from_bytes(const std::uint8_t *data, std::size_t len) noexcept {
-    if (len > kMaxConnectionIdLength || (len > 0 && data == nullptr)) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-
-    QuicConnectionId out{};
-    out.length_ = static_cast<std::uint8_t>(len);
-    if (len > 0) {
-        std::memcpy(out.bytes_.data(), data, len);
-    }
-    std::uint64_t hash = kFnvOffset;
-    for (std::size_t i = 0; i < len; ++i) {
-        hash ^= out.bytes_[i];
-        hash *= kFnvPrime;
-    }
-    out.hash_ = (hash ^ len) * kFnvPrime;
-    return out;
-}
+static_assert(std::is_trivially_copyable_v<QuicConnectionId>);
+static_assert(sizeof(QuicConnectionId) == kMaxConnectionIdLength + 1);
+static_assert(std::is_standard_layout_v<QuicConnectionIdIndex>);
+static_assert(sizeof(QuicConnectionIdIndex) == 48);
+static_assert(std::is_standard_layout_v<QuicStatelessResetTokenIndex>);
+static_assert(sizeof(QuicStatelessResetTokenIndex) == 32);
+static_assert(std::is_standard_layout_v<QuicRemoteConnectionIdSlot>);
+static_assert(sizeof(QuicRemoteConnectionIdSlot) == 80);
 
 } // namespace fiber::quic

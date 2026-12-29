@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <fiber/quic/QuicStreamSendQueue.h>
 #include "LoopTestSupport.h"
@@ -388,22 +389,16 @@ TEST(QuicStreamSendQueueFrameTest, AppendChainTakesReadableNodesAndUsesCompleteA
         auto encoded = QueueAccess::encode_stream_frame(buffer, 8, out.data(), out.size());
         ASSERT_TRUE(encoded.has_value());
         ASSERT_TRUE(encoded->encoded);
-        EXPECT_EQ(encoded->data_len, 2U);
-        EXPECT_FALSE(encoded->fin);
+        EXPECT_EQ(encoded->data_len, 4U);
+        EXPECT_TRUE(encoded->fin);
 
         fiber::quic::QuicInputFrame frame = parse_stream_frame(out.data(), encoded->encoded_len);
-        EXPECT_EQ(frame_data_view(frame), "ab");
-        EXPECT_FALSE(frame.u.stream.fin);
+        EXPECT_EQ(frame_data_view(frame), "abcd");
+        EXPECT_TRUE(frame.u.stream.fin);
 
         ASSERT_TRUE(QueueAccess::mark_acked(buffer, encoded->offset, encoded->data_len, encoded->fin).has_value());
-        encoded = QueueAccess::encode_stream_frame(buffer, 8, out.data(), out.size());
-        ASSERT_TRUE(encoded.has_value());
-        ASSERT_TRUE(encoded->encoded);
-        EXPECT_EQ(encoded->data_len, 2U);
-        EXPECT_TRUE(encoded->fin);
-        frame = parse_stream_frame(out.data(), encoded->encoded_len);
-        EXPECT_EQ(frame_data_view(frame), "cd");
-        EXPECT_TRUE(frame.u.stream.fin);
+        EXPECT_TRUE(buffer.empty());
+        EXPECT_TRUE(buffer.fin_acked());
     });
 }
 
@@ -560,13 +555,71 @@ TEST(QuicStreamSendQueueFrameTest, IncludesLengthFieldWhenPayloadDoesNotFillBuff
     });
 }
 
+// A length-prefixed STREAM frame stops short of the packet, and at a varint
+// boundary the payload's own encoded size decides whether it fits: with 65
+// bytes of room 64 needs two length bytes (2 + 64 > 65) while 63 needs one.
+// Solving that by stepping the payload against its encoded size has no fixed
+// point there and settled on 64, a frame one byte wider than the packet.
+TEST(QuicStreamSendQueueFrameTest, ShortFrameTakesTheWidestPayloadThatFitsAtAVarintBoundary) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        // ready bytes, packet capacity, expected payload, length-field size. The
+        // header is the type byte plus the one-byte stream id.
+        struct Case {
+            std::size_t ready;
+            std::size_t capacity;
+            std::size_t payload;
+            std::size_t len_bytes;
+        };
+        constexpr Case kCases[]{
+                // 64 ready, one byte short of the room: the boundary.
+                Case{.ready = 64, .capacity = 67, .payload = 63, .len_bytes = 1},
+                // 64 ready with room for a two-byte length.
+                Case{.ready = 64, .capacity = 68, .payload = 64, .len_bytes = 2},
+                // 16384 ready, one byte short of the room: the next boundary.
+                Case{.ready = 16384, .capacity = 16387, .payload = 16383, .len_bytes = 2},
+                // 16384 ready with room for a four-byte length.
+                Case{.ready = 16384, .capacity = 16390, .payload = 16384, .len_bytes = 4},
+        };
+        for (const Case &item: kCases) {
+            SCOPED_TRACE("ready=" + std::to_string(item.ready) + " capacity=" + std::to_string(item.capacity));
+            fiber::quic::QuicStreamSendQueue buffer(pool, {.buffer_limit = static_cast<std::size_t>(256 * 1024)});
+            const std::string bytes(item.ready, 'x');
+            ASSERT_TRUE(buffer.try_append(iobuf_of(bytes)).has_value());
+
+            std::vector<std::uint8_t> out(item.capacity);
+            auto encoded = QueueAccess::encode_stream_frame(buffer, 4, out.data(), out.size());
+            ASSERT_TRUE(encoded.has_value());
+            ASSERT_TRUE(encoded->encoded);
+            EXPECT_TRUE(encoded->has_length);
+            EXPECT_EQ(encoded->data_len, item.payload);
+            EXPECT_EQ(encoded->encoded_len, 2 + item.len_bytes + item.payload);
+            EXPECT_LE(encoded->encoded_len, out.size());
+            EXPECT_EQ(buffer.ready_bytes(), item.ready - item.payload);
+            EXPECT_EQ(buffer.inflight_bytes(), item.payload);
+
+            fiber::quic::QuicInputFrame frame = parse_stream_frame(out.data(), encoded->encoded_len);
+            EXPECT_TRUE(frame.u.stream.has_length);
+            EXPECT_EQ(frame.u.stream.length, item.payload);
+            EXPECT_EQ(frame_data_view(frame), bytes.substr(0, item.payload));
+
+            // Whatever did not fit stays ready for the next packet.
+            if (item.ready > item.payload) {
+                auto rest = QueueAccess::encode_stream_frame(buffer, 4, out.data(), out.size());
+                ASSERT_TRUE(rest.has_value());
+                ASSERT_TRUE(rest->encoded);
+                EXPECT_EQ(rest->offset, item.payload);
+                EXPECT_EQ(rest->data_len, item.ready - item.payload);
+            }
+        }
+    });
+}
+
 TEST(QuicStreamSendQueueFrameTest, OmitsLengthWithOffsetAndFin) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
         fiber::quic::QuicStreamSendQueue buffer(pool, {.buffer_limit = static_cast<std::size_t>(128 * 1024)});
 
-        // Append first 5 bytes without FIN, then 5 more bytes with FIN.
+        // Append first 5 bytes without FIN, encode it, then append 5 more bytes with FIN.
         ASSERT_TRUE(buffer.try_append(iobuf_of("abcde")).has_value());
-        ASSERT_TRUE(buffer.try_append(iobuf_of("fghij"), true).has_value());
 
         // First frame: encode 5 bytes at offset 0 with large capacity → uses LEN.
         std::array<std::uint8_t, 64> out1{};
@@ -577,6 +630,8 @@ TEST(QuicStreamSendQueueFrameTest, OmitsLengthWithOffsetAndFin) {
         EXPECT_EQ(enc1->data_len, 5U);
         EXPECT_FALSE(enc1->fin);
         ASSERT_TRUE(QueueAccess::mark_acked(buffer, enc1->offset, enc1->data_len, enc1->fin).has_value());
+
+        ASSERT_TRUE(buffer.try_append(iobuf_of("fghij"), true).has_value());
 
         // Second frame: 5 bytes at offset 5 with FIN.
         // capacity=8: header(type=1 + sid=1 + off=1)=3, remaining=5=available → no LEN.
@@ -664,6 +719,42 @@ TEST(QuicStreamSendQueueFrameTest, ResetAfterUnackedFinTransitionsToReset) {
 
         EXPECT_TRUE(QueueAccess::mark_acked(buffer, encoded->offset, encoded->data_len, encoded->fin).has_value());
         EXPECT_TRUE(QueueAccess::mark_failed(buffer, encoded->offset, encoded->data_len, encoded->fin).has_value());
+    });
+}
+
+TEST(QuicStreamSendQueueFrameTest, TryAppendChainRespectsMaxBytesAndPreservesChainOnInvalid) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamSendQueue buffer(pool, {.buffer_limit = static_cast<std::size_t>(128 * 1024)});
+        fiber::mem::IoBufChain chain;
+        ASSERT_TRUE(chain.append(iobuf_of("ab")));
+        ASSERT_TRUE(chain.append(iobuf_of("cdef")));
+        chain.mark_complete();
+
+        auto first = buffer.try_append_chain(chain, 4);
+        ASSERT_TRUE(first.has_value());
+        EXPECT_EQ(*first, 4U);
+        EXPECT_EQ(buffer.ready_bytes(), 4U);
+        EXPECT_FALSE(buffer.has_final_size());
+        EXPECT_EQ(chain.readable_bytes(), 2U);
+        EXPECT_TRUE(chain.complete());
+
+        auto second = buffer.try_append_chain(chain, 10);
+        ASSERT_TRUE(second.has_value());
+        EXPECT_EQ(*second, 2U);
+        EXPECT_EQ(buffer.ready_bytes(), 6U);
+        EXPECT_TRUE(buffer.has_final_size());
+        EXPECT_EQ(buffer.final_size(), 6U);
+        EXPECT_TRUE(chain.empty());
+        EXPECT_FALSE(chain.complete());
+
+        fiber::mem::IoBufChain trailing;
+        ASSERT_TRUE(trailing.append(iobuf_of("late")));
+        trailing.mark_complete();
+        auto rejected = buffer.try_append_chain(trailing, 2);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), fiber::common::IoErr::Invalid);
+        EXPECT_EQ(trailing.readable_bytes(), 4U);
+        EXPECT_TRUE(trailing.complete());
     });
 }
 

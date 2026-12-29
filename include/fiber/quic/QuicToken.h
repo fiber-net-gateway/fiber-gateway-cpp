@@ -5,7 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <openssl/aead.h>
+
 #include "../common/IoError.h"
+#include "../common/NonCopyable.h"
+#include "../common/NonMovable.h"
 #include "../net/SocketAddress.h"
 #include "QuicConnectionId.h"
 #include "QuicProtocol.h"
@@ -14,12 +18,18 @@ namespace fiber::quic {
 
 inline constexpr std::size_t kQuicAddressValidationKeyLength = 32;
 inline constexpr std::size_t kQuicAddressTokenIvLength = 12;
-inline constexpr std::size_t kQuicAddressTokenHashLength = 20;
-// Plaintext: hash(20) + expires(8) + kind(1) + version(4) + odcid_len(1) +
-// odcid. The version binding (RFC 9369 §5) makes cross-version token replay
-// fail validation — a rejected token only costs address re-validation.
-inline constexpr std::size_t kQuicAddressTokenPlaintextMaxLength =
-        kQuicAddressTokenHashLength + sizeof(std::uint64_t) + 1 + sizeof(std::uint32_t) + 1 + kMaxConnectionIdLength;
+// Plaintext: addr_family(1) + ip(4|16) + [port(2) for Retry] + expires(8) +
+// kind(1) + version(4) + odcid_len(1) + odcid(0..20). The AEAD ciphertext
+// already protects the address bytes, so raw IP(+Port) avoids hashing overhead
+// and shrinks IPv4 tokens by 13-15 bytes. The version binding (RFC 9369 §5)
+// makes cross-version token replay fail validation.
+inline constexpr std::size_t kQuicAddressTokenPlaintextMinLength =
+        1 + net::IpAddress::kV4Size + sizeof(std::uint64_t) + 1 + sizeof(std::uint32_t) + 1;
+inline constexpr std::size_t kQuicAddressTokenPlaintextMaxLength = 1 + net::IpAddress::kV6Size + sizeof(std::uint16_t) +
+                                                                   sizeof(std::uint64_t) + 1 + sizeof(std::uint32_t) +
+                                                                   1 + kMaxConnectionIdLength;
+inline constexpr std::size_t kQuicAddressTokenMinLength =
+        kQuicAddressTokenIvLength + kQuicAddressTokenPlaintextMinLength + kAeadTagLength;
 inline constexpr std::size_t kQuicAddressTokenMaxLength =
         kQuicAddressTokenIvLength + kQuicAddressTokenPlaintextMaxLength + kAeadTagLength;
 
@@ -46,6 +56,30 @@ struct QuicAddressTokenValidation {
     QuicAddressTokenValidationStatus status = QuicAddressTokenValidationStatus::Garbage;
     QuicAddressTokenKind kind = QuicAddressTokenKind::NewToken;
     QuicConnectionId original_destination_connection_id{};
+};
+
+class QuicAddressTokenCodec : public common::NonCopyable, public common::NonMovable {
+public:
+    QuicAddressTokenCodec() noexcept;
+    ~QuicAddressTokenCodec();
+
+    [[nodiscard]] common::IoResult<void>
+    init(const std::array<std::uint8_t, kQuicAddressValidationKeyLength> &key) noexcept;
+    void reset() noexcept;
+    [[nodiscard]] bool ready() const noexcept { return initialized_; }
+
+    [[nodiscard]] common::IoResult<QuicAddressToken>
+    create(const net::SocketAddress &peer, std::uint64_t expires_unix_seconds, QuicAddressTokenKind kind,
+           std::uint32_t version, const QuicConnectionId *original_dcid = nullptr) const noexcept;
+
+    [[nodiscard]] common::IoResult<QuicAddressTokenValidation> validate(const net::SocketAddress &peer,
+                                                                        std::uint64_t now_unix_seconds,
+                                                                        std::uint32_t version,
+                                                                        QuicSlice token) const noexcept;
+
+private:
+    EVP_AEAD_CTX aead_{};
+    bool initialized_ = false;
 };
 
 [[nodiscard]] common::IoResult<QuicAddressToken>

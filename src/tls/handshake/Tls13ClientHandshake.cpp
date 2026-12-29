@@ -463,14 +463,13 @@ void Tls13ClientHandshake::handle_certificate_13(std::span<const std::uint8_t> b
         fail(TlsAlertDesc::DecodeError);
         return;
     }
-    peer_chain_ = std::move(chain).value();
     feed13(TlsHandshakeType::Certificate, body);
 
     if (cfg_.verify_peer) {
         // The check name is check_host when set, else the SNI send name
         // (09 §4.3: the net layer's server_name/verify_name split).
         const std::string_view check_host = cfg_.check_host.empty() ? cfg_.sni_host : cfg_.check_host;
-        const auto verification = tls_verify_chain(peer_chain_, *cfg_.trust, TlsCertPurpose::SslServer, check_host,
+        const auto verification = tls_verify_chain(*chain, *cfg_.trust, TlsCertPurpose::SslServer, check_host,
                                                    cfg_.verify_ip, cfg_.now_unix_ms);
         if (!verification.has_value()) {
             fail(TlsAlertDesc::InternalError);
@@ -481,6 +480,7 @@ void Tls13ClientHandshake::handle_certificate_13(std::span<const std::uint8_t> b
             return;
         }
     }
+    peer_leaf_ = chain->take_leaf();
     st_ = St::ExpectCv;
 }
 
@@ -505,7 +505,7 @@ void Tls13ClientHandshake::handle_certificate_verify_13(std::span<const std::uin
         fail(TlsAlertDesc::IllegalParameter);
         return;
     }
-    const auto public_key = peer_chain_.leaf().public_key();
+    const auto public_key = peer_leaf_.public_key();
     if (!public_key.has_value()) {
         fail(TlsAlertDesc::InternalError);
         return;
@@ -516,6 +516,7 @@ void Tls13ClientHandshake::handle_certificate_verify_13(std::span<const std::uin
                               {hash_buf_.data(), hash_len()});
     const auto valid = tls_verify(static_cast<TlsSignatureScheme>(cv.algorithm), TlsProtocolVersion::Tls13, *public_key,
                                   {content.data(), content_len}, cv.signature);
+    peer_leaf_ = TlsCertificate{};
     if (!valid.has_value()) {
         fail(TlsAlertDesc::IllegalParameter); // scheme does not match the peer's key
         return;
@@ -761,21 +762,14 @@ TlsConnectedState Tls13ClientHandshake::take_state() noexcept {
     state.suite = suite_;
     state.read_cipher = std::move(ctx_.read_cipher());
     state.write_cipher = std::move(ctx_.write_cipher());
-    state.client_app_secret = std::move(client_app0_);
-    state.server_app_secret = std::move(server_app0_);
+    state.read_secret = std::move(server_app0_);
+    state.write_secret = std::move(client_app0_);
     state.resumption_master = std::move(resumption_master_);
-    if (alpn_len_ > 0) {
-        std::memcpy(state.alpn.data(), alpn_.data(), alpn_len_);
-        state.alpn_len = alpn_len_;
-    }
-    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
-    if (sni_len > 0) {
-        std::memcpy(state.sni.data(), cfg_.sni_host.data(), sni_len);
-        state.sni_len = static_cast<std::uint16_t>(sni_len);
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    const std::string_view sni = cfg_.sni_host.substr(0, std::min(cfg_.sni_host.size(), kTlsMaxSniLen));
+    (void) state.metadata.set(alpn, sni);
     state.session_resumed = psk_accepted_;
     state.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
-    state.peer_chain = std::move(peer_chain_);
     return state;
 }
 
@@ -785,18 +779,11 @@ TlsQuicHandshakeResult Tls13ClientHandshake::take_quic_result() noexcept {
     result.resumption_master = std::move(resumption_master_);
     client_app0_.wipe();
     server_app0_.wipe();
-    if (alpn_len_ > 0) {
-        std::memcpy(result.alpn.data(), alpn_.data(), alpn_len_);
-        result.alpn_len = alpn_len_;
-    }
-    const std::size_t sni_len = std::min(cfg_.sni_host.size(), kTlsMaxSniLen);
-    if (sni_len > 0) {
-        std::memcpy(result.sni.data(), cfg_.sni_host.data(), sni_len);
-        result.sni_len = static_cast<std::uint16_t>(sni_len);
-    }
+    const std::string_view alpn{reinterpret_cast<const char *>(alpn_.data()), alpn_len_};
+    const std::string_view sni = cfg_.sni_host.substr(0, std::min(cfg_.sni_host.size(), kTlsMaxSniLen));
+    (void) result.metadata.set(alpn, sni);
     result.session_resumed = psk_accepted_;
     result.early_data_accepted = early_.offered_ext && psk_accepted_ && ee_early_data_;
-    result.peer_chain = std::move(peer_chain_);
     return result;
 }
 

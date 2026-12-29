@@ -1,6 +1,7 @@
 #ifndef FIBER_HTTP_HTTP3_CLIENT_H
 #define FIBER_HTTP_HTTP3_CLIENT_H
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -45,15 +46,17 @@ public:
 
     [[nodiscard]] quic::QuicUdpEndpoint &endpoint() const noexcept { return endpoint_; }
     [[nodiscard]] const Options &options() const noexcept { return options_; }
-    // Fixed at "h3"; owned here so every connection's TlsClientParam can borrow it.
-    [[nodiscard]] std::span<const std::string_view> alpn() const noexcept { return alpn_.view(); }
+    // Fixed at "h3"; static storage so every connection's TlsClientParam can borrow it without allocating.
+    [[nodiscard]] std::span<const std::string_view> alpn() const noexcept {
+        static constexpr std::array<std::string_view, 1> kAlpn{"h3"};
+        return kAlpn;
+    }
     [[nodiscard]] const net::TlsCredential *tls_credential() const noexcept { return options_.tls.credential; }
     [[nodiscard]] const net::TrustStore *trust_store() const noexcept { return options_.tls.trust_store; }
 
 private:
     quic::QuicUdpEndpoint &endpoint_;
     Options options_;
-    net::TlsAlpnList alpn_;
 };
 
 } // namespace fiber::http

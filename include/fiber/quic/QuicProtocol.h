@@ -67,15 +67,6 @@ struct QuicPacketHeader {
     const std::uint8_t *packet_data = nullptr;
     std::size_t packet_len = 0;
 
-    std::uint8_t protected_flags = 0;
-    std::uint8_t flags = 0;
-    bool long_header = false;
-    QuicPacketType type = QuicPacketType::Short;
-    QuicEncryptionLevel level = QuicEncryptionLevel::Application;
-
-    std::uint32_t version = 0;
-    QuicConnectionId dcid{};
-    QuicConnectionId scid{};
     QuicSlice token{};
     QuicSlice version_list{};
 
@@ -83,10 +74,20 @@ struct QuicPacketHeader {
     const std::uint8_t *protected_pn = nullptr;
     const std::uint8_t *ciphertext = nullptr;
     std::size_t ciphertext_len = 0;
-
-    std::uint8_t pn_len = 0;
-    std::uint32_t truncated_pn = 0;
     std::uint64_t packet_number = 0;
+
+    std::uint32_t version = 0;
+    std::uint32_t truncated_pn = 0;
+
+    std::uint8_t protected_flags = 0;
+    std::uint8_t flags = 0;
+    bool long_header = false;
+    QuicPacketType type = QuicPacketType::Short;
+    QuicEncryptionLevel level = QuicEncryptionLevel::Application;
+    std::uint8_t pn_len = 0;
+
+    QuicConnectionId dcid{};
+    QuicConnectionId scid{};
 };
 
 [[nodiscard]] inline bool quic_is_long_packet(std::uint8_t flags) noexcept { return (flags & kPacketFlagLong) != 0; }

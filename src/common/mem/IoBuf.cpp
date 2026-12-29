@@ -241,6 +241,10 @@ std::size_t IoBuf::writable() const noexcept { return control_ ? static_cast<std
 
 std::size_t IoBuf::headroom() const noexcept { return control_ ? static_cast<std::size_t>(pos_ - view_begin_) : 0; }
 
+std::size_t IoBuf::storage_headroom() const noexcept {
+    return control_ ? static_cast<std::size_t>(pos_ - storage_begin(control_)) : 0;
+}
+
 std::size_t IoBuf::tailroom() const noexcept { return control_ ? static_cast<std::size_t>(view_end_ - last_) : 0; }
 
 bool IoBuf::unique() const noexcept { return use_count() == 1; }
@@ -250,7 +254,7 @@ std::uint32_t IoBuf::use_count() const noexcept {
         return 0;
     }
     std::atomic_ref<std::uint32_t> ref(control_->refcount);
-    return ref.load(std::memory_order_relaxed);
+    return ref.load(std::memory_order_acquire);
 }
 
 bool IoBuf::storage_trackable() const noexcept { return storage_retention(control_) != nullptr; }
@@ -304,6 +308,22 @@ void IoBuf::commit(std::size_t bytes) noexcept {
 void IoBuf::uncommit(std::size_t bytes) noexcept {
     FIBER_ASSERT(bytes <= readable());
     last_ -= bytes;
+}
+
+std::uint8_t *IoBuf::prepend_headroom(std::size_t bytes) noexcept {
+    if (bytes == 0) {
+        return pos_;
+    }
+    if (!control_ || !unique()) {
+        return nullptr;
+    }
+    const std::size_t available = static_cast<std::size_t>(pos_ - storage_begin(control_));
+    if (bytes > available) {
+        return nullptr;
+    }
+    pos_ -= bytes;
+    view_begin_ = std::min(pos_, view_begin_);
+    return pos_;
 }
 
 void IoBuf::swap(IoBuf &other) noexcept {

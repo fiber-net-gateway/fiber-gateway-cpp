@@ -11,28 +11,20 @@
 #include <fiber/quic/QuicFrame.h>
 #include <fiber/quic/QuicPacketNumberSpace.h>
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 
 namespace {
 
-[[nodiscard]] bool ip_address_equal(const net::IpAddress &lhs, const net::IpAddress &rhs) noexcept {
-    if (lhs.family() != rhs.family()) {
-        return false;
-    }
-    if (lhs.is_v4()) {
-        return lhs.v4_bytes() == rhs.v4_bytes();
-    }
-    return lhs.scope_id() == rhs.scope_id() && lhs.v6_bytes() == rhs.v6_bytes();
-}
-
 [[nodiscard]] bool socket_address_equal(const net::SocketAddress &lhs, const net::SocketAddress &rhs) noexcept {
-    return lhs.port() == rhs.port() && ip_address_equal(lhs.ip(), rhs.ip());
+    return lhs.port() == rhs.port() && lhs.ip() == rhs.ip();
 }
 
 [[nodiscard]] bool same_peer_ip(const net::SocketAddress &lhs, const net::SocketAddress &rhs) noexcept {
-    return ip_address_equal(lhs.ip(), rhs.ip());
+    return lhs.ip() == rhs.ip();
 }
 
 [[nodiscard]] QuicTime max_validation_delay(QuicTime pto) noexcept { return std::max(pto, QuicTime{1000}); }
@@ -59,6 +51,10 @@ std::size_t QuicPathManager::count() const noexcept {
 }
 
 QuicPath *QuicPathManager::find(const net::SocketAddress &remote, const net::SocketAddress &local) noexcept {
+    if (active_ != nullptr && active_->allocated && socket_address_equal(active_->remote, remote) &&
+        socket_address_equal(active_->local, local)) [[likely]] {
+        return active_;
+    }
     for (QuicPath &path: paths_) {
         if (path.allocated && socket_address_equal(path.remote, remote) && socket_address_equal(path.local, local)) {
             return &path;
@@ -69,6 +65,10 @@ QuicPath *QuicPathManager::find(const net::SocketAddress &remote, const net::Soc
 
 const QuicPath *QuicPathManager::find(const net::SocketAddress &remote,
                                       const net::SocketAddress &local) const noexcept {
+    if (active_ != nullptr && active_->allocated && socket_address_equal(active_->remote, remote) &&
+        socket_address_equal(active_->local, local)) [[likely]] {
+        return active_;
+    }
     for (const QuicPath &path: paths_) {
         if (path.allocated && socket_address_equal(path.remote, remote) && socket_address_equal(path.local, local)) {
             return &path;
@@ -135,7 +135,7 @@ QuicPath *QuicPathManager::create(const net::SocketAddress &remote, const net::S
     }
     slot->tag = tag;
     slot->seqnum = next_seqnum_++;
-    slot->mtu = kQuicCongestionMinInitialSize;
+    slot->mtu = static_cast<std::uint16_t>(kQuicCongestionMinInitialSize);
     for (std::uint64_t &packet_number: slot->mtu_packet_numbers) {
         packet_number = kUnsetPacketNumber;
     }
@@ -143,6 +143,7 @@ QuicPath *QuicPathManager::create(const net::SocketAddress &remote, const net::S
 }
 
 void QuicPathManager::free(QuicPath &path) noexcept {
+    const bool was_timed = path.allocated && path.state != QuicPathState::Idle;
     clear_frames(path);
     if (&path == active_) {
         active_ = nullptr;
@@ -177,6 +178,9 @@ void QuicPathManager::free(QuicPath &path) noexcept {
     }
     std::destroy_at(&path);
     std::construct_at(&path);
+    if (was_timed) {
+        arm_validation_timer();
+    }
 }
 
 QuicPath *QuicPathManager::find_path_by_remote_cid_sequence(std::uint64_t sequence) noexcept {
@@ -197,9 +201,6 @@ std::size_t QuicPathManager::rebind_paths_to_cid(std::uint64_t from_sequence,
         }
         path.remote_connection_id = to.cid;
         path.remote_connection_id_sequence = to.sequence_number;
-        if (&path == active_) {
-            connection_.options_.remote_connection_id = to.cid;
-        }
         ++rebound;
     }
     return rebound;
@@ -217,9 +218,7 @@ bool QuicPathManager::set_active(QuicPath &path) noexcept {
     }
     path.tag = QuicPathTag::Active;
     active_ = &path;
-    connection_.options_.remote_addr = path.remote;
-    connection_.options_.local_addr = path.local;
-    connection_.options_.remote_connection_id = path.remote_connection_id;
+    connection_.congestion().mtu = path.mtu;
 #if FIBER_ENABLE_QLOG
     if (QuicQlogTrace *qlog = connection_.qlog(); qlog != nullptr) {
         (void) qlog->emit_path_assigned(connection_.loop().now(), path.seqnum, path.local, path.remote, path.validated,
@@ -233,7 +232,6 @@ void QuicPathManager::record_received(QuicPath &path, std::size_t len) noexcept 
     if (!path.allocated) {
         return;
     }
-    path.used = true;
     path.received += len;
 }
 
@@ -271,7 +269,7 @@ std::size_t QuicPathManager::send_limit(const QuicPath &path, std::size_t size) 
 }
 
 void QuicPathManager::clear_frames(QuicPath &path) noexcept {
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     while (QuicOutputFrame *frame = path.pending_frames.pop_front()) {
         frame->path = nullptr;
         space.release_frame(*frame);
@@ -279,7 +277,7 @@ void QuicPathManager::clear_frames(QuicPath &path) noexcept {
 }
 
 void QuicPathManager::clear_frames(QuicPath &path, QuicFrameType type) noexcept {
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = path.pending_frames.front();
     while (frame != nullptr) {
         QuicOutputFrame *next = path.pending_frames.next_of(*frame);
@@ -298,7 +296,7 @@ common::IoResult<void> QuicPathManager::queue_path_challenge_frame(QuicPath &pat
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -326,7 +324,7 @@ common::IoResult<void> QuicPathManager::queue_path_response_frame(QuicPath &path
         return std::unexpected(common::IoErr::Invalid);
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -376,8 +374,7 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         if (!path.allocated || path.state != QuicPathState::Validating) {
             continue;
         }
-        if (std::memcmp(path.challenge[0], frame.data, sizeof(frame.data)) != 0 &&
-            std::memcmp(path.challenge[1], frame.data, sizeof(frame.data)) != 0) {
+        if (std::memcmp(path.challenge, frame.data, sizeof(frame.data)) != 0) {
             continue;
         }
 
@@ -399,10 +396,10 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
             if (reset_congestion) {
                 connection_.reset_congestion_for_path(now);
             }
+            connection_.congestion().mtu = path.mtu;
         }
 
         path.validated = true;
-        path.mtu_unvalidated = false;
         path.state = QuicPathState::Idle;
         path.expires = QuicTime{0};
         path.tries = 0;
@@ -416,9 +413,6 @@ common::IoResult<QuicPath *> QuicPathManager::recv_path_response_frame_with_path
         }
 #endif
         if (active) {
-            connection_.options_.remote_addr = path.remote;
-            connection_.options_.local_addr = path.local;
-            connection_.options_.remote_connection_id = path.remote_connection_id;
             auto discovered = discover_path_mtu(path, now);
             if (!discovered) {
                 return std::unexpected(discovered.error());
@@ -445,19 +439,17 @@ common::IoResult<void> QuicPathManager::start_validation(QuicPath &path, QuicTim
     // keeps a single pending PATH_RESPONSE slot (picoquic) answers only the
     // last challenge it saw; with two different random payloads that answer
     // fails to match the first packet's challenge on the wire. RFC 9000
-    // §8.2.1 permits repeated challenges with identical data, and
-    // recv_path_response_frame_with_path still matches either slot.
-    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge[0]), sizeof(path.challenge[0])) != 1) {
+    // §8.2.1 permits repeated challenges with identical data.
+    if (RAND_bytes(reinterpret_cast<unsigned char *>(path.challenge), sizeof(path.challenge)) != 1) {
         return std::unexpected(common::IoErr::Invalid);
     }
-    std::memcpy(path.challenge[1], path.challenge[0], sizeof(path.challenge[1]));
 
     clear_frames(path, QuicFrameType::PathChallenge);
-    auto first = queue_path_challenge_frame(path, path.challenge[0]);
+    auto first = queue_path_challenge_frame(path, path.challenge);
     if (!first) {
         return std::unexpected(first.error());
     }
-    auto second = queue_path_challenge_frame(path, path.challenge[1]);
+    auto second = queue_path_challenge_frame(path, path.challenge);
     if (!second) {
         clear_frames(path, QuicFrameType::PathChallenge);
         return std::unexpected(second.error());
@@ -477,11 +469,11 @@ common::IoResult<bool> QuicPathManager::expire_validation(QuicPath &path, QuicTi
 
     if (++path.tries < kQuicPathRetries) {
         clear_frames(path, QuicFrameType::PathChallenge);
-        auto first = queue_path_challenge_frame(path, path.challenge[0]);
+        auto first = queue_path_challenge_frame(path, path.challenge);
         if (!first) {
             return std::unexpected(first.error());
         }
-        auto second = queue_path_challenge_frame(path, path.challenge[1]);
+        auto second = queue_path_challenge_frame(path, path.challenge);
         if (!second) {
             return std::unexpected(second.error());
         }
@@ -523,7 +515,8 @@ common::IoResult<void> QuicPathManager::discover_path_mtu(QuicPath &path, QuicTi
         return {};
     }
 
-    const std::size_t peer_max = connection_.peer_transport().params.max_udp_payload_size;
+    const std::size_t peer_max =
+            std::min<std::size_t>(connection_.peer_transport().params.max_udp_payload_size, kQuicMaxUdpPayloadSize);
     if (peer_max <= path.mtu) {
         path.mtud = path.mtu;
         path.max_mtu = path.mtu;
@@ -533,18 +526,20 @@ common::IoResult<void> QuicPathManager::discover_path_mtu(QuicPath &path, QuicTi
     }
 
     if (path.max_mtu != 0) {
-        if (path.max_mtu <= path.mtu || path.max_mtu - path.mtu <= kQuicPathMtuPrecision) {
+        if (path.max_mtu <= path.mtu || static_cast<std::size_t>(path.max_mtu) - path.mtu <= kQuicPathMtuPrecision) {
             path.state = QuicPathState::Idle;
             path.expires = QuicTime{0};
             return {};
         }
 
-        path.mtud = (path.mtu + path.max_mtu) / 2;
+        path.mtud = static_cast<std::uint16_t>((static_cast<std::uint32_t>(path.mtu) + path.max_mtu) / 2);
     } else {
-        path.mtud = path.mtu * 2;
-        if (path.mtud >= peer_max) {
-            path.mtud = peer_max;
-            path.max_mtu = peer_max;
+        const std::uint32_t doubled = static_cast<std::uint32_t>(path.mtu) * 2;
+        if (doubled >= peer_max) {
+            path.mtud = static_cast<std::uint16_t>(peer_max);
+            path.max_mtu = static_cast<std::uint16_t>(peer_max);
+        } else {
+            path.mtud = static_cast<std::uint16_t>(doubled);
         }
     }
 
@@ -561,7 +556,7 @@ common::IoResult<bool> QuicPathManager::queue_mtu_probe_frame(QuicPath &path) no
         return false;
     }
 
-    auto &space = connection_.packet_number_space(QuicEncryptionLevel::Application);
+    auto &space = connection_.application_space();
     QuicOutputFrame *frame = space.alloc_frame();
     if (frame == nullptr) {
         return std::unexpected(common::IoErr::NoMem);
@@ -588,26 +583,19 @@ common::IoResult<bool> QuicPathManager::expire_mtu_delay(QuicPath &path, QuicTim
         packet_number = kUnsetPacketNumber;
     }
 
-    for (;;) {
-        auto queued = queue_mtu_probe_frame(path);
-        if (!queued) {
-            return std::unexpected(queued.error());
-        }
-        if (*queued) {
-            path.expires = now + validation_delay();
-            path.state = QuicPathState::MtuDiscovery;
-            return true;
-        }
-
-        path.max_mtu = path.mtud;
-        if (path.max_mtu <= path.mtu || path.max_mtu - path.mtu <= kQuicPathMtuPrecision) {
-            path.state = QuicPathState::Idle;
-            path.expires = QuicTime{0};
-            return false;
-        }
-
-        path.mtud = (path.mtu + path.max_mtu) / 2;
+    auto queued = queue_mtu_probe_frame(path);
+    if (!queued) {
+        return std::unexpected(queued.error());
     }
+    if (*queued) {
+        path.expires = now + validation_delay();
+        path.state = QuicPathState::MtuDiscovery;
+        return true;
+    }
+
+    path.state = QuicPathState::Idle;
+    path.expires = QuicTime{0};
+    return false;
 }
 
 common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, QuicTime now) noexcept {
@@ -615,6 +603,7 @@ common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, Qui
         return false;
     }
 
+    clear_frames(path, QuicFrameType::Ping);
     if (++path.tries < kQuicPathRetries) {
         auto queued = queue_mtu_probe_frame(path);
         if (!queued) {
@@ -624,6 +613,9 @@ common::IoResult<bool> QuicPathManager::expire_mtu_discovery(QuicPath &path, Qui
             path.expires = now + validation_delay(path.tries);
             return true;
         }
+        path.state = QuicPathState::Idle;
+        path.expires = QuicTime{0};
+        return false;
     }
 
     path.max_mtu = path.mtud;
@@ -648,6 +640,7 @@ common::IoResult<bool> QuicPathManager::handle_mtu_ack(std::uint64_t min_packet_
                 continue;
             }
 
+            clear_frames(path, QuicFrameType::Ping);
 #if FIBER_ENABLE_QLOG
             const std::size_t prev_mtu = path.mtu;
 #endif
@@ -737,35 +730,42 @@ void QuicPathManager::arm_validation_timer() noexcept {
     if (connection_.active_timer_loop() == nullptr) {
         return;
     }
-    if (validation_timer_entry_.is_in_heap()) {
-        connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
-    }
     if (connection_.closing()) {
+        cancel_validation_timer();
         return;
     }
 
-    const QuicTime now = quic_time_ms(connection_.loop_.now());
     bool found = false;
-    QuicTime delay{0};
+    QuicTime earliest{0};
     for (const QuicPath &path: paths_) {
         if (!path.allocated || path.state == QuicPathState::Idle) {
             continue;
         }
-
-        QuicTime left = path.expires - now;
-        if (left < QuicTime{1}) {
-            left = QuicTime{1};
-        }
-        if (!found || left < delay) {
-            delay = left;
+        if (!found || path.expires < earliest) {
+            earliest = path.expires;
             found = true;
         }
     }
 
     if (!found) {
+        cancel_validation_timer();
         return;
     }
 
+    if (validation_timer_entry_.is_in_heap() && earliest == armed_expires_) {
+        return;
+    }
+
+    const QuicTime now = quic_time_ms(connection_.loop_.now());
+    const QuicTime delay = earliest > now ? earliest - now : QuicTime{0};
+    if (validation_timer_entry_.is_in_heap()) {
+        if (earliest <= now && armed_expires_ <= now) {
+            return;
+        }
+        connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
+    }
+
+    armed_expires_ = earliest;
     connection_.loop_
             .post_at<QuicPathManager, &QuicPathManager::validation_timer_entry_, &QuicPathManager::on_validation_timer>(
                     connection_.loop_.now() + delay, *this);
@@ -778,10 +778,12 @@ void QuicPathManager::cancel_validation_timer() noexcept {
     if (validation_timer_entry_.is_in_heap()) {
         connection_.loop_.cancel<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
     }
+    armed_expires_ = QuicTime{0};
 }
 
 void QuicPathManager::cancel_validation_timer_quiesced() noexcept {
     connection_.loop_.cancel_quiesced<QuicPathManager, &QuicPathManager::validation_timer_entry_>(*this);
+    armed_expires_ = QuicTime{0};
 }
 
 void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
@@ -790,10 +792,12 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
     }
 
     FIBER_ASSERT(manager->connection_.loop_.in_loop());
+    manager->armed_expires_ = QuicTime{0};
     if (!manager->connection_.loop_.in_loop() || manager->connection_.closing()) {
         return;
     }
 
+    QuicConnection::DispatchGuard guard(manager->connection_);
     const QuicTime now = quic_time_ms(manager->connection_.loop_.now());
     bool send_output = false;
     for (QuicPath &path: manager->paths_) {
@@ -820,6 +824,9 @@ void QuicPathManager::on_validation_timer(QuicPathManager *manager) noexcept {
         // bottomed out and the path went Idle — the connection carries on.
         if (!expired.has_value()) {
             manager->connection_.close(QuicErrorCode::InternalError);
+            return;
+        }
+        if (manager->connection_.closing()) {
             return;
         }
         if (*expired) {

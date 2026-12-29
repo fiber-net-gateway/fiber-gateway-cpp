@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -65,31 +66,32 @@ constexpr std::size_t kMaxTracked = kMaxRecords;
 
 using fiber::fuzz::kTokenKey;
 
-// Connections the endpoint admitted during the current input. The endpoint
-// holds its own lease while they are attached; ours keeps a connection
-// alive (for its keys) until the input ends.
+// Connections the endpoint admitted during the current input. Tracker owns
+// the storage (for its keys) until teardown() destroys each connection after
+// wait_closed().
 struct Tracker {
-    std::array<QuicConnection::Lease, kMaxTracked> leases{};
+    std::array<std::unique_ptr<QuicConnection>, kMaxTracked> connections{};
     std::size_t count = 0;
 };
 
-void destroy_connection(void * /*unused*/, QuicConnection &connection) noexcept { delete &connection; }
+void noop_detached(void * /*unused*/, QuicConnection & /*connection*/) noexcept {}
 
-QuicConnection::Lease create_connection(void *owner, QuicUdpEndpoint &endpoint,
-                                        const QuicConnection::Options &options) noexcept {
-    QuicConnection::Options opts = options;
-    opts.destroy_owner = nullptr;
-    opts.on_destroy = destroy_connection;
-    auto *connection = new (std::nothrow) QuicConnection(endpoint, opts);
-    if (connection == nullptr) {
-        return {};
-    }
-    auto lease = QuicConnection::Lease::adopt(connection);
+QuicConnection *create_connection(void *owner, QuicUdpEndpoint &endpoint,
+                                  const QuicConnection::Options &options) noexcept {
     auto *tracker = static_cast<Tracker *>(owner);
-    if (tracker->count < kMaxTracked) {
-        tracker->leases[tracker->count++] = connection->lease();
+    if (tracker->count >= kMaxTracked) {
+        return nullptr;
     }
-    return lease;
+    QuicConnection::Options opts = options;
+    opts.detach_owner = nullptr;
+    opts.on_detached = noop_detached;
+    std::unique_ptr<QuicConnection> connection(new (std::nothrow) QuicConnection(endpoint, opts));
+    if (!connection) {
+        return nullptr;
+    }
+    QuicConnection *raw = connection.get();
+    tracker->connections[tracker->count++] = std::move(connection);
+    return raw;
 }
 
 struct ServerTls {
@@ -144,7 +146,7 @@ struct Server {
     // the next input starts from an empty endpoint.
     fiber::async::Task<void> teardown() {
         for (std::size_t i = 0; i < tracker.count; ++i) {
-            QuicConnection &connection = *tracker.leases[i];
+            QuicConnection &connection = *tracker.connections[i];
             // NOLINTNEXTLINE(bugprone-branch-clone) same call, but the arms guard distinct terminal states
             if (!connection.terminal_closing()) {
                 connection.close_immediately();
@@ -153,9 +155,9 @@ struct Server {
                 connection.close_immediately();
             }
             co_await connection.wait_closed();
-            FIBER_FUZZ_TRACE("  teardown conn %zu state=%d refs=%u\n", i, static_cast<int>(connection.state()),
-                             connection.ref_count());
-            tracker.leases[i].reset();
+            FIBER_FUZZ_TRACE("  teardown conn %zu state=%d depth=%u\n", i, static_cast<int>(connection.state()),
+                             static_cast<unsigned>(connection.dispatch_depth()));
+            tracker.connections[i].reset();
         }
         tracker.count = 0;
         FIBER_FUZZ_TRACE("  teardown: active=%zu retained=%zu\n", endpoint.active_connection_count(),
@@ -207,7 +209,7 @@ QuicConnection *target(Server &srv, std::uint8_t flags) {
     }
     // The n-th newest connection, so records keep targeting live ones.
     const std::size_t back = std::min<std::size_t>((flags >> 5) & 0x03, srv.tracker.count - 1);
-    return srv.tracker.leases[srv.tracker.count - 1 - back].get();
+    return srv.tracker.connections[srv.tracker.count - 1 - back].get();
 }
 
 QuicConnectionId initial_dcid(Server &srv, std::uint8_t kind) {
@@ -218,7 +220,7 @@ QuicConnectionId initial_dcid(Server &srv, std::uint8_t kind) {
             return fiber::fuzz::make_cid(0xD0, 4);
         case 3:
             if (srv.tracker.count != 0) {
-                return srv.tracker.leases[srv.tracker.count - 1]->local_connection_id();
+                return srv.tracker.connections[srv.tracker.count - 1]->local_connection_id();
             }
             [[fallthrough]];
         default:
@@ -236,17 +238,20 @@ QuicSlice initial_token(std::uint8_t kind, const fiber::net::SocketAddress &peer
     fiber::common::IoResult<QuicAddressToken> minted = std::unexpected(fiber::common::IoErr::Invalid);
     switch ((kind >> 5) & 0x07) {
         case 1:
-            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now + 60, QuicAddressTokenKind::Retry, kQuicVersion1,
+                                               &odcid);
             break;
         case 2:
-            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken, kQuicVersion1);
+            minted = quic_create_address_token(kTokenKey, peer, now + 600, QuicAddressTokenKind::NewToken,
+                                               kQuicVersion1);
             break;
         case 3:
             minted = quic_create_address_token(kTokenKey, {peer.ip(), static_cast<std::uint16_t>(peer.port() + 7)},
                                                now + 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
             break;
         case 4:
-            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, kQuicVersion1, &odcid);
+            minted = quic_create_address_token(kTokenKey, peer, now - 60, QuicAddressTokenKind::Retry, kQuicVersion1,
+                                               &odcid);
             break;
         case 5:
             return {.data = kGarbage, .len = sizeof(kGarbage)};
@@ -284,7 +289,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             case 5:
             case 7: {
                 const QuicConnectionId dcid = initial_dcid(srv, kind);
-                QuicCryptoState keys{};
+                QuicHandshakeCrypto keys{};
                 if (!quic_init_initial_crypto(keys, QuicConnectionRole::Client, dcid, fiber::quic::kQuicV1Spec)) {
                     break;
                 }
@@ -299,7 +304,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 }
                 const bool coalesced = !second.empty() || (kind & 0x07) == 3 || (kind & 0x07) == 7;
                 len = fiber::fuzz::seal_long_packet(QuicPacketType::Initial, version, dcid, client.scid, token,
-                                                    keys.initial_write(),
+                                                    keys.initial_write_keys(),
                                                     client.pick_pn(QuicEncryptionLevel::Initial, repeat), first,
                                                     coalesced ? 0 : pad_to, datagram.data(), 0, datagram.size());
                 if (len == 0 || !coalesced) {
@@ -307,15 +312,16 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                 }
                 QuicConnection *conn = target(srv, flags);
                 if ((kind & 0x07) == 3 && conn != nullptr) {
-                    len += fiber::fuzz::seal_long_packet(
-                            QuicPacketType::Handshake, kQuicVersion1, conn->local_connection_id(), client.scid, {},
-                            conn->crypto().handshake_read(), client.pick_pn(QuicEncryptionLevel::Handshake, repeat),
-                            second, pad_to, datagram.data(), len, datagram.size());
+                    len += fiber::fuzz::seal_long_packet(QuicPacketType::Handshake, kQuicVersion1,
+                                                         conn->local_connection_id(), client.scid, {},
+                                                         conn->packet_keys(QuicEncryptionLevel::Handshake, false),
+                                                         client.pick_pn(QuicEncryptionLevel::Handshake, repeat), second,
+                                                         pad_to, datagram.data(), len, datagram.size());
                 } else if ((kind & 0x07) == 7) {
                     // 0-RTT keys only exist on a resumed session; sealing
                     // with Initial keys exercises the early-key-absent path.
                     len += fiber::fuzz::seal_long_packet(QuicPacketType::ZeroRtt, kQuicVersion1, dcid, client.scid, {},
-                                                         keys.initial_write(),
+                                                         keys.initial_write_keys(),
                                                          client.pick_pn(QuicEncryptionLevel::EarlyData, repeat), second,
                                                          pad_to, datagram.data(), len, datagram.size());
                 }
@@ -323,10 +329,11 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
             }
             case 1:
                 if (QuicConnection *conn = target(srv, flags)) {
-                    len = fiber::fuzz::seal_long_packet(
-                            QuicPacketType::Handshake, kQuicVersion1, conn->local_connection_id(), client.scid, {},
-                            conn->crypto().handshake_read(), client.pick_pn(QuicEncryptionLevel::Handshake, repeat),
-                            payload, 0, datagram.data(), 0, datagram.size());
+                    len = fiber::fuzz::seal_long_packet(QuicPacketType::Handshake, kQuicVersion1,
+                                                        conn->local_connection_id(), client.scid, {},
+                                                        conn->packet_keys(QuicEncryptionLevel::Handshake, false),
+                                                        client.pick_pn(QuicEncryptionLevel::Handshake, repeat), payload,
+                                                        0, datagram.data(), 0, datagram.size());
                 }
                 break;
             case 2:
@@ -339,7 +346,7 @@ fiber::async::Task<void> run(const std::uint8_t *data, std::size_t size) {
                     packet.dcid = conn->local_connection_id();
                     packet.pn_len = 4;
                     packet.packet_number = client.pick_pn(QuicEncryptionLevel::Application, repeat);
-                    const auto keys = conn->crypto().application_read();
+                    const auto keys = conn->app_crypto().read();
                     if (keys.ready()) {
                         len = fiber::fuzz::seal_packet(packet, keys, payload, datagram.data(), datagram.size());
                     }

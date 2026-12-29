@@ -10,6 +10,7 @@
 #include <fiber/common/mem/BufPool.h>
 #include <fiber/http/Http2HpackTableEntryView.h>
 #include <fiber/http/HttpHeaderHash.h>
+#include "http/detail/HttpHeaderValidation.h"
 
 namespace fiber::http::detail {
 
@@ -32,31 +33,10 @@ namespace fiber::http::detail {
 
 // RFC 9113 section 8.2.1: regular HTTP/2 header field names must be non-empty
 // lowercase HTTP tokens (no uppercase A-Z, no ':').
-inline constexpr std::array<std::uint8_t, 256> kHttp2RegularHeaderNameTable = []() consteval {
-    std::array<std::uint8_t, 256> table{};
-    for (unsigned char ch = 'a'; ch <= 'z'; ++ch) {
-        table[ch] = 1;
-    }
-    for (unsigned char ch = '0'; ch <= '9'; ++ch) {
-        table[ch] = 1;
-    }
-    constexpr std::string_view kExtra = "!#$%&'*+-.^_`|~";
-    for (char ch: kExtra) {
-        table[static_cast<unsigned char>(ch)] = 1;
-    }
-    return table;
-}();
+inline constexpr auto &kHttp2RegularHeaderNameTable = kLowercaseTcharTable;
 
 [[nodiscard]] constexpr bool is_valid_http2_regular_header_name(std::string_view name) noexcept {
-    if (name.empty()) {
-        return false;
-    }
-    for (char ch: name) {
-        if (kHttp2RegularHeaderNameTable[static_cast<unsigned char>(ch)] == 0) {
-            return false;
-        }
-    }
-    return true;
+    return is_valid_lowercase_tchar_name(name);
 }
 
 // RFC 9113 section 8.2.1 / 8.2.2: classify a header field name into precomputed
@@ -94,7 +74,7 @@ inline constexpr std::array<std::uint8_t, 256> kHttp2RegularHeaderNameTable = []
                                        Http2HpackTableEntryView::kFlagIsTeName;
     const std::uint8_t masked = name_flags & kNameMask;
     if (masked == Http2HpackTableEntryView::kFlagValidRegularName) {
-        return true;
+        return is_valid_header_value_nginx(value);
     }
     return masked == (Http2HpackTableEntryView::kFlagValidRegularName | Http2HpackTableEntryView::kFlagIsTeName) &&
            value == "trailers";
@@ -103,8 +83,17 @@ inline constexpr std::array<std::uint8_t, 256> kHttp2RegularHeaderNameTable = []
 [[nodiscard]] constexpr std::uint8_t classify_http2_header_field(std::string_view name, std::uint64_t name_hash,
                                                                  std::string_view value) noexcept {
     std::uint8_t flags = classify_http2_header_name(name, name_hash);
-    if (is_valid_http2_regular_field_with_name_flags(flags, value)) {
-        flags |= Http2HpackTableEntryView::kFlagValidRegularField;
+    if (is_valid_header_value_nginx(value)) {
+        flags |= Http2HpackTableEntryView::kFlagValidValue;
+        constexpr std::uint8_t kNameMask = Http2HpackTableEntryView::kFlagValidRegularName |
+                                           Http2HpackTableEntryView::kFlagForbiddenConnectionName |
+                                           Http2HpackTableEntryView::kFlagIsTeName;
+        const std::uint8_t masked = flags & kNameMask;
+        if (masked == Http2HpackTableEntryView::kFlagValidRegularName ||
+            (masked == (Http2HpackTableEntryView::kFlagValidRegularName | Http2HpackTableEntryView::kFlagIsTeName) &&
+             value == "trailers")) {
+            flags |= Http2HpackTableEntryView::kFlagValidRegularField;
+        }
     }
     return flags;
 }

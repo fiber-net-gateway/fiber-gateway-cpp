@@ -1,11 +1,12 @@
 #ifndef FIBER_HTTP_ENDPOINT_HTTP3_ENDPOINT_H
 #define FIBER_HTTP_ENDPOINT_HTTP3_ENDPOINT_H
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
-#include <vector>
 
 #include "../../async/LocalWaitGroup.h"
+#include "../../common/IoError.h"
 #include "../../net/SocketAddress.h"
 #include "../../net/TlsParams.h"
 #include "../Http3ServerOptions.h"
@@ -15,6 +16,7 @@
 namespace fiber::http {
 
 class Http3EndpointWorker;
+struct Http3EndpointTestAccess;
 
 // HTTP/3 endpoint: one QuicUdpEndpoint per worker loop, bound with SO_REUSEPORT
 // when there is more than one, so the kernel spreads datagrams and no
@@ -40,13 +42,23 @@ public:
         Http3ServerOptions http3{};
         // Empty falls back to the Server's default handler.
         HttpHandler handler{};
+        // Optional callback invoked on a worker loop if that shard's UDP
+        // receive path fails to start inside on_serve().
+        void (*on_shard_start_error)(void *ctx, std::size_t shard_index, common::IoErr error) noexcept = nullptr;
+        void *on_shard_start_error_ctx = nullptr;
     };
 
     explicit Http3Endpoint(Options options) noexcept;
     ~Http3Endpoint() override;
 
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept override { return local_addr_; }
-    [[nodiscard]] std::size_t shard_count() const noexcept { return workers_.size(); }
+    [[nodiscard]] std::size_t shard_count() const noexcept { return claimed_worker_count_; }
+    [[nodiscard]] std::size_t failed_shard_count() const noexcept {
+        return failed_shard_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] common::IoErr shard_start_error() const noexcept {
+        return shard_start_error_.load(std::memory_order_acquire);
+    }
 
 protected:
     [[nodiscard]] common::IoResult<void> on_start(Server &server) noexcept override;
@@ -56,21 +68,30 @@ protected:
 
 private:
     friend class Http3EndpointWorker;
+    friend struct Http3EndpointTestAccess;
+    void report_shard_start_error(std::size_t index, common::IoErr error) noexcept;
     Options options_;
     // Stable storage: every shard's ServerAdmissionOptions borrows this for the
     // lifetime of the endpoint, built once from options_.tls at start.
     net::TlsServerParam tls_param_{};
-    std::shared_ptr<const HttpHandler> handler_{};
+    // Borrowed from options_.handler or server.default_handler(); both outlive
+    // every worker, connection and request created by this endpoint.
+    const HttpHandler *handler_ = nullptr;
     net::SocketAddress local_addr_{};
 
-    // Built in on_start() and handed to the Server one at a time by
-    // create_worker(); anything left here was never claimed.
-    std::vector<std::unique_ptr<Http3EndpointWorker>> pending_workers_{};
+    // Fixed-size nothrow-allocated arrays built in on_start() and handed to
+    // the Server one at a time by create_worker(); anything left in
+    // pending_workers_ was never claimed.
+    std::unique_ptr<std::unique_ptr<Http3EndpointWorker>[]> pending_workers_{};
     // Borrowed: the Server owns the workers once they are claimed.
-    std::vector<Http3EndpointWorker *> workers_{};
+    std::unique_ptr<Http3EndpointWorker *[]> workers_{};
+    std::size_t worker_count_ = 0;
+    std::size_t claimed_worker_count_ = 0;
     // Released by on_stop(), which is what ends on_serve().
     async::LocalWaitGroup serve_gate_{};
     bool gate_opened_ = false;
+    std::atomic<std::size_t> failed_shard_count_{0};
+    std::atomic<common::IoErr> shard_start_error_{common::IoErr::None};
 };
 
 } // namespace fiber::http

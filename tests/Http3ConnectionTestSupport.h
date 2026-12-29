@@ -62,8 +62,29 @@ struct Http3ClientConnectionTestAccess {
     static void close(Http3ClientConnection &connection, Http3ErrorCode error = Http3ErrorCode::NoError) noexcept {
         connection.close(error);
     }
+    static quic::QuicClientCacheKey cache_key(const Http3ClientConnection &connection) noexcept {
+        return connection.cache_key();
+    }
+    static bool local_control_stream_available(const Http3ClientConnection &connection) noexcept {
+        return connection.control_.local_control_stream_available();
+    }
+    static bool waiting_for_local_control_stream(const Http3ClientConnection &connection) noexcept {
+        return connection.control_.waiting_for_local_control_stream();
+    }
 
     Http3ClientConnection connection;
+};
+
+struct Http3ServerConnectionTestAccess {
+    static void notify_detached(Http3ServerConnection &connection) noexcept {
+        Http3ServerConnection::on_quic_detached(&connection, connection.quic());
+    }
+    static bool idle_timer_in_heap(const Http3ServerConnection &connection) noexcept {
+        return connection.idle_timer_.is_in_heap();
+    }
+    static std::chrono::steady_clock::time_point idle_deadline(const Http3ServerConnection &connection) noexcept {
+        return connection.idle_deadline_;
+    }
 };
 
 } // namespace fiber::http
@@ -78,16 +99,15 @@ public:
             fiber::http::Http3ServerOptions http_options = {},
             fiber::http::HttpHandler handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
                 co_return;
-            }) : loop_(endpoint.loop()), options_(http_options), closed_future_(closed_.get_future()) {
+            }) :
+        loop_(endpoint.loop()), options_(http_options), handler_(std::move(handler)),
+        closed_future_(closed_.get_future()) {
         static const fiber::http::Http3ServerConnection::Ops ops{
                 [](void *owner, fiber::http::Http3ServerConnection &) noexcept {
                     static_cast<ServerFixture *>(owner)->closed_.set_value();
                 }};
-        connection_ = fiber::http::Http3ServerConnection::create(
-                endpoint, options, std::make_shared<const fiber::http::HttpHandler>(std::move(handler)), options_, this,
-                ops);
+        connection_ = fiber::http::Http3ServerConnection::create(endpoint, options, handler_, options_, this, ops);
         FIBER_ASSERT(connection_ != nullptr);
-        lease_ = fiber::quic::QuicConnection::Lease::adopt(&connection_->quic());
     }
     ~ServerFixture() { finish(); }
     fiber::http::Http3ServerConnection &connection() { return *connection_; }
@@ -99,7 +119,7 @@ public:
             connection_->close();
             connection_->quic().mark_closed();
             co_await connection_->wait_closed();
-            lease_.reset();
+            fiber::http::Http3ServerConnectionTestAccess::notify_detached(*connection_);
         });
         FIBER_ASSERT(closed_future_.wait_for(5s) == std::future_status::ready);
         connection_ = nullptr;
@@ -108,10 +128,10 @@ public:
 private:
     fiber::event::EventLoop &loop_;
     fiber::http::Http3ServerOptions options_;
+    fiber::http::HttpHandler handler_;
     std::promise<void> closed_;
     std::future<void> closed_future_;
     fiber::http::Http3ServerConnection *connection_ = nullptr;
-    fiber::quic::QuicConnection::Lease lease_;
 };
 // Caller-owned client connection, torn down far enough by finish() to be
 // destroyed off-loop after the group stops.
@@ -150,45 +170,41 @@ public:
     explicit ControlFixture(
             fiber::quic::QuicUdpEndpoint &endpoint, const fiber::quic::QuicConnection::Options &options,
             fiber::http::Http3ErrorCode push_result = fiber::http::Http3ErrorCode::StreamCreationError) :
-        push_result_(push_result), quic_(endpoint, options), gate_(quic_),
-        control_(quic_, gate_, {}, this, control_ops()) {
-        fiber::quic::QuicConnection::Ops ops{.create_stream =
-                                                     [](void *, std::uint64_t) noexcept {
-                                                         return fiber::http::Http3ControlStreams::create_stream();
-                                                     },
-                                             .on_peer_stream_attached =
-                                                     [](void *p, fiber::quic::QuicStream &s) noexcept {
-                                                         static_cast<ControlFixture *>(p)->control_.accept_peer_stream(
-                                                                 s);
-                                                     },
-                                             .on_state_change =
-                                                     [](void *p, fiber::quic::QuicConnection &) noexcept {
-                                                         static_cast<ControlFixture *>(p)->gate_.on_state_change();
-                                                     },
-                                             .on_capacity_change =
-                                                     [](void *p, fiber::quic::QuicConnection &) noexcept {
-                                                         static_cast<ControlFixture *>(p)->gate_.on_capacity_change();
-                                                     }};
+        push_result_(push_result), quic_(endpoint, options), control_(quic_, {}, this, control_ops()) {
+        fiber::quic::QuicConnection::Ops ops{
+                .create_peer_stream =
+                        [](void *p, std::uint64_t id, fiber::quic::QuicConnection &) noexcept {
+                            return static_cast<ControlFixture *>(p)->control_.create_peer_stream(id);
+                        },
+                .on_state_change =
+                        [](void *p, fiber::quic::QuicConnection &) noexcept {
+                            static_cast<ControlFixture *>(p)->control_.on_local_stream_change();
+                        },
+                .on_capacity_change =
+                        [](void *p, fiber::quic::QuicConnection &) noexcept {
+                            static_cast<ControlFixture *>(p)->control_.on_local_stream_change();
+                        }};
         FIBER_ASSERT(quic_.set_app_ops(this, ops));
     }
     fiber::quic::QuicConnection &quic() { return quic_; }
     auto start() { return control_.start(); }
+    auto send_goaway(std::uint64_t id) { return control_.send_goaway(id); }
     void close(fiber::http::Http3ErrorCode error = fiber::http::Http3ErrorCode::NoError) {
         if (closing_) {
             return;
         }
         closing_ = true;
         error_ = error;
-        gate_.cancel_all(fiber::common::IoErr::Canceled);
         control_.stop(error);
         quic_.close_application(static_cast<std::uint64_t>(error));
     }
-    auto wait_closed() { return control_.join_readers(); }
+    fiber::async::Task<void> wait_closed() noexcept { co_return; }
     void stop_readers_only() { control_.stop(fiber::http::Http3ErrorCode::NoError); }
     auto close_error() const { return error_; }
     auto apply_peer_settings(const fiber::http::Http3Settings &s) { return control_.apply_peer_settings(s); }
     auto peer_settings_received() const { return control_.peer_settings_received(); }
     const auto &peer_settings() const { return control_.peer_settings(); }
+    bool local_control_stream_available() const { return control_.local_control_stream_available(); }
     bool peer_control_stream_seen() const { return control_.peer_control_stream_seen(); }
     bool peer_qpack_encoder_stream_seen() const { return control_.peer_qpack_encoder_stream_seen(); }
     bool peer_qpack_decoder_stream_seen() const { return control_.peer_qpack_decoder_stream_seen(); }
@@ -205,8 +221,9 @@ public:
     }
 
 private:
-    static fiber::http::Http3ControlStreams::Ops control_ops() noexcept {
-        return {.on_control_event =
+    static const fiber::http::Http3ControlStreams::Ops &control_ops() noexcept {
+        static const fiber::http::Http3ControlStreams::Ops ops{
+                .on_control_event =
                         [](void *, const fiber::http::Http3ControlStreamEvent &) noexcept {
                             return fiber::http::Http3ErrorCode::NoError;
                         },
@@ -214,10 +231,10 @@ private:
                         [](void *owner) noexcept { return static_cast<ControlFixture *>(owner)->push_result_; },
                 .on_error = [](void *p,
                                fiber::http::Http3ErrorCode e) noexcept { static_cast<ControlFixture *>(p)->close(e); }};
+        return ops;
     }
     fiber::http::Http3ErrorCode push_result_;
     fiber::quic::QuicConnection quic_;
-    fiber::quic::QuicLocalStreamGate gate_;
     fiber::http::Http3ControlStreams control_;
     fiber::http::Http3ErrorCode error_ = fiber::http::Http3ErrorCode::NoError;
     bool closing_ = false;

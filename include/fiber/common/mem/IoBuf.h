@@ -70,6 +70,7 @@ public:
     [[nodiscard]] std::size_t readable() const noexcept;
     [[nodiscard]] std::size_t writable() const noexcept;
     [[nodiscard]] std::size_t headroom() const noexcept;
+    [[nodiscard]] std::size_t storage_headroom() const noexcept;
     [[nodiscard]] std::size_t tailroom() const noexcept;
     [[nodiscard]] bool unique() const noexcept;
     [[nodiscard]] std::uint32_t use_count() const noexcept;
@@ -94,6 +95,11 @@ public:
     // of commit: in-place transforms that shrink data (e.g. peeling an AEAD
     // tag) reuse the storage instead of re-slicing.
     void uncommit(std::size_t bytes) noexcept;
+    // Extends the readable span backward by `bytes` in place when this handle
+    // is the sole owner of its backing storage and `bytes <= storage_headroom()`,
+    // returning the new readable start for the caller to populate. Returns
+    // nullptr without modifying the buffer if shared or insufficient headroom.
+    [[nodiscard]] std::uint8_t *prepend_headroom(std::size_t bytes) noexcept;
     void swap(IoBuf &other) noexcept;
 
     [[nodiscard]] IoBuf retain_slice(std::size_t offset, std::size_t len) const noexcept;

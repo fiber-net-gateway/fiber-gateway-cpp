@@ -25,9 +25,9 @@ using fiber::quic::QuicStreamType;
 
 void destroy_test_stream(void * /*unused*/, fiber::quic::QuicStream &stream) noexcept { delete &stream; }
 
-fiber::quic::QuicStream::Lease make_test_stream() noexcept {
-    return fiber::quic::QuicStream::Lease::adopt(new (std::nothrow)
-                                                         fiber::quic::QuicStream(nullptr, destroy_test_stream));
+std::unique_ptr<fiber::quic::QuicStream> make_test_stream() noexcept {
+    return std::unique_ptr<fiber::quic::QuicStream>(new (std::nothrow)
+                                                            fiber::quic::QuicStream(nullptr, destroy_test_stream));
 }
 
 // The gate is an observer like any other owner: it only learns about the
@@ -67,10 +67,13 @@ AttachResult to_attach_result(fiber::common::IoResult<fiber::quic::QuicStream *>
     return {.ok = false, .error = result.error()};
 }
 
-fiber::async::DetachedTask attach_through_gate(QuicLocalStreamGate *gate, fiber::quic::QuicStream::Lease stream,
-                                               QuicStreamType type, std::chrono::milliseconds timeout,
-                                               std::promise<AttachResult> *done) {
-    auto result = co_await gate->attach(std::move(stream), type, timeout);
+fiber::async::DetachedTask attach_through_gate(QuicLocalStreamGate *gate,
+                                               std::unique_ptr<fiber::quic::QuicStream> stream, QuicStreamType type,
+                                               std::chrono::milliseconds timeout, std::promise<AttachResult> *done) {
+    auto result = co_await gate->attach(*stream, type, timeout);
+    if (result) {
+        (void) stream.release();
+    }
     done->set_value(to_attach_result(result));
 }
 
@@ -270,8 +273,8 @@ TEST(QuicLocalStreamGateTest, TryAttachYieldsToQueuedWaiters) {
         (void) conn.recv_max_streams_frame(frame);
 
         // Credit exists, but it belongs to the queued request.
-        auto latecomer = make_test_stream();
-        auto attached = gate.try_attach(std::move(latecomer), QuicStreamType::Bidirectional);
+        fiber::quic::QuicStream latecomer;
+        auto attached = gate.try_attach(latecomer, QuicStreamType::Bidirectional);
         barge.set_value(attached ? IoErr::None : attached.error());
     });
 
@@ -335,13 +338,15 @@ TEST(QuicLocalStreamGateTest, ReplaySafeAttachDoesNotWaitForHandshake) {
     ASSERT_TRUE(stream);
 
     group.start();
-    fiber::async::spawn(group.at(0),
-                        [&gate, stream = std::move(stream), &done]() mutable -> fiber::async::DetachedTask {
-                            auto result = co_await gate.attach(std::move(stream), QuicStreamType::Bidirectional,
-                                                               std::chrono::seconds(5),
-                                                               fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
-                            done.set_value(to_attach_result(result));
-                        });
+    fiber::async::spawn(
+            group.at(0), [&gate, stream = std::move(stream), &done]() mutable -> fiber::async::DetachedTask {
+                auto result = co_await gate.attach(*stream, QuicStreamType::Bidirectional, std::chrono::seconds(5),
+                                                   fiber::quic::QuicStreamEarlyDataMode::ReplaySafe);
+                if (result) {
+                    (void) stream.release();
+                }
+                done.set_value(to_attach_result(result));
+            });
 
     ASSERT_EQ(future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     const AttachResult result = future.get();
@@ -369,15 +374,18 @@ void exercise_cancelled_waiter(bool cancel_head) {
     fiber::event::EventLoop loop;
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         fiber::test::QuicTestEndpoint endpoint(loop);
+        fiber::quic::QuicStream s1;
+        fiber::quic::QuicStream s2;
+        fiber::quic::QuicStream s3;
         auto options = client_options();
         options.max_local_bidirectional_streams = 0;
         QuicConnection conn(endpoint.get(), options);
         QuicLocalStreamGate gate(conn);
         wire_gate(conn, gate);
         EXPECT_TRUE(conn.mark_established());
-        auto first = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
-        auto second = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
-        auto third = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
+        auto first = gate.attach(s1, QuicStreamType::Bidirectional);
+        auto second = gate.attach(s2, QuicStreamType::Bidirectional);
+        auto third = gate.attach(s3, QuicStreamType::Bidirectional);
         auto h1 = start_pending_task(first);
         auto h2 = start_pending_task(second);
         auto h3 = start_pending_task(third);
@@ -421,14 +429,16 @@ TEST(QuicLocalStreamGateTest, CancelAllOverridesQueuedSignalsWithoutAttachingStr
     fiber::event::EventLoop loop;
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         fiber::test::QuicTestEndpoint endpoint(loop);
+        fiber::quic::QuicStream s1;
+        fiber::quic::QuicStream s2;
         auto options = client_options();
         options.max_local_bidirectional_streams = 0;
         QuicConnection conn(endpoint.get(), options);
         QuicLocalStreamGate gate(conn);
         wire_gate(conn, gate);
         EXPECT_TRUE(conn.mark_established());
-        auto first = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
-        auto second = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
+        auto first = gate.attach(s1, QuicStreamType::Bidirectional);
+        auto second = gate.attach(s2, QuicStreamType::Bidirectional);
         auto h1 = start_pending_task(first);
         auto h2 = start_pending_task(second);
         EXPECT_TRUE(conn.recv_max_streams_frame({.limit = 2, .bidirectional = true}));
@@ -451,6 +461,8 @@ TEST(QuicLocalStreamGateTest, TimedOutHeadRedistributesCreditBeforeItsQueuedResu
     fiber::event::EventLoop loop;
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         fiber::test::QuicTestEndpoint endpoint(loop);
+        fiber::quic::QuicStream s1;
+        fiber::quic::QuicStream s2;
         auto options = client_options();
         options.max_local_bidirectional_streams = 0;
         QuicConnection conn(endpoint.get(), options);
@@ -468,8 +480,8 @@ TEST(QuicLocalStreamGateTest, TimedOutHeadRedistributesCreditBeforeItsQueuedResu
         } grant{.conn = &conn};
         const auto deadline = loop.now() + std::chrono::milliseconds(20);
         loop.post_at<Grant, &Grant::timer, &Grant::fire>(deadline - std::chrono::milliseconds(1), grant);
-        auto first = gate.attach(make_test_stream(), QuicStreamType::Bidirectional, std::chrono::milliseconds(20));
-        auto second = gate.attach(make_test_stream(), QuicStreamType::Bidirectional);
+        auto first = gate.attach(s1, QuicStreamType::Bidirectional, std::chrono::milliseconds(20));
+        auto second = gate.attach(s2, QuicStreamType::Bidirectional);
         auto h1 = start_pending_task(first);
         auto h2 = start_pending_task(second);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -489,14 +501,16 @@ TEST(QuicLocalStreamGateTest, DestroyingGateCancelsQueuedResumesWithoutAccessing
     fiber::event::EventLoop loop;
     fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
         fiber::test::QuicTestEndpoint endpoint(loop);
+        fiber::quic::QuicStream s1;
+        fiber::quic::QuicStream s2;
         auto options = client_options();
         options.max_local_bidirectional_streams = 0;
         QuicConnection conn(endpoint.get(), options);
         auto gate = std::make_unique<QuicLocalStreamGate>(conn);
         wire_gate(conn, *gate);
         EXPECT_TRUE(conn.mark_established());
-        auto first = gate->attach(make_test_stream(), QuicStreamType::Bidirectional);
-        auto second = gate->attach(make_test_stream(), QuicStreamType::Bidirectional);
+        auto first = gate->attach(s1, QuicStreamType::Bidirectional);
+        auto second = gate->attach(s2, QuicStreamType::Bidirectional);
         auto h1 = start_pending_task(first);
         auto h2 = start_pending_task(second);
         EXPECT_TRUE(conn.recv_max_streams_frame({.limit = 1, .bidirectional = true}));

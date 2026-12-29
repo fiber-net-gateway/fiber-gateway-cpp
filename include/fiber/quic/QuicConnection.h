@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 
 #include <openssl/aead.h>
@@ -41,7 +42,9 @@ namespace fiber::quic {
 struct QuicTransportParams;
 struct QuicPacketHeader;
 struct QuicReceivedDatagram;
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
 class QuicQlogTrace;
+#endif
 class QuicSendScheduler;
 class QuicUdpEndpoint;
 
@@ -245,8 +248,10 @@ struct QuicPacketProtectionKeys : public common::NonCopyable {
     bool ready = false;
 };
 
-struct QuicHeaderProtectionKeys : public common::NonCopyable, public common::NonMovable {
+struct QuicHeaderProtectionKeys : public common::NonCopyable {
     QuicHeaderProtectionKeys() noexcept = default;
+    QuicHeaderProtectionKeys(QuicHeaderProtectionKeys &&other) noexcept;
+    QuicHeaderProtectionKeys &operator=(QuicHeaderProtectionKeys &&other) noexcept;
     ~QuicHeaderProtectionKeys();
 
     void reset() noexcept;
@@ -267,8 +272,10 @@ struct QuicPacketProtectionKeyView {
     [[nodiscard]] bool ready() const noexcept { return *this && packet->ready && header->ready; }
 };
 
-struct QuicProtectionKeySlot : public common::NonCopyable, public common::NonMovable {
+struct QuicProtectionKeySlot : public common::NonCopyable {
     QuicProtectionKeySlot() noexcept = default;
+    QuicProtectionKeySlot(QuicProtectionKeySlot &&) noexcept = default;
+    QuicProtectionKeySlot &operator=(QuicProtectionKeySlot &&) noexcept = default;
     ~QuicProtectionKeySlot() = default;
 
     void reset() noexcept {
@@ -282,76 +289,71 @@ struct QuicProtectionKeySlot : public common::NonCopyable, public common::NonMov
     QuicHeaderProtectionKeys header{};
 };
 
-struct QuicTransientCryptoBlock : public common::NonCopyable, public common::NonMovable {
-    QuicTransientCryptoBlock() noexcept = default;
-    ~QuicTransientCryptoBlock() = default;
+// Handshake-phase packet protection keys (Initial, 0-RTT, Handshake) plus
+// compatible-VN legacy Initial read keys. Owned inside QuicHandshakeState and
+// destroyed once handshake confirmation + EarlyData retirement complete.
+struct QuicHandshakeCrypto : public common::NonCopyable, public common::NonMovable {
+    QuicHandshakeCrypto() noexcept = default;
+    ~QuicHandshakeCrypto() = default;
 
     void reset() noexcept;
+    void reset_initial_keys() noexcept;
+    void discard_level(QuicEncryptionLevel level) noexcept;
+    [[nodiscard]] common::IoResult<void> install_legacy_initial(QuicConnectionRole role,
+                                                                const QuicConnectionId &derivation_cid,
+                                                                const QuicVersionSpec &spec) noexcept;
+    void discard_legacy_initial() noexcept;
+
+    [[nodiscard]] bool has_legacy_initial() const noexcept { return legacy_initial_version != 0; }
+    [[nodiscard]] std::uint32_t legacy_initial_version_value() const noexcept { return legacy_initial_version; }
     [[nodiscard]] bool empty() const noexcept;
+
+    [[nodiscard]] QuicPacketProtectionKeyView initial_read_keys() noexcept { return initial_read.view(); }
+    [[nodiscard]] QuicPacketProtectionKeyView initial_write_keys() noexcept { return initial_write.view(); }
+    [[nodiscard]] QuicPacketProtectionKeyView legacy_initial_read_keys() noexcept { return legacy_initial_read.view(); }
+    // Read-epoch routing for Initial packets: the long-header Version field
+    // picks legacy vs current — deterministic, no trial decryption.
+    [[nodiscard]] QuicPacketProtectionKeyView select_initial_read(std::uint32_t packet_version) noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView early_read_keys() noexcept {
+        return !early_is_write ? early_key.view() : QuicPacketProtectionKeyView{};
+    }
+    [[nodiscard]] QuicPacketProtectionKeyView early_write_keys() noexcept {
+        return early_is_write ? early_key.view() : QuicPacketProtectionKeyView{};
+    }
+    [[nodiscard]] QuicPacketProtectionKeyView install_early_slot(bool write_secret) noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView handshake_read_keys() noexcept { return handshake_read.view(); }
+    [[nodiscard]] QuicPacketProtectionKeyView handshake_write_keys() noexcept { return handshake_write.view(); }
+
+    [[nodiscard]] bool initial_ready() const noexcept {
+        return initial_read.packet.ready && initial_read.header.ready && initial_write.packet.ready &&
+               initial_write.header.ready;
+    }
+    [[nodiscard]] bool early_read_ready() const noexcept {
+        return !early_is_write && early_key.packet.ready && early_key.header.ready;
+    }
+    [[nodiscard]] bool early_write_ready() const noexcept {
+        return early_is_write && early_key.packet.ready && early_key.header.ready;
+    }
+    [[nodiscard]] bool handshake_read_ready() const noexcept {
+        return handshake_read.packet.ready && handshake_read.header.ready;
+    }
+    [[nodiscard]] bool handshake_write_ready() const noexcept {
+        return handshake_write.packet.ready && handshake_write.header.ready;
+    }
 
     QuicProtectionKeySlot initial_read{};
     QuicProtectionKeySlot initial_write{};
     // Compatible version negotiation: the pre-transition Initial read epoch
-    // (feature/quic_v2.md §11.2), pool-kept like every other key context.
+    // (feature/quic_v2.md §11.2).
     QuicProtectionKeySlot legacy_initial_read{};
-    QuicProtectionKeySlot early_read{};
-    QuicProtectionKeySlot early_write{};
+    // 0-RTT is asymmetric (RFC 9000 §12.3): clients only write, servers only
+    // read, so one slot serves both roles.
+    QuicProtectionKeySlot early_key{};
     QuicProtectionKeySlot handshake_read{};
     QuicProtectionKeySlot handshake_write{};
-    QuicTransientCryptoBlock *pool_next = nullptr;
     std::uint32_t legacy_initial_version = 0;
-};
-
-// Inline 1-RTT crypto state owned directly by QuicCryptoState. Current read/write
-// keys and the pre-derived next read key stay inline for zero-allocation steady
-// state and constant-time peer key-update reception; previous_read_key is
-// allocated only during the 3*PTO transition window after a key update and freed
-// when discarded. Write keys rotate on the fly from write_secret on promotion.
-struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMovable {
-    QuicApplicationCrypto() noexcept = default;
-    ~QuicApplicationCrypto();
-
-    void reset() noexcept;
-    void discard_previous_read() noexcept;
-
-    [[nodiscard]] QuicPacketProtectionKeyView current_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView next_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView previous_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView current_write() noexcept;
-
-    QuicPacketProtectionKeys read_key{};
-    QuicPacketProtectionKeys next_read_key{};
-    QuicPacketProtectionKeys write_key{};
-    QuicHeaderProtectionKeys read_header{};
-    QuicHeaderProtectionKeys write_header{};
-    std::array<std::uint8_t, kQuicMaxSecretLength> read_secret{};
-    std::array<std::uint8_t, kQuicMaxSecretLength> next_read_secret{};
-    std::array<std::uint8_t, kQuicMaxSecretLength> write_secret{};
-    QuicPacketProtectionKeys *previous_read_key = nullptr;
-    std::uint8_t read_secret_len = 0;
-    std::uint8_t next_read_secret_len = 0;
-    std::uint8_t write_secret_len = 0;
-};
-
-inline constexpr std::size_t kQuicCryptoBlockPoolMaxCached = 64;
-
-class QuicCryptoBlockPool : public common::NonCopyable, public common::NonMovable {
-public:
-    QuicCryptoBlockPool() noexcept = default;
-    ~QuicCryptoBlockPool();
-
-    [[nodiscard]] QuicTransientCryptoBlock *alloc_transient() noexcept;
-    void release(QuicTransientCryptoBlock *block) noexcept;
-
-    [[nodiscard]] std::size_t active_blocks() const noexcept { return active_blocks_; }
-    [[nodiscard]] std::size_t cached_blocks() const noexcept { return cached_blocks_; }
-    [[nodiscard]] std::size_t allocation_misses() const noexcept { return allocation_misses_; }
-
-private:
-    QuicTransientCryptoBlock *transient_free_ = nullptr;
-    std::size_t active_blocks_ = 0;
-    std::size_t cached_blocks_ = 0;
-    std::size_t allocation_misses_ = 0;
+    bool early_is_write = false;
+    bool initial_discarded = false;
 };
 
 enum class QuicReadKeyEpoch : std::uint8_t {
@@ -378,98 +380,99 @@ struct QuicKeyEpochState {
     bool pending_key_update = false;
 };
 
-struct QuicCryptoState : public common::NonCopyable, public common::NonMovable {
-    QuicCryptoState() noexcept = default;
-    ~QuicCryptoState();
+// Inline 1-RTT Application crypto state owned directly by QuicConnection.
+// Current read/write keys stay inline for zero-allocation steady-state packet
+// protection; next_read_key_ and previous_read_key_ are allocated lazily on
+// demand when a key update (or flipped key_phase) is actually observed and
+// freed once no longer needed. Write keys rotate on the fly from
+// write_secret_ on promotion; read_secret_ is advanced in place via
+// quic_advance_next_read_secret() to preserve forward secrecy (RFC 9001 §6.5)
+// without eagerly materializing the 592 B next-epoch AEAD context.
+struct QuicApplicationCrypto : public common::NonCopyable, public common::NonMovable {
+    QuicApplicationCrypto() noexcept = default;
+    ~QuicApplicationCrypto();
 
     void reset() noexcept;
-    [[nodiscard]] common::IoResult<void> reset_initial_keys() noexcept;
-    void set_block_pool(QuicCryptoBlockPool *pool) noexcept;
-    [[nodiscard]] common::IoResult<void> ensure_transient() noexcept;
-    void discard_level(QuicEncryptionLevel level) noexcept;
-    void discard_previous_application_read() noexcept;
-    [[nodiscard]] common::IoResult<void> promote_application_keys(const QuicVersionSpec &version) noexcept;
-    [[nodiscard]] common::IoResult<void> commit_application_key_promotion(QuicPacketProtectionKeys &&new_write_key,
-                                                                          const std::uint8_t *new_write_secret,
-                                                                          std::size_t new_write_secret_len) noexcept;
-    void set_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
-    void set_application_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
-    void set_next_application_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
-    [[nodiscard]] std::span<const std::uint8_t> application_read_secret() const noexcept {
-        return {application_.read_secret.data(), application_.read_secret_len};
+    void discard_previous_read() noexcept;
+    [[nodiscard]] common::IoResult<void> promote_keys(const QuicVersionSpec &version) noexcept;
+    [[nodiscard]] common::IoResult<void> commit_promotion(QuicPacketProtectionKeys &&new_read_key,
+                                                          QuicPacketProtectionKeys &&new_write_key,
+                                                          const std::uint8_t *new_write_secret,
+                                                          std::size_t new_write_secret_len) noexcept;
+    void set_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    void set_next_read_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    void set_write_secret(const std::uint8_t *secret, std::size_t secret_len) noexcept;
+    [[nodiscard]] QuicPacketProtectionKeys *ensure_next_read_storage() noexcept;
+    void discard_next_read() noexcept;
+
+    [[nodiscard]] std::span<const std::uint8_t> read_secret() const noexcept {
+        return {read_secret_.data(), read_secret_len_};
     }
-    [[nodiscard]] std::span<const std::uint8_t> next_application_read_secret() const noexcept {
-        return {application_.next_read_secret.data(), application_.next_read_secret_len};
-    }
-    [[nodiscard]] std::span<const std::uint8_t> application_write_secret() const noexcept {
-        return {application_.write_secret.data(), application_.write_secret_len};
+    [[nodiscard]] std::span<const std::uint8_t> write_secret() const noexcept {
+        return {write_secret_.data(), write_secret_len_};
     }
 
-    [[nodiscard]] QuicPacketProtectionKeyView initial_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView initial_write() noexcept;
-    // Compatible version negotiation (RFC 9368 §2.3, feature/quic_v2.md §11):
-    // the pre-transition Initial read epoch. Long headers of the original
-    // version route here until the first authenticated packet in the new
-    // version's Handshake space retires them (RFC 9369 §4.1). Keys are
-    // re-derived, not moved — Initial keys are a pure function of (role, CID,
-    // version spec).
-    [[nodiscard]] common::IoResult<void> install_legacy_initial(QuicConnectionRole role,
-                                                                const QuicConnectionId &derivation_cid,
-                                                                const QuicVersionSpec &spec) noexcept;
-    void discard_legacy_initial() noexcept;
-    [[nodiscard]] bool has_legacy_initial() const noexcept {
-        return transient_ != nullptr && transient_->legacy_initial_version != 0;
-    }
-    [[nodiscard]] std::uint32_t legacy_initial_version() const noexcept {
-        return transient_ != nullptr ? transient_->legacy_initial_version : 0;
-    }
-    [[nodiscard]] QuicPacketProtectionKeyView legacy_initial_read() noexcept;
-    // Read-epoch routing for Initial packets: the long-header Version field
-    // picks legacy vs current — deterministic, no trial decryption.
-    [[nodiscard]] QuicPacketProtectionKeyView select_initial_read(std::uint32_t packet_version) noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView early_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView early_write() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView handshake_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView handshake_write() noexcept;
-    // Read-only readiness probe for the loss timer (const connection view);
-    // same view, never used to install or rotate keys.
-    [[nodiscard]] QuicPacketProtectionKeyView handshake_write() const noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView application_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView application_write() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView next_application_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView previous_application_read() noexcept;
-    [[nodiscard]] QuicPacketProtectionKeyView application_read(QuicReadKeyEpoch epoch) noexcept;
-    [[nodiscard]] QuicReadKeyEpoch select_application_read_epoch(bool wire_phase,
-                                                                 std::uint64_t packet_number) const noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView read() noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView write() noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView next_read() noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView previous_read() noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView read(QuicReadKeyEpoch epoch) noexcept;
+    [[nodiscard]] QuicReadKeyEpoch select_read_epoch(bool wire_phase, std::uint64_t packet_number) const noexcept;
 
-    [[nodiscard]] bool initial_ready() noexcept { return initial_read().ready() && initial_write().ready(); }
-    [[nodiscard]] bool next_application_keys_ready() noexcept {
-        return next_application_read().ready() && application_.write_secret_len != 0;
+    [[nodiscard]] bool read_ready() const noexcept { return read_key_.ready && read_header_.ready; }
+    [[nodiscard]] bool write_ready() const noexcept { return write_key_.ready && write_header_.ready; }
+    [[nodiscard]] bool next_read_secret_ready() const noexcept {
+        return next_read_secret_ready_ && read_secret_len_ != 0;
     }
-    [[nodiscard]] bool previous_application_keys_ready() noexcept { return previous_application_read().ready(); }
-    [[nodiscard]] bool has_previous_application_read_storage() const noexcept {
-        return application_.previous_read_key != nullptr;
+    [[nodiscard]] bool next_keys_ready() const noexcept {
+        return read_header_.ready && write_secret_len_ != 0 &&
+               (next_read_secret_ready() || (next_read_key_ != nullptr && next_read_key_->ready));
     }
-    [[nodiscard]] bool has_transient_block() const noexcept { return transient_ != nullptr; }
-    [[nodiscard]] bool initial_discarded() const noexcept { return initial_discarded_; }
-    [[nodiscard]] bool early_write_ready() const noexcept {
-        return transient_ != nullptr && transient_->early_write.packet.ready && transient_->early_write.header.ready;
+    [[nodiscard]] bool previous_keys_ready() const noexcept {
+        return previous_read_key_ != nullptr && previous_read_key_->ready && read_header_.ready;
     }
-    [[nodiscard]] bool application_write_ready() const noexcept {
-        return application_.write_key.ready && application_.write_header.ready;
-    }
+    [[nodiscard]] bool has_next_read_storage() const noexcept { return next_read_key_ != nullptr; }
+    [[nodiscard]] bool has_previous_read_storage() const noexcept { return previous_read_key_ != nullptr; }
+
     [[nodiscard]] QuicKeyEpochState &epoch() noexcept { return epoch_; }
     [[nodiscard]] const QuicKeyEpochState &epoch() const noexcept { return epoch_; }
 
 private:
-    void release_transient_if_empty() noexcept;
-    void release_transient() noexcept;
-
-    QuicCryptoBlockPool *pool_ = nullptr;
-    QuicTransientCryptoBlock *transient_ = nullptr;
-    QuicApplicationCrypto application_{};
+    QuicPacketProtectionKeys read_key_{};
+    QuicPacketProtectionKeys write_key_{};
+    QuicHeaderProtectionKeys read_header_{};
+    QuicHeaderProtectionKeys write_header_{};
+    std::array<std::uint8_t, kQuicMaxSecretLength> read_secret_{};
+    std::array<std::uint8_t, kQuicMaxSecretLength> write_secret_{};
+    std::unique_ptr<QuicPacketProtectionKeys> next_read_key_{};
+    std::unique_ptr<QuicPacketProtectionKeys> previous_read_key_{};
     QuicKeyEpochState epoch_{};
-    bool initial_discarded_ = false;
+    std::uint8_t read_secret_len_ = 0;
+    std::uint8_t write_secret_len_ = 0;
+    bool next_read_secret_ready_ = false;
+};
+
+// Handshake-only connection state: holds Initial/Handshake/0-RTT keys,
+// Initial/Handshake packet number spaces, and handshake-phase metadata.
+// Allocated on demand via new (std::nothrow) and freed once the handshake is
+// confirmed and all transient keys are discarded (or on Draining/Detached).
+struct QuicHandshakeState : public common::NonCopyable, public common::NonMovable {
+    QuicHandshakeState() noexcept = default;
+    ~QuicHandshakeState() = default;
+
+    QuicHandshakeCrypto crypto{};
+    QuicPacketNumberSpace initial_space{};
+    QuicPacketNumberSpace handshake_space{};
+    QuicConnectionId current_initial_destination_connection_id{};
+    QuicConnectionId server_initial_source_connection_id{};
+    QuicConnectionId retry_source_connection_id{};
+    mem::IoBuf initial_token{};
+    QuicTransportSettings remembered_peer_transport{};
+    std::uint64_t early_next_local_bidi_stream_id = 0;
+    std::uint64_t early_next_local_uni_stream_id = 0;
+    std::uint64_t early_peer_data_reserved = 0;
+    bool has_server_initial_source_connection_id = false;
+    bool handshake_discarded = false;
 };
 
 enum class QuicLossTimerMode : std::uint8_t {
@@ -478,49 +481,57 @@ enum class QuicLossTimerMode : std::uint8_t {
     Pto,
 };
 
+struct QuicPeerStreamResult {
+    enum class Action : std::uint8_t {
+        Accept,
+        Reject,
+        FailNoMem,
+    };
+
+    QuicStream *stream = nullptr;
+    std::uint64_t error_code = 0;
+    Action action = Action::FailNoMem;
+
+    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream &stream) noexcept {
+        return {.stream = &stream, .error_code = 0, .action = Action::Accept};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult accept(QuicStream *stream) noexcept {
+        if (stream == nullptr) {
+            return fail_no_mem();
+        }
+        return {.stream = stream, .error_code = 0, .action = Action::Accept};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult reject(std::uint64_t error_code) noexcept {
+        return {.stream = nullptr, .error_code = error_code, .action = Action::Reject};
+    }
+
+    [[nodiscard]] static QuicPeerStreamResult fail_no_mem() noexcept {
+        return {.stream = nullptr, .error_code = 0, .action = Action::FailNoMem};
+    }
+};
+
 // Loop-affine connection state: once constructed, all state transitions and
 // timer heap operations run on the hosting endpoint's loop.
 class QuicConnection : public common::NonCopyable, public common::NonMovable {
 public:
-    using DestroyCallback = void (*)(void *owner, QuicConnection &connection) noexcept;
+    using DetachCallback = void (*)(void *owner, QuicConnection &connection) noexcept;
 
-    class Lease {
+    // Stack-only RAII guard pinning a QuicConnection during synchronous
+    // transport/endpoint/timer dispatch. While dispatch_depth_ > 0,
+    // on_detached is deferred until the outermost DispatchGuard exits and
+    // the connection is no longer attached. Never hold across co_await.
+    class DispatchGuard : public common::NonCopyable, public common::NonMovable {
     public:
-        Lease() noexcept = default;
-        explicit Lease(QuicConnection *connection) noexcept;
+        explicit DispatchGuard(QuicConnection &connection) noexcept : connection_(&connection) {
+            connection_->enter_dispatch();
+        }
 
-        Lease(const Lease &) = delete;
-        Lease &operator=(const Lease &) = delete;
-
-        Lease(Lease &&other) noexcept : connection_(other.connection_) { other.connection_ = nullptr; }
-
-        Lease &operator=(Lease &&other) noexcept {
-            if (this == &other) {
-                return *this;
+        ~DispatchGuard() {
+            if (connection_ != nullptr) {
+                connection_->leave_dispatch();
             }
-            reset();
-            connection_ = other.connection_;
-            other.connection_ = nullptr;
-            return *this;
-        }
-
-        ~Lease() { reset(); }
-
-        void reset() noexcept;
-        [[nodiscard]] QuicConnection *release_raw() noexcept {
-            QuicConnection *connection = connection_;
-            connection_ = nullptr;
-            return connection;
-        }
-        [[nodiscard]] QuicConnection *get() const noexcept { return connection_; }
-        [[nodiscard]] QuicConnection &operator*() const noexcept { return *connection_; }
-        [[nodiscard]] QuicConnection *operator->() const noexcept { return connection_; }
-        [[nodiscard]] explicit operator bool() const noexcept { return connection_ != nullptr; }
-
-        [[nodiscard]] static Lease adopt(QuicConnection *connection) noexcept {
-            Lease lease;
-            lease.connection_ = connection;
-            return lease;
         }
 
     private:
@@ -531,12 +542,17 @@ public:
     // the owner or the connection, nor drive a nested event loop. State hooks
     // may close or shut down; nested state notifications fold into another pass.
     struct Ops {
-        QuicStream::Lease (*create_stream)(void *owner, std::uint64_t stream_id) noexcept = nullptr;
-        void (*on_peer_stream_attached)(void *owner, QuicStream &stream) noexcept = nullptr;
+        // Runs inside the packet frame loop before the peer stream is attached.
+        // May construct and pre-register callbacks on the returned stream, return
+        // Reject(error_code) to reject without allocating a stream, or close the
+        // connection. Must not synchronously attach or retire streams on
+        // `connection`.
+        QuicPeerStreamResult (*create_peer_stream)(void *owner, std::uint64_t stream_id,
+                                                   QuicConnection &connection) noexcept = nullptr;
         void (*on_early_data_rejected)(void *owner) noexcept = nullptr;
         // state() moved and its stream/frame/timer bookkeeping is complete.
-        // Read the new state from the connection. Endpoint detachment, which
-        // can release the last lease, happens after the Closed notification.
+        // Read the new state from the connection. Endpoint detachment and any
+        // deferred on_detached notification run after the Closed notification.
         void (*on_state_change)(void *owner, QuicConnection &connection) noexcept = nullptr;
         // The number of live streams changed in either direction, or the peer
         // granted us more stream credit (MAX_STREAMS, or its initial transport
@@ -604,14 +620,13 @@ public:
         std::uint64_t max_peer_unidirectional_streams = kQuicDefaultMaxUnidirectionalStreams;
         std::uint64_t max_local_bidirectional_streams = kQuicDefaultMaxBidirectionalStreams;
         std::uint64_t max_local_unidirectional_streams = kQuicDefaultMaxUnidirectionalStreams;
-        // Ownership of the connection storage. Set: the storage is released by
-        // on_destroy once the connection is detached and its last lease drops
-        // (server connections, and clients that keep the lease model). Null:
-        // the storage belongs to the caller, which destroys it after
-        // wait_closed(); the endpoint only counts such a connection until it
-        // detaches. Server admission requires a callback.
-        void *destroy_owner = nullptr;
-        DestroyCallback on_destroy = nullptr;
+        // Optional notification fired once when the connection is no longer
+        // attached to its endpoint AND no synchronous transport dispatch is on
+        // the stack (dispatch_depth() == 0). Server admission requires a
+        // non-null callback; stack/embedded client connections leave it null
+        // and wait on wait_closed() before destroying the connection.
+        void *detach_owner = nullptr;
+        DetachCallback on_detached = nullptr;
         void *owner = nullptr;
         Ops ops{};
         // Default grace period for graceful shutdown. Applies when shutdown()/
@@ -637,13 +652,13 @@ public:
     QuicConnection(QuicUdpEndpoint &endpoint, const Options &options) noexcept;
     ~QuicConnection();
 
-    [[nodiscard]] QuicConnectionRole role() const noexcept { return options_.role; }
+    [[nodiscard]] QuicConnectionRole role() const noexcept { return role_; }
     [[nodiscard]] QuicConnectionState state() const noexcept { return state_; }
     // The connection's wire version (feature/quic_v2.md §5.1): set at
     // construction, never renegotiated in place — a version change is a new
     // connection. version_spec() is the single resolution point every crypto
     // derivation goes through.
-    [[nodiscard]] std::uint32_t version() const noexcept { return options_.version; }
+    [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
     // The version this connection started with: the client's Chosen Version
     // (RFC 9368 §4 validates against it) and, under compatible version
     // negotiation, the pre-transition epoch (feature/quic_v2.md §11).
@@ -667,38 +682,40 @@ public:
     // Client: the effective preference list — Options::version_preference,
     // or empty when unset (callers treat empty as "only this version").
     [[nodiscard]] std::span<const std::uint32_t> version_preference() const noexcept;
-    [[nodiscard]] bool version_negotiation_reacted() const noexcept { return options_.version_negotiation_reacted; }
+    [[nodiscard]] bool version_negotiation_reacted() const noexcept { return version_negotiation_reacted_; }
     // Server: whether 0-RTT is accepted. Client: whether connect() offered it.
     [[nodiscard]] bool early_data_enabled() const noexcept;
     [[nodiscard]] bool early_data_attempted() const noexcept { return early_data_attempted_; }
     [[nodiscard]] bool early_data_accepted() const noexcept { return early_data_accepted_; }
-    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept { return options_.local_addr; }
-    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept { return options_.remote_addr; }
+    [[nodiscard]] const net::SocketAddress &local_addr() const noexcept {
+        static const net::SocketAddress kEmptyAddr{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->local : kEmptyAddr;
+    }
+    [[nodiscard]] const net::SocketAddress &remote_addr() const noexcept {
+        static const net::SocketAddress kEmptyAddr{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->remote : kEmptyAddr;
+    }
     [[nodiscard]] const QuicConnectionId &original_destination_connection_id() const noexcept {
-        return options_.original_destination_connection_id;
+        return original_destination_connection_id_;
     }
-    [[nodiscard]] const QuicConnectionId &initial_destination_connection_id() const noexcept {
-        return options_.initial_destination_connection_id;
-    }
-    [[nodiscard]] const QuicConnectionId &local_connection_id() const noexcept { return options_.local_connection_id; }
+    [[nodiscard]] const QuicConnectionId &initial_destination_connection_id() const noexcept;
+    [[nodiscard]] const QuicConnectionId &local_connection_id() const noexcept { return local_connection_id_; }
     [[nodiscard]] const QuicConnectionId &remote_connection_id() const noexcept {
-        return options_.remote_connection_id;
+        static const QuicConnectionId kEmptyCid{};
+        const QuicPath *path = path_manager_.active();
+        return path != nullptr ? path->remote_connection_id : kEmptyCid;
     }
-    [[nodiscard]] const QuicConnectionId &current_initial_destination_connection_id() const noexcept {
-        return current_initial_destination_connection_id_;
-    }
+    [[nodiscard]] const QuicConnectionId &current_initial_destination_connection_id() const noexcept;
     [[nodiscard]] bool has_server_initial_source_connection_id() const noexcept {
         return has_server_initial_source_connection_id_;
     }
     [[nodiscard]] bool has_authenticated_server_packet() const noexcept { return has_authenticated_server_packet_; }
-    [[nodiscard]] const QuicConnectionId &server_initial_source_connection_id() const noexcept {
-        return server_initial_source_connection_id_;
-    }
-    [[nodiscard]] bool retried() const noexcept { return options_.has_retry_source_connection_id; }
+    [[nodiscard]] const QuicConnectionId &server_initial_source_connection_id() const noexcept;
+    [[nodiscard]] bool retried() const noexcept { return has_retry_source_connection_id_; }
     [[nodiscard]] bool retry_processed() const noexcept { return retry_processed_; }
-    [[nodiscard]] const QuicConnectionId &retry_source_connection_id() const noexcept {
-        return options_.retry_source_connection_id;
-    }
+    [[nodiscard]] const QuicConnectionId &retry_source_connection_id() const noexcept;
     [[nodiscard]] QuicErrorCode close_error() const noexcept {
         return static_cast<QuicErrorCode>(close_info_.error_code);
     }
@@ -714,17 +731,20 @@ public:
     [[nodiscard]] bool graceful_closing() const noexcept { return state_ == QuicConnectionState::GracefulClosing; }
     [[nodiscard]] QuicUdpEndpoint &endpoint() noexcept { return endpoint_; }
     [[nodiscard]] const QuicUdpEndpoint &endpoint() const noexcept { return endpoint_; }
+    [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
+    void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
     // Attached: indexed by the endpoint and serviced by its send scheduler.
-    // Detached: closed and unindexed; nothing more is sent, but the object
-    // stays alive -- and counted by the endpoint -- until its last lease drops.
+    // Detached: closed and unindexed; nothing more is sent, and on_detached
+    // fires once dispatch_depth() reaches zero.
     [[nodiscard]] bool attached_to_endpoint() const noexcept {
         return endpoint_attachment_ == EndpointAttachment::Attached;
     }
     [[nodiscard]] bool detached_from_endpoint() const noexcept {
         return endpoint_attachment_ == EndpointAttachment::Detached;
     }
-    [[nodiscard]] std::uint32_t ref_count() const noexcept { return ref_count_; }
-    [[nodiscard]] Lease lease() noexcept { return Lease(this); }
+    [[nodiscard]] bool detached() const noexcept { return !attached_to_endpoint() && dispatch_depth_ == 0; }
+    [[nodiscard]] std::uint16_t dispatch_depth() const noexcept { return dispatch_depth_; }
+    [[nodiscard]] DetachCallback detach_callback() const noexcept { return on_detached_; }
 
     common::IoResult<void> start_handshake() noexcept;
     common::IoResult<void> mark_established() noexcept;
@@ -755,8 +775,8 @@ public:
     [[nodiscard]] common::IoResult<void> remember_peer_transport(const QuicTransportSettings &remembered) noexcept;
     // Resolves once the connection has detached from its endpoint (state
     // Closed); immediately for one that never attached. The caller keeps the
-    // connection alive while parked -- it owns the storage, or holds a lease --
-    // and destroying a connection with a waiter parked is asserted.
+    // connection alive while parked; destroying a connection with a waiter
+    // parked is asserted.
     [[nodiscard]] async::Task<void> wait_closed() noexcept;
     void begin_draining(QuicErrorCode error = QuicErrorCode::NoError) noexcept;
     void begin_draining(QuicCloseInfo info) noexcept;
@@ -835,15 +855,17 @@ public:
         return local_stream_attach_status(type, early_data_mode) == common::IoErr::None;
     }
     [[nodiscard]] common::IoResult<QuicStream *>
-    try_attach_local_stream(QuicStream::Lease &&stream, QuicStreamType type,
+    try_attach_local_stream(QuicStream &stream, QuicStreamType type,
                             QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
     // nullptr value: the application rejected the stream inside
-    // on_peer_stream_attached and it is already retired (treat it as gone).
+    // create_peer_stream and it is already retired (treat it as gone).
     [[nodiscard]] common::IoResult<QuicStream *> get_or_create_peer_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] common::IoResult<void> recv_stream_frame(const QuicStreamFrame &frame, mem::IoBuf data) noexcept;
     [[nodiscard]] common::IoResult<void> recv_reset_stream_frame(const QuicResetStreamFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_stop_sending_frame(const QuicStopSendingFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_stream_data_frame(const QuicMaxStreamDataFrame &frame) noexcept;
+    [[nodiscard]] common::IoResult<void>
+    recv_stream_data_blocked_frame(const QuicStreamDataBlockedFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_streams_frame(const QuicMaxStreamsFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_max_data_frame(const QuicMaxDataFrame &frame) noexcept;
     [[nodiscard]] common::IoResult<void> recv_streams_blocked_frame(const QuicStreamsBlockedFrame &frame) noexcept;
@@ -861,6 +883,7 @@ public:
     }
     common::IoResult<void> set_app_ops(void *owner, const Ops &ops) noexcept;
     void drop_stream_send_ticket(std::uint64_t stream_id) noexcept;
+    [[nodiscard]] std::uint64_t recv_data_received() const noexcept { return recv_data_received_; }
     [[nodiscard]] std::uint64_t recv_data_consumed() const noexcept { return recv_data_consumed_; }
     [[nodiscard]] std::uint64_t recv_data_limit() const noexcept { return recv_data_limit_; }
     [[nodiscard]] std::uint64_t peer_max_data() const noexcept { return peer_max_data_; }
@@ -882,14 +905,53 @@ public:
     [[nodiscard]] static bool is_unidirectional_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] static QuicStreamType stream_type(std::uint64_t stream_id) noexcept;
 
-    [[nodiscard]] QuicPacketNumberSpace &packet_number_space(QuicEncryptionLevel level) noexcept;
-    [[nodiscard]] const QuicPacketNumberSpace &packet_number_space(QuicEncryptionLevel level) const noexcept;
+    [[nodiscard]] QuicPacketNumberSpace &application_space() noexcept { return application_space_; }
+    [[nodiscard]] const QuicPacketNumberSpace &application_space() const noexcept { return application_space_; }
+    [[nodiscard]] QuicPacketNumberSpace *find_packet_number_space(QuicEncryptionLevel level) noexcept;
+    [[nodiscard]] const QuicPacketNumberSpace *find_packet_number_space(QuicEncryptionLevel level) const noexcept;
+    [[nodiscard]] common::IoResult<QuicPacketNumberSpace *>
+    ensure_packet_number_space(QuicEncryptionLevel level) noexcept;
     [[nodiscard]] static std::size_t packet_number_space_index(QuicEncryptionLevel level) noexcept;
-    [[nodiscard]] QuicCryptoState &crypto() noexcept { return crypto_; }
-    [[nodiscard]] const QuicCryptoState &crypto() const noexcept { return crypto_; }
-    [[nodiscard]] bool key_phase() const noexcept { return crypto_.epoch().phase; }
-    [[nodiscard]] bool next_keys_ready() noexcept { return crypto_.next_application_keys_ready(); }
-    [[nodiscard]] bool handshake_confirmed() const noexcept { return crypto_.epoch().handshake_confirmed; }
+    [[nodiscard]] QuicApplicationCrypto &app_crypto() noexcept { return app_crypto_; }
+    [[nodiscard]] const QuicApplicationCrypto &app_crypto() const noexcept { return app_crypto_; }
+    [[nodiscard]] QuicHandshakeState *handshake_state() noexcept { return handshake_.get(); }
+    [[nodiscard]] const QuicHandshakeState *handshake_state() const noexcept { return handshake_.get(); }
+    [[nodiscard]] bool has_handshake_state() const noexcept { return handshake_ != nullptr; }
+    [[nodiscard]] QuicPacketProtectionKeyView packet_keys(QuicEncryptionLevel level, bool write_keys) noexcept;
+    [[nodiscard]] QuicPacketProtectionKeyView select_initial_read_keys(std::uint32_t packet_version) noexcept;
+    [[nodiscard]] common::IoResult<void> install_encryption_secret(QuicEncryptionLevel level, bool write_secret,
+                                                                   QuicCryptoSuite suite, const std::uint8_t *secret,
+                                                                   std::size_t secret_len) noexcept;
+    void discard_encryption_level(QuicEncryptionLevel level) noexcept;
+    void mark_packet_number_space_discarded(QuicEncryptionLevel level) noexcept;
+    void maybe_release_handshake_state() noexcept;
+    [[nodiscard]] bool initial_keys_ready() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.initial_ready();
+    }
+    [[nodiscard]] bool initial_discarded() const noexcept { return initial_discarded_; }
+    [[nodiscard]] bool handshake_discarded() const noexcept { return handshake_discarded_; }
+    [[nodiscard]] bool has_legacy_initial() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.has_legacy_initial();
+    }
+    [[nodiscard]] std::uint32_t legacy_initial_version() const noexcept {
+        return handshake_ != nullptr ? handshake_->crypto.legacy_initial_version : 0;
+    }
+    [[nodiscard]] bool early_read_ready() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.early_read_ready();
+    }
+    [[nodiscard]] bool early_write_ready() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.early_write_ready();
+    }
+    [[nodiscard]] bool handshake_read_ready() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.handshake_read_ready();
+    }
+    [[nodiscard]] bool handshake_write_ready() const noexcept {
+        return handshake_ != nullptr && handshake_->crypto.handshake_write_ready();
+    }
+    [[nodiscard]] bool application_write_ready() const noexcept { return app_crypto_.write_ready(); }
+    [[nodiscard]] bool key_phase() const noexcept { return app_crypto_.epoch().phase; }
+    [[nodiscard]] bool next_keys_ready() const noexcept { return app_crypto_.next_keys_ready(); }
+    [[nodiscard]] bool handshake_confirmed() const noexcept { return app_crypto_.epoch().handshake_confirmed; }
     void confirm_handshake() noexcept;
     [[nodiscard]] common::IoResult<void> prepare_application_packet_encryption() noexcept;
     void on_application_packet_encrypted(std::uint64_t packet_number) noexcept;
@@ -915,9 +977,15 @@ public:
     // deferring the idle timeout to the application, and warns that doing it for
     // a connection unlikely to be used again wastes both endpoints' resources.
     [[nodiscard]] std::chrono::milliseconds keepalive_delay() const noexcept;
-    [[nodiscard]] bool idle_timer_armed() const noexcept { return idle_timer_entry_.is_in_heap(); }
-    [[nodiscard]] bool close_timer_armed() const noexcept { return close_timer_entry_.is_in_heap(); }
-    [[nodiscard]] bool keepalive_timer_armed() const noexcept { return keepalive_timer_entry_.is_in_heap(); }
+    [[nodiscard]] bool idle_timer_armed() const noexcept {
+        return idle_deadline_ != std::chrono::steady_clock::time_point{};
+    }
+    [[nodiscard]] bool close_timer_armed() const noexcept {
+        return close_deadline_ != std::chrono::steady_clock::time_point{};
+    }
+    [[nodiscard]] bool keepalive_timer_armed() const noexcept {
+        return keepalive_deadline_ != std::chrono::steady_clock::time_point{};
+    }
     [[nodiscard]] bool ack_timer_armed() const noexcept { return ack_timer_entry_.is_in_heap(); }
     [[nodiscard]] bool pacing_timer_armed() const noexcept { return pacing_timer_entry_.is_in_heap(); }
     [[nodiscard]] bool idle_send_timer_set() const noexcept { return idle_send_timer_set_; }
@@ -934,14 +1002,15 @@ public:
     [[nodiscard]] QuicRttState &rtt() noexcept { return rtt_; }
     [[nodiscard]] const QuicRttState &rtt() const noexcept { return rtt_; }
     [[nodiscard]] const QuicPacerState &pacer() const noexcept { return pacer_; }
-#if FIBER_ENABLE_QLOG
+#if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
     [[nodiscard]] QuicQlogTrace *qlog() noexcept { return qlog_; }
     [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return qlog_; }
-#else
-    [[nodiscard]] QuicQlogTrace *qlog() noexcept { return nullptr; }
-    [[nodiscard]] const QuicQlogTrace *qlog() const noexcept { return nullptr; }
 #endif
-    [[nodiscard]] std::uint64_t reset_packet_number() const noexcept { return reset_packet_number_; }
+    [[nodiscard]] std::uint64_t
+    reset_packet_number(QuicEncryptionLevel level = QuicEncryptionLevel::Application) const noexcept {
+        const QuicPacketNumberSpace *space = find_packet_number_space(level);
+        return space != nullptr ? space->reset_packet_number : 0;
+    }
     [[nodiscard]] std::uint32_t pto_count() const noexcept { return pto_count_; }
     [[nodiscard]] QuicLossTimerMode loss_timer_mode() const noexcept { return loss_timer_mode_; }
     [[nodiscard]] bool loss_timer_armed() const noexcept { return loss_timer_entry_.is_in_heap(); }
@@ -1008,6 +1077,12 @@ public:
     [[nodiscard]] QuicTlsSession &tls() noexcept { return tls_; }
     [[nodiscard]] const QuicTlsSession &tls() const noexcept { return tls_; }
     common::IoResult<void> init_initial_crypto(const QuicConnectionId &original_dcid) noexcept;
+    // Installs a server connection's pre-verified Initial read keys (derived
+    // before QuicConnection construction) and derives the matching Initial
+    // write keys from the already-extracted initial secret.
+    common::IoResult<void>
+    install_preverified_initial_crypto(const std::array<std::uint8_t, kQuicInitialSecretLength> &initial_secret,
+                                       QuicProtectionKeySlot &&initial_read_keys) noexcept;
     common::IoResult<void> reinit_initial_crypto(const QuicConnectionId &destination_cid) noexcept;
     [[nodiscard]] common::IoResult<void>
     adopt_server_initial_source_connection_id(const QuicConnectionId &cid) noexcept;
@@ -1015,7 +1090,7 @@ public:
     [[nodiscard]] common::IoResult<bool> handle_retry(const QuicPacketHeader &packet,
                                                       const QuicReceivedDatagram &datagram) noexcept;
     [[nodiscard]] bool handle_version_negotiation(const QuicPacketHeader &packet) noexcept;
-    [[nodiscard]] const mem::IoBuf &initial_token() const noexcept { return initial_token_; }
+    [[nodiscard]] const mem::IoBuf &initial_token() const noexcept;
     [[nodiscard]] common::IoResult<void> set_initial_token(const std::uint8_t *token, std::size_t token_len) noexcept;
     [[nodiscard]] common::IoResult<void> recv_new_token_frame(const QuicInputFrame &frame) noexcept;
     [[nodiscard]] bool on_new_tls_session(tls::TlsSessionState &&session) noexcept;
@@ -1049,14 +1124,11 @@ public:
     // responsible for having already established that the packet is a short
     // header that failed to decrypt.
     [[nodiscard]] bool detects_stateless_reset(const std::uint8_t *packet_data, std::size_t packet_len) const noexcept;
-    [[nodiscard]] const QuicTransportSettings &local_transport() const noexcept { return options_.transport; }
+    [[nodiscard]] const QuicTransportSettings &local_transport() const noexcept { return local_transport_; }
     [[nodiscard]] const QuicPeerTransportState &peer_transport() const noexcept { return peer_transport_; }
     [[nodiscard]] bool peer_transport_params_received() const noexcept { return peer_transport_.received; }
-    // Registration in the owning endpoint's connection list. The hook is the
-    // list membership; the lease keeps this connection alive while indexed,
-    // until detach moves it out to order its release after unindexing.
+    // Registration in the owning endpoint's connection list.
     common::IntrusiveListHook endpoint_link_{};
-    Lease endpoint_lease_{};
     QuicConnectionIdIndex original_dcid_index{};
     // Membership in the endpoint send scheduler's ready ring.
     common::IntrusiveListHook send_queue_hook_{};
@@ -1100,15 +1172,15 @@ private:
     // connection.
     [[nodiscard]] bool peer_stream_exceeds_advertised_limit(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] common::IoResult<QuicStream *>
-    attach_stream(QuicStream::Lease &&lease, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
+    attach_stream(QuicStream &stream, std::uint64_t stream_id, QuicStreamRecvQueue::Options recv_options,
                   bool local_initiated,
                   QuicStreamEarlyDataMode early_data_mode = QuicStreamEarlyDataMode::OneRttOnly) noexcept;
-    // Invoke the app's create_stream callback, attach the stream to this
-    // connection, insert it into the stream table, then notify the app. Used for
-    // the target peer stream AND every implicitly-opened intermediate peer
-    // stream (RFC 9000 §2.1). Precondition: create_stream is set and stream_id
-    // is a peer stream within the advertised limit. Hands no pointer back: the
-    // notification may retire (and destroy) the stream before this returns.
+    // Reserve a stream-table slot, invoke the app's create_peer_stream callback,
+    // and either attach the returned stream infallibly or reject it without
+    // allocating one. Used for the target peer stream AND every
+    // implicitly-opened intermediate peer stream (RFC 9000 §2.1). Precondition:
+    // create_peer_stream is set and stream_id is a peer stream within the
+    // advertised limit.
     [[nodiscard]] common::IoResult<void> create_peer_stream(std::uint64_t stream_id) noexcept;
     void on_peer_stream_retired(std::uint64_t stream_id) noexcept;
     void maybe_extend_peer_stream_limit(QuicStreamType type) noexcept;
@@ -1161,6 +1233,8 @@ private:
     void close_all_streams() noexcept;
     void clear_frames_for_detach() noexcept;
     void clear_packet_space_frames_for_detach(QuicPacketNumberSpace &space) noexcept;
+    [[nodiscard]] common::IoResult<QuicHandshakeState *> ensure_handshake_state() noexcept;
+    void release_handshake_state_immediately() noexcept;
     // The single writer of state_. Re-evaluates handshake waiters, whose
     // resumes are deferred. Set close_info_ first. Each transition entry point
     // must finish its bookkeeping before dispatch_state_change(), and must not
@@ -1184,24 +1258,28 @@ private:
     [[nodiscard]] bool has_pacing_exempt_send_work() const noexcept;
     [[nodiscard]] bool reserve_peer_data(std::uint64_t bytes) noexcept;
     [[nodiscard]] std::uint64_t initial_stream_send_limit(std::uint64_t stream_id) const noexcept;
-    void wait_for_peer_data(QuicStream::WriteAwaiter &awaiter) noexcept;
-    void cancel_peer_data_wait(QuicStream::WriteAwaiter &awaiter) noexcept;
+    void wait_for_peer_data(QuicStream &stream) noexcept;
+    void cancel_peer_data_wait(QuicStream &stream) noexcept;
     void notify_peer_data_waiters(common::IoErr result = common::IoErr::None) noexcept;
     void reset_after_retry() noexcept;
     [[nodiscard]] common::IoResult<void> start_preferred_path_validation() noexcept;
     void attach_to_endpoint() noexcept;
     void detach_from_endpoint() noexcept;
-    void retain() noexcept;
-    void release() noexcept;
-    [[nodiscard]] bool ready_for_destruction() const noexcept;
+    void enter_dispatch() noexcept;
+    void leave_dispatch() noexcept;
+    void finish_detach() noexcept;
+    void notify_detached_without_attach() noexcept;
     [[nodiscard]] bool can_queue_frame() const noexcept;
     [[nodiscard]] common::IoResult<void> check_recv_data_delta(std::uint64_t delta) const noexcept;
     void commit_recv_data_delta(std::uint64_t delta) noexcept;
+    void consume_recv_data(std::uint64_t delta) noexcept;
     void maybe_extend_recv_data_flow_control() noexcept;
+    void sync_lifecycle_timer() noexcept;
+    void cancel_lifecycle_timer() noexcept;
     static void on_loss_detection_timer(QuicConnection *connection) noexcept;
+    static void on_lifecycle_timer(QuicConnection *connection) noexcept;
     static void on_key_update_discard_timer(QuicConnection *connection) noexcept;
     static void on_idle_timer(QuicConnection *connection) noexcept;
-    static void on_close_timer(QuicConnection *connection) noexcept;
     static void on_keepalive_timer(QuicConnection *connection) noexcept;
     static void on_ack_timer(QuicConnection *connection) noexcept;
     static void on_pacing_timer(QuicConnection *connection) noexcept;
@@ -1209,13 +1287,26 @@ private:
     friend class QuicPathManager;
     friend class QuicSendScheduler;
 
-    Options options_{};
     QuicUdpEndpoint &endpoint_;
     // The endpoint's loop, cached off the timer paths.
     event::EventLoop &loop_;
-    QuicConnectionId current_initial_destination_connection_id_{};
-    QuicConnectionId server_initial_source_connection_id_{};
-    QuicConnectionState state_ = QuicConnectionState::Init;
+    void *detach_owner_ = nullptr;
+    DetachCallback on_detached_ = nullptr;
+    void *owner_ = nullptr;
+    Ops ops_{};
+    const net::TlsServerParam *server_tls_ = nullptr;
+    std::unique_ptr<QuicHandshakeState> handshake_{};
+    QuicTransportSettings local_transport_{};
+    QuicPeerTransportState peer_transport_{};
+    QuicConnectionId original_destination_connection_id_{};
+    QuicConnectionId local_connection_id_{};
+    std::chrono::milliseconds keepalive_interval_{0};
+    std::chrono::milliseconds graceful_shutdown_grace_{30000};
+    std::chrono::milliseconds last_cc_msec_{0};
+    std::uint64_t conn_recv_low_water_ = kQuicDefaultConnRecvLowWater;
+    std::size_t stream_recv_low_water_ = kQuicStreamRecvDefaultLowWater;
+    std::uint64_t max_local_bidi_streams_ = kQuicDefaultMaxBidirectionalStreams;
+    std::uint64_t max_local_uni_streams_ = kQuicDefaultMaxUnidirectionalStreams;
     std::uint64_t next_local_bidi_stream_id_ = 0;
     std::uint64_t next_local_uni_stream_id_ = 0;
     PeerStreamLimitWindow peer_bidi_streams_{};
@@ -1223,23 +1314,20 @@ private:
     LocalStreamBlockedState local_bidi_streams_blocked_{};
     LocalStreamBlockedState local_uni_streams_blocked_{};
     mem::IoBufStorageBudget recv_storage_budget_{};
-    std::array<QuicPacketNumberSpace, kQuicPacketNumberSpaceCount> packet_number_spaces_{};
+    QuicPacketNumberSpace application_space_{};
     QuicCongestionState congestion_{};
     QuicRttState rtt_{};
-    std::uint64_t reset_packet_number_ = 0;
-    std::uint32_t pto_count_ = 0;
-    QuicLossTimerMode loss_timer_mode_ = QuicLossTimerMode::None;
     event::EventLoop::TimerEntry loss_timer_entry_{};
-    event::EventLoop::TimerEntry key_update_discard_timer_entry_{};
-    event::EventLoop::TimerEntry idle_timer_entry_{};
-    event::EventLoop::TimerEntry close_timer_entry_{};
-    event::EventLoop::TimerEntry keepalive_timer_entry_{};
+    event::EventLoop::TimerEntry lifecycle_timer_entry_{};
     event::EventLoop::TimerEntry ack_timer_entry_{};
     event::EventLoop::TimerEntry pacing_timer_entry_{};
+    std::chrono::steady_clock::time_point loss_armed_deadline_{};
+    std::chrono::steady_clock::time_point lifecycle_armed_deadline_{};
+    std::chrono::steady_clock::time_point idle_deadline_{};
+    std::chrono::steady_clock::time_point keepalive_deadline_{};
+    std::chrono::steady_clock::time_point close_deadline_{};
     QuicPacerState pacer_{};
-    QuicCryptoState crypto_{};
-    mem::IoBuf initial_token_{};
-    QuicPeerTransportState peer_transport_{};
+    QuicApplicationCrypto app_crypto_{};
     QuicStreamTable streams_{};
     QuicTlsSession tls_{*this};
     QuicPathManager path_manager_{*this};
@@ -1256,6 +1344,7 @@ private:
     // smaller than Retire Prior To MUST be RETIRE-acknowledged).
     std::uint64_t largest_seen_remote_seq_ = 0;
     std::uint64_t preferred_path_seqnum_ = kQuicNoPathSeqnum;
+    std::uint64_t recv_data_received_ = 0;
     std::uint64_t recv_data_consumed_ = 0;
     std::uint64_t recv_data_limit_ = 0;
     std::uint64_t peer_max_data_ = 0;
@@ -1263,56 +1352,56 @@ private:
     std::uint64_t last_data_blocked_limit_ = 0;
     QuicHandshakeGate handshake_gate_{*this};
     // Connection-window send waiters, as a hook ring anchored here. The queued
-    // nodes are QuicStream::WriteAwaiter hooks; IntrusiveList<T, Offset> cannot
-    // be named in this header because WriteAwaiter is defined in QuicStream.cpp,
-    // so the ring is driven with IntrusiveListHook primitives instead.
+    // nodes are QuicStream::peer_data_wait_link_ hooks.
     common::IntrusiveListHook peer_data_wait_anchor_{};
-    bool data_blocked_reported_ = false;
-    bool idle_send_timer_set_ = false;
-    bool has_server_initial_source_connection_id_ = false;
-    bool has_authenticated_server_packet_ = false;
-    std::uint32_t original_version_ = 0;
-    bool version_transitioned_ = false;
-    // Copy of the last validated Version Negotiation packet's list (the wire
-    // slice borrows a transient datagram buffer).
-    static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;
-    std::array<std::uint32_t, kQuicVersionNegotiationListCapacity> version_negotiation_list_{};
-    std::size_t version_negotiation_list_len_ = 0;
-    bool retry_processed_ = false;
-    // Client 0-RTT: what connect() offered, and the peer transport remembered
-    // with the resumed session while early data is in flight.
-    bool early_data_enabled_ = false;
-    bool early_data_attempted_ = false;
-    bool early_data_accepted_ = false;
-    QuicTransportSettings remembered_peer_transport_{};
-    std::uint64_t early_next_local_bidi_stream_id_ = 0;
-    std::uint64_t early_next_local_uni_stream_id_ = 0;
-    std::uint64_t early_peer_data_reserved_ = 0;
-    bool state_dispatch_running_ = false;
-    bool state_dispatch_again_ = false;
-    bool capacity_dispatch_running_ = false;
-    bool capacity_dispatch_again_ = false;
-    EndpointAttachment endpoint_attachment_ = EndpointAttachment::Unattached;
-    std::uint32_t ref_count_ = 1;
-    void *destroy_owner_ = nullptr;
-    DestroyCallback on_destroy_ = nullptr;
     // close_info_ is interpreted by state_: in GracefulClosing it is the staged
     // final close, in Closing it is the sent CONNECTION_CLOSE, and in Draining it
-    // is the peer/stateless-reset reason. last_cc_msec_ rate-limits close-frame
-    // requeueing in Closing.
+    // is the peer/stateless-reset reason.
     QuicCloseInfo close_info_{};
-    common::IoErr connect_failure_ = common::IoErr::None;
-    // Where connect() itself failed; Handshake once it handed off to the wire.
-    QuicConnectPhase connect_phase_ = QuicConnectPhase::Handshake;
-    std::chrono::milliseconds last_cc_msec_{0};
     // Coroutines parked in wait_closed(): counted from attach to detach.
     async::LocalWaitGroup closed_{};
 #if FIBER_ENABLE_QLOG
     QuicQlogTrace *qlog_ = nullptr;
 #endif
+    std::array<std::uint32_t, kQuicMaxEndpointVersions> version_preference_{};
+    // Copy of the last validated Version Negotiation packet's list (the wire
+    // slice borrows a transient datagram buffer).
+    static constexpr std::size_t kQuicVersionNegotiationListCapacity = 8;
+    std::array<std::uint32_t, kQuicVersionNegotiationListCapacity> version_negotiation_list_{};
+    std::uint32_t version_ = kQuicVersion1;
+    std::uint32_t original_version_ = 0;
+    std::uint32_t pto_count_ = 0;
+    std::uint16_t dispatch_depth_ = 0;
+    common::IoErr connect_failure_ = common::IoErr::None;
+    QuicConnectionRole role_ = QuicConnectionRole::Server;
+    QuicConnectionState state_ = QuicConnectionState::Init;
+    QuicLossTimerMode loss_timer_mode_ = QuicLossTimerMode::None;
+    EndpointAttachment endpoint_attachment_ = EndpointAttachment::Unattached;
+    // Where connect() itself failed; Handshake once it handed off to the wire.
+    QuicConnectPhase connect_phase_ = QuicConnectPhase::Handshake;
+    std::uint8_t version_preference_count_ = 0;
+    std::uint8_t version_negotiation_list_len_ = 0;
+    bool version_negotiation_reacted_ = false;
+    bool has_retry_source_connection_id_ = false;
+    bool data_blocked_reported_ = false;
+    bool idle_send_timer_set_ = false;
+    bool initial_discarded_ = false;
+    bool handshake_discarded_ = false;
+    bool has_server_initial_source_connection_id_ = false;
+    bool has_authenticated_server_packet_ = false;
+    bool version_transitioned_ = false;
+    bool retry_processed_ = false;
+    // Client 0-RTT: what connect() offered and the handshake outcome.
+    bool early_data_enabled_ = false;
+    bool early_data_attempted_ = false;
+    bool early_data_accepted_ = false;
+    bool state_dispatch_running_ = false;
+    bool state_dispatch_again_ = false;
+    bool capacity_dispatch_running_ = false;
+    bool capacity_dispatch_again_ = false;
+    bool detach_pending_ = false;
 
     friend class QuicStream;
-    friend class QuicStream::WriteAwaiter;
     friend class QuicUdpEndpoint;
 };
 

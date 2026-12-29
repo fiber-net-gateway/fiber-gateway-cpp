@@ -7,10 +7,11 @@
 #include <cstdint>
 #include <memory>
 
+#include <openssl/sha2.h>
+
 #include "../async/LocalWaitGroup.h"
 #include "../async/Task.h"
 #include "../common/IntrusiveList.h"
-#include "../common/IntrusiveRbTree.h"
 #include "../common/IoError.h"
 #include "../common/NonCopyable.h"
 #include "../common/NonMovable.h"
@@ -53,7 +54,7 @@ inline constexpr std::size_t kQuicStatelessResetMaxPacket = 1200;
 // Per-endpoint stateless-reset rate-limit capacity: resets permitted per second.
 inline constexpr std::size_t kQuicStatelessResetRateLimitCapacity = 8;
 inline constexpr std::size_t kQuicStatelessPeerBucketCount = 256;
-inline constexpr std::size_t kQuicStatelessResetTokenBucketCount = 2048;
+inline constexpr std::size_t kQuicInitialHashBucketCap = 256;
 
 struct QuicUdpReceiveResult {
     QuicConnection *connection = nullptr;
@@ -95,10 +96,16 @@ public:
 
     struct EndpointOptions {
         net::SocketAddress bind_addr{};
-        std::size_t max_connections = 1024;
+        std::size_t max_connections = std::size_t{16} * 1024;
         net::UdpBindOptions udp{.reuse_addr = false};
         QuicSendScheduler::Options send{};
         std::size_t retained_storage_limit = kQuicDefaultEndpointRetainedStorageLimit;
+        // Per-slot receive buffer capacity [kMinInitialDatagramSize, kQuicUdpReadBufferSize].
+        // Defaults to 64 KiB so Linux UDP_GRO can coalesce multi-packet trains into a single slot;
+        // callers that do not use UDP_GRO may shrink this (e.g. 2048 B) to reduce memory usage.
+        std::size_t recv_buffer_slot_size = kQuicUdpReadBufferSize;
+        // Enables Linux UDP_GRO when the kernel supports it and recv_buffer_slot_size == 64 KiB.
+        bool enable_udp_gro = true;
         bool stateless_reset_secret_set = false;
         std::array<std::uint8_t, kQuicStatelessResetSecretLength> stateless_reset_secret{};
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
@@ -133,26 +140,25 @@ public:
         std::chrono::seconds new_token_lifetime{600};
         void *connection_owner = nullptr;
         // Required. The endpoint never allocates QuicConnection itself; this
-        // callback must construct the connection on the given endpoint and
-        // return an owning lease whose destroy callback releases the concrete
-        // connection storage when ref_count reaches zero.
-        QuicConnection::Lease (*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
-                                                   const QuicConnection::Options &options) noexcept = nullptr;
+        // callback must construct the connection on the given endpoint with a
+        // non-null Options::on_detached callback. Once this returns non-null,
+        // the endpoint guarantees on_detached will be invoked once after the
+        // connection detaches (or if pre-attach CID registration fails).
+        QuicConnection *(*create_connection)(void *owner, QuicUdpEndpoint &endpoint,
+                                             const QuicConnection::Options &options) noexcept = nullptr;
     };
 
     // The endpoint, every connection it hosts and the send scheduler all run
     // on this loop for the endpoint's whole lifetime; init() may be repeated
     // after close() but never rebinds the loop.
     //
-    // Lifetime: the endpoint outlives every connection it has hosted. A
-    // lease-owned connection stays alive until its last lease drops, and the
-    // endpoint refuses to close while any of them exists -- shutdown() is the
-    // only way to close an endpoint that still hosts connections. A
-    // caller-owned connection (QuicConnection::Options::on_destroy null) is
-    // hosted only until it detaches; its storage may outlive close(), but not
-    // this object, which asserts that in its destructor. Destroy all such
-    // storage before reinitializing the endpoint too: detached connections
-    // can still hold resources from its pools and receive-storage budget.
+    // Lifetime: the endpoint outlives every connection it has hosted. Every
+    // attached connection is tracked by `hosted_` until it detaches; shutdown()
+    // waits for all attached connections to detach before closing the socket.
+    // Every connection that was ever attached must also be destroyed before
+    // this endpoint is reinitialized or destroyed (asserted via
+    // `attached_connections_alive_`), because detached connections may still
+    // hold resources from its pools and receive-storage budget.
     explicit QuicUdpEndpoint(event::EventLoop &loop) noexcept;
     ~QuicUdpEndpoint();
 
@@ -176,6 +182,9 @@ public:
     void close() noexcept;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool running() const noexcept { return started_ && !closing_; }
+    [[nodiscard]] bool udp_gro_enabled() const noexcept { return udp_gro_enabled_; }
+    [[nodiscard]] std::size_t recv_slot_capacity() const noexcept { return recv_slot_capacity_; }
+    [[nodiscard]] std::size_t recv_slot_stride() const noexcept { return recv_slot_stride_; }
     [[nodiscard]] event::EventLoop &loop() const noexcept { return loop_; }
     [[nodiscard]] const net::SocketAddress &local_addr() const noexcept;
 #if defined(FIBER_ENABLE_QLOG) && FIBER_ENABLE_QLOG
@@ -236,13 +245,6 @@ private:
     friend class QuicSendScheduler;
     friend class QuicConnection;
 
-    struct QuicConnectionDcidLess {
-        [[nodiscard]] bool operator()(const QuicConnectionIdIndex *left,
-                                      const QuicConnectionIdIndex *right) const noexcept;
-    };
-
-    using DcidTree = common::IntrusiveRbTree<QuicConnectionIdIndex, offsetof(QuicConnectionIdIndex, cid_hook),
-                                             QuicConnectionDcidLess>;
     // QuicConnection is not standard-layout, but it is non-polymorphic, which
     // is what container_of actually needs.
 #pragma GCC diagnostic push
@@ -269,16 +271,17 @@ private:
 
     struct QuicStatelessPeerBucket {
         std::uint64_t peer_hash = 0;
+        // 0 is reserved as the unoccupied sentinel.
         std::uint64_t epoch = 0;
         std::array<std::uint16_t, kStatelessResponseKindCount> used{};
-        bool occupied = false;
     };
+    static_assert(sizeof(QuicStatelessPeerBucket) == 24);
 
     struct QuicStatelessRateState {
+        // 0 is reserved as the uninitialized sentinel.
         std::uint64_t global_epoch = 0;
         std::array<std::uint32_t, kStatelessResponseKindCount> global_used{};
         std::array<QuicStatelessPeerBucket, kQuicStatelessPeerBucketCount> peers{};
-        bool global_initialized = false;
     };
 
     struct QuicInitialValidation {
@@ -297,16 +300,29 @@ private:
         bool needs_reschedule = false;
     };
 
-    [[nodiscard]] static std::uint64_t
-    hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) noexcept;
-    [[nodiscard]] static std::uint64_t hash_stateless_peer(const net::SocketAddress &peer) noexcept;
-    [[nodiscard]] static int compare_dcid_key(const QuicConnectionId &left, const QuicConnectionId &right) noexcept;
-    [[nodiscard]] static QuicConnectionIdIndex *index_from_dcid_hook(common::IntrusiveRbTreeHook *hook) noexcept;
+    [[nodiscard]] std::uint64_t hash_dcid(const QuicConnectionId &cid) const noexcept;
+    [[nodiscard]] std::uint64_t
+    hash_stateless_reset_token(const std::uint8_t token[kStatelessResetTokenLength]) const noexcept;
+    [[nodiscard]] std::uint64_t hash_stateless_peer(const net::SocketAddress &peer) const noexcept;
+    [[nodiscard]] static QuicConnectionIdIndex *index_from_dcid_hook(common::IntrusiveListHook *hook) noexcept;
     [[nodiscard]] static const QuicConnectionIdIndex *
-    index_from_dcid_hook(const common::IntrusiveRbTreeHook *hook) noexcept;
+    index_from_dcid_hook(const common::IntrusiveListHook *hook) noexcept;
+    [[nodiscard]] static QuicStatelessResetTokenIndex *
+    index_from_reset_token_hook(common::IntrusiveListHook *hook) noexcept;
+    [[nodiscard]] static QuicRemoteConnectionIdSlot *
+    slot_from_reset_token_index(QuicStatelessResetTokenIndex *index) noexcept;
+    void maybe_grow_dcid_buckets() noexcept;
+    void maybe_grow_reset_token_buckets() noexcept;
+    void release_routing_tables() noexcept;
+
+    [[nodiscard]] mem::IoBuf acquire_rx_plaintext_buf(std::size_t min_capacity) noexcept;
+    void return_rx_plaintext_buf(mem::IoBuf &&buf) noexcept;
 
     [[nodiscard]] common::IoResult<void> init_internal(const EndpointOptions &endpoint_options,
                                                        const ServerAdmissionOptions *server_options) noexcept;
+    void init_stateless_reset_hmac() noexcept;
+    void clear_stateless_reset_hmac() noexcept;
+    void reset_init_state() noexcept;
     void detach_connection(QuicConnection &connection) noexcept;
     void force_detach_connection(QuicConnection &connection) noexcept;
     [[nodiscard]] common::IoResult<QuicConnectionId> generate_connection_id() noexcept;
@@ -314,7 +330,7 @@ private:
     [[nodiscard]] common::IoResult<void> register_connection_id(QuicConnection &connection,
                                                                 QuicConnectionIdIndex &index,
                                                                 const QuicConnectionId &cid) noexcept;
-    [[nodiscard]] common::IoResult<void> attach_client_connection(QuicConnection::Lease lease) noexcept;
+    [[nodiscard]] common::IoResult<void> attach_client_connection(QuicConnection &connection) noexcept;
     void register_stateless_reset_token(QuicConnection &connection, QuicRemoteConnectionIdSlot &slot) noexcept;
     void unregister_stateless_reset_token(QuicRemoteConnectionIdSlot &slot) noexcept;
     [[nodiscard]] bool handle_peer_stateless_reset(const std::uint8_t *packet_data, std::size_t packet_len) noexcept;
@@ -363,9 +379,9 @@ private:
     [[nodiscard]] static common::IoResult<QuicStreamFrameEncodeStatus>
     encode_stream_frame_into_payload(QuicConnection &connection, QuicOutputFrame &frame, std::uint8_t *dst,
                                      std::size_t available) noexcept;
-    void commit_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept;
-    void rollback_send_datagram(QuicConnection &connection, const QuicSendDatagram &datagram) noexcept;
-    void finish_send_batch(QuicConnection &connection) noexcept;
+    [[nodiscard]] bool commit_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
+    void rollback_send_datagram(QuicConnection &connection, QuicSendDatagram &datagram) noexcept;
+    void finish_send_batch(QuicConnection &connection, bool sent_ack_eliciting = false, bool sent_any = false) noexcept;
     [[nodiscard]] bool connection_has_send_work(const QuicConnection &connection) const noexcept;
     void handle_receive_result(QuicConnection &connection, const QuicPacketProcessResult &result) noexcept;
     [[nodiscard]] static bool should_delay_ack(const QuicConnection &connection, const QuicPacketNumberSpace &space,
@@ -374,28 +390,40 @@ private:
     EndpointOptions endpoint_options_{};
     ServerAdmissionOptions server_options_{};
     event::EventLoop &loop_;
-    std::unique_ptr<net::UdpSocket> socket_{};
+    net::UdpSocket socket_;
     std::unique_ptr<std::uint8_t[]> read_buffer_{};
+    std::size_t recv_slot_capacity_ = 0;
+    std::size_t recv_slot_stride_ = 0;
     std::array<net::UdpPacketRecvSlot, kQuicUdpRecvBatchSize> recv_slots_{};
     std::size_t recv_pending_index_ = 0;
     std::size_t recv_pending_count_ = 0;
+    std::size_t recv_pending_offset_ = 0;
     std::unique_ptr<std::uint8_t[]> send_plaintext_buffer_{};
     std::unique_ptr<std::uint8_t[]> send_buffer_{};
+    mem::IoBuf rx_plaintext_buf_{};
+    QuicAddressTokenCodec address_token_codec_{};
+    SHA256_CTX stateless_reset_inner_ctx_{};
+    SHA256_CTX stateless_reset_outer_ctx_{};
     mem::IoBufStorageBudget recv_storage_budget_{};
-    QuicCryptoBlockPool crypto_block_pool_{};
     QuicOutputFramePool output_frame_pool_{};
     QuicSendScheduler send_scheduler_;
-    DcidTree dcid_tree_{};
-    std::array<QuicStatelessResetTokenIndex *, kQuicStatelessResetTokenBucketCount> reset_token_buckets_{};
+    std::array<std::uint64_t, 2> hash_seed_{};
+    std::unique_ptr<common::IntrusiveListHook[]> dcid_buckets_{};
+    std::size_t dcid_bucket_count_ = 0;
+    std::size_t dcid_max_buckets_ = 0;
+    std::size_t dcid_count_ = 0;
+    std::unique_ptr<common::IntrusiveListHook[]> reset_token_buckets_{};
+    std::size_t reset_token_bucket_count_ = 0;
+    std::size_t reset_token_max_buckets_ = 0;
+    std::size_t reset_token_count_ = 0;
     ConnectionList connections_{};
-    // Every connection ever attached: a lease-owned one from attach until its
-    // destructor runs, a caller-owned one from attach until it detaches.
-    // shutdown() joins it and close() requires it empty. Loop-local: a hosted
-    // connection is destroyed on this loop, or on it once quiescent.
+    // Every currently attached connection, from attach until detach.
+    // shutdown() joins it and close() requires it empty.
     async::LocalWaitGroup hosted_{};
-    // Caller-owned connections attached and not yet destroyed. Their storage
-    // may outlive close() but never this object.
-    std::size_t external_connections_alive_ = 0;
+    // Connections ever attached to this endpoint and not yet destroyed. Their
+    // storage may outlive close(), but must be destroyed before reinit or
+    // ~QuicUdpEndpoint().
+    std::size_t attached_connections_alive_ = 0;
     std::size_t active_connection_count_ = 0;
     std::size_t dropped_datagram_count_ = 0;
     std::size_t version_negotiation_sent_count_ = 0;
@@ -403,14 +431,17 @@ private:
     std::size_t compatible_version_switch_count_ = 0;
     std::size_t rejected_connection_count_ = 0;
     std::size_t rate_limited_stateless_response_count_ = 0;
-    // Fixed-memory per-kind limiter. The endpoint-wide ceiling remains
-    // effective when an attacker rotates spoofed source addresses; the
-    // direct-mapped peer table adds a tighter per-IP ceiling without allowing
-    // network traffic to drive dynamic allocation.
-    QuicStatelessRateState stateless_rate_{};
+    // Server-only fixed-memory per-kind limiter (allocated at server init, null
+    // on client endpoints). The endpoint-wide ceiling remains effective when an
+    // attacker rotates spoofed source addresses; the direct-mapped peer table
+    // adds a tighter per-IP ceiling without allowing network traffic to drive
+    // dynamic allocation.
+    std::unique_ptr<QuicStatelessRateState> stateless_rate_{};
     event::EventLoop::DeferEntry io_pump_entry_{};
     bool initialized_ = false;
     bool server_admission_enabled_ = false;
+    bool stateless_reset_hmac_ready_ = false;
+    bool udp_gro_enabled_ = false;
     bool started_ = false;
     bool closing_ = false;
     bool draining_ = false;

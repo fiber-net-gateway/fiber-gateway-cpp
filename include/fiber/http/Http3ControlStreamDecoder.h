@@ -23,7 +23,7 @@ struct Http3ControlStreamEvent {
 class Http3ControlStreamDecoder {
 public:
     [[nodiscard]] Http3ParseStatus parse(mem::IoBufChain &in, Http3ControlStreamEvent &event) noexcept;
-    [[nodiscard]] Http3ParseError error() const noexcept { return error_; }
+    [[nodiscard]] Http3ParseError error() const noexcept { return {.h3_error = error_code_, .io_error = io_error_}; }
     [[nodiscard]] const Http3FrameHeader &last_frame_header() const noexcept { return header_; }
     void reset() noexcept;
 
@@ -36,14 +36,21 @@ private:
         Error,
     };
 
+    union ParserStorage {
+        Http3FrameHeaderParser frame_header;
+        Http3SettingsParser settings;
+        Http3FrameVarintParser varint;
+        Http3PayloadSkipParser skip;
+
+        ParserStorage() noexcept : frame_header() {}
+    };
+
     [[nodiscard]] Http3ParseStatus fail(Http3ErrorCode h3_error, common::IoErr io_error = common::IoErr::None) noexcept;
 
-    Http3FrameHeaderParser frame_header_parser_{};
-    Http3SettingsParser settings_parser_{};
-    Http3FrameVarintParser varint_parser_{};
-    Http3PayloadSkipParser skip_parser_{};
+    ParserStorage parser_{};
     Http3FrameHeader header_{};
-    Http3ParseError error_{};
+    Http3ErrorCode error_code_ = Http3ErrorCode::GeneralProtocolError;
+    common::IoErr io_error_ = common::IoErr::None;
     State state_ = State::FrameHeader;
     Http3ControlStreamEventType varint_event_type_ = Http3ControlStreamEventType::None;
     bool first_frame_ = true;

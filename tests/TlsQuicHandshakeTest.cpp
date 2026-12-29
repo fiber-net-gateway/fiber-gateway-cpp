@@ -274,7 +274,10 @@ struct BoringQuic {
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
         if (opt.verify_server) {
             X509 *root = load_cert(certfix::kRootRsaPem);
-            if (root == nullptr || X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) != 1) {
+            // The store keeps its own reference, so ours is released either way.
+            const bool trusted = root != nullptr && X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), root) == 1;
+            X509_free(root);
+            if (!trusted) {
                 SSL_CTX_free(ctx);
                 return nullptr;
             }
@@ -299,12 +302,24 @@ struct BoringQuic {
         }
         SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+        // SSL_CTX_use_certificate / SSL_CTX_use_PrivateKey keep their own reference; the ctx takes
+        // over |intermediate| only when SSL_CTX_add0_chain_cert succeeds.
         X509 *leaf = load_cert(certfix::kLeafRsaPem);
         X509 *intermediate = load_cert(certfix::kIntermediateRsaPem);
         EVP_PKEY *key = load_key(certfix::kRsa2048KeyPem);
-        if (leaf == nullptr || intermediate == nullptr || key == nullptr || SSL_CTX_use_certificate(ctx, leaf) != 1 ||
-            SSL_CTX_add0_chain_cert(ctx, intermediate) != 1 || SSL_CTX_use_PrivateKey(ctx, key) != 1 ||
-            SSL_CTX_check_private_key(ctx) != 1) {
+        bool chained = false;
+        bool usable =
+                leaf != nullptr && intermediate != nullptr && key != nullptr && SSL_CTX_use_certificate(ctx, leaf) == 1;
+        if (usable) {
+            chained = SSL_CTX_add0_chain_cert(ctx, intermediate) == 1;
+            usable = chained && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+        }
+        X509_free(leaf);
+        EVP_PKEY_free(key);
+        if (!chained) {
+            X509_free(intermediate);
+        }
+        if (!usable) {
             SSL_CTX_free(ctx);
             return nullptr;
         }
@@ -921,11 +936,9 @@ TEST(TlsQuicHandshake, OurClientDrivesBoringServer) {
         // HandshakeDone tail delivery.
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_EQ(32U, result.resumption_master.len());
-        ASSERT_EQ(2U, result.alpn_len);
-        EXPECT_EQ(0, std::memcmp("h2", result.alpn.data(), 2));
+        EXPECT_EQ("h2", result.metadata.alpn());
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_EQ(2U, result.peer_chain.size());
 
         // The BoringSSL server emitted its post-handshake NST (1-RTT CRYPTO);
         // consuming it is slice 2's post-handshake consumer, not the engine's.
@@ -957,7 +970,8 @@ TEST(TlsQuicHandshake, OurClientBoringServerHrr) {
         }
         EXPECT_EQ(2U, initial_messages);
         const TlsQuicHandshakeResult result = engine.take_quic_result();
-        EXPECT_EQ(2U, result.peer_chain.size());
+        EXPECT_EQ("h2", result.metadata.alpn());
+        EXPECT_FALSE(result.session_resumed);
     });
 }
 
@@ -1051,11 +1065,9 @@ TEST(TlsQuicHandshake, OurServerDrivesBoringClient) {
 
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_EQ(32U, result.resumption_master.len());
-        ASSERT_EQ(2U, result.alpn_len); // record_alpn fills the QUIC result in this mode
-        EXPECT_EQ(0, std::memcmp("h2", result.alpn.data(), 2));
+        EXPECT_EQ("h2", result.metadata.alpn());
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_TRUE(result.peer_chain.empty()); // no client certificate
 
         // The minted ticket carries the QUIC sentinel, not a byte budget.
         const TestSessionStore::Entry *entry = store.first_entry();
@@ -1348,7 +1360,6 @@ TEST(TlsQuicHandshake, EarlyDataOfferRejectedByBoringServer) {
         const TlsQuicHandshakeResult result = engine.take_quic_result();
         EXPECT_FALSE(result.session_resumed);
         EXPECT_FALSE(result.early_data_accepted);
-        EXPECT_EQ(2U, result.peer_chain.size());
     });
 }
 
@@ -1434,8 +1445,6 @@ TEST(TlsQuicHandshake, SelfInteropEarlyDataAccepted) {
         EXPECT_TRUE(server_result.session_resumed);
         EXPECT_TRUE(client_result.early_data_accepted);
         EXPECT_TRUE(server_result.early_data_accepted);
-        EXPECT_TRUE(client_result.peer_chain.empty()); // PSK resume: no certificate flight
-        EXPECT_TRUE(server_result.peer_chain.empty());
         EXPECT_EQ(32U, client_result.resumption_master.len());
         EXPECT_TRUE(secrets_equal(
                 {client_result.resumption_master.bytes().begin(), client_result.resumption_master.bytes().end()},

@@ -105,9 +105,9 @@ else
                 ln -sfn "$temp_dir/http3-bench-tools/src/$repo" "$src_root/$repo"
             else
                 case "$repo" in
-                    nghttp3) git clone --depth 1 --branch v1.17.0 https://github.com/ngtcp2/nghttp3.git "$src_root/nghttp3" ;;
-                    ngtcp2)  git clone --depth 1 --branch v1.24.0 https://github.com/ngtcp2/ngtcp2.git "$src_root/ngtcp2" ;;
-                    nghttp2) git clone --depth 1 --branch v1.69.0 https://github.com/nghttp2/nghttp2.git "$src_root/nghttp2" ;;
+                    nghttp3) git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.17.0 https://github.com/ngtcp2/nghttp3.git "$src_root/nghttp3" ;;
+                    ngtcp2)  git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.24.0 https://github.com/ngtcp2/ngtcp2.git "$src_root/ngtcp2" ;;
+                    nghttp2) git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.69.0 https://github.com/nghttp2/nghttp2.git "$src_root/nghttp2" ;;
                 esac
             fi
         fi

@@ -359,7 +359,7 @@ TEST(QuicTransportParamsCodecTest, VersionInformationRoundTripsBothDirections) {
 
     fiber::quic::QuicTransportParams parsed{};
     fiber::quic::QuicReadCursor in(buf.data(), *written);
-    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed));
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in, parsed));
     ASSERT_TRUE(parsed.version_information.present);
     EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion2);
     ASSERT_EQ(parsed.version_information.available_count, 2U);
@@ -379,7 +379,7 @@ TEST(QuicTransportParamsCodecTest, VersionInformationRoundTripsBothDirections) {
                                                         server_params);
     ASSERT_TRUE(written.has_value());
     fiber::quic::QuicReadCursor in2(buf.data(), *written);
-    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in2, parsed));
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in2, parsed));
     ASSERT_TRUE(parsed.version_information.present);
     EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion1);
     ASSERT_EQ(parsed.version_information.available_count, 1U);
@@ -392,7 +392,7 @@ TEST(QuicTransportParamsCodecTest, VersionInformationRoundTripsBothDirections) {
     written = fiber::quic::quic_create_transport_params(fiber::quic::QuicTransportParamOwner::Server, &out3, lone);
     ASSERT_TRUE(written.has_value());
     fiber::quic::QuicReadCursor in3(buf.data(), *written);
-    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in3, parsed));
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in3, parsed));
     EXPECT_EQ(parsed.version_information.available_count, 0U);
 }
 
@@ -450,7 +450,7 @@ TEST(QuicTransportParamsCodecTest, ParsesDeploymentSizedVersionInformation) {
 
     fiber::quic::QuicTransportParams parsed{};
     fiber::quic::QuicReadCursor in(wire.data(), wire.size());
-    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, in, parsed));
+    ASSERT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, in, parsed));
     EXPECT_TRUE(parsed.version_information.present);
     EXPECT_EQ(parsed.version_information.chosen, fiber::quic::kQuicVersion1);
     EXPECT_EQ(parsed.version_information.available_count, 13U);
@@ -460,17 +460,17 @@ TEST(QuicTransportParamsCodecTest, ParsesDeploymentSizedVersionInformation) {
 
 TEST(QuicTransportParamsCodecTest, ServerRejectsClientChosenMissingFromAvailable) {
     // RFC 9368 §3: the client's Available Versions MUST contain the Chosen
-    // Version; a server treats anything else as a parsing failure.
+    // Version; owner is the sender of the transport parameters (Client).
     const auto wire = version_information_bytes({fiber::quic::kQuicVersion2, fiber::quic::kQuicVersion1});
 
     fiber::quic::QuicTransportParams parsed{};
-    fiber::quic::QuicReadCursor server_side(wire.data(), wire.size());
-    EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, server_side,
+    fiber::quic::QuicReadCursor client_params(wire.data(), wire.size());
+    EXPECT_FALSE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, client_params,
                                                           parsed));
 
     // The same list from a server (Chosen may be outside Available) parses.
-    fiber::quic::QuicReadCursor client_side(wire.data(), wire.size());
-    EXPECT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Client, client_side,
+    fiber::quic::QuicReadCursor server_params(wire.data(), wire.size());
+    EXPECT_TRUE(fiber::quic::quic_parse_transport_params(fiber::quic::QuicTransportParamOwner::Server, server_params,
                                                          parsed));
 }
 

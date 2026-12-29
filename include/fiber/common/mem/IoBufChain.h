@@ -91,6 +91,11 @@ public:
     // intent: the bytes were produced out-of-band, not by a transport read
     // into the writable region.
     void commit_tailroom(std::size_t bytes) noexcept;
+    // Drops leading empty nodes and, if the first readable node uniquely owns
+    // at least `bytes` of storage headroom, extends its readable span backward
+    // by `bytes` in place, updates readable_bytes_, and returns the writable
+    // prefix pointer. Returns nullptr without modifying accounting if unavailable.
+    [[nodiscard]] std::uint8_t *try_prepend_headroom(std::size_t bytes) noexcept;
     void mark_complete() noexcept;
     void clear_complete() noexcept;
     [[nodiscard]] IoBufNode *pop_front_node() noexcept;

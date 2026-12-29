@@ -85,6 +85,56 @@ struct Http3FrameHeader {
     std::uint64_t length = 0;
 };
 
+// RFC 9114 section 6.2: both endpoints MUST allow at least 3 peer
+// unidirectional streams (control + QPACK encoder + QPACK decoder).
+inline constexpr std::uint64_t kHttp3MinPeerUnidirectionalStreams = 3;
+inline constexpr std::uint64_t kHttp3DefaultMaxPeerUnidirectionalStreams = 16;
+
+[[nodiscard]] constexpr std::uint64_t normalize_http3_peer_unidirectional_stream_limit(std::uint64_t limit) noexcept {
+    if (limit < kHttp3MinPeerUnidirectionalStreams) {
+        return kHttp3MinPeerUnidirectionalStreams;
+    }
+    if (limit > kHttp3DefaultMaxPeerUnidirectionalStreams) {
+        return kHttp3DefaultMaxPeerUnidirectionalStreams;
+    }
+    return limit;
+}
+
+// RFC 9114 section 7.2.8 / 11.2.1: HTTP/2 frame types reserved in HTTP/3.
+[[nodiscard]] constexpr bool is_http2_reserved_frame_type(std::uint64_t type) noexcept {
+    return type == 0x02U || type == 0x06U || type == 0x08U || type == 0x09U;
+}
+
+// RFC 9114 / RFC 9204: protocol errors that must close the HTTP/3 connection
+// rather than only resetting the offending request stream.
+[[nodiscard]] constexpr bool is_http3_connection_error(Http3ErrorCode error) noexcept {
+    switch (error) {
+        case Http3ErrorCode::GeneralProtocolError:
+        case Http3ErrorCode::StreamCreationError:
+        case Http3ErrorCode::ClosedCriticalStream:
+        case Http3ErrorCode::FrameUnexpected:
+        case Http3ErrorCode::FrameError:
+        case Http3ErrorCode::IdError:
+        case Http3ErrorCode::SettingsError:
+        case Http3ErrorCode::MissingSettings:
+        case Http3ErrorCode::QpackDecompressionFailed:
+        case Http3ErrorCode::QpackEncoderStreamError:
+        case Http3ErrorCode::QpackDecoderStreamError:
+            return true;
+        case Http3ErrorCode::NoError:
+        case Http3ErrorCode::InternalError:
+        case Http3ErrorCode::ExcessiveLoad:
+        case Http3ErrorCode::RequestRejected:
+        case Http3ErrorCode::RequestCancelled:
+        case Http3ErrorCode::RequestIncomplete:
+        case Http3ErrorCode::MessageError:
+        case Http3ErrorCode::ConnectError:
+        case Http3ErrorCode::VersionFallback:
+            return false;
+    }
+    return false;
+}
+
 } // namespace fiber::http
 
 #endif // FIBER_HTTP_HTTP3_PROTOCOL_H

@@ -6,8 +6,8 @@
 
 #include <fiber/common/mem/IoBuf.h>
 #include <fiber/common/mem/IoBufChain.h>
+#include <fiber/http/Http3QpackControlStreamDecoder.h>
 #include "LoopTestSupport.h"
-#include "http/Http3QpackControlStreamDecoder.h"
 
 namespace {
 
@@ -41,6 +41,8 @@ void append_prefixed_integer(std::vector<std::uint8_t> &out, std::uint8_t prefix
 } // namespace
 
 TEST(Http3QpackControlStreamDecoderTest, EncoderAcceptsCapacityZero) {
+    static_assert(sizeof(fiber::http::Http3QpackEncoderStreamDecoder) <= 24);
+    static_assert(sizeof(fiber::http::Http3QpackDecoderStreamDecoder) <= 24);
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
         fiber::mem::IoBufChain chain;
         append_chain(chain, {0x20});

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <new>
+#include <utility>
 
 #include <fiber/common/Assert.h>
 
@@ -25,18 +26,19 @@ bool QuicStreamTable::init(std::size_t initial_stream_capacity) noexcept {
 }
 
 void QuicStreamTable::clear() noexcept {
-    if (buckets_) {
-        for (std::size_t i = 0; i < bucket_count_; ++i) {
-            if (buckets_[i].stream) {
-                buckets_[i].stream->detach_from_connection();
-                QuicStream::Lease::adopt(buckets_[i].stream).reset();
-                buckets_[i] = Bucket{};
-            }
+    std::unique_ptr<Bucket[]> buckets = std::move(buckets_);
+    const std::size_t bucket_count = std::exchange(bucket_count_, 0);
+    size_ = 0;
+    if (!buckets) {
+        return;
+    }
+    for (std::size_t i = 0; i < bucket_count; ++i) {
+        QuicStream *stream = buckets[i].stream;
+        if (stream != nullptr) {
+            buckets[i] = Bucket{};
+            stream->detach_from_connection();
         }
     }
-    buckets_.reset();
-    bucket_count_ = 0;
-    size_ = 0;
 }
 
 bool QuicStreamTable::reserve_for_insert() noexcept { return ensure_capacity_for_insert(); }
@@ -57,38 +59,59 @@ const QuicStream *QuicStreamTable::find(std::uint64_t stream_id) const noexcept 
     return buckets_[slot].stream;
 }
 
-bool QuicStreamTable::insert(QuicStream::Lease &&lease) noexcept {
-    QuicStream *stream = lease.get();
-    if (stream == nullptr) {
-        return false;
-    }
-    const std::uint64_t stream_id = stream->stream_id();
-    if (find_slot(stream_id) != bucket_count_) {
-        return false;
-    }
-    if (!ensure_capacity_for_insert()) {
-        return false;
+common::IoResult<std::size_t> QuicStreamTable::prepare_insert_slot(std::uint64_t stream_id) noexcept {
+    if (bucket_count_ == 0 || (size_ + 1U) * 2U > bucket_count_) {
+        if (find_slot(stream_id) != bucket_count_) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        if (!ensure_capacity_for_insert()) {
+            return std::unexpected(common::IoErr::NoMem);
+        }
     }
 
-    const std::size_t slot = find_insert_slot(buckets_.get(), bucket_count_, stream_id);
+    const std::size_t m = mask();
+    std::size_t slot = hash_stream_id(stream_id) & m;
+    for (std::size_t probed = 0; probed < bucket_count_; ++probed) {
+        const Bucket &bucket = buckets_[slot];
+        if (!bucket.stream) {
+            return slot;
+        }
+        if (bucket.stream_id == stream_id) {
+            return std::unexpected(common::IoErr::Invalid);
+        }
+        slot = (slot + 1U) & m;
+    }
+    return std::unexpected(common::IoErr::NoMem);
+}
+
+void QuicStreamTable::commit_insert_slot(std::size_t slot, QuicStream &stream) noexcept {
     FIBER_ASSERT(slot < bucket_count_);
+    FIBER_ASSERT(buckets_[slot].stream == nullptr);
     buckets_[slot] = Bucket{
-            .stream_id = stream_id,
-            .stream = lease.release_raw(),
+            .stream_id = stream.stream_id(),
+            .stream = &stream,
     };
     ++size_;
+}
+
+bool QuicStreamTable::insert(QuicStream &stream) noexcept {
+    auto slot = prepare_insert_slot(stream.stream_id());
+    if (!slot) {
+        return false;
+    }
+    commit_insert_slot(*slot, stream);
     return true;
 }
 
-QuicStream::Lease QuicStreamTable::erase(std::uint64_t stream_id) noexcept {
+QuicStream *QuicStreamTable::erase(std::uint64_t stream_id) noexcept {
     const std::size_t slot = find_slot(stream_id);
     if (slot == bucket_count_) {
-        return {};
+        return nullptr;
     }
 
     QuicStream *stream = buckets_[slot].stream;
     erase_at(slot);
-    return QuicStream::Lease::adopt(stream);
+    return stream;
 }
 
 std::size_t QuicStreamTable::next_pow2(std::size_t value) noexcept {
@@ -219,7 +242,7 @@ std::size_t QuicStreamTable::find_insert_slot(const Bucket *buckets, std::size_t
     return bucket_count;
 }
 
-void QuicStreamTable::erase_at(std::size_t index) noexcept {
+void QuicStreamTable::erase_at_no_shrink(std::size_t index) noexcept {
     std::size_t hole = index;
     std::size_t current = (hole + 1U) & mask();
 
@@ -234,6 +257,22 @@ void QuicStreamTable::erase_at(std::size_t index) noexcept {
 
     buckets_[hole] = Bucket{};
     --size_;
+}
+
+void QuicStreamTable::erase_at(std::size_t index) noexcept {
+    erase_at_no_shrink(index);
+    maybe_shrink();
+}
+
+void QuicStreamTable::maybe_shrink() noexcept {
+    if (bucket_count_ <= kMinBucketCount || size_ * 8U > bucket_count_) {
+        return;
+    }
+    std::size_t target = bucket_count_;
+    while (target > kMinBucketCount && size_ * 8U <= target) {
+        target >>= 1U;
+    }
+    (void) rehash(target);
 }
 
 } // namespace fiber::quic

@@ -121,7 +121,7 @@ private:
     bool psk_dhe_ke_offered_ = false; // CH offered mode 1 (NST mint precondition)
     bool early_accepted_ = false;
     bool ccs_sent_ = false; // the one compat CCS went out (after HRR or SH; RFC 8446 D.4)
-    TlsCertificateChain peer_chain_; // the mTLS client chain (empty otherwise)
+    TlsCertificate peer_leaf_; // mTLS client leaf, kept only until CertificateVerify
 
     // ---- helpers ----
 

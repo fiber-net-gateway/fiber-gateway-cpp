@@ -3,6 +3,8 @@
 #include <fiber/http/HttpExchange.h>
 #include <string_view>
 
+#include "http/detail/HttpHeaderValidation.h"
+
 namespace fiber::http {
 
 namespace detail {
@@ -14,16 +16,6 @@ static constexpr uint32_t kUsual[8] = {0x00000000U, 0x7fff37d6U,
                                        0xffffffffU,
 #endif
                                        0x7fffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
-
-static const unsigned char kLowcase[] = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
-                                        "\0\0\0\0\0\0\0\0\0\0\0\0\0-\0\0"
-                                        "0123456789\0\0\0\0\0\0"
-                                        "\0abcdefghijklmnopqrstuvwxyz\0\0\0\0\0"
-                                        "\0abcdefghijklmnopqrstuvwxyz\0\0\0\0\0"
-                                        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
-                                        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
-                                        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
-                                        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 unsigned char ascii_lower(unsigned char ch) {
     if (ch >= 'A' && ch <= 'Z') {
@@ -1349,18 +1341,14 @@ int fiber_http1_header_line_on_name(fiber_http1_header_line_t *parser, const uns
     std::uint32_t hash = line->header_hash;
     std::uint32_t index = line->lowcase_index;
     for (; p < endp; ++p) {
-        unsigned char lowercase = fiber::http::detail::kLowcase[*p];
-        if (lowercase != 0) {
-            hash = hash * 31 + lowercase;
-            line->lowcase_header[index++] = lowercase;
-            index &= fiber::http::HeaderLineParser::kLowcaseHeaderLen - 1;
-        } else if (*p == '_') {
-            hash = hash * 31 + *p;
-            line->lowcase_header[index++] = *p;
-            index &= fiber::http::HeaderLineParser::kLowcaseHeaderLen - 1;
-        } else {
+        unsigned char c = fiber::http::detail::kHeaderNameTcharLowerTable[*p];
+        if (c == 0) {
             line->invalid_header = true;
+            c = *p;
         }
+        hash = hash * 31 + c;
+        line->lowcase_header[index++] = c;
+        index &= fiber::http::HeaderLineParser::kLowcaseHeaderLen - 1;
     }
     line->header_hash = hash;
     line->lowcase_index = index;

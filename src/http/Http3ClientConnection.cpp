@@ -1,7 +1,9 @@
 #include <fiber/http/Http3ClientConnection.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
+#include <new>
 #include <string_view>
 #include <utility>
 
@@ -15,7 +17,6 @@ namespace fiber::http {
 namespace {
 
 constexpr std::string_view kHttp3Alpn = "h3";
-constexpr std::uint64_t kHttp3PeerUnidirectionalStreamLimit = 16;
 
 std::uint32_t effective_qpack_string_limit(std::size_t max_header_field_size) noexcept {
     if (max_header_field_size == 0) {
@@ -28,26 +29,65 @@ std::uint32_t effective_qpack_string_limit(std::size_t max_header_field_size) no
 } // namespace
 
 Http3ClientConnection::Http3ClientConnection(Http3Client &client, const Http3ClientConnectOptions &options) noexcept :
-    client_(client), server_name_(options.server_name), verify_name_(options.verify_name),
-    remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
-    allow_insecure_(options.allow_insecure), keylog_(options.keylog), keylog_ctx_(options.keylog_ctx),
+    client_(client), remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
+    keylog_(options.keylog), keylog_ctx_(options.keylog_ctx), allow_insecure_(options.allow_insecure),
     quic_(client.endpoint(), own_quic_options(make_quic_options(client, options, identity_error_), this)),
-    local_stream_gate_(quic_),
-    control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
-    drain_timeout_(client.options().drain_timeout), max_header_field_size_(client.options().max_header_field_size),
-    max_header_list_size_(client.options().max_header_list_size),
-    max_qpack_string_size_(effective_qpack_string_limit(client.options().max_header_field_size)) {}
+    local_stream_gate_(quic_), control_(quic_, client.options().local_settings, this, control_ops()) {
+    if (!init_names(options.server_name, options.verify_name)) {
+        init_error_ = common::IoErr::NoMem;
+    }
+}
 
 Http3ClientConnection::Http3ClientConnection(Http3Client &client, const quic::QuicConnection::Options &quic_options,
                                              const Http3ClientConnectOptions &options) noexcept :
-    client_(client), server_name_(options.server_name), verify_name_(options.verify_name),
-    remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
-    allow_insecure_(options.allow_insecure), keylog_(options.keylog), keylog_ctx_(options.keylog_ctx),
+    client_(client), remote_addr_(options.remote_addr), handshake_timeout_(options.handshake_timeout),
+    keylog_(options.keylog), keylog_ctx_(options.keylog_ctx), allow_insecure_(options.allow_insecure),
     quic_(client.endpoint(), own_quic_options(quic_options, this)), local_stream_gate_(quic_),
-    control_(quic_, local_stream_gate_, client.options().local_settings, this, control_ops()),
-    drain_timeout_(client.options().drain_timeout), max_header_field_size_(client.options().max_header_field_size),
-    max_header_list_size_(client.options().max_header_list_size),
-    max_qpack_string_size_(effective_qpack_string_limit(client.options().max_header_field_size)) {}
+    control_(quic_, client.options().local_settings, this, control_ops()) {
+    if (!init_names(options.server_name, options.verify_name)) {
+        init_error_ = common::IoErr::NoMem;
+    }
+}
+
+const Http3Settings &Http3ClientConnection::local_settings() const noexcept { return client_.options().local_settings; }
+
+std::size_t Http3ClientConnection::max_header_field_size() const noexcept {
+    return client_.options().max_header_field_size;
+}
+
+std::size_t Http3ClientConnection::max_header_list_size() const noexcept {
+    return client_.options().max_header_list_size;
+}
+
+std::uint32_t Http3ClientConnection::max_qpack_string_size() const noexcept {
+    return effective_qpack_string_limit(client_.options().max_header_field_size);
+}
+
+bool Http3ClientConnection::init_names(std::string_view server_name, std::string_view verify_name) noexcept {
+    if (server_name.empty() && verify_name.empty()) {
+        return true;
+    }
+    if (server_name.size() > std::numeric_limits<std::uint32_t>::max() ||
+        verify_name.size() > std::numeric_limits<std::uint32_t>::max() ||
+        server_name.size() > std::numeric_limits<std::size_t>::max() - verify_name.size()) {
+        return false;
+    }
+    const std::size_t total = server_name.size() + verify_name.size();
+    auto *storage = new (std::nothrow) char[total];
+    if (storage == nullptr) {
+        return false;
+    }
+    if (!server_name.empty()) {
+        std::memcpy(storage, server_name.data(), server_name.size());
+    }
+    if (!verify_name.empty()) {
+        std::memcpy(storage + server_name.size(), verify_name.data(), verify_name.size());
+    }
+    name_storage_.reset(storage);
+    server_name_len_ = static_cast<std::uint32_t>(server_name.size());
+    verify_name_len_ = static_cast<std::uint32_t>(verify_name.size());
+    return true;
+}
 
 Http3ClientConnection::~Http3ClientConnection() {
     FIBER_ASSERT(!quic_.attached_to_endpoint());
@@ -67,12 +107,13 @@ quic::QuicConnection::Options Http3ClientConnection::make_quic_options(Http3Clie
     quic_options.remote_addr = options.remote_addr;
     quic_options.transport = options.transport;
     quic_options.transport.initial_max_streams_bidi = 0;
-    quic_options.transport.initial_max_streams_uni =
-            std::max(quic_options.transport.initial_max_streams_uni, kHttp3PeerUnidirectionalStreamLimit);
+    const std::uint64_t peer_uni_limit =
+            normalize_http3_peer_unidirectional_stream_limit(quic_options.transport.initial_max_streams_uni);
+    quic_options.transport.initial_max_streams_uni = peer_uni_limit;
     quic_options.keepalive_interval = options.keepalive_interval;
     quic_options.recv_flow = options.recv_flow;
     quic_options.max_peer_bidirectional_streams = 0;
-    quic_options.max_peer_unidirectional_streams = kHttp3PeerUnidirectionalStreamLimit;
+    quic_options.max_peer_unidirectional_streams = peer_uni_limit;
     // A client opens no local stream until the peer's transport parameters
     // arrive; HTTP/3 does not attempt 0-RTT, so nothing seeds these earlier.
     quic_options.max_local_bidirectional_streams = 0;
@@ -100,13 +141,12 @@ quic::QuicConnection::Options Http3ClientConnection::make_quic_options(Http3Clie
 quic::QuicConnection::Options Http3ClientConnection::own_quic_options(const quic::QuicConnection::Options &base,
                                                                       Http3ClientConnection *owner) noexcept {
     auto options = base;
-    // Caller-owned storage: no destroy callback, the endpoint counts the
+    // Caller-owned storage: no detach callback, the endpoint counts the
     // connection only while attached.
-    options.destroy_owner = nullptr;
-    options.on_destroy = nullptr;
+    options.detach_owner = nullptr;
+    options.on_detached = nullptr;
     options.owner = owner;
-    options.ops = {.create_stream = &create_peer_stream,
-                   .on_peer_stream_attached = &on_peer_stream_attached,
+    options.ops = {.create_peer_stream = &create_peer_stream,
                    .on_state_change = &on_quic_state_change,
                    .on_capacity_change = &on_quic_capacity_change,
                    .on_new_tls_session = &on_new_tls_session,
@@ -114,35 +154,44 @@ quic::QuicConnection::Options Http3ClientConnection::own_quic_options(const quic
     return options;
 }
 
-quic::QuicStream::Lease Http3ClientConnection::create_peer_stream(void * /*unused*/,
-                                                                  std::uint64_t /*unused*/) noexcept {
-    return Http3ControlStreams::create_stream();
-}
-
-void Http3ClientConnection::on_peer_stream_attached(void *owner, quic::QuicStream &stream) noexcept {
+quic::QuicPeerStreamResult Http3ClientConnection::create_peer_stream(void *owner, std::uint64_t stream_id,
+                                                                     quic::QuicConnection & /*quic*/) noexcept {
     auto &self = *static_cast<Http3ClientConnection *>(owner);
-    if (stream.bidirectional()) {
+    if (quic::QuicStream::is_bidirectional_stream_id(stream_id)) {
         self.close(Http3ErrorCode::StreamCreationError);
-        return;
+        return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::StreamCreationError));
     }
-    self.control_.accept_peer_stream(stream);
+    return self.control_.create_peer_stream(stream_id);
 }
 
-void Http3ClientConnection::on_quic_state_change(void *owner, quic::QuicConnection & /*unused*/) noexcept {
-    static_cast<Http3ClientConnection *>(owner)->local_stream_gate_.on_state_change();
+void Http3ClientConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {
+    auto &self = *static_cast<Http3ClientConnection *>(owner);
+    self.local_stream_gate_.on_state_change();
+    self.control_.on_local_stream_change();
+    if (quic.closing() && self.state_ != Http3ConnectionState::Closing && self.state_ != Http3ConnectionState::Closed) {
+        const auto &info = quic.close_info();
+        Http3ErrorCode error =
+                self.state_ == Http3ConnectionState::Draining ? self.close_error_ : Http3ErrorCode::NoError;
+        if (info.frame_kind == quic::QuicCloseFrameKind::Application) {
+            error = static_cast<Http3ErrorCode>(info.error_code);
+        }
+        (void) self.enter_closing_state(error);
+    }
 }
 
 void Http3ClientConnection::on_quic_capacity_change(void *owner, quic::QuicConnection & /*unused*/) noexcept {
-    static_cast<Http3ClientConnection *>(owner)->local_stream_gate_.on_capacity_change();
+    auto &self = *static_cast<Http3ClientConnection *>(owner);
+    self.local_stream_gate_.on_capacity_change();
+    self.control_.on_local_stream_change();
 }
 
 quic::QuicClientCacheKey Http3ClientConnection::cache_key() const noexcept {
     return quic::QuicClientCacheKey{
-            .server_name = server_name_,
-            .verify_name = verify_name_,
-            .remote_addr = remote_addr_,
+            .server_name = server_name(),
+            .verify_name = verify_name(),
             .credential = client_.tls_credential(),
             .trust_store = client_.trust_store(),
+            .remote_addr = remote_addr_,
             .version = quic_.version(),
     };
 }
@@ -192,13 +241,14 @@ void Http3ClientConnection::abort_connect(Http3ErrorCode close_code) noexcept {
     // No closing or draining period for a connection that never served a
     // request: the peer has either already closed it or will never hear
     // from it again. One that never attached has nothing on the wire at all,
-    // so it is marked Closed in place.
+    // so it is marked Closed in place. Record the HTTP/3 closing state first
+    // so the synchronous QUIC state-change callback cannot overwrite close_code.
+    (void) enter_closing_state(close_code);
     if (quic_.attached_to_endpoint()) {
         quic_.close_immediately(quic::QuicErrorCode::NoError);
     } else {
         quic_.mark_closed();
     }
-    close(close_code);
 }
 
 async::Task<Http3ClientConnectResult> Http3ClientConnection::fail_connect(Http3ClientConnectError error,
@@ -236,6 +286,10 @@ async::Task<Http3ClientConnectResult> Http3ClientConnection::connect() noexcept 
         return Http3ClientConnectError{
                 .phase = Http3ClientConnectPhase::Quic, .io_error = error.io_error, .quic_error = error};
     };
+    if (init_error_ != common::IoErr::None) {
+        co_return co_await fail({.phase = Http3ClientConnectPhase::ClientInit, .io_error = init_error_},
+                                Http3ErrorCode::InternalError);
+    }
     if (identity_error_ != common::IoErr::None) {
         co_return co_await fail(quic_error({.phase = quic::QuicConnectPhase::Connection, .io_error = identity_error_}),
                                 Http3ErrorCode::InternalError);
@@ -260,8 +314,8 @@ async::Task<Http3ClientConnectResult> Http3ClientConnection::connect() noexcept 
     params.tls.min_version = 0x0304;
     params.tls.max_version = 0x0304;
     params.tls.alpn = client_.alpn();
-    params.tls.server_name = server_name_;
-    params.tls.verify_name = verify_name_;
+    params.tls.server_name = server_name();
+    params.tls.verify_name = verify_name();
     params.tls.keylog = keylog_;
     params.tls.keylog_ctx = keylog_ctx_;
     params.allow_insecure = allow_insecure_;
@@ -284,6 +338,11 @@ async::Task<Http3ClientConnectResult> Http3ClientConnection::connect() noexcept 
     if (!started) {
         co_return co_await fail({.phase = Http3ClientConnectPhase::Http3, .io_error = started.error()},
                                 Http3ErrorCode::InternalError);
+    }
+    if (cache.store_session == nullptr && cache.store_token == nullptr) {
+        name_storage_.reset();
+        server_name_len_ = 0;
+        verify_name_len_ = 0;
     }
     scope.settled = true;
     co_return Http3ClientConnectResult{};
@@ -342,28 +401,35 @@ async::DetachedTask Http3ClientConnection::run_graceful_shutdown(Http3ErrorCode 
     co_await start_tasks_.join();
     if (state_ == Http3ConnectionState::Draining) {
         if (control_.local_control_stream_available() && co_await control_.send_goaway(0)) {
-            (void) co_await async::timeout_for([this]() { return client_request_group_.join(); }, drain_timeout_);
+            (void) co_await async::timeout_for([this]() { return client_request_group_.join(); },
+                                               client_.options().drain_timeout);
         }
         close(error);
     }
     drain_tasks_.done();
 }
 
-void Http3ClientConnection::close(Http3ErrorCode error) noexcept {
+bool Http3ClientConnection::enter_closing_state(Http3ErrorCode error) noexcept {
     if (state_ == Http3ConnectionState::Closing || state_ == Http3ConnectionState::Closed) {
-        return;
+        return false;
     }
     close_error_ = error;
     state_ = Http3ConnectionState::Closing;
     local_stream_gate_.cancel_all(common::IoErr::Canceled);
     detach_client_requests(error);
     control_.stop(error);
+    return true;
+}
+
+void Http3ClientConnection::close(Http3ErrorCode error) noexcept {
+    if (!enter_closing_state(error)) {
+        return;
+    }
     quic_.close_application(static_cast<std::uint64_t>(error));
 }
 
 async::Task<void> Http3ClientConnection::join_protocol_tasks() noexcept {
     co_await start_tasks_.join();
-    co_await control_.join_readers();
     co_await drain_tasks_.join();
     state_ = Http3ConnectionState::Closed;
 }
@@ -416,8 +482,8 @@ Http3ClientConnection::connect_negotiating(std::optional<Http3ClientConnection> 
 }
 
 async::Task<void> Http3ClientConnection::wait_closed() noexcept {
-    co_await join_protocol_tasks();
     co_await quic_.wait_closed();
+    co_await join_protocol_tasks();
 }
 
 common::IoResult<void> Http3ClientConnection::register_client_request(Http3ClientRequestEntry &entry) noexcept {

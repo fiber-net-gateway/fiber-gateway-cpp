@@ -124,6 +124,28 @@ check_cipher() {
     echo "${cipher:-UNKNOWN}"
 }
 
+# Run one curl verification probe and print its "<http_code> <http_version>" line.
+# Snap-confined curl can neither read nor write regular files outside $HOME, so
+# the shell owns every file: the response body is curl's stdout, the -w status
+# line goes to stderr (via %{stderr}), and POST bodies are fed through stdin.
+# Usage: curl_probe <body_out> [--stdin <file>] <curl args...> <url>
+curl_probe() {
+    local body_out="$1"
+    shift
+    local stdin_file=/dev/null
+    if [[ "${1:-}" == "--stdin" ]]; then
+        stdin_file="$2"
+        shift 2
+    fi
+    local status_file="${body_out}.status"
+    if ! curl "$@" -w '%{stderr}%{http_code} %{http_version}\n' \
+        <"$stdin_file" >"$body_out" 2>"$status_file"; then
+        cat "$status_file" >&2
+        return 1
+    fi
+    tail -n 1 "$status_file"
+}
+
 verify_proxy() {
     local proxy="$1"
     echo "=== [Tier 0.3] Verifying $proxy across H1c / H1s / H2 / H3 ==="
@@ -161,9 +183,12 @@ verify_proxy() {
                 if [[ "$curl_has_h3" -eq 1 ]]; then
                     local body_out="$tmp_dir/resp_${proxy}_${proto}_${name}.bin"
                     : >"$body_out"
-                    local curl_args=(--noproxy '*' --silent --show-error --insecure --http3-only -o "$body_out" -w '%{http_code} %{http_version}')
-                    [[ "$kind" != "GET" ]] && curl_args+=(-X POST --data-binary "@$body_file" -H "Content-Type: application/octet-stream")
-                    read -r got_code got_ver <<<"$(curl "${curl_args[@]}" "https://${SUT_HOST}:${SUT_TLS_PORT}${path}")"
+                    local curl_args=(--noproxy '*' --silent --show-error --insecure --http3-only)
+                    local probe_stdin=()
+                    [[ "$kind" != "GET" ]] && curl_args+=(-X POST --data-binary @- -H "Content-Type: application/octet-stream") \
+                        && probe_stdin=(--stdin "$body_file")
+                    read -r got_code got_ver <<<"$(curl_probe "$body_out" "${probe_stdin[@]}" "${curl_args[@]}" \
+                        "https://${SUT_HOST}:${SUT_TLS_PORT}${path}")"
                     [[ "$got_code" == "$expect_status" ]] || fail "$proxy h3 $name status=$got_code expected=$expect_status"
                     local got_bytes got_sha
                     got_bytes="$(stat -c%s "$body_out")"
@@ -184,7 +209,7 @@ verify_proxy() {
 
             local url body_out="$tmp_dir/resp_${proxy}_${proto}_${name}.bin"
             : >"$body_out"
-            local curl_args=(--noproxy '*' --silent --show-error -o "$body_out" -w '%{http_code} %{http_version}')
+            local curl_args=(--noproxy '*' --silent --show-error)
             case "$proto" in
                 h1c)
                     url="http://${SUT_HOST}:${SUT_HTTP_PORT}${path}"
@@ -199,10 +224,12 @@ verify_proxy() {
                     curl_args+=(--insecure --http2)
                     ;;
             esac
+            local probe_stdin=()
             if [[ "$kind" != "GET" ]]; then
-                curl_args+=(-X POST --data-binary "@$body_file" -H "Content-Type: application/octet-stream")
+                curl_args+=(-X POST --data-binary @- -H "Content-Type: application/octet-stream")
+                probe_stdin=(--stdin "$body_file")
             fi
-            read -r got_code got_ver <<<"$(curl "${curl_args[@]}" "$url")"
+            read -r got_code got_ver <<<"$(curl_probe "$body_out" "${probe_stdin[@]}" "${curl_args[@]}" "$url")"
             [[ "$got_code" == "$expect_status" ]] || fail "$proxy $proto $name status=$got_code expected=$expect_status"
             case "$proto" in
                 h1c|h1s) [[ "$got_ver" == "1.1" ]] || fail "$proxy $proto $name negotiated HTTP/$got_ver" ;;

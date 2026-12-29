@@ -1,18 +1,12 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstring>
-#include <future>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include <fiber/async/Sleep.h>
-#include <fiber/async/Spawn.h>
-#include <fiber/event/EventLoopGroup.h>
 #include <fiber/quic/QuicStreamRecvQueue.h>
 #include "LoopTestSupport.h"
 
@@ -34,16 +28,7 @@ struct QuicStreamRecvQueueTestAccess {
 
 namespace {
 
-using DetachedTask = fiber::async::DetachedTask;
-
 constexpr std::uint64_t kStreamRecvBlockSize = static_cast<const std::uint64_t>(16 * 1024);
-
-struct ReadResult {
-    bool ok = false;
-    std::size_t value = 0;
-    fiber::common::IoErr error = fiber::common::IoErr::None;
-    std::string data;
-};
 
 fiber::mem::IoBuf slice_of(std::string_view value) {
     fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(value.size());
@@ -62,26 +47,6 @@ std::string chain_to_string(const fiber::mem::IoBufChain &chain) {
         out.append(static_cast<const char *>(iov[i].iov_base), iov[i].iov_len);
     }
     return out;
-}
-
-ReadResult to_read_result(fiber::common::IoResult<std::size_t> result, const fiber::mem::IoBufChain &out) {
-    if (result) {
-        return {.ok = true, .value = *result, .data = chain_to_string(out)};
-    }
-    return {.ok = false, .error = result.error()};
-}
-
-DetachedTask read_one(fiber::quic::QuicStreamRecvQueue *queue, std::promise<ReadResult> *done) {
-    fiber::mem::IoBufChain out;
-    auto result = co_await queue->take(16, out);
-    done->set_value(to_read_result(result, out));
-    fiber::event::EventLoop::current().stop();
-}
-
-DetachedTask recv_after_delay(fiber::quic::QuicStreamRecvQueue *queue, std::atomic<bool> *waiter_seen) {
-    co_await fiber::async::sleep(std::chrono::milliseconds(20));
-    waiter_seen->store(queue->has_read_waiter(), std::memory_order_relaxed);
-    (void) fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(*queue, 0, slice_of("abc"));
 }
 
 } // namespace
@@ -208,32 +173,30 @@ TEST(QuicStreamRecvQueueTest, ResetFinalSizeBecomesReceivedEndOffset) {
     });
 }
 
-TEST(QuicStreamRecvQueueTest, TakeWaitsUntilReadableDataArrives) {
+TEST(QuicStreamRecvQueueTest, CanTakeNowReflectsContiguousDataFinAndTerminalErrors) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
         fiber::quic::QuicStreamRecvQueue queue(pool);
+        EXPECT_FALSE(queue.can_take_now());
 
-        fiber::event::EventLoopGroup group(1);
-        std::promise<ReadResult> done;
-        auto future = done.get_future();
-        std::atomic<bool> waiter_seen{false};
+        ASSERT_TRUE(
+                fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(queue, 3, slice_of("def")).has_value());
+        EXPECT_FALSE(queue.can_take_now());
 
-        group.start();
-        fiber::async::spawn(group.at(0), [&queue, &done]() { return read_one(&queue, &done); });
-        fiber::async::spawn(group.at(0), [&queue, &waiter_seen]() { return recv_after_delay(&queue, &waiter_seen); });
+        ASSERT_TRUE(
+                fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(queue, 0, slice_of("abc")).has_value());
+        EXPECT_TRUE(queue.can_take_now());
 
-        if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-            group.stop();
-            group.join();
-            FAIL() << "read did not resume after data";
-            return;
-        }
+        fiber::mem::IoBufChain out;
+        auto taken = queue.try_take(16, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 6U);
+        EXPECT_EQ(chain_to_string(out), "abcdef");
+        EXPECT_FALSE(queue.can_take_now());
 
-        ReadResult result = future.get();
-        EXPECT_TRUE(waiter_seen.load(std::memory_order_relaxed));
-        EXPECT_TRUE(result.ok);
-        EXPECT_EQ(result.value, 3U);
-        EXPECT_EQ(result.data, "abc");
-        group.join();
+        ASSERT_TRUE(fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(queue, 6, fiber::mem::IoBuf{}, true)
+                            .has_value());
+        EXPECT_TRUE(queue.can_take_now());
+        EXPECT_TRUE(queue.finished());
     });
 }
 
@@ -476,5 +439,46 @@ TEST(QuicStreamRecvQueueTest, FirstFrameCanStartInSecondRecvBlock) {
         EXPECT_EQ(*taken, first_block.size() + block_prefix.size() + 4);
         EXPECT_EQ(chain_to_string(out), first_block + block_prefix + "late");
         EXPECT_EQ(queue.active_extent_count(), 0U);
+    });
+}
+
+TEST(QuicStreamRecvQueueTest, DoesNotExtendMaxStreamDataOnceFinalSizeIsKnown) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamRecvQueue queue(pool, {
+                                                             .buffer_limit = 16,
+                                                             .low_water = 8,
+                                                             .max_stream_data = 16,
+                                                     });
+
+        ASSERT_TRUE(fiber::quic::QuicStreamRecvQueueTestAccess::recv_stream_data(queue, 0, slice_of("0123456789abcdef"),
+                                                                                 true)
+                            .has_value());
+        EXPECT_TRUE(queue.has_final_size());
+
+        fiber::mem::IoBufChain out;
+        auto taken = queue.try_take(12, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 12U);
+        EXPECT_FALSE(queue.finished());
+        // Remaining window (16 - 12 = 4) is below low_water (8), but final size is
+        // already known so no redundant MAX_STREAM_DATA should be sent.
+        EXPECT_FALSE(queue.should_extend_max_stream_data());
+    });
+}
+
+TEST(QuicStreamRecvQueueTest, ResetFinalSizeExceedingMaxStreamDataIsRejected) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamRecvQueue queue(pool, {
+                                                             .buffer_limit = 8,
+                                                             .low_water = 4,
+                                                             .max_stream_data = 8,
+                                                     });
+
+        auto rejected = fiber::quic::QuicStreamRecvQueueTestAccess::recv_reset(queue, 42, 9);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), fiber::common::IoErr::MessageTooLarge);
+        EXPECT_FALSE(queue.reset_received());
+        EXPECT_FALSE(queue.has_final_size());
+        EXPECT_EQ(queue.received_end_offset(), 0U);
     });
 }

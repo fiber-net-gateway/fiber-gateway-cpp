@@ -79,6 +79,35 @@ Http1HeaderParseBufferOptions header_parse_buffer_options(const Http1ServerOptio
     };
 }
 
+constexpr std::string_view kBadRequestResponse =
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+constexpr std::string_view kHeaderTooLargeResponse =
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fiber::async::Task<void> send_parse_error_response(HttpTransport *transport, ParseCode code,
+                                                   std::chrono::milliseconds timeout) noexcept {
+    if (!transport || !transport->valid()) {
+        co_return;
+    }
+    const std::string_view response = code == ParseCode::HeaderTooLarge ? kHeaderTooLargeResponse : kBadRequestResponse;
+    mem::IoBuf buf = mem::IoBuf::allocate(response.size());
+    if (!buf) {
+        co_return;
+    }
+    std::memcpy(buf.writable_data(), response.data(), response.size());
+    buf.commit(response.size());
+    mem::IoBufChain chain;
+    if (!chain.append(std::move(buf))) {
+        co_return;
+    }
+    while (chain.readable_bytes() > 0) {
+        auto write_result = co_await transport->writev(chain, timeout);
+        if (!write_result || *write_result == 0) {
+            co_return;
+        }
+    }
+}
+
 } // namespace
 
 Http1Connection::Http1Connection(std::unique_ptr<HttpTransport> transport, const HttpHandler &handler,
@@ -166,7 +195,8 @@ std::size_t Http1Connection::drain_inbound(mem::IoBuf &buffer) noexcept {
 }
 
 fiber::async::Task<fiber::common::IoResult<ParseCode>>
-Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock::time_point idle_deadline) {
+Http1Connection::parse_request(HttpExchange &exchange, mem::IoBufChain &header_bufs,
+                               std::chrono::steady_clock::time_point idle_deadline) {
     Http1HeaderParseBuffer header_buffer(header_parse_buffer_options(options_));
     auto init_result = header_buffer.ensure_init();
     if (!init_result) {
@@ -264,7 +294,7 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
             ParseCode code = hdr_parser.execute(&header_buffer.buf());
             if (code == ParseCode::Again) {
                 if (header_buffer.buf().writable() == 0) {
-                    auto pin_result = header_buffer.pin_viewed_storage(exchange.header_bufs_);
+                    auto pin_result = header_buffer.pin_viewed_storage(header_bufs);
                     if (!pin_result) {
                         co_return std::unexpected(pin_result.error());
                     }
@@ -333,7 +363,7 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
                 continue;
             }
             if (code == ParseCode::HeaderDone) {
-                auto pin_result = header_buffer.pin_viewed_storage(exchange.header_bufs_);
+                auto pin_result = header_buffer.pin_viewed_storage(header_bufs);
                 if (!pin_result) {
                     co_return std::unexpected(pin_result.error());
                 }
@@ -390,12 +420,14 @@ fiber::async::Task<void> Http1Connection::run() {
             }
         }
 
+        mem::IoBufChain header_bufs;
         HttpExchange exchange(transport_->remote_addr());
-        auto parse_result = co_await parse_request(exchange, idle_deadline);
+        auto parse_result = co_await parse_request(exchange, header_bufs, idle_deadline);
         if (!parse_result) {
             break;
         }
         if (*parse_result != ParseCode::Ok) {
+            co_await send_parse_error_response(transport_.get(), *parse_result, options_.write_timeout);
             break;
         }
 

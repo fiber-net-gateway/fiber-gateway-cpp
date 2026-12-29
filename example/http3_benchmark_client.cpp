@@ -1311,10 +1311,10 @@ private:
                 stats_.path_sent_bytes += path->sent;
                 stats_.path_received_bytes += path->received;
             }
-            const auto &application = quic.packet_number_space(fiber::quic::QuicEncryptionLevel::Application);
+            const auto &application = quic.application_space();
             stats_.app_packets_started += application.next_packet_number;
-            stats_.key_updates += quic.crypto().epoch().generation;
-            stats_.current_key_packets += quic.crypto().epoch().encrypted_packets;
+            stats_.key_updates += quic.app_crypto().epoch().generation;
+            stats_.current_key_packets += quic.app_crypto().epoch().encrypted_packets;
             stats_.cwnd_bytes += quic.congestion().window;
             stats_.in_flight_bytes += quic.congestion().in_flight;
             stats_.pto_count += quic.pto_count();

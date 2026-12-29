@@ -5,9 +5,7 @@
 #include <limits>
 #include <utility>
 
-#include <fiber/async/WaitAwaiter.h>
 #include <fiber/common/Assert.h>
-#include <fiber/event/EventLoop.h>
 
 namespace fiber::quic {
 
@@ -26,87 +24,22 @@ QuicDataReassembler::Options reassembler_options(QuicStreamRecvQueue::Options op
 
 } // namespace
 
-class QuicStreamRecvQueue::ReadAwaiter : public async::WaitAwaiter {
-public:
-    ReadAwaiter(QuicStreamRecvQueue &queue, std::chrono::steady_clock::time_point deadline) noexcept :
-        WaitAwaiter(deadline, nullptr), queue_(&queue) {}
-
-    // The queue holds a single read_waiter_ slot rather than a list, and it is
-    // released here or in await_resume -- whichever the caller reaches -- so
-    // complete() has nothing to detach from.
-    ~ReadAwaiter() {
-        if (queue_ != nullptr) {
-            queue_->cancel_read_waiter(this);
-        }
-    }
-
-    bool await_ready() noexcept {
-        if (queue_ == nullptr || queue_->can_take_now()) {
-            return true;
-        }
-        if (timed_out(std::chrono::steady_clock::now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return true;
-        }
-        return false;
-    }
-
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        if (queue_ == nullptr || queue_->can_take_now()) {
-            return false;
-        }
-        event::EventLoop *loop = event::EventLoop::current_or_null();
-        FIBER_ASSERT(loop != nullptr);
-        if (timed_out(loop->now())) {
-            set_result(common::IoErr::TimedOut);
-            mark_completed();
-            return false;
-        }
-        if (queue_->read_waiter_ != nullptr) {
-            set_result(common::IoErr::Busy);
-            mark_completed();
-            return false;
-        }
-
-        queue_->read_waiter_ = this;
-        begin_wait(handle, *loop);
-        return true;
-    }
-
-    common::IoErr await_resume() noexcept {
-        const common::IoErr outcome = result();
-        end_wait();
-        if (queue_ != nullptr && queue_->read_waiter_ == this) {
-            queue_->read_waiter_ = nullptr;
-        }
-        queue_ = nullptr;
-        return outcome;
-    }
-
-    [[nodiscard]] bool should_resume() const noexcept { return queue_ == nullptr || queue_->can_take_now(); }
-
-private:
-    QuicStreamRecvQueue *queue_ = nullptr;
-};
-
 QuicStreamRecvQueue::QuicStreamRecvQueue(mem::IoBufNodePool &pool) noexcept : QuicStreamRecvQueue(pool, Options{}) {}
 
 QuicStreamRecvQueue::QuicStreamRecvQueue(mem::IoBufNodePool &pool, Options options) noexcept :
-    reassembler_(pool, reassembler_options(options)), low_water_(std::min(options.low_water, options.buffer_limit)),
+    low_water_(std::min(options.low_water, options.buffer_limit)), reassembler_(pool, reassembler_options(options)),
     max_stream_data_(options.max_stream_data) {}
 
 void QuicStreamRecvQueue::init(mem::IoBufNodePool &pool) noexcept { init(pool, Options{}); }
 
 void QuicStreamRecvQueue::init(mem::IoBufNodePool &pool, Options options) noexcept {
     FIBER_ASSERT(!initialized());
-    FIBER_ASSERT(read_waiter_ == nullptr);
     reassembler_.init(pool, reassembler_options(options));
     low_water_ = std::min(options.low_water, options.buffer_limit);
     max_stream_data_ = options.max_stream_data;
 }
 
-QuicStreamRecvQueue::~QuicStreamRecvQueue() { FIBER_ASSERT(read_waiter_ == nullptr); }
+QuicStreamRecvQueue::~QuicStreamRecvQueue() = default;
 
 common::IoResult<std::size_t> QuicStreamRecvQueue::recv_stream_data(std::uint64_t offset, mem::IoBuf data,
                                                                     bool fin) noexcept {
@@ -149,14 +82,15 @@ common::IoResult<std::size_t> QuicStreamRecvQueue::recv_stream_data(std::uint64_
         }
     }
     received_end_offset_ = std::max(received_end_offset_, end);
-
-    notify_read_waiter();
     return *inserted;
 }
 
 common::IoResult<void> QuicStreamRecvQueue::recv_reset(std::uint64_t error_code, std::uint64_t final_size) noexcept {
     if (received_end_offset_ > final_size) {
         return std::unexpected(common::IoErr::Invalid);
+    }
+    if (!has_final_size_ && final_size > max_stream_data_) [[unlikely]] {
+        return std::unexpected(common::IoErr::MessageTooLarge);
     }
     auto fixed = set_final_size_from_reset(final_size);
     if (!fixed) {
@@ -165,7 +99,6 @@ common::IoResult<void> QuicStreamRecvQueue::recv_reset(std::uint64_t error_code,
     reset_error_code_ = error_code;
     reset_received_ = true;
     reassembler_.discard_buffered();
-    notify_read_waiter(common::IoErr::ConnReset);
     return {};
 }
 
@@ -177,7 +110,6 @@ void QuicStreamRecvQueue::stop_receiving(std::uint64_t error_code, common::IoErr
     stop_terminal_ = terminal;
     stop_sending_ = true;
     reassembler_.discard_buffered();
-    notify_read_waiter(terminal);
 }
 
 common::IoResult<std::size_t> QuicStreamRecvQueue::try_take(std::size_t max_bytes, mem::IoBufChain &out) noexcept {
@@ -202,37 +134,6 @@ common::IoResult<std::size_t> QuicStreamRecvQueue::try_take(std::size_t max_byte
     return *taken;
 }
 
-async::Task<common::IoResult<std::size_t>> QuicStreamRecvQueue::take(std::size_t max_bytes, mem::IoBufChain &out,
-                                                                     std::chrono::milliseconds timeout) noexcept {
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
-    }
-
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
-    bool deadline_set = timeout == std::chrono::milliseconds::max();
-
-    for (;;) {
-        auto taken = try_take(max_bytes, out);
-        if (taken || taken.error() != common::IoErr::WouldBlock) {
-            co_return taken;
-        }
-        if (timeout == std::chrono::milliseconds::zero()) {
-            co_return std::unexpected(common::IoErr::TimedOut);
-        }
-        if (!deadline_set) {
-            auto *loop = event::EventLoop::current_or_null();
-            FIBER_ASSERT(loop != nullptr);
-            deadline = loop->now() + timeout;
-            deadline_set = true;
-        }
-
-        common::IoErr wait_result = co_await ReadAwaiter(*this, deadline);
-        if (wait_result != common::IoErr::None) {
-            co_return std::unexpected(wait_result);
-        }
-    }
-}
-
 void QuicStreamRecvQueue::update_max_stream_data(std::uint64_t limit) noexcept {
     max_stream_data_ = std::max(limit, max_stream_data_);
 }
@@ -246,7 +147,7 @@ std::uint64_t QuicStreamRecvQueue::next_max_stream_data_limit() const noexcept {
 }
 
 bool QuicStreamRecvQueue::should_extend_max_stream_data() const noexcept {
-    if (reset_received_ || stop_sending_ || finished()) {
+    if (reset_received_ || stop_sending_ || has_final_size_) {
         return false;
     }
     return max_stream_data_ <= next_read_offset() || max_stream_data_ - next_read_offset() < low_water_;
@@ -283,22 +184,6 @@ common::IoErr QuicStreamRecvQueue::terminal_read_error() const noexcept {
         return common::IoErr::ConnReset;
     }
     return common::IoErr::None;
-}
-
-void QuicStreamRecvQueue::notify_read_waiter(common::IoErr result) noexcept {
-    ReadAwaiter *waiter = read_waiter_;
-    if (waiter == nullptr) {
-        return;
-    }
-    if (result != common::IoErr::None || waiter->should_resume()) {
-        waiter->complete(result);
-    }
-}
-
-void QuicStreamRecvQueue::cancel_read_waiter(ReadAwaiter *awaiter) noexcept {
-    if (read_waiter_ == awaiter) {
-        read_waiter_ = nullptr;
-    }
 }
 
 } // namespace fiber::quic

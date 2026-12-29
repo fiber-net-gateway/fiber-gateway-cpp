@@ -28,7 +28,7 @@ class RunTidyTest(unittest.TestCase):
         for command in (
             "bash", "git", "nproc", "grep", "head", "tail", "cut", "sed", "awk",
             "basename", "dirname", "realpath", "find", "xargs", "tee",
-            "sort", "uniq", "tr",
+            "sort", "uniq", "tr", "mktemp", "rm",
         ):
             executable = shutil.which(command)
             self.assertIsNotNone(executable, command)
@@ -291,6 +291,52 @@ class RunTidyTest(unittest.TestCase):
         self.assertEqual([call[0] for call in self.runner_calls], [str(runner)])
         call = self.runner_calls[0]
         self.assertEqual(call[call.index("-clang-tidy-binary") + 1], str(self.stub))
+
+    def make_ninja_deps_stub(self, deps_output):
+        ninja = self.bin / "ninja"
+        ninja.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if '-t' in sys.argv and 'deps' in sys.argv:\n"
+            f"    sys.stdout.write({deps_output!r})\n"
+            "else:\n"
+            "    sys.exit(1)\n"
+        )
+        ninja.chmod(0o755)
+        self.write("build/.ninja_deps", "stub\n")
+
+    def test_ninja_deps_header_closure_scopes_to_consumers(self):
+        deps_output = (
+            "app: #deps 2, deps mtime 1 (VALID)\n"
+            "    CMakeFiles/app.dir/src/direct.cpp.o\n"
+            "    libfoo.a\n"
+            "\n"
+            "CMakeFiles/app.dir/src/direct.cpp.o: #deps 2, deps mtime 1 (VALID)\n"
+            f"    {self.repo / 'src/direct.cpp'}\n"
+            f"    {self.repo / 'include/Direct.h'}\n"
+            "\n"
+            "CMakeFiles/app.dir/src/indirect.cpp.o: #deps 3, deps mtime 1 (STALE)\n"
+            f"    {self.repo / 'src/indirect.cpp'}\n"
+            f"    {self.repo / 'include/Wrapper.h'}\n"
+            "    ../include/./Leaf.h\n"
+            "\n"
+            "CMakeFiles/app.dir/src/unrelated.cpp.o: #deps 1, deps mtime 1 (VALID)\n"
+            f"    {self.repo / 'src/unrelated.cpp'}\n"
+        )
+        self.make_ninja_deps_stub(deps_output)
+
+        self.write("include/Direct.h", "// changed\n")
+        self.assertEqual(self.run_tidy(), {"src/direct.cpp"})
+        self.assertIn(".ninja_deps records", self.stderr)
+
+        self.write("src/unrelated.cpp", "int changed;\n")
+        self.assertEqual(self.run_tidy(), {"src/direct.cpp", "src/unrelated.cpp"})
+
+        self.assertEqual(self.run_tidy("include/Leaf.h"), {"src/indirect.cpp"})
+
+        # Brand-new header not yet recorded in .ninja_deps falls back safely.
+        self.write("include/New.h", "// new\n")
+        self.assertEqual(self.run_tidy("include/New.h"), self.project_tus)
 
 
 if __name__ == "__main__":

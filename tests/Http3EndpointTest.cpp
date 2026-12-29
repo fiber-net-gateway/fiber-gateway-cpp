@@ -37,6 +37,25 @@
 
 #include "LoopTestSupport.h"
 #include "QuicTestTlsCertificate.h"
+#include "support/AllocFailure.h"
+
+namespace fiber::http {
+
+struct Http3EndpointTestAccess {
+    static common::IoResult<void> on_start(Http3Endpoint &endpoint, Server &server) noexcept {
+        return endpoint.on_start(server);
+    }
+    static EndpointWorker *create_worker(Http3Endpoint &endpoint, event::EventLoop &loop, std::size_t index) noexcept {
+        return endpoint.create_worker(loop, index);
+    }
+    static void on_stop(Http3Endpoint &endpoint) noexcept { endpoint.on_stop(); }
+    static void report_shard_start_error(Http3Endpoint &endpoint, std::size_t index,
+                                         fiber::common::IoErr error) noexcept {
+        endpoint.report_shard_start_error(index, error);
+    }
+};
+
+} // namespace fiber::http
 
 namespace {
 
@@ -1695,20 +1714,17 @@ DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fi
     }
 
     fiber::common::IoErr result = fiber::common::IoErr::None;
+    fiber::quic::QuicStream hold_stream;
     {
-        auto *raw_stream =
-                new fiber::quic::QuicStream(nullptr, [](void *, fiber::quic::QuicStream &s) noexcept { delete &s; });
-        auto lease = fiber::quic::QuicStream::Lease::adopt(raw_stream);
-        auto attached = co_await connection.local_stream_gate().attach(std::move(lease),
+        auto attached = co_await connection.local_stream_gate().attach(hold_stream,
                                                                        fiber::quic::QuicStreamType::Bidirectional, 2s);
         if (!attached) {
             result = attached.error();
             stream_opened->set_value();
         } else {
-            auto hold_stream = (*attached)->lease();
             // Send a truncated HEADERS frame header (type=0x01, length=32) with no FIN.
             constexpr std::uint8_t kPartialHeaders[] = {0x01, 0x20, 0x00};
-            auto written = co_await hold_stream->write(kPartialHeaders, sizeof(kPartialHeaders), false, 2s);
+            auto written = hold_stream.try_write(kPartialHeaders, sizeof(kPartialHeaders), false);
             if (!written) {
                 result = written.error();
             }
@@ -1719,7 +1735,7 @@ DetachedTask run_http3_client_half_open_header(fiber::event::EventLoop *loop, fi
             while (hold.wait_for(0ms) != std::future_status::ready) {
                 co_await fiber::async::sleep(10ms);
             }
-            hold_stream->close();
+            hold_stream.close();
         }
     }
 
@@ -1902,6 +1918,273 @@ TEST(Http3EndpointTest, ExposesConnectionAndTlsInfoForHttp3Requests) {
     EXPECT_EQ(observed[0].alpn, "h3");
     EXPECT_FALSE(observed[0].session_resumed);
     EXPECT_EQ(observed[0].scheme, "https");
+}
+
+TEST(Http3EndpointTest, OnStartAndCreateWorkerDoNotUseThrowingAllocation) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(2);
+    // Large capture forces std::function heap storage, so copying HttpHandler
+    // inside on_start() would invoke throwing operator new.
+    std::array<std::uint64_t, 16> large_capture{};
+    large_capture.fill(0x5a5a5a5a5a5a5a5aULL);
+    fiber::http::HttpHandler big_handler = [large_capture](fiber::http::HttpExchange &exchange) {
+        return write_text(exchange, large_capture[0] == 0 ? 500 : 200, "ok");
+    };
+
+    Server server(group.at(0), fiber::http::HttpHandler{}, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .handler = std::move(big_handler),
+    });
+
+    fiber::common::IoResult<void> started{};
+    std::array<fiber::http::EndpointWorker *, 2> workers{nullptr, nullptr};
+    {
+        fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+        started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+        if (started) {
+            workers[0] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(0), 0);
+            workers[1] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(1), 1);
+        }
+    }
+
+    EXPECT_TRUE(started.has_value());
+    EXPECT_NE(workers[0], nullptr);
+    EXPECT_NE(workers[1], nullptr);
+    EXPECT_EQ(endpoint.shard_count(), 2U);
+    EXPECT_NE(endpoint.local_addr().port(), 0);
+
+    for (auto *worker: workers) {
+        delete worker;
+    }
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
+}
+
+TEST(Http3EndpointTest, OnStartHandlesNothrowAllocationOomCleanly) {
+    if constexpr (!fiber::test::kAllocFailureAvailable) {
+        GTEST_SKIP() << "no operator new replacement in this build";
+    }
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    fiber::event::EventLoopGroup group(2);
+    Server server(
+            group.at(0), [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); }, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+    });
+
+    bool succeeded = false;
+    std::size_t oom_failures = 0;
+    fiber::common::IoErr unexpected_error = fiber::common::IoErr::None;
+    for (std::size_t allow = 0; allow < 64; ++allow) {
+        fiber::common::IoResult<void> started{};
+        {
+            fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+            fiber::test::ScopedNothrowAllocFailure limit_nothrow_alloc(allow);
+            started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+        }
+        if (started.has_value()) {
+            succeeded = true;
+            break;
+        }
+        if (started.error() != fiber::common::IoErr::NoMem) {
+            unexpected_error = started.error();
+            break;
+        }
+        ++oom_failures;
+    }
+
+    EXPECT_EQ(unexpected_error, fiber::common::IoErr::None);
+    EXPECT_GT(oom_failures, 0U);
+    ASSERT_TRUE(succeeded);
+
+    std::array<fiber::http::EndpointWorker *, 2> workers{nullptr, nullptr};
+    {
+        fiber::test::ScopedAllocFailure no_throwing_alloc(0);
+        workers[0] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(0), 0);
+        workers[1] = fiber::http::Http3EndpointTestAccess::create_worker(endpoint, group.at(1), 1);
+    }
+    EXPECT_NE(workers[0], nullptr);
+    EXPECT_NE(workers[1], nullptr);
+    EXPECT_EQ(endpoint.shard_count(), 2U);
+
+    for (auto *worker: workers) {
+        delete worker;
+    }
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
+}
+
+TEST(Http3EndpointTest, ShardStartFailureReportsErrorAndCallbackAndResetsOnRestart) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    struct FailureCapture {
+        std::atomic<int> calls{0};
+        std::size_t first_index = 999;
+        fiber::common::IoErr first_error = fiber::common::IoErr::None;
+        std::size_t second_index = 999;
+        fiber::common::IoErr second_error = fiber::common::IoErr::None;
+    } capture;
+
+    auto on_error = [](void *ctx, std::size_t shard_index, fiber::common::IoErr error) noexcept {
+        auto *state = static_cast<FailureCapture *>(ctx);
+        const int call = state->calls.fetch_add(1, std::memory_order_acq_rel);
+        if (call == 0) {
+            state->first_index = shard_index;
+            state->first_error = error;
+        } else if (call == 1) {
+            state->second_index = shard_index;
+            state->second_error = error;
+        }
+    };
+
+    fiber::event::EventLoopGroup group(2);
+    Server server(
+            group.at(0), [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); }, &group);
+    Http3Endpoint endpoint(Http3Endpoint::Options{
+            .address = {fiber::net::IpAddress::loopback_v4(), 0},
+            .tls = tls_options(tls.credential),
+            .on_shard_start_error = on_error,
+            .on_shard_start_error_ctx = &capture,
+    });
+
+    EXPECT_EQ(endpoint.failed_shard_count(), 0U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::None);
+
+    fiber::http::Http3EndpointTestAccess::report_shard_start_error(endpoint, 1, fiber::common::IoErr::NoMem);
+    fiber::http::Http3EndpointTestAccess::report_shard_start_error(endpoint, 0, fiber::common::IoErr::BadFd);
+
+    EXPECT_EQ(endpoint.failed_shard_count(), 2U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::NoMem);
+    EXPECT_EQ(capture.calls.load(), 2);
+    EXPECT_EQ(capture.first_index, 1U);
+    EXPECT_EQ(capture.first_error, fiber::common::IoErr::NoMem);
+    EXPECT_EQ(capture.second_index, 0U);
+    EXPECT_EQ(capture.second_error, fiber::common::IoErr::BadFd);
+
+    // Starting the endpoint again clears any previously recorded shard start failure.
+    auto started = fiber::http::Http3EndpointTestAccess::on_start(endpoint, server);
+    ASSERT_TRUE(started.has_value());
+    EXPECT_EQ(endpoint.failed_shard_count(), 0U);
+    EXPECT_EQ(endpoint.shard_start_error(), fiber::common::IoErr::None);
+
+    fiber::http::Http3EndpointTestAccess::on_stop(endpoint);
+}
+
+TEST(Http3EndpointTest, AdvertisesClampedPeerUnidirectionalStreamLimit) {
+    TestCredential tls;
+    ASSERT_TRUE(tls.init());
+
+    struct Case {
+        bool override_limit;
+        std::uint64_t configured;
+        std::uint64_t expected;
+    };
+    const std::array<Case, 4> cases{{
+            {.override_limit = false,
+             .configured = 0,
+             .expected = fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams},
+            {.override_limit = true, .configured = 6, .expected = 6},
+            {.override_limit = true,
+             .configured = 128,
+             .expected = fiber::http::kHttp3DefaultMaxPeerUnidirectionalStreams},
+            {.override_limit = true, .configured = 1, .expected = fiber::http::kHttp3MinPeerUnidirectionalStreams},
+    }};
+
+    for (const Case &tc: cases) {
+        fiber::event::EventLoopGroup group(1);
+        fiber::event::EventLoopGroup client_group(1);
+        group.start();
+        client_group.start();
+
+        fiber::http::Http3ServerOptions http3_options{};
+        if (tc.override_limit) {
+            http3_options.transport.initial_max_streams_uni = tc.configured;
+        }
+
+        RunningServer running;
+        running.server = std::make_unique<Server>(group.at(0), fiber::http::HttpHandler{});
+        running.endpoint = running.server->add_endpoint<Http3Endpoint>(Http3Endpoint::Options{
+                .address = {fiber::net::IpAddress::loopback_v4(), 0},
+                .tls = tls_options(tls.credential),
+                .http3 = http3_options,
+                .handler = [](fiber::http::HttpExchange &exchange) { return write_text(exchange, 200, "ok"); },
+        });
+        ASSERT_NE(running.endpoint, nullptr);
+        ASSERT_TRUE(running.server->start().has_value());
+        spawn_serve(running, group.at(0));
+
+        const fiber::net::SocketAddress server_addr = running.endpoint->local_addr();
+        ASSERT_NE(server_addr.port(), 0);
+
+        struct ObservedLimits {
+            bool connected = false;
+            std::uint64_t server_initial_max_streams_uni = 0;
+        };
+        std::promise<ObservedLimits> promise;
+        auto future = promise.get_future();
+        const std::string cert_path = tls.cert.path();
+        fiber::async::spawn(client_group.at(0), [&client_group, server_addr, cert_path, &promise]() -> DetachedTask {
+            ObservedLimits observed{};
+            fiber::quic::QuicUdpEndpoint endpoint(client_group.at(0));
+            fiber::quic::QuicUdpEndpoint::EndpointOptions ep_opts{};
+            ep_opts.bind_addr = {fiber::net::IpAddress::loopback_v4(), 0};
+            if (!endpoint.init(ep_opts)) {
+                promise.set_value(observed);
+                co_return;
+            }
+            auto trust_store = fiber::net::TrustStore::create(fiber::net::TrustStoreOptions::from_file(cert_path));
+            if (!trust_store) {
+                co_await endpoint.shutdown();
+                promise.set_value(observed);
+                co_return;
+            }
+            fiber::http::Http3Client::Options client_options{};
+            client_options.tls.trust_store = trust_store->get();
+            client_options.tls.verify_peer = true;
+            fiber::http::Http3Client client(endpoint, client_options);
+            if (!endpoint.start()) {
+                co_await endpoint.shutdown();
+                promise.set_value(observed);
+                co_return;
+            }
+            fiber::http::Http3ClientConnectOptions connect_options{};
+            connect_options.remote_addr = server_addr;
+            connect_options.server_name = "localhost";
+            connect_options.handshake_timeout = 3s;
+            fiber::http::Http3ClientConnection connection(client, connect_options);
+            auto connected = co_await connection.connect();
+            if (connected) {
+                observed.connected = true;
+                observed.server_initial_max_streams_uni =
+                        connection.quic().peer_transport().params.initial_max_streams_uni;
+            }
+            connection.shutdown(fiber::http::Http3ErrorCode::NoError);
+            co_await endpoint.shutdown();
+            co_await connection.wait_closed();
+            promise.set_value(observed);
+            co_return;
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        const ObservedLimits observed = future.get();
+        EXPECT_TRUE(observed.connected);
+        EXPECT_EQ(observed.server_initial_max_streams_uni, tc.expected);
+
+        running.stop_and_join();
+        group.stop();
+        group.join();
+        client_group.stop();
+        client_group.join();
+    }
 }
 
 } // namespace

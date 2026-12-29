@@ -20,6 +20,7 @@ struct UdpBindOptions {
     bool v6_only = false;
     bool recv_packet_info = false;
     bool recv_ecn = false;
+    bool recv_gro = false;
 };
 
 struct UdpRecvResult {
@@ -46,6 +47,7 @@ public:
     ~UdpSocket();
 
     fiber::common::IoResult<void> bind(const SocketAddress &addr, const UdpBindOptions &options);
+    [[nodiscard]] fiber::common::IoResult<void> set_recv_gro(bool enabled) noexcept;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] int fd() const noexcept;
     [[nodiscard]] const SocketAddress &local_addr() const noexcept;

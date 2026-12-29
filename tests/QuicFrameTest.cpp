@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -74,7 +75,9 @@ TEST_P(QuicOutputFrameDataTest, PoolReleasesPayloadBeforeReusingFrame) {
     fiber::mem::IoBuf retained = frame->data;
     pool.release(frame);
     EXPECT_TRUE(retained.unique());
-    ASSERT_EQ(pool.cached_count(), 1U);
+    EXPECT_EQ(pool.active_count(), 0U);
+    EXPECT_EQ(pool.cached_empty_slabs(), 1U);
+    EXPECT_EQ(pool.cached_count(), QuicOutputFramePool::kFramesPerSlab);
 
     QuicOutputFrame *reused = pool.alloc();
     ASSERT_EQ(reused, frame);
@@ -126,6 +129,7 @@ TEST(QuicOutputFrameTest, SettingPayloadInvalidatesEncodedLength) {
 }
 
 TEST(QuicOutputFrameTest, PoolAndSendingListsShareHookAcrossReuse) {
+    static_assert(sizeof(QuicOutputFrame) == 128);
     QuicOutputFramePool pool;
     QuicOutputFrameList pending, sent;
     QuicOutputFrame *frame = pool.alloc();
@@ -133,56 +137,111 @@ TEST(QuicOutputFrameTest, PoolAndSendingListsShareHookAcrossReuse) {
     for (int i = 0; i < 3; ++i) {
         EXPECT_FALSE(frame->hook.linked());
         EXPECT_EQ(frame->type, QuicFrameType::Padding);
-        EXPECT_EQ(frame->packet_number, 0U);
+        EXPECT_EQ(frame->encoded_len, 0U);
         EXPECT_FALSE(frame->zero_rtt);
         frame->type = QuicFrameType::Ping;
-        frame->packet_number = 123;
+        frame->encoded_len = 123;
         frame->zero_rtt = true;
         pending.push_back(*frame);
 
         // Releasing a frame still queued must not steal its membership.
         pool.release(frame);
-        EXPECT_EQ(pool.cached_count(), 0U);
+        EXPECT_EQ(pool.active_count(), 1U);
         EXPECT_EQ(pending.front(), frame);
         EXPECT_EQ(pending.pop_front(), frame);
         sent.push_back(*frame);
         EXPECT_EQ(sent.pop_back(), frame);
         pool.release(frame);
-        EXPECT_EQ(pool.cached_count(), 1U);
-        // A second release must not insert the cached hook twice.
+        EXPECT_EQ(pool.active_count(), 0U);
+        EXPECT_EQ(pool.cached_empty_slabs(), 1U);
+        // A second release must be a safe no-op.
         pool.release(frame);
-        EXPECT_EQ(pool.cached_count(), 1U);
+        EXPECT_EQ(pool.active_count(), 0U);
+        EXPECT_EQ(pool.cached_empty_slabs(), 1U);
         QuicOutputFrame *reused = pool.alloc();
         ASSERT_EQ(reused, frame);
-        EXPECT_EQ(pool.cached_count(), 0U);
+        EXPECT_EQ(pool.active_count(), 1U);
     }
     pool.release(frame);
     pool.clear();
     EXPECT_EQ(pool.cached_count(), 0U);
+    EXPECT_EQ(pool.total_slab_count(), 0U);
     frame = pool.alloc();
     ASSERT_NE(frame, nullptr);
     EXPECT_FALSE(frame->hook.linked());
     pool.release(frame);
 }
 
-TEST(QuicOutputFrameTest, PoolCapacityAndClearReleasePayloads) {
+TEST(QuicOutputFrameTest, PoolSlabAlignmentCapacityEvictionAndTrimEmpty) {
     QuicOutputFramePool pool;
-    std::array<QuicOutputFrame *, kQuicOutputFramePoolMaxCached + 1> frames{};
+    constexpr std::size_t kTotalSlabs = kQuicOutputFramePoolMaxEmptySlabs + 2;
+    constexpr std::size_t kTotalFrames = QuicOutputFramePool::kFramesPerSlab * kTotalSlabs;
+    std::array<QuicOutputFrame *, kTotalFrames> frames{};
     constexpr std::array<std::uint8_t, 2> bytes{1, 2};
     fiber::mem::IoBuf payload = fiber::mem::IoBuf::allocate(bytes.size());
     ASSERT_TRUE(payload);
     for (QuicOutputFrame *&frame: frames) {
         frame = pool.alloc();
         ASSERT_NE(frame, nullptr);
+        EXPECT_GE(reinterpret_cast<std::uintptr_t>(frame) & (kQuicOutputFrameSlabBytes - 1U),
+                  kQuicOutputFrameSlabHeaderBytes);
         frame->data = payload;
     }
+    EXPECT_EQ(pool.active_count(), kTotalFrames);
+    EXPECT_EQ(pool.total_slab_count(), kTotalSlabs);
     for (QuicOutputFrame *frame: frames) {
         pool.release(frame);
     }
-    EXPECT_EQ(pool.cached_count(), kQuicOutputFramePoolMaxCached);
+    EXPECT_EQ(pool.active_count(), 0U);
+    EXPECT_EQ(pool.cached_empty_slabs(), kQuicOutputFramePoolMaxEmptySlabs);
+    EXPECT_EQ(pool.total_slab_count(), kQuicOutputFramePoolMaxEmptySlabs);
+    EXPECT_EQ(pool.cached_count(), kQuicOutputFramePoolMaxEmptySlabs * QuicOutputFramePool::kFramesPerSlab);
     EXPECT_TRUE(payload.unique());
-    pool.clear();
+    pool.trim_empty();
+    EXPECT_EQ(pool.cached_empty_slabs(), 0U);
+    EXPECT_EQ(pool.total_slab_count(), 0U);
     EXPECT_EQ(pool.cached_count(), 0U);
+}
+
+TEST(QuicSidecarFrameListTest, PushPopFrontBackAndTrivialRelocation) {
+    QuicOutputFramePool pool;
+    QuicOutputFrame *a = pool.alloc();
+    QuicOutputFrame *b = pool.alloc();
+    QuicOutputFrame *c = pool.alloc();
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(c, nullptr);
+
+    QuicSidecarFrameList list;
+    EXPECT_TRUE(list.empty());
+    list.push_back(*a);
+    list.push_back(*b);
+    list.push_back(*c);
+
+    // Simulate ring-buffer reallocation via raw memcpy.
+    QuicSidecarFrameList relocated;
+    std::memcpy(&relocated, &list, sizeof(list));
+    list = QuicSidecarFrameList{};
+
+    std::array<const QuicOutputFrame *, 3> seen{};
+    std::size_t idx = 0;
+    relocated.for_each([&](const QuicOutputFrame &f) noexcept { seen[idx++] = &f; });
+    ASSERT_EQ(idx, 3U);
+    EXPECT_EQ(seen[0], a);
+    EXPECT_EQ(seen[1], b);
+    EXPECT_EQ(seen[2], c);
+
+    EXPECT_EQ(relocated.pop_back(), c);
+    EXPECT_FALSE(c->hook.linked());
+    EXPECT_EQ(relocated.pop_front(), a);
+    EXPECT_FALSE(a->hook.linked());
+    EXPECT_EQ(relocated.pop_front(), b);
+    EXPECT_FALSE(b->hook.linked());
+    EXPECT_TRUE(relocated.empty());
+
+    pool.release(a);
+    pool.release(b);
+    pool.release(c);
 }
 
 TEST(QuicOutputFrameDeathTest, ResetRequiresUnlinkedFrame) {

@@ -4,7 +4,9 @@
 #include <limits>
 
 #include <fiber/quic/QuicProtocol.h>
+#if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
+#endif
 
 namespace fiber::quic {
 
@@ -27,37 +29,55 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 
 [[nodiscard]] QuicTime pto_duration(const QuicConnection &connection, QuicEncryptionLevel level) noexcept {
     return quic_pto(connection.rtt(), connection.peer_transport().params.max_ack_delay,
-                    level == QuicEncryptionLevel::Application, connection.state() == QuicConnectionState::Established);
+                    level == QuicEncryptionLevel::Application, connection.handshake_confirmed());
 }
+
+inline constexpr QuicTime kMaxPtoBackoff{std::chrono::hours{24}};
+inline constexpr QuicTime kAbsoluteMaxPtoBackoff{std::chrono::hours{24 * 365}};
 
 [[nodiscard]] QuicTime pto_backoff(QuicTime base, std::uint32_t count) noexcept {
     if (base <= QuicTime{0}) {
         return QuicTime{0};
     }
 
-    std::int64_t value = base.count();
-    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
-    while (count-- != 0) {
-        if (value > kMax / 2) {
-            return QuicTime{kMax};
-        }
-        value *= 2;
+    const std::int64_t raw = static_cast<std::int64_t>(base.count());
+    // chrono::milliseconds::rep is `long long` under libc++ but `long` under
+    // libstdc++, so the extremum templates cannot deduce a common type with
+    // std::int64_t; the explicit argument lets both convert implicitly.
+    const std::int64_t limit =
+            std::min<std::int64_t>(std::max<std::int64_t>(raw, kMaxPtoBackoff.count()), kAbsoluteMaxPtoBackoff.count());
+    if (raw >= limit || count >= 63U) {
+        return QuicTime{limit};
     }
-    return QuicTime{value};
+    const std::uint64_t u_raw = static_cast<std::uint64_t>(raw);
+    const std::uint64_t u_limit = static_cast<std::uint64_t>(limit);
+    if (u_raw > (u_limit >> count)) {
+        return QuicTime{limit};
+    }
+    return QuicTime{static_cast<std::int64_t>(u_raw << count)};
+}
+
+[[nodiscard]] QuicTime compute_remaining_wait(QuicTime anchor, QuicTime interval, QuicTime now) noexcept {
+    if (interval <= QuicTime{0}) {
+        return QuicTime{0};
+    }
+    if (now >= anchor) {
+        const std::int64_t elapsed = (now - anchor).count();
+        return elapsed >= interval.count() ? QuicTime{0} : QuicTime{interval.count() - elapsed};
+    }
+    const std::int64_t ahead = (anchor - now).count();
+    if (ahead > std::numeric_limits<std::int64_t>::max() - interval.count()) {
+        return max_time();
+    }
+    return QuicTime{ahead + interval.count()};
 }
 
 // RFC 9002 Appendix A.8 (GetPtoTimeAndSpace): the anti-deadlock PTO applies
 // while the endpoint has no ack-eliciting packets in flight. Non-ack-eliciting
 // frames (an ACK we owe nothing for) do not count — they are neither lost nor
 // probed.
-[[nodiscard]] bool space_has_ack_eliciting_in_flight(const QuicPacketNumberSpace &space) noexcept {
-    for (const QuicOutputFrame *frame = space.sent_frames.front(); frame != nullptr;
-         frame = space.sent_frames.next_of(*frame)) {
-        if (frame->packet_ack_eliciting) {
-            return true;
-        }
-    }
-    return false;
+[[nodiscard]] bool space_has_ack_eliciting_in_flight(const QuicPacketNumberSpace *space) noexcept {
+    return space != nullptr && !space->sent_packets.empty();
 }
 
 // RFC 9002 §6.2.2.1: a client that has not had its handshake confirmed and has
@@ -65,8 +85,8 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 // with nothing in flight.
 [[nodiscard]] bool client_handshake_quiescent(const QuicConnection &connection) noexcept {
     return connection.role() == QuicConnectionRole::Client && !connection.handshake_confirmed() &&
-           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Initial)) &&
-           !space_has_ack_eliciting_in_flight(connection.packet_number_space(QuicEncryptionLevel::Handshake));
+           !space_has_ack_eliciting_in_flight(connection.find_packet_number_space(QuicEncryptionLevel::Initial)) &&
+           !space_has_ack_eliciting_in_flight(connection.find_packet_number_space(QuicEncryptionLevel::Handshake));
 }
 
 // The space the anti-deadlock probe goes out in: the Handshake space once its
@@ -74,8 +94,7 @@ inline constexpr QuicEncryptionLevel kLossLevels[] = {QuicEncryptionLevel::Initi
 // server), else the Initial space — the only other one with keys, whose padded
 // datagrams also feed a blocked server's anti-amplification budget.
 [[nodiscard]] QuicEncryptionLevel anti_deadlock_probe_level(const QuicConnection &connection) noexcept {
-    return connection.crypto().handshake_write().ready() ? QuicEncryptionLevel::Handshake
-                                                         : QuicEncryptionLevel::Initial;
+    return connection.handshake_write_ready() ? QuicEncryptionLevel::Handshake : QuicEncryptionLevel::Initial;
 }
 
 // RFC 9002 §6.2.1 doubles the PTO backoff on every expiry, and that is kept
@@ -150,12 +169,12 @@ QuicPath *find_path_by_seqnum(QuicConnection &connection, std::uint64_t seqnum) 
     return nullptr;
 }
 
-void record_ecn_probe_lost(QuicConnection &connection, const QuicOutputFrame &frame) noexcept {
-    if (!frame.packet_ecn_validation_probe || frame.packet_len == 0) {
+void record_ecn_probe_lost(QuicConnection &connection, const QuicSentPacket &packet) noexcept {
+    if (!packet.is_ecn_validation_probe() || packet.packet_len == 0) {
         return;
     }
 
-    QuicPath *path = find_path_by_seqnum(connection, frame.packet_path_seqnum);
+    QuicPath *path = find_path_by_seqnum(connection, packet.path_seqnum);
     if (path == nullptr || path->ecn_state != QuicEcnState::Testing) {
         return;
     }
@@ -174,9 +193,13 @@ void record_ecn_probe_lost(QuicConnection &connection, const QuicOutputFrame &fr
 QuicTime quic_oldest_sent_time(QuicConnection &connection) noexcept {
     QuicTime oldest = QuicTime::max();
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicOutputFrame *frame = connection.packet_number_space(level).sent_frames.front();
-        if (frame != nullptr && frame->send_time < oldest) {
-            oldest = frame->send_time;
+        QuicPacketNumberSpace *space = connection.find_packet_number_space(level);
+        if (space == nullptr) {
+            continue;
+        }
+        const QuicSentPacket *pkt = space->sent_packets.front();
+        if (pkt != nullptr && pkt->send_time < oldest) {
+            oldest = pkt->send_time;
         }
     }
     return oldest == QuicTime::max() ? QuicTime{0} : oldest;
@@ -191,41 +214,44 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
     QuicTime newest_lost{0};
 
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicPacketNumberSpace &space = connection.packet_number_space(level);
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr) {
+            continue;
+        }
+        QuicPacketNumberSpace &space = *space_ptr;
         if (space.largest_acked_packet_number == kUnsetPacketNumber) {
             continue;
         }
 
-        QuicOutputFrame *front = space.sent_frames.front();
-        if (front == nullptr) {
-            continue;
-        }
-        const std::uint64_t packet_threshold =
-                quic_loss_packet_threshold(space.next_packet_number, front->packet_number);
-
-        while ((front = space.sent_frames.front()) != nullptr) {
+        const QuicSentPacket *front = nullptr;
+        while ((front = space.sent_packets.front()) != nullptr) {
             if (front->packet_number > space.largest_acked_packet_number) {
                 break;
             }
 
-            const bool time_lost = front->send_time + threshold <= now;
+            const std::uint64_t packet_threshold =
+                    quic_loss_packet_threshold(space.next_packet_number, front->packet_number);
+            const bool time_lost = now >= front->send_time && (now - front->send_time) >= threshold;
             const bool packet_lost = space.largest_acked_packet_number - front->packet_number >= packet_threshold;
             if (!time_lost && !packet_lost) {
                 break;
             }
 
-            if (front->send_time > connection.rtt().first_rtt) {
-                if (lost_count == 0 || front->send_time < oldest_lost) {
-                    oldest_lost = front->send_time;
+            QuicSentPacket lost_pkt{};
+            (void) space.sent_packets.pop_front(lost_pkt);
+
+            if (lost_pkt.send_time > connection.rtt().first_rtt) {
+                if (lost_count == 0 || lost_pkt.send_time < oldest_lost) {
+                    oldest_lost = lost_pkt.send_time;
                 }
-                if (lost_count == 0 || front->send_time > newest_lost) {
-                    newest_lost = front->send_time;
+                if (lost_count == 0 || lost_pkt.send_time > newest_lost) {
+                    newest_lost = lost_pkt.send_time;
                 }
                 ++lost_count;
             }
 
-            if (front->packet_len != 0) {
-                record_ecn_probe_lost(connection, *front);
+            if (lost_pkt.packet_len != 0) {
+                record_ecn_probe_lost(connection, lost_pkt);
 #if FIBER_ENABLE_QLOG
                 const QuicTime prev_recovery_start = connection.congestion().recovery_start;
                 if (QuicQlogTrace *qlog = connection.qlog()) {
@@ -234,21 +260,21 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
                         pkt_type = QuicPacketType::Initial;
                     } else if (level == QuicEncryptionLevel::Handshake) {
                         pkt_type = QuicPacketType::Handshake;
-                    } else if (front->zero_rtt) {
+                    } else if (lost_pkt.is_zero_rtt()) {
                         pkt_type = QuicPacketType::ZeroRtt;
                     }
-                    (void) qlog->emit_packet_lost(connection.loop().now(), pkt_type, front->packet_number,
+                    (void) qlog->emit_packet_lost(connection.loop().now(), pkt_type, lost_pkt.packet_number,
                                                   time_lost ? QuicQlogLossTrigger::TimeThreshold
                                                             : QuicQlogLossTrigger::ReorderingThreshold);
                 }
 #endif
                 const bool unblocked =
                         quic_congestion_on_loss(connection.congestion(),
-                                                QuicLossSample{.packet_len = front->packet_len,
-                                                               .packet_number = front->packet_number,
-                                                               .send_time = front->send_time,
-                                                               .ignore_loss = front->ignore_loss},
-                                                connection.reset_packet_number(), now, connection.congestion().mtu);
+                                                QuicLossSample{.packet_len = lost_pkt.packet_len,
+                                                               .packet_number = lost_pkt.packet_number,
+                                                               .send_time = lost_pkt.send_time,
+                                                               .ignore_loss = lost_pkt.is_ignore_loss()},
+                                                space.reset_packet_number, now, connection.congestion().mtu);
                 result.unblocked = result.unblocked || unblocked;
 #if FIBER_ENABLE_QLOG
                 if (connection.congestion().recovery_start != prev_recovery_start) {
@@ -260,35 +286,43 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
 #endif
             }
 
-            (void) space.sent_frames.pop_front();
-
-            if ((front->type == QuicFrameType::Ack || front->type == QuicFrameType::AckEcn) &&
-                level == QuicEncryptionLevel::Application) {
+            if (lost_pkt.has_ack() && level == QuicEncryptionLevel::Application &&
+                space.largest_range != kUnsetPacketNumber) {
                 space.send_ack_count = kQuicMaxAckGap;
                 space.send_ack = true;
                 result.force_send = true;
             }
 
-            front->packet_number = 0;
-            front->packet_len = 0;
-            front->send_time = QuicTime{0};
-            front->packet_ack_eliciting = false;
-            if (front->type == QuicFrameType::Stream) {
-                auto failed = connection.on_stream_send_failed(front->u.stream.stream_id,
-                                                               static_cast<std::size_t>(front->u.stream.offset),
-                                                               front->u.stream.length, front->u.stream.fin);
+            if (lost_pkt.has_stream()) {
+                auto failed = connection.on_stream_send_failed(lost_pkt.stream_id,
+                                                               static_cast<std::size_t>(lost_pkt.stream_offset),
+                                                               lost_pkt.stream_length, lost_pkt.stream_fin());
                 if (!failed) {
+                    space.release_sidecar(lost_pkt.sidecar);
                     return std::unexpected(failed.error());
                 }
-                space.release_frame(*front);
                 result.lost_frames = true;
-                continue;
             }
-            if (should_retransmit_lost_frame(connection, *front)) {
-                space.pending_frames.push_back(*front);
-                result.lost_frames = true;
-            } else {
-                space.release_frame(*front);
+
+            while (QuicOutputFrame *frame = lost_pkt.sidecar.pop_front()) {
+                if (frame->type == QuicFrameType::Stream) {
+                    auto failed = connection.on_stream_send_failed(frame->u.stream.stream_id,
+                                                                   static_cast<std::size_t>(frame->u.stream.offset),
+                                                                   frame->u.stream.length, frame->u.stream.fin);
+                    space.release_frame(*frame);
+                    if (!failed) {
+                        space.release_sidecar(lost_pkt.sidecar);
+                        return std::unexpected(failed.error());
+                    }
+                    result.lost_frames = true;
+                    continue;
+                }
+                if (should_retransmit_lost_frame(connection, *frame)) {
+                    space.pending_frames.push_back(*frame);
+                    result.lost_frames = true;
+                } else {
+                    space.release_frame(*frame);
+                }
             }
         }
     }
@@ -320,6 +354,8 @@ common::IoResult<QuicLossRecoveryResult> quic_detect_lost(QuicConnection &connec
 
 QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connection, QuicTime now,
                                                  std::uint32_t pto_count) noexcept {
+    const QuicTime loss_threshold = quic_loss_time_threshold(connection.rtt());
+    const bool handshake_confirmed = connection.handshake_confirmed();
     QuicTime lost_delay = max_time();
     QuicTime pto_delay = max_time();
 #if FIBER_ENABLE_QLOG
@@ -328,6 +364,59 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
 #endif
     bool has_lost = false;
     bool has_pto = false;
+
+    for (QuicEncryptionLevel level: kLossLevels) {
+        const QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr || space_ptr->sent_packets.empty()) {
+            continue;
+        }
+        const QuicPacketNumberSpace &space = *space_ptr;
+
+        if (space.largest_acked_packet_number != kUnsetPacketNumber) {
+            const QuicSentPacket *front = space.sent_packets.front();
+            if (front->packet_number <= space.largest_acked_packet_number) {
+                const std::uint64_t packet_threshold =
+                        quic_loss_packet_threshold(space.next_packet_number, front->packet_number);
+
+                QuicTime wait{0};
+                if (space.largest_acked_packet_number - front->packet_number < packet_threshold) {
+                    wait = compute_remaining_wait(front->send_time, loss_threshold, now);
+                }
+
+                if (!has_lost || wait < lost_delay) {
+                    lost_delay = wait;
+#if FIBER_ENABLE_QLOG
+                    lost_level = level;
+#endif
+                    has_lost = true;
+                }
+            }
+        }
+
+        // RFC 9002 §6.2.1 & Appendix A.8: skip Application Data PTO until the
+        // handshake is confirmed, and skip PTO computation altogether once a
+        // loss timer is already selected.
+        if (!has_lost && (level != QuicEncryptionLevel::Application || handshake_confirmed)) {
+            const QuicSentPacket *back = space.sent_packets.back();
+            const QuicTime wait = compute_remaining_wait(pto_anchor(back->send_time, space.pto_probe_time),
+                                                         pto_interval(connection, level, pto_count), now);
+            if (!has_pto || wait < pto_delay) {
+                pto_delay = wait;
+#if FIBER_ENABLE_QLOG
+                pto_level = level;
+#endif
+                has_pto = true;
+            }
+        }
+    }
+
+    if (has_lost) {
+#if FIBER_ENABLE_QLOG
+        return {.mode = QuicLossTimerMode::Lost, .level = lost_level, .delay = lost_delay};
+#else
+        return {.mode = QuicLossTimerMode::Lost, .delay = lost_delay};
+#endif
+    }
 
     // Anti-deadlock handshake PTO (RFC 9002 §6.2.2.1 and Appendix A.8): a
     // client whose handshake is not confirmed and that has no ack-eliciting
@@ -352,61 +441,13 @@ QuicLossDetectionTimer quic_loss_detection_timer(const QuicConnection &connectio
         }
         if (!has_pto || wait < pto_delay) {
             pto_delay = wait;
-            has_pto = true;
-        }
-    }
-
-    for (QuicEncryptionLevel level: kLossLevels) {
-        const QuicPacketNumberSpace &space = connection.packet_number_space(level);
-        if (space.sent_frames.empty()) {
-            continue;
-        }
-
-        if (space.largest_acked_packet_number != kUnsetPacketNumber) {
-            const QuicOutputFrame *front = space.sent_frames.front();
-            QuicTime wait = front->send_time + quic_loss_time_threshold(connection.rtt()) - now;
-
-            if (front->packet_number <= space.largest_acked_packet_number) {
-                const std::uint64_t packet_threshold =
-                        quic_loss_packet_threshold(space.next_packet_number, front->packet_number);
-
-                if (wait < QuicTime{0} ||
-                    space.largest_acked_packet_number - front->packet_number >= packet_threshold) {
-                    wait = QuicTime{0};
-                }
-
-                if (!has_lost || wait < lost_delay) {
-                    lost_delay = wait;
 #if FIBER_ENABLE_QLOG
-                    lost_level = level;
-#endif
-                    has_lost = true;
-                }
-            }
-        }
-
-        const QuicOutputFrame *back = space.sent_frames.back();
-        QuicTime wait =
-                pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) - now;
-        if (wait < QuicTime{0}) {
-            wait = QuicTime{0};
-        }
-        if (!has_pto || wait < pto_delay) {
-            pto_delay = wait;
-#if FIBER_ENABLE_QLOG
-            pto_level = level;
+            pto_level = probe_level;
 #endif
             has_pto = true;
         }
     }
 
-    if (has_lost) {
-#if FIBER_ENABLE_QLOG
-        return {.mode = QuicLossTimerMode::Lost, .level = lost_level, .delay = lost_delay};
-#else
-        return {.mode = QuicLossTimerMode::Lost, .delay = lost_delay};
-#endif
-    }
     if (has_pto) {
 #if FIBER_ENABLE_QLOG
         return {.mode = QuicLossTimerMode::Pto, .level = pto_level, .delay = pto_delay};
@@ -421,11 +462,20 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
                                                    std::uint32_t pto_count) noexcept {
     bool queued = false;
 
+    const bool handshake_confirmed = connection.handshake_confirmed();
+
     for (QuicEncryptionLevel level: kLossLevels) {
-        QuicPacketNumberSpace &space = connection.packet_number_space(level);
+        if (level == QuicEncryptionLevel::Application && !handshake_confirmed) {
+            continue;
+        }
+        QuicPacketNumberSpace *space_ptr = connection.find_packet_number_space(level);
+        if (space_ptr == nullptr) {
+            continue;
+        }
+        QuicPacketNumberSpace &space = *space_ptr;
 
         QuicTime pto_wait;
-        if (space.sent_frames.empty()) {
+        if (space.sent_packets.empty()) {
             // Anti-deadlock handshake probes, the queueing half of the arm in
             // quic_loss_detection_timer. The timer firing is the only trigger:
             // the arm restarts from the current time, so there is no earlier
@@ -442,16 +492,17 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
             }
             pto_wait = QuicTime{0};
         } else {
-            const QuicOutputFrame *back = space.sent_frames.back();
-            pto_wait = pto_anchor(back->send_time, space.pto_probe_time) + pto_interval(connection, level, pto_count) -
-                       now;
+            const QuicSentPacket *back = space.sent_packets.back();
+            pto_wait = compute_remaining_wait(pto_anchor(back->send_time, space.pto_probe_time),
+                                              pto_interval(connection, level, pto_count), now);
 
             if (back->packet_number <= space.largest_acked_packet_number &&
                 space.largest_acked_packet_number != kUnsetPacketNumber) {
                 continue;
             }
 
-            if (level != QuicEncryptionLevel::Application && pto_wait <= QuicTime{0}) {
+            if (level != QuicEncryptionLevel::Application && pto_wait <= QuicTime{0} &&
+                space.sent_packets.sidecar_packet_count() != 0) {
                 // RFC 9002 §6.2.2: a PTO probe may carry retransmitted data, and a
                 // handshake probe SHOULD. Retransmit the unacknowledged CRYPTO of
                 // the space as the probe — the same pop-and-requeue mechanics loss
@@ -462,30 +513,57 @@ common::IoResult<bool> quic_queue_pto_probe_frames(QuicConnection &connection, Q
                 // receiver's reassembler, and the ACK of the old packet number
                 // simply finds nothing left to erase.
                 bool requeued_crypto = false;
-                QuicOutputFrame *frame = space.sent_frames.front();
-                while (frame != nullptr) {
-                    QuicOutputFrame *next = space.sent_frames.next_of(*frame);
-                    if (frame->type == QuicFrameType::Crypto &&
-                        (space.largest_acked_packet_number == kUnsetPacketNumber ||
-                         frame->packet_number > space.largest_acked_packet_number)) {
-                        space.sent_frames.erase(*frame);
-                        // The erased packet number leaves the tracked
-                        // unacknowledged set — an ACK for it finds nothing
-                        // left to erase — so its in-flight bytes must be
-                        // released here, before the fields are zeroed; the
-                        // retransmission is charged again on commit.
-                        quic_congestion_on_packet_discarded(connection.congestion(), frame->packet_number,
-                                                            frame->packet_len, connection.reset_packet_number());
-                        frame->packet_number = 0;
-                        frame->packet_len = 0;
-                        frame->send_time = QuicTime{0};
-                        frame->packet_ack_eliciting = false;
-                        frame->ignore_congestion = true;
-                        frame->pto_probe = true;
-                        space.pending_frames.push_back(*frame);
-                        requeued_crypto = true;
+                QuicSentPacketRing &ring = space.sent_packets;
+                const std::uint32_t end = ring.tail_index();
+                std::uint32_t pos = ring.head_index();
+                while (static_cast<std::int32_t>(end - pos) > 0) {
+                    const std::uint32_t cur_head = ring.head_index();
+                    if (static_cast<std::int32_t>(pos - cur_head) < 0) {
+                        pos = cur_head;
+                        continue;
                     }
-                    frame = next;
+                    const std::uint32_t cur_tail = ring.tail_index();
+                    if (static_cast<std::int32_t>(cur_tail - pos) <= 0) {
+                        break;
+                    }
+                    const QuicSentPacket &slot = ring.at_abs(pos);
+                    if (!slot.is_live() || slot.sidecar.empty() ||
+                        (space.largest_acked_packet_number != kUnsetPacketNumber &&
+                         slot.packet_number <= space.largest_acked_packet_number)) {
+                        ++pos;
+                        continue;
+                    }
+                    bool has_crypto = false;
+                    slot.sidecar.for_each([&has_crypto](const QuicOutputFrame &f) noexcept {
+                        if (f.type == QuicFrameType::Crypto) {
+                            has_crypto = true;
+                        }
+                    });
+                    if (!has_crypto) {
+                        ++pos;
+                        continue;
+                    }
+
+                    const std::uint64_t pn = slot.packet_number;
+                    const std::uint16_t pkt_len = slot.packet_len;
+                    QuicSidecarFrameList sidecar = ring.retire_at(pos);
+                    // The retired packet number leaves the tracked
+                    // unacknowledged set — an ACK for it finds nothing left to
+                    // erase — so its in-flight bytes must be released here; the
+                    // retransmission is charged again on commit.
+                    quic_congestion_on_packet_discarded(connection.congestion(), pn, pkt_len,
+                                                        space.reset_packet_number);
+                    while (QuicOutputFrame *frame = sidecar.pop_front()) {
+                        if (frame->type == QuicFrameType::Crypto) {
+                            frame->ignore_congestion = true;
+                            frame->pto_probe = true;
+                            space.pending_frames.push_back(*frame);
+                            requeued_crypto = true;
+                        } else {
+                            space.release_frame(*frame);
+                        }
+                    }
+                    ++pos;
                 }
                 if (requeued_crypto) {
                     // The retransmitted CRYPTO is itself ack-eliciting, satisfying

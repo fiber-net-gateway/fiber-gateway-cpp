@@ -256,10 +256,8 @@ run_direction() {
     echo "error: run.py exited $rc with no results JSON for $label — unknown test name? (see $run_log)" >&2
     exit 2
   fi
-  if (( rc != 0 && rc != 1 )); then
-    echo "error: run.py exited $rc for $label (see $run_log)" >&2
-    exit 2
-  fi
+  # run.py exits with the number of failed test cases, so any rc alongside a
+  # results JSON is a completed run; the per-cell verdicts come from the JSON.
 
   grep '^|' "$run_log" > "$OUT_DIR/matrix-$label.md" || true
 

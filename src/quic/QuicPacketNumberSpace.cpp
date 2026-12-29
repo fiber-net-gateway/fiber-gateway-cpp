@@ -27,15 +27,10 @@ void fill_ecn_fields(QuicOutputFrame &frame, const QuicEcnCounters &ecn_counters
 QuicPacketNumberSpace::QuicPacketNumberSpace() noexcept { reset(QuicEncryptionLevel::Initial); }
 
 QuicPacketNumberSpace::~QuicPacketNumberSpace() {
-    auto release_queue = [this](QuicOutputFrameList &queue) noexcept {
-        while (QuicOutputFrame *frame = queue.pop_front()) {
-            release_frame(*frame);
-        }
-    };
-
-    release_queue(pending_frames);
-    release_queue(sending_frames);
-    release_queue(sent_frames);
+    while (QuicOutputFrame *frame = pending_frames.pop_front()) {
+        release_frame(*frame);
+    }
+    clear_sent_packets();
 }
 
 void QuicPacketNumberSpace::set_frame_pool(QuicOutputFramePool &pool) noexcept { frame_pool = &pool; }
@@ -45,6 +40,7 @@ void QuicPacketNumberSpace::reset(QuicEncryptionLevel space_level) noexcept {
     crypto_sent = 0;
     crypto_recv.clear();
     next_packet_number = 0;
+    reset_packet_number = 0;
     largest_acked_packet_number = kUnsetPacketNumber;
     largest_received_packet_number = kUnsetPacketNumber;
     ack_frame.reset();
@@ -56,6 +52,7 @@ void QuicPacketNumberSpace::reset(QuicEncryptionLevel space_level) noexcept {
     ack_delay_start = QuicTime{0};
     ack_range_count = 0;
     ack_ranges = {};
+    clear_pure_sent_acks();
     ecn_counters = {};
     ecn_sent_counters = {};
     peer_ecn_counters = {};
@@ -81,6 +78,23 @@ void QuicPacketNumberSpace::release_frame(QuicOutputFrame &frame) noexcept {
     }
 
     delete &frame;
+}
+
+void QuicPacketNumberSpace::release_sidecar(QuicSidecarFrameList &sidecar) noexcept {
+    while (QuicOutputFrame *frame = sidecar.pop_front()) {
+        frame->path = nullptr;
+        release_frame(*frame);
+    }
+}
+
+void QuicPacketNumberSpace::clear_sent_packets() noexcept {
+    if (sent_packets.sidecar_packet_count() != 0) {
+        QuicSentPacket pkt{};
+        while (sent_packets.pop_front(pkt)) {
+            release_sidecar(pkt.sidecar);
+        }
+    }
+    sent_packets.clear_and_release();
 }
 
 void QuicPacketNumberSpace::record_received_packet_number(std::uint64_t packet_number) noexcept {
@@ -135,10 +149,12 @@ common::IoResult<void> quic_prepare_ack_frame(QuicOutputFrame &frame, std::uint6
 
     frame.reset();
     frame.type = QuicFrameType::Ack;
-    frame.u.ack.largest = largest;
-    frame.u.ack.delay = delay;
-    frame.u.ack.range_count = range_count;
-    frame.u.ack.first_range = first_range;
+    frame.u.ack = QuicOutputAckFrame{
+            .largest = largest,
+            .delay = delay,
+            .range_count = range_count,
+            .first_range = first_range,
+    };
     fill_ecn_fields(frame, ecn_counters);
 
     if (range_buf_len > 0) {
@@ -369,17 +385,16 @@ void QuicPacketNumberSpace::on_packet_received(std::uint64_t pn, QuicTime receiv
 
                 r.gap = pn - gs - 1;
 
-                // Insert a zero-range entry for the newly filled slot.
-                const std::uint32_t insert_pos = i + 1;
+                // Insert a zero-range entry at i for the newly filled slot,
+                // shifting the modified lower range (and older ranges) right.
                 if (ack_range_count < kQuicMaxAckRanges) {
                     ++ack_range_count;
                 }
-                if (ack_range_count > insert_pos) {
-                    std::memmove(&ack_ranges[insert_pos + 1], &ack_ranges[insert_pos],
-                                 sizeof(QuicAckRange) * (ack_range_count - insert_pos - 1));
+                if (ack_range_count > i + 1) {
+                    std::memmove(&ack_ranges[i + 1], &ack_ranges[i], sizeof(QuicAckRange) * (ack_range_count - i - 1));
                 }
-                ack_ranges[insert_pos].gap = new_gap;
-                ack_ranges[insert_pos].range = 0;
+                ack_ranges[i].gap = new_gap;
+                ack_ranges[i].range = 0;
             }
 
             // pn < base: out-of-order, force immediate ACK (mirrors nginx
@@ -486,6 +501,51 @@ void QuicPacketNumberSpace::drop_ack_ranges(std::uint64_t largest_acknowledged) 
             return;
         }
     }
+}
+
+void QuicPacketNumberSpace::record_pure_sent_ack(std::uint64_t sent_packet_number, std::uint64_t ack_largest) noexcept {
+    if (ack_largest == kUnsetPacketNumber) {
+        return;
+    }
+    QuicSentAckRecord &slot = pure_sent_acks[pure_sent_ack_next];
+    if (slot.packet_number == kUnsetPacketNumber) {
+        ++pure_sent_ack_count;
+    }
+    slot = QuicSentAckRecord{
+            .packet_number = sent_packet_number,
+            .ack_largest = ack_largest,
+    };
+    pure_sent_ack_next = static_cast<std::uint8_t>((pure_sent_ack_next + 1U) % kQuicTrackedPureAckPackets);
+}
+
+void QuicPacketNumberSpace::on_pure_sent_ack_range_acked(std::uint64_t min_packet_number,
+                                                         std::uint64_t max_packet_number) noexcept {
+    if (pure_sent_ack_count == 0) {
+        return;
+    }
+    std::uint64_t max_acked_largest = kUnsetPacketNumber;
+    for (QuicSentAckRecord &record: pure_sent_acks) {
+        if (record.packet_number == kUnsetPacketNumber) {
+            continue;
+        }
+        if (record.packet_number >= min_packet_number && record.packet_number <= max_packet_number) {
+            if (max_acked_largest == kUnsetPacketNumber || record.ack_largest > max_acked_largest) {
+                max_acked_largest = record.ack_largest;
+            }
+            record = QuicSentAckRecord{};
+            FIBER_ASSERT(pure_sent_ack_count > 0);
+            --pure_sent_ack_count;
+        }
+    }
+    if (max_acked_largest != kUnsetPacketNumber) {
+        drop_ack_ranges(max_acked_largest);
+    }
+}
+
+void QuicPacketNumberSpace::clear_pure_sent_acks() noexcept {
+    pure_sent_acks = {};
+    pure_sent_ack_next = 0;
+    pure_sent_ack_count = 0;
 }
 
 // ---------------------------------------------------------------------------

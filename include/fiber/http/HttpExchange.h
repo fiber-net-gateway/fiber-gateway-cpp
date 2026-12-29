@@ -188,6 +188,7 @@ public:
 
 private:
     void set_io(HttpExchangeIo *io) noexcept;
+    void release_request_memory() noexcept;
     [[nodiscard]] bool init_connection_info(const HttpConnectionInfo &info, std::uint64_t connection_requests,
                                             std::uint64_t stream_id) noexcept;
     void cache_request_header_field(const HttpHeaders::HeaderField &field) noexcept;
@@ -201,11 +202,9 @@ private:
     friend class ServerHttp2Request;
     friend class ServerHttp3Request;
 
-    fiber::mem::BufPool pool_;
-    fiber::mem::IoBufChain header_bufs_;
-    fiber::mem::IoBufChain trailer_bufs_;
     HttpMethod method_{};
     HttpVersion version_{};
+    fiber::mem::BufPool pool_;
     HttpUri uri_;
     std::string_view method_view_;
     std::string_view version_view_;
@@ -213,7 +212,6 @@ private:
     std::string_view protocol_view_;
     HttpHeaders request_headers_;
     HttpHeaders request_trailers_;
-    bool request_trailers_complete_ = false;
     RequestHeaderRefs request_header_refs_;
     HttpBodySpec request_body_spec_{HttpBodySpec::None()};
     HttpConnectionInfo connection_info_{};
@@ -221,6 +219,7 @@ private:
     std::uint64_t stream_id_ = 0;
     HttpResponseStats response_stats_{};
     common::IoErr response_write_error_ = common::IoErr::None;
+    bool request_trailers_complete_ = false;
     bool response_body_discarded_ = false;
     bool request_close_ = false;
     bool request_keep_alive_ = false;

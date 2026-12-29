@@ -126,21 +126,36 @@ TEST(TlsKeyHygiene, ConnectionConstructorWipesUnusedHandshakeSecrets) {
 
     std::array<std::uint8_t, 32> s32{};
     s32.fill(0x55);
-    std::array<std::uint8_t, 48> s48{};
-    s48.fill(0x77);
-    state.client_app_secret = TlsSecret::from_bytes(s32);
-    state.server_app_secret = TlsSecret::from_bytes(s32);
+    state.read_secret = TlsSecret::from_bytes(s32);
+    state.write_secret = TlsSecret::from_bytes(s32);
     state.resumption_master = TlsSecret::from_bytes(s32);
-    state.tls12_master = TlsSecret::from_bytes(s48);
 
-    TlsConnection conn(TlsConnectionRole::Client, std::move(state));
+    TlsConnection conn(std::move(state));
     // NOLINTBEGIN(bugprone-use-after-move) testing moved-from secret scrubbing
-    EXPECT_TRUE(state.client_app_secret.empty());
-    EXPECT_TRUE(state.server_app_secret.empty());
+    EXPECT_TRUE(state.read_secret.empty());
+    EXPECT_TRUE(state.write_secret.empty());
     EXPECT_TRUE(state.resumption_master.empty());
-    EXPECT_TRUE(state.tls12_master.empty());
     // NOLINTEND(bugprone-use-after-move)
     EXPECT_EQ(TlsProtocolVersion::Tls13, conn.version());
+}
+
+TEST(TlsKeyHygiene, HandshakeOutputDestructorsWipeUnmovedSecrets) {
+    std::array<std::uint8_t, 32> s32{};
+    s32.fill(0x66);
+    {
+        TlsConnectedState state{};
+        state.read_secret = TlsSecret::from_bytes(s32);
+        state.write_secret = TlsSecret::from_bytes(s32);
+        state.resumption_master = TlsSecret::from_bytes(s32);
+        EXPECT_EQ(32U, state.read_secret.len());
+        EXPECT_EQ(32U, state.write_secret.len());
+        EXPECT_EQ(32U, state.resumption_master.len());
+    }
+    {
+        fiber::tls::TlsQuicHandshakeResult result{};
+        result.resumption_master = TlsSecret::from_bytes(s32);
+        EXPECT_EQ(32U, result.resumption_master.len());
+    }
 }
 
 TEST(TlsKeyHygiene, TicketServiceOpenLeavesNoSecretOnExpiredOrRejected) {

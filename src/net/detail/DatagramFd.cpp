@@ -5,7 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
-#if FIBER_HAVE_UDP_SEGMENT
+#if FIBER_HAVE_UDP_SEGMENT || FIBER_HAVE_UDP_GRO
 #include <netinet/udp.h>
 #endif
 #include <sys/socket.h>
@@ -41,14 +41,26 @@ fiber::common::IoResult<std::chrono::milliseconds> remaining_timeout(Deadline de
     return remaining;
 }
 
-constexpr std::size_t kRecvControlCapacity =
-        CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) + CMSG_SPACE(sizeof(int));
+constexpr std::size_t kRecvControlCapacity = CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) +
+                                             CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(std::uint16_t));
 constexpr std::size_t kSendControlCapacity = CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo)) +
                                              CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(std::uint16_t));
 
 template<std::size_t Capacity>
 struct alignas(cmsghdr) ControlBuffer {
-    std::array<unsigned char, Capacity> bytes{};
+    std::array<unsigned char, Capacity> bytes;
+};
+
+struct RecvSlotAux {
+    iovec iov;
+    sockaddr_storage peer;
+    ControlBuffer<kRecvControlCapacity> control;
+};
+
+struct SendSlotAux {
+    iovec single_iov;
+    sockaddr_storage peer;
+    ControlBuffer<kSendControlCapacity> control;
 };
 
 fiber::common::IoErr set_sockopt_flag(int fd, int level, int option, bool enabled) noexcept {
@@ -134,6 +146,17 @@ fiber::common::IoErr configure_packet_options(int fd, int domain, const UdpBindO
         }
     }
 
+    if (options.recv_gro) {
+#if FIBER_HAVE_UDP_GRO
+        fiber::common::IoErr err = set_sockopt_flag(fd, SOL_UDP, UDP_GRO, true);
+        if (err != fiber::common::IoErr::None) {
+            return err;
+        }
+#else
+        return fiber::common::IoErr::NotSupported;
+#endif
+    }
+
     return fiber::common::IoErr::None;
 }
 
@@ -164,6 +187,7 @@ void apply_ipv6_local(sockaddr_storage &storage, std::uint16_t port, const in6_a
 void parse_control_messages(const msghdr &msg, const SocketAddress &bound, UdpPacketRecvResult &result) noexcept {
     fill_default_local_from_bound(bound, result);
     result.ecn = UdpEcn::Unspecified;
+    result.gro_segment_size = 0;
 
     sockaddr_storage local_storage{};
     bool local_ready = false;
@@ -201,6 +225,15 @@ void parse_control_messages(const msghdr &msg, const SocketAddress &bound, UdpPa
             cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
             int tclass = *reinterpret_cast<const int *>(CMSG_DATA(cmsg));
             result.ecn = static_cast<UdpEcn>(tclass & 0x03);
+            continue;
+        }
+#endif
+#if FIBER_HAVE_UDP_GRO
+        if (cmsg->cmsg_level == SOL_UDP && cmsg->cmsg_type == UDP_GRO &&
+            cmsg->cmsg_len >= CMSG_LEN(sizeof(std::uint16_t))) {
+            std::uint16_t gro_size = 0;
+            std::memcpy(&gro_size, CMSG_DATA(cmsg), sizeof(gro_size));
+            result.gro_segment_size = gro_size;
             continue;
         }
 #endif
@@ -419,6 +452,21 @@ fiber::common::IoResult<void> DatagramFd::bind(const SocketAddress &addr, const 
     return {};
 }
 
+fiber::common::IoResult<void> DatagramFd::set_recv_gro(bool enabled) noexcept {
+    if (!valid()) {
+        return std::unexpected(fiber::common::IoErr::BadFd);
+    }
+#if FIBER_HAVE_UDP_GRO
+    const fiber::common::IoErr err = set_sockopt_flag(rwfd_.fd(), SOL_UDP, UDP_GRO, enabled);
+    if (err != fiber::common::IoErr::None) {
+        return std::unexpected(err);
+    }
+    return {};
+#else
+    return enabled ? std::unexpected(fiber::common::IoErr::NotSupported) : fiber::common::IoResult<void>{};
+#endif
+}
+
 bool DatagramFd::valid() const noexcept { return rwfd_.valid(); }
 
 int DatagramFd::fd() const noexcept { return rwfd_.fd(); }
@@ -567,26 +615,38 @@ fiber::common::IoResult<size_t> DatagramFd::try_recv_packets(UdpPacketRecvSlot *
     if (count == 0) {
         return 0;
     }
+    if (count == 1) {
+        if (slots[0].capacity != 0 && slots[0].buf == nullptr) {
+            return std::unexpected(fiber::common::IoErr::Invalid);
+        }
+        fiber::common::IoErr err = recv_packet_once(slots[0].buf, slots[0].capacity, slots[0].result);
+        if (err != fiber::common::IoErr::None) {
+            return std::unexpected(err);
+        }
+        return 1;
+    }
+    return try_recv_packets_batch(slots, count);
+}
 
-    std::array<mmsghdr, kUdpMaxBatchSize> messages{};
-    std::array<iovec, kUdpMaxBatchSize> iovs{};
-    std::array<sockaddr_storage, kUdpMaxBatchSize> peers{};
-    std::array<ControlBuffer<kRecvControlCapacity>, kUdpMaxBatchSize> controls{};
+fiber::common::IoResult<size_t> DatagramFd::try_recv_packets_batch(UdpPacketRecvSlot *slots, size_t count) noexcept {
+    std::array<mmsghdr, kUdpMaxBatchSize> messages;
+    std::array<RecvSlotAux, kUdpMaxBatchSize> aux;
 
     for (size_t i = 0; i < count; ++i) {
         if (slots[i].capacity != 0 && slots[i].buf == nullptr) {
             return std::unexpected(fiber::common::IoErr::Invalid);
         }
-        slots[i].result = UdpPacketRecvResult{};
-        iovs[i].iov_base = slots[i].buf;
-        iovs[i].iov_len = slots[i].capacity;
+        aux[i].iov.iov_base = slots[i].buf;
+        aux[i].iov.iov_len = slots[i].capacity;
+        messages[i].msg_len = 0;
         msghdr &msg = messages[i].msg_hdr;
-        msg.msg_name = &peers[i];
-        msg.msg_namelen = sizeof(peers[i]);
-        msg.msg_iov = &iovs[i];
+        msg.msg_name = &aux[i].peer;
+        msg.msg_namelen = sizeof(aux[i].peer);
+        msg.msg_iov = &aux[i].iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = controls[i].bytes.data();
-        msg.msg_controllen = controls[i].bytes.size();
+        msg.msg_control = aux[i].control.bytes.data();
+        msg.msg_controllen = aux[i].control.bytes.size();
+        msg.msg_flags = 0;
     }
 
     const auto batch =
@@ -616,14 +676,14 @@ fiber::common::IoResult<size_t> DatagramFd::try_recv_packets(UdpPacketRecvSlot *
         return std::unexpected(batch.error());
     }
     for (int i = 0; i < *batch; ++i) {
+        const size_t idx = static_cast<size_t>(i);
         SocketAddress peer;
-        const msghdr &msg = messages[static_cast<size_t>(i)].msg_hdr;
-        if (!SocketAddress::from_sockaddr(reinterpret_cast<const sockaddr *>(&peers[static_cast<size_t>(i)]),
-                                          msg.msg_namelen, peer)) {
+        const msghdr &msg = messages[idx].msg_hdr;
+        if (!SocketAddress::from_sockaddr(reinterpret_cast<const sockaddr *>(&aux[idx].peer), msg.msg_namelen, peer)) {
             return std::unexpected(fiber::common::IoErr::NotSupported);
         }
-        UdpPacketRecvResult &result = slots[static_cast<size_t>(i)].result;
-        result.size = messages[static_cast<size_t>(i)].msg_len;
+        UdpPacketRecvResult &result = slots[idx].result;
+        result.size = messages[idx].msg_len;
         result.peer = peer;
         result.truncated = (msg.msg_flags & MSG_TRUNC) != 0;
         parse_control_messages(msg, local_addr_, result);
@@ -641,11 +701,21 @@ fiber::common::IoResult<size_t> DatagramFd::try_send_packets(const UdpPacketSend
     if (count == 0) {
         return 0;
     }
+    if (count == 1) {
+        size_t sent_bytes = 0;
+        fiber::common::IoErr err = send_packet_once(specs[0], sent_bytes);
+        if (err != fiber::common::IoErr::None) {
+            return std::unexpected(err);
+        }
+        return 1;
+    }
+    return try_send_packets_batch(specs, count);
+}
 
-    std::array<mmsghdr, kUdpMaxBatchSize> messages{};
-    std::array<iovec, kUdpMaxBatchSize> single_iovs{};
-    std::array<sockaddr_storage, kUdpMaxBatchSize> peers{};
-    std::array<ControlBuffer<kSendControlCapacity>, kUdpMaxBatchSize> controls{};
+fiber::common::IoResult<size_t> DatagramFd::try_send_packets_batch(const UdpPacketSendSpec *specs,
+                                                                   size_t count) noexcept {
+    std::array<mmsghdr, kUdpMaxBatchSize> messages;
+    std::array<SendSlotAux, kUdpMaxBatchSize> aux;
 
     for (size_t i = 0; i < count; ++i) {
         const UdpPacketSendSpec &spec = specs[i];
@@ -657,25 +727,27 @@ fiber::common::IoResult<size_t> DatagramFd::try_send_packets(const UdpPacketSend
         }
 
         socklen_t peer_len = 0;
-        if (!spec.peer.to_sockaddr(peers[i], peer_len)) {
+        if (!spec.peer.to_sockaddr(aux[i].peer, peer_len)) {
             return std::unexpected(fiber::common::IoErr::NotSupported);
         }
 
         const iovec *iov = spec.iov;
         int iov_count = spec.iov_count;
         if (iov_count == 0) {
-            single_iovs[i].iov_base = const_cast<void *>(spec.buf);
-            single_iovs[i].iov_len = spec.len;
-            iov = &single_iovs[i];
+            aux[i].single_iov.iov_base = const_cast<void *>(spec.buf);
+            aux[i].single_iov.iov_len = spec.len;
+            iov = &aux[i].single_iov;
             iov_count = 1;
         }
 
+        messages[i].msg_len = 0;
         msghdr &msg = messages[i].msg_hdr;
-        msg.msg_name = &peers[i];
+        msg.msg_name = &aux[i].peer;
         msg.msg_namelen = peer_len;
         msg.msg_iov = const_cast<iovec *>(iov);
         msg.msg_iovlen = static_cast<size_t>(iov_count);
-        build_send_control(spec, controls[i].bytes, msg);
+        msg.msg_flags = 0;
+        build_send_control(spec, aux[i].control.bytes, msg);
     }
 
     return rwfd_.write([&](int socket_fd, RWFd::IoStateUpdate &state) noexcept -> fiber::common::IoResult<int> {
@@ -725,11 +797,11 @@ fiber::common::IoErr DatagramFd::recv_packet_once(void *buf, size_t len, UdpPack
         return fiber::common::IoErr::BadFd;
     }
 
-    sockaddr_storage peer{};
-    iovec iov{};
+    sockaddr_storage peer;
+    iovec iov;
     iov.iov_base = buf;
     iov.iov_len = len;
-    alignas(cmsghdr) std::array<unsigned char, kRecvControlCapacity> control{};
+    alignas(cmsghdr) std::array<unsigned char, kRecvControlCapacity> control;
     msghdr msg{};
     msg.msg_name = &peer;
     msg.msg_namelen = sizeof(peer);
@@ -787,13 +859,13 @@ fiber::common::IoErr DatagramFd::send_packet_once(const UdpPacketSendSpec &spec,
         return fiber::common::IoErr::NotSupported;
     }
 
-    sockaddr_storage peer_storage{};
+    sockaddr_storage peer_storage;
     socklen_t peer_len = 0;
     if (!spec.peer.to_sockaddr(peer_storage, peer_len)) {
         return fiber::common::IoErr::NotSupported;
     }
 
-    std::array<iovec, 1> single_iov{};
+    std::array<iovec, 1> single_iov;
     const iovec *iov = spec.iov;
     int iov_count = spec.iov_count;
     if (iov_count <= 0) {
@@ -804,7 +876,7 @@ fiber::common::IoErr DatagramFd::send_packet_once(const UdpPacketSendSpec &spec,
     }
 
     msghdr msg{};
-    alignas(cmsghdr) std::array<unsigned char, kSendControlCapacity> control{};
+    alignas(cmsghdr) std::array<unsigned char, kSendControlCapacity> control;
     msg.msg_name = &peer_storage;
     msg.msg_namelen = peer_len;
     msg.msg_iov = const_cast<iovec *>(iov);
