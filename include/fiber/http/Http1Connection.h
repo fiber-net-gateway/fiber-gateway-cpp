@@ -56,7 +56,7 @@ private:
 
     // idle_deadline bounds the wait for the first byte of the request; the
     // header timeout applies once bytes have arrived.
-    fiber::async::Task<common::IoResult<ParseCode>> parse_request(HttpExchange &exchange,
+    fiber::async::Task<common::IoResult<ParseCode>> parse_request(HttpExchange &exchange, mem::IoBufChain &header_bufs,
                                                                   std::chrono::steady_clock::time_point idle_deadline);
     std::size_t drain_inbound(mem::IoBuf &buffer) noexcept;
     void finish() noexcept;

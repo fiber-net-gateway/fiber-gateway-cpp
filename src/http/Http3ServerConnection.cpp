@@ -113,14 +113,14 @@ quic::QuicPeerStreamResult Http3ServerConnection::create_peer_stream(void *owner
     if (self.closing()) {
         return quic::QuicPeerStreamResult::reject(static_cast<std::uint64_t>(Http3ErrorCode::RequestRejected));
     }
-    ServerHttp3Request *request = ServerHttp3Request::create(id, self, self.options_, self.handler_);
+    ServerHttp3Request *request = ServerHttp3Request::create(id, self);
     if (request == nullptr) {
         return quic::QuicPeerStreamResult::fail_no_mem();
     }
     self.next_rejected_request_id_ = std::max(self.next_rejected_request_id_, id + 4);
     self.server_request_group_.add();
     self.update_idle_timer();
-    request->start_read_loop(self.quic_.loop(), self);
+    request->start_read_loop();
     return quic::QuicPeerStreamResult::accept(request->stream());
 }
 void Http3ServerConnection::on_quic_state_change(void *owner, quic::QuicConnection &quic) noexcept {

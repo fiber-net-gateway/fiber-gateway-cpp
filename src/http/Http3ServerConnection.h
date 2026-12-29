@@ -21,6 +21,11 @@ public:
                                          const HttpHandler & /*handler*/, const Http3ServerOptions & /*options*/,
                                          void * /*owner*/, const Ops & /*ops*/) noexcept;
     quic::QuicConnection &quic() noexcept { return quic_; }
+    [[nodiscard]] const Http3ServerOptions &options() const noexcept { return options_; }
+    [[nodiscard]] const HttpHandler &handler() const noexcept { return handler_; }
+    [[nodiscard]] bool extended_connect_enabled() const noexcept {
+        return control_.local_settings().enable_connect_protocol;
+    }
     [[nodiscard]] Http3Settings local_settings() const noexcept { return control_.local_settings(); }
     // Peer SETTINGS_MAX_FIELD_SECTION_SIZE; 0 means unlimited or not yet received.
     [[nodiscard]] std::uint64_t peer_max_field_section_size() const noexcept {

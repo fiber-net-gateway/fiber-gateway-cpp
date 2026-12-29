@@ -2963,7 +2963,7 @@ TEST(Http3ServerConnectionTest, ServerRequestReleasesBufferedInputAndPoolMemoryA
                 EXPECT_NE(req, nullptr);
                 if (req != nullptr) {
                     EXPECT_EQ(req->buffered_inbound_bytes(), 0U);
-                    EXPECT_FALSE(req->has_handler());
+                    EXPECT_TRUE(req->read_loop_done());
                     EXPECT_EQ(req->exchange().request_headers().size(), 0U);
                     EXPECT_TRUE(req->exchange().uri().path.empty());
                     EXPECT_FALSE(stream->has_send_aborted_callback());
@@ -4009,5 +4009,7 @@ TEST(Http3ServerConnectionTest, SharedPtrHandlerConnectionDoesNotBumpHandlerRefC
 
 TEST(Http3ServerConnectionTest, CompactConnectionShellLayout) {
     static_assert(sizeof(fiber::http::Http3ServerConnection) - sizeof(fiber::quic::QuicConnection) <= 1304);
+    static_assert(sizeof(fiber::http::HttpExchange) <= 512);
+    static_assert(sizeof(fiber::http::ServerHttp3Request) <= 1024);
     SUCCEED();
 }

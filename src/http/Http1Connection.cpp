@@ -166,7 +166,8 @@ std::size_t Http1Connection::drain_inbound(mem::IoBuf &buffer) noexcept {
 }
 
 fiber::async::Task<fiber::common::IoResult<ParseCode>>
-Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock::time_point idle_deadline) {
+Http1Connection::parse_request(HttpExchange &exchange, mem::IoBufChain &header_bufs,
+                               std::chrono::steady_clock::time_point idle_deadline) {
     Http1HeaderParseBuffer header_buffer(header_parse_buffer_options(options_));
     auto init_result = header_buffer.ensure_init();
     if (!init_result) {
@@ -264,7 +265,7 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
             ParseCode code = hdr_parser.execute(&header_buffer.buf());
             if (code == ParseCode::Again) {
                 if (header_buffer.buf().writable() == 0) {
-                    auto pin_result = header_buffer.pin_viewed_storage(exchange.header_bufs_);
+                    auto pin_result = header_buffer.pin_viewed_storage(header_bufs);
                     if (!pin_result) {
                         co_return std::unexpected(pin_result.error());
                     }
@@ -333,7 +334,7 @@ Http1Connection::parse_request(HttpExchange &exchange, std::chrono::steady_clock
                 continue;
             }
             if (code == ParseCode::HeaderDone) {
-                auto pin_result = header_buffer.pin_viewed_storage(exchange.header_bufs_);
+                auto pin_result = header_buffer.pin_viewed_storage(header_bufs);
                 if (!pin_result) {
                     co_return std::unexpected(pin_result.error());
                 }
@@ -390,8 +391,9 @@ fiber::async::Task<void> Http1Connection::run() {
             }
         }
 
+        mem::IoBufChain header_bufs;
         HttpExchange exchange(transport_->remote_addr());
-        auto parse_result = co_await parse_request(exchange, idle_deadline);
+        auto parse_result = co_await parse_request(exchange, header_bufs, idle_deadline);
         if (!parse_result) {
             break;
         }

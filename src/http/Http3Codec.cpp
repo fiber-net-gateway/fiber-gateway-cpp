@@ -42,22 +42,16 @@ constexpr std::uint64_t kMaxHttp3Integer = (1ULL << 62U) - 1U;
     }
 }
 
-} // namespace
-
-Http3ParseStatus Http3VarintParser::parse(mem::IoBufChain &in) noexcept {
-    if (complete_) {
-        return Http3ParseStatus::Done;
-    }
-
-    if (read_len_ == 0) {
+[[nodiscard]] Http3ParseStatus parse_varint_into(mem::IoBufChain &in, std::uint64_t &value, std::uint8_t &target_len,
+                                                 std::uint8_t &read_len) noexcept {
+    if (read_len == 0) {
         mem::IoBuf *buf = in.first_readable();
         if (buf == nullptr || buf->readable() == 0) {
             return Http3ParseStatus::NeedMore;
         }
-        if (const std::size_t n = decode_varint_contiguous(buf->readable_data(), buf->readable(), value_); n != 0) {
-            target_len_ = static_cast<std::uint8_t>(n);
-            read_len_ = static_cast<std::uint8_t>(n);
-            complete_ = true;
+        if (const std::size_t n = decode_varint_contiguous(buf->readable_data(), buf->readable(), value); n != 0) {
+            target_len = static_cast<std::uint8_t>(n);
+            read_len = static_cast<std::uint8_t>(n);
             in.consume_and_compact(n);
             return Http3ParseStatus::Done;
         }
@@ -72,30 +66,40 @@ Http3ParseStatus Http3VarintParser::parse(mem::IoBufChain &in) noexcept {
         const std::size_t avail = buf->readable();
         std::size_t offset = 0;
 
-        if (read_len_ == 0) {
-            target_len_ = static_cast<std::uint8_t>(1U << (data[0] >> 6U));
-            value_ = data[0] & 0x3fU;
-            read_len_ = 1;
+        if (read_len == 0) {
+            target_len = static_cast<std::uint8_t>(1U << (data[0] >> 6U));
+            value = data[0] & 0x3fU;
+            read_len = 1;
             offset = 1;
-            if (target_len_ == 1) {
-                complete_ = true;
+            if (target_len == 1) {
                 in.consume_and_compact(1);
                 return Http3ParseStatus::Done;
             }
         }
 
-        const std::size_t take =
-                std::min<std::size_t>(avail - offset, static_cast<std::size_t>(target_len_ - read_len_));
+        const std::size_t take = std::min<std::size_t>(avail - offset, static_cast<std::size_t>(target_len - read_len));
         for (std::size_t i = 0; i < take; ++i) {
-            value_ = (value_ << 8U) | data[offset + i];
+            value = (value << 8U) | data[offset + i];
         }
-        read_len_ = static_cast<std::uint8_t>(read_len_ + take);
+        read_len = static_cast<std::uint8_t>(read_len + take);
         in.consume_and_compact(offset + take);
-        if (read_len_ == target_len_) {
-            complete_ = true;
+        if (read_len == target_len) {
             return Http3ParseStatus::Done;
         }
     }
+}
+
+} // namespace
+
+Http3ParseStatus Http3VarintParser::parse(mem::IoBufChain &in) noexcept {
+    if (complete_) {
+        return Http3ParseStatus::Done;
+    }
+    Http3ParseStatus status = parse_varint_into(in, value_, target_len_, read_len_);
+    if (status == Http3ParseStatus::Done) {
+        complete_ = true;
+    }
+    return status;
 }
 
 void Http3VarintParser::reset() noexcept {
@@ -106,7 +110,7 @@ void Http3VarintParser::reset() noexcept {
 }
 
 Http3ParseStatus Http3FrameHeaderParser::parse(mem::IoBufChain &in) noexcept {
-    if (state_ == State::Type && varint_.idle()) {
+    if (state_ == State::Type && read_len_ == 0) {
         mem::IoBuf *buf = in.first_readable();
         if (buf == nullptr || buf->readable() == 0) {
             return Http3ParseStatus::NeedMore;
@@ -132,22 +136,22 @@ Http3ParseStatus Http3FrameHeaderParser::parse(mem::IoBufChain &in) noexcept {
     for (;;) {
         switch (state_) {
             case State::Type: {
-                Http3ParseStatus status = varint_.parse(in);
+                Http3ParseStatus status = parse_varint_into(in, header_.type, target_len_, read_len_);
                 if (status != Http3ParseStatus::Done) {
                     return status;
                 }
-                header_.type = varint_.value();
-                varint_.reset();
+                target_len_ = 0;
+                read_len_ = 0;
                 state_ = State::Length;
                 break;
             }
             case State::Length: {
-                Http3ParseStatus status = varint_.parse(in);
+                Http3ParseStatus status = parse_varint_into(in, header_.length, target_len_, read_len_);
                 if (status != Http3ParseStatus::Done) {
                     return status;
                 }
-                header_.length = varint_.value();
-                varint_.reset();
+                target_len_ = 0;
+                read_len_ = 0;
                 state_ = State::Done;
                 return Http3ParseStatus::Done;
             }
@@ -158,8 +162,9 @@ Http3ParseStatus Http3FrameHeaderParser::parse(mem::IoBufChain &in) noexcept {
 }
 
 void Http3FrameHeaderParser::reset() noexcept {
-    varint_.reset();
     header_ = {};
+    target_len_ = 0;
+    read_len_ = 0;
     state_ = State::Type;
 }
 

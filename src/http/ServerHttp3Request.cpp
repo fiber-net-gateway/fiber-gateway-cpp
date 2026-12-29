@@ -227,18 +227,9 @@ enum class ServerHttp3Request::RequestHeaderResume : std::uint8_t {
     SkipPayload,
 };
 
-ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                       const Http3ServerOptions &http_options, const HttpHandler &handler) noexcept :
-    stream_(this, &ServerHttp3Request::on_stream_detached), exchange_(conn.quic().remote_addr()), handler_(&handler),
-    max_header_field_size_(http_options.max_header_field_size),
-    max_header_list_size_(http_options.max_header_list_size),
-    max_qpack_string_size_(
-            http_options.max_header_field_size == 0
-                    ? std::numeric_limits<std::uint32_t>::max()
-                    : static_cast<std::uint32_t>(std::min<std::size_t>(http_options.max_header_field_size,
-                                                                       std::numeric_limits<std::uint32_t>::max()))),
-    header_timeout_(http_options.header_timeout), body_recv_state_(BodyRecvState::FrameHeader),
-    extended_connect_enabled_(conn.local_settings().enable_connect_protocol) {
+ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn) noexcept :
+    conn_(conn), stream_(this, &ServerHttp3Request::on_stream_detached), exchange_(conn.quic().remote_addr()),
+    body_recv_state_(BodyRecvState::FrameHeader) {
     // HTTP/3 request bodies are stream-delimited when Content-Length is absent.
     exchange_.request_body_spec_ = HttpBodySpec::Stream();
 
@@ -261,10 +252,15 @@ ServerHttp3Request::ServerHttp3Request(std::uint64_t stream_id, Http3ServerConne
     (void) exchange_.init_connection_info(conn_info, conn.next_request_number(), stream_id);
 }
 
-ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn,
-                                               const Http3ServerOptions &http_options,
-                                               const HttpHandler &handler) noexcept {
-    return new (std::nothrow) ServerHttp3Request(stream_id, conn, http_options, handler);
+std::uint32_t ServerHttp3Request::max_qpack_string_size() const noexcept {
+    const std::size_t max_field = conn_.options().max_header_field_size;
+    return max_field == 0 ? std::numeric_limits<std::uint32_t>::max()
+                          : static_cast<std::uint32_t>(
+                                    std::min<std::size_t>(max_field, std::numeric_limits<std::uint32_t>::max()));
+}
+
+ServerHttp3Request *ServerHttp3Request::create(std::uint64_t stream_id, Http3ServerConnection &conn) noexcept {
+    return new (std::nothrow) ServerHttp3Request(stream_id, conn);
 }
 
 ServerHttp3Request *ServerHttp3Request::from_stream(quic::QuicStream &stream) noexcept {
@@ -289,13 +285,12 @@ const ServerHttp3Request *ServerHttp3Request::from_stream(const quic::QuicStream
     return request;
 }
 
-void ServerHttp3Request::start_read_loop(event::EventLoop &loop, Http3ServerConnection &conn) noexcept {
+void ServerHttp3Request::start_read_loop() noexcept {
     if (read_loop_started_) {
         return;
     }
     read_loop_started_ = true;
-    conn_ = &conn;
-    async::spawn(loop, [this]() { return run_read_loop(); });
+    async::spawn(conn_.quic().loop(), [this]() { return run_read_loop(); });
 }
 
 ServerHttp3Request::~ServerHttp3Request() {
@@ -304,8 +299,8 @@ ServerHttp3Request::~ServerHttp3Request() {
     // response has been handed to the stream, while the stream is retired only
     // after QUIC has actually delivered it. A draining connection that closed
     // at the earlier point would discard the response it just produced.
-    if (conn_ != nullptr) {
-        conn_->end_server_request();
+    if (read_loop_started_) {
+        conn_.end_server_request();
     }
 }
 
@@ -453,7 +448,7 @@ ServerHttp3Request::HeaderBlockParser::regular_header_handler_map() noexcept {
 }
 
 bool ServerHttp3Request::HeaderBlockParser::init() noexcept {
-    if (!qpack_decoder_.init(request_.max_qpack_string_size_)) {
+    if (!qpack_decoder_.init(request_.max_qpack_string_size())) {
         return false;
     }
     pending_name_ = {};
@@ -515,8 +510,8 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::qpack_decode_failed(common:
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::account_field(std::string_view name,
                                                                    std::string_view value) noexcept {
-    const std::size_t max_field = request_.max_header_field_size_;
-    const std::size_t max_list = request_.max_header_list_size_;
+    const std::size_t max_field = request_.conn_.options().max_header_field_size;
+    const std::size_t max_list = request_.conn_.options().max_header_list_size;
     if (value.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
         name.size() > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value.size()) {
         return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
@@ -726,7 +721,8 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_name_huffman(co
     if (!ok) {
         return common::IoErr::Invalid;
     }
-    if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
+    const std::size_t max_field = request_.conn_.options().max_header_field_size;
+    if (max_field != 0 && decoded_len > max_field) {
         return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
     return detail::materialize_name_huffman(request_.exchange_.pool_, data, len, decoded_len, out, name_hash);
@@ -746,7 +742,8 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::materialize_value_huffman(c
     if (!ok) {
         return common::IoErr::Invalid;
     }
-    if (request_.max_header_field_size_ != 0 && decoded_len > request_.max_header_field_size_) {
+    const std::size_t max_field = request_.conn_.options().max_header_field_size;
+    if (max_field != 0 && decoded_len > max_field) {
         return fail(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
     }
     return detail::materialize_value_huffman(request_.exchange_.pool_, data, len, decoded_len, out);
@@ -913,7 +910,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_authority(std::strin
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_protocol(std::string_view value) noexcept {
-    if (!request_.extended_connect_enabled_) {
+    if (!request_.conn_.extended_connect_enabled()) {
         return fail(Http3ErrorCode::MessageError);
     }
     request_.exchange_.protocol_view_ = value;
@@ -959,7 +956,6 @@ void ServerHttp3Request::release_after_read_loop() noexcept {
     FIBER_ASSERT(!stream_.has_send_aborted_callback());
     stream_.reset_send_aborted_callback();
     inbound_buf_.clear();
-    handler_ = nullptr;
     exchange_.release_request_memory();
 }
 
@@ -979,8 +975,8 @@ async::DetachedTask ServerHttp3Request::run_read_loop() noexcept {
     }
     if (header_err != common::IoErr::None) {
         stream_.close(error_value(request_parse_error_));
-        if (conn_ != nullptr && is_http3_connection_error(request_parse_error_)) {
-            conn_->close(request_parse_error_);
+        if (is_http3_connection_error(request_parse_error_)) {
+            conn_.close(request_parse_error_);
         }
         finish_read_loop();
         co_return;
@@ -989,14 +985,15 @@ async::DetachedTask ServerHttp3Request::run_read_loop() noexcept {
         exchange_.request_body_spec_ = HttpBodySpec::None();
     }
 
-    if (handler_ == nullptr) {
+    const HttpHandler &handler = conn_.handler();
+    if (!handler) {
         stream_.close(error_value(Http3ErrorCode::InternalError));
         finish_read_loop();
         co_return;
     }
 
-    if (conn_ != nullptr && !exchange_.is_tls()) {
-        if (auto tls = conn_->quic().tls().tls_info(); tls.has_value()) {
+    if (!exchange_.is_tls()) {
+        if (auto tls = conn_.quic().tls().tls_info(); tls.has_value()) {
             HttpConnectionInfo conn_info = exchange_.connection_info();
             conn_info.has_tls = true;
             conn_info.tls = HttpTlsInfo{
@@ -1013,8 +1010,7 @@ async::DetachedTask ServerHttp3Request::run_read_loop() noexcept {
 
     exchange_.set_io(this);
     handler_started_ = true;
-    co_await (*handler_)(exchange_);
-    handler_done_ = true;
+    co_await handler(exchange_);
     if (response_finished_ && !stream_.recv_closed() && !stream_.stop_sending()) {
         // RFC 9114 section 4.1: preserve the complete response while stopping the remaining request body.
         (void) stream_.stop_read(error_value(Http3ErrorCode::NoError));
@@ -1038,19 +1034,18 @@ common::IoErr ServerHttp3Request::clear_response_channel_closed_callback(Respons
     return stream_.clear_send_aborted_callback(callback, ctx);
 }
 
-Http3ParseStatus ServerHttp3Request::parse_frame_header_once() noexcept {
+Http3ParseStatus ServerHttp3Request::parse_frame_header_once(Http3FrameHeader &header) noexcept {
     const std::size_t before = inbound_buf_.readable_bytes();
     Http3ParseStatus status = frame_parser_.parse(inbound_buf_);
     if (before != inbound_buf_.readable_bytes()) {
         frame_header_in_progress_ = true;
     }
     if (status == Http3ParseStatus::Done) {
-        current_frame_ = frame_parser_.header();
+        header = frame_parser_.header();
         frame_parser_.reset();
         frame_header_in_progress_ = false;
 #if FIBER_ENABLE_QLOG
-        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, false, current_frame_.type,
-                           current_frame_.length);
+        emit_h3_qlog_frame(&conn_.quic(), stream_, false, header.type, header.length);
 #endif
     }
     return status;
@@ -1066,8 +1061,8 @@ common::IoResult<mem::IoBufChain> ServerHttp3Request::fail_read_body(Http3ErrorC
                                                                      common::IoErr reason) noexcept {
     const common::IoErr err = fail_request(error, reason);
     stream_.close(error_value(error));
-    if (conn_ != nullptr && is_http3_connection_error(error)) {
-        conn_->close(error);
+    if (is_http3_connection_error(error)) {
+        conn_.close(error);
     }
     return std::unexpected(err);
 }
@@ -1225,7 +1220,8 @@ common::IoResult<void> ServerHttp3Request::take_body_payload(mem::IoBufChain &ou
 common::IoErr ServerHttp3Request::try_parse_request_header_sync(RequestHeaderResume &resume,
                                                                 std::uint64_t &resume_remaining) noexcept {
     while (!request_head_received_) {
-        Http3ParseStatus status = parse_frame_header_once();
+        Http3FrameHeader header{};
+        Http3ParseStatus status = parse_frame_header_once(header);
         if (status == Http3ParseStatus::NeedMore) {
             if (inbound_buf_.complete()) {
                 return fail_request(Http3ErrorCode::RequestIncomplete);
@@ -1245,7 +1241,6 @@ common::IoErr ServerHttp3Request::try_parse_request_header_sync(RequestHeaderRes
             return fail_request(frame_parser_.error().h3_error, frame_parser_.error().io_error);
         }
 
-        const Http3FrameHeader header = current_frame_;
         if (header.type == static_cast<std::uint64_t>(Http3FrameType::Headers)) {
             if (inbound_buf_.readable_bytes() < header.length && !inbound_buf_.complete() &&
                 inbound_buf_.readable_bytes() < kHttp3RequestReadChunkSize) {
@@ -1286,7 +1281,7 @@ common::IoErr ServerHttp3Request::try_parse_request_header_sync(RequestHeaderRes
 
 async::Task<common::IoResult<void>>
 ServerHttp3Request::parse_request_header_slow(RequestHeaderResume resume, std::uint64_t resume_remaining) noexcept {
-    const TimePoint deadline = header_deadline(header_timeout_);
+    const TimePoint deadline = header_deadline(conn_.options().header_timeout);
     if (resume == RequestHeaderResume::HeaderBlock) {
         auto parsed = co_await parse_header_block_slow(HeaderBlockTarget::Request, resume_remaining, deadline);
         if (!parsed) {
@@ -1306,7 +1301,8 @@ ServerHttp3Request::parse_request_header_slow(RequestHeaderResume resume, std::u
     }
 
     while (!request_head_received_) {
-        Http3ParseStatus status = parse_frame_header_once();
+        Http3FrameHeader header{};
+        Http3ParseStatus status = parse_frame_header_once(header);
         if (status == Http3ParseStatus::NeedMore) {
             if (inbound_buf_.complete()) {
                 const common::IoErr err = fail_request(Http3ErrorCode::RequestIncomplete);
@@ -1332,7 +1328,6 @@ ServerHttp3Request::parse_request_header_slow(RequestHeaderResume resume, std::u
             co_return std::unexpected(err);
         }
 
-        const Http3FrameHeader header = current_frame_;
         if (header.type == static_cast<std::uint64_t>(Http3FrameType::Headers)) {
             common::IoResult<void> parsed;
             if (inbound_buf_.readable_bytes() >= header.length) {
@@ -1435,7 +1430,8 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
     for (;;) {
         switch (body_recv_state_) {
             case BodyRecvState::FrameHeader: {
-                Http3ParseStatus status = parse_frame_header_once();
+                Http3FrameHeader header{};
+                Http3ParseStatus status = parse_frame_header_once(header);
                 if (status == Http3ParseStatus::NeedMore) {
                     if (inbound_buf_.complete()) {
                         if (frame_header_in_progress_) {
@@ -1467,7 +1463,7 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     co_return fail_read_body(frame_parser_.error().h3_error, frame_parser_.error().io_error);
                 }
 
-                common::IoErr err = begin_body_frame(current_frame_);
+                common::IoErr err = begin_body_frame(header);
                 if (err != common::IoErr::None) {
                     co_return fail_read_body(request_parse_error_, err);
                 }
@@ -1575,7 +1571,8 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     co_return out;
                 }
 
-                Http3ParseStatus status = parse_frame_header_once();
+                Http3FrameHeader header{};
+                Http3ParseStatus status = parse_frame_header_once(header);
                 if (status == Http3ParseStatus::NeedMore) {
                     if (inbound_buf_.complete()) {
                         if (frame_header_in_progress_) {
@@ -1606,7 +1603,6 @@ ServerHttp3Request::read_body(HttpExchange &exchange, std::size_t max_bytes,
                     co_return fail_read_body(frame_parser_.error().h3_error, frame_parser_.error().io_error);
                 }
 
-                const Http3FrameHeader header = current_frame_;
                 if (header.type == static_cast<std::uint64_t>(Http3FrameType::Data) ||
                     header.type == static_cast<std::uint64_t>(Http3FrameType::Headers)) {
                     co_return fail_read_body(Http3ErrorCode::MessageError);
@@ -1732,15 +1728,14 @@ common::IoResult<void> ServerHttp3Request::prepare_response_header(HttpExchange 
             if (response_body_spec_.is_raw()) {
                 return std::unexpected(common::IoErr::Invalid);
             }
-            if (response_body_spec_.is_content_length() && response_body_sent_ != response_content_length_) {
+            if (response_body_spec_.is_content_length() &&
+                response_body_sent_ != response_body_spec_.content_length()) {
                 return std::unexpected(common::IoErr::Invalid);
             }
             break;
     }
 
-    // handler_started_ implies start_read_loop() attached the connection.
-    FIBER_ASSERT(conn_ != nullptr);
-    const std::uint64_t peer_field_limit = conn_->peer_max_field_section_size();
+    const std::uint64_t peer_field_limit = conn_.peer_max_field_section_size();
     std::uint64_t field_section_size = 0;
     if (header.kind != OutgoingHeaderKind::Trailer &&
         !h3_rules::account_outgoing_field(field_section_size, ":status", "000", peer_field_limit)) {
@@ -1763,7 +1758,7 @@ common::IoResult<void> ServerHttp3Request::prepare_response_header(HttpExchange 
         }
     }
 
-    Http3QpackEncoderIoBufWriter writer(Http3QpackEncoder::Options{.max_string_size = max_qpack_string_size_}, 512,
+    Http3QpackEncoderIoBufWriter writer(Http3QpackEncoder::Options{.max_string_size = max_qpack_string_size()}, 512,
                                         kHttp3FrameHeaderReserve);
 
     if (header.kind != OutgoingHeaderKind::Trailer) {
@@ -1798,8 +1793,7 @@ common::IoResult<void> ServerHttp3Request::prepare_response_header(HttpExchange 
         return std::unexpected(finished_frame.error());
     }
 #if FIBER_ENABLE_QLOG
-    emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                       static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
+    emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
 #endif
     return {};
 }
@@ -1831,7 +1825,6 @@ async::Task<common::IoResult<void>> ServerHttp3Request::send_header(HttpExchange
     if (header.kind == OutgoingHeaderKind::Final) {
         response_headers_sent_ = true;
         response_body_spec_ = final_body_spec;
-        response_content_length_ = final_body_spec.is_content_length() ? final_body_spec.content_length() : 0;
         response_body_sent_ = 0;
     }
     if (header.end_stream) {
@@ -1858,10 +1851,11 @@ common::IoResult<void> ServerHttp3Request::validate_write_body(HttpExchange &exc
         return {};
     }
     if (response_body_spec_.is_content_length()) {
-        if (response_body_sent_ > response_content_length_) {
+        const std::size_t expected = response_body_spec_.content_length();
+        if (response_body_sent_ > expected) {
             return std::unexpected(common::IoErr::Invalid);
         }
-        const std::size_t remaining = response_content_length_ - response_body_sent_;
+        const std::size_t remaining = expected - response_body_sent_;
         if (body_len > remaining || (end_stream && body_len != remaining)) {
             return std::unexpected(common::IoErr::Invalid);
         }
@@ -1922,8 +1916,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write_all(HttpExc
     }
 #if FIBER_ENABLE_QLOG
     if (body_len > 0) {
-        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                           static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
+        emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
     }
 #endif
 
@@ -2008,8 +2001,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write_all(HttpExc
     }
     if (*inline_written) {
 #if FIBER_ENABLE_QLOG
-        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                           static_cast<std::uint64_t>(Http3FrameType::Data), len);
+        emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), len);
 #endif
         response_body_sent_ += len;
         if (end) {
@@ -2030,8 +2022,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write_all(HttpExc
         chunk.mark_complete();
     }
 #if FIBER_ENABLE_QLOG
-    emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                       static_cast<std::uint64_t>(Http3FrameType::Data), len);
+    emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), len);
 #endif
 
     for (;;) {
@@ -2098,8 +2089,8 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write(HttpExchang
                     FIBER_ASSERT(*written > frame_header_len);
                     const std::size_t accepted = *written - frame_header_len;
 #if FIBER_ENABLE_QLOG
-                    emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                                       static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
+                    emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data),
+                                       body_len);
 #endif
                     response_body_sent_ += accepted;
                     if (accepted < body_len) {
@@ -2125,8 +2116,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write(HttpExchang
             co_return std::unexpected(header_len.error());
         }
 #if FIBER_ENABLE_QLOG
-        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                           static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
+        emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
 #endif
         std::size_t header_offset = 0;
         for (;;) {
@@ -2212,8 +2202,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write(HttpExchang
         }
         if (*inline_written) {
 #if FIBER_ENABLE_QLOG
-            emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                               static_cast<std::uint64_t>(Http3FrameType::Data), len);
+            emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), len);
 #endif
             response_body_sent_ += len;
             if (end) {
@@ -2240,8 +2229,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write(HttpExchang
             if (written) {
                 FIBER_ASSERT(*written == frame_header_len + write_body_len);
 #if FIBER_ENABLE_QLOG
-                emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                                   static_cast<std::uint64_t>(Http3FrameType::Data), len);
+                emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), len);
 #endif
                 response_body_sent_ += write_body_len;
                 if (write_body_len < len) {
@@ -2264,8 +2252,7 @@ async::Task<common::IoResult<std::size_t>> ServerHttp3Request::write(HttpExchang
             co_return std::unexpected(header_len.error());
         }
 #if FIBER_ENABLE_QLOG
-        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                           static_cast<std::uint64_t>(Http3FrameType::Data), len);
+        emit_h3_qlog_frame(&conn_.quic(), stream_, true, static_cast<std::uint64_t>(Http3FrameType::Data), len);
 #endif
         std::size_t header_offset = 0;
         for (;;) {

@@ -49,8 +49,9 @@ private:
         Done,
     };
 
-    Http3VarintParser varint_{};
     Http3FrameHeader header_{};
+    std::uint8_t target_len_ = 0;
+    std::uint8_t read_len_ = 0;
     State state_ = State::Type;
 };
 

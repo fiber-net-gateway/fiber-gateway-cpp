@@ -39,7 +39,7 @@ void append_varint(std::vector<std::uint8_t> &out, std::uint64_t value) {
 
 TEST(Http3CodecTest, VarintParserSupportsSplitInput) {
     static_assert(sizeof(fiber::http::Http3VarintParser) <= 16);
-    static_assert(sizeof(fiber::http::Http3FrameHeaderParser) <= 40);
+    static_assert(sizeof(fiber::http::Http3FrameHeaderParser) <= 24);
     static_assert(sizeof(fiber::http::Http3PayloadSkipParser) <= 16);
     static_assert(sizeof(fiber::http::Http3FrameVarintParser) <= 24);
     static_assert(sizeof(fiber::http::Http3SettingsParser) <= 64);
@@ -58,6 +58,38 @@ TEST(Http3CodecTest, VarintParserSupportsSplitInput) {
         append_bytes(chain, bytes, 1, bytes.size() - 1);
         EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Done);
         EXPECT_EQ(parser.value(), 15293U);
+        EXPECT_EQ(chain.readable_bytes(), 0U);
+    });
+}
+
+TEST(Http3CodecTest, FrameHeaderParserSupportsSplitTypeAndLengthAcrossBufs) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
+        constexpr std::uint64_t kGreaseType = (0x1fULL * 3U) + 0x21ULL;
+        std::vector<std::uint8_t> bytes;
+        append_varint(bytes, kGreaseType);
+        append_varint(bytes, 1073741824ULL);
+
+        fiber::mem::IoBufChain chain;
+        fiber::http::Http3FrameHeaderParser parser;
+        for (std::size_t i = 0; i + 1 < bytes.size(); ++i) {
+            append_bytes(chain, bytes, i, 1);
+            EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::NeedMore);
+        }
+        append_bytes(chain, bytes, bytes.size() - 1, 1);
+        EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Done);
+        EXPECT_EQ(parser.header().type, kGreaseType);
+        EXPECT_EQ(parser.header().length, 1073741824ULL);
+        EXPECT_EQ(chain.readable_bytes(), 0U);
+
+        // Reuse after reset() via contiguous fast path.
+        parser.reset();
+        bytes.clear();
+        append_varint(bytes, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Data));
+        append_varint(bytes, 42);
+        append_bytes(chain, bytes, 0, bytes.size());
+        EXPECT_EQ(parser.parse(chain), fiber::http::Http3ParseStatus::Done);
+        EXPECT_EQ(parser.header().type, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Data));
+        EXPECT_EQ(parser.header().length, 42U);
         EXPECT_EQ(chain.readable_bytes(), 0U);
     });
 }

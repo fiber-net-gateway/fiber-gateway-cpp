@@ -126,8 +126,6 @@ void HttpExchange::release_request_memory() noexcept {
     protocol_view_ = {};
     connection_info_.tls.sni = {};
     connection_info_.tls.alpn = {};
-    header_bufs_.clear();
-    trailer_bufs_.clear();
     pool_.reset();
 }
 

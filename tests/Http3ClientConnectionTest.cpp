@@ -705,6 +705,7 @@ TEST(Http3ClientConnectionTest, ReadBodyDeadlineCapsSlowTrickledInput) {
 
 TEST(Http3ClientConnectionTest, LocalSettingsUseConfiguredFieldSectionLimit) {
     static_assert(sizeof(fiber::http::Http3ClientConnection) - sizeof(fiber::quic::QuicConnection) <= 1288);
+    static_assert(sizeof(fiber::http::ClientHttp3Request) <= 576);
     fiber::event::EventLoopGroup group(1);
     group.start();
     fiber::test::QuicTestEndpoint endpoint(group.at(0));
@@ -1577,7 +1578,6 @@ TEST(Http3ClientConnectionTest, DroppingAndOverwritingUnfinishedExchangeAbortsDe
             EXPECT_TRUE(dropped_req->stream().stop_sending());
             EXPECT_TRUE(dropped_req->stream().send_aborted());
             EXPECT_TRUE(dropped_req->inbound_buffer_empty());
-            EXPECT_EQ(dropped_req->qpack_scratch_capacity(), 0U);
         }
 
         // Also verify move-assignment over an unfinished exchange detaches the replaced request.
@@ -1657,7 +1657,6 @@ TEST(Http3ClientConnectionTest, ClientRequestReleasesQpackScratchAndInboundBuffe
             if (head && *head != nullptr) {
                 EXPECT_EQ((*head)->headers.get("x-custom-large"), large_header_value);
             }
-            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
 
             auto first_chunk = co_await exchange.read_body(16, 1s);
             EXPECT_TRUE(first_chunk);
@@ -1665,10 +1664,9 @@ TEST(Http3ClientConnectionTest, ClientRequestReleasesQpackScratchAndInboundBuffe
 
             EXPECT_TRUE(exchange.abort());
             EXPECT_TRUE(client_req->inbound_buffer_empty());
-            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
         }
 
-        // 2. After normal completion, inbound_buf_ and QPACK scratch are both empty/released.
+        // 2. After normal completion, inbound_buf_ is empty.
         {
             auto exchange = h3.open_exchange(pool);
             fiber::http::Http3RequestHead req{
@@ -1692,13 +1690,43 @@ TEST(Http3ClientConnectionTest, ClientRequestReleasesQpackScratchAndInboundBuffe
 
             auto head = co_await exchange.read_header(1s);
             EXPECT_TRUE(head && *head != nullptr);
-            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
 
             auto chunk = co_await exchange.read_body(1024, 1s);
             EXPECT_TRUE(chunk && chunk->complete());
             EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
             EXPECT_TRUE(client_req->inbound_buffer_empty());
-            EXPECT_EQ(client_req->qpack_scratch_capacity(), 0U);
+        }
+
+        // 3. Split HEADERS frame timing out mid-decode destroys local HeaderBlockParser cleanly.
+        {
+            auto exchange = h3.open_exchange(pool);
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/split-header-timeout",
+            };
+            EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+            auto *client_req = exchange.stream() != nullptr
+                                       ? fiber::http::ClientHttp3Request::from_stream(*exchange.stream())
+                                       : nullptr;
+            EXPECT_NE(client_req, nullptr);
+            if (client_req == nullptr) {
+                co_return;
+            }
+
+            auto response = headers_frame({{":status", "200"}, {"x-custom-large", large_header_value}});
+            // Feed only the first half of the HEADERS frame so decode parks in parse_header_block_slow()
+            // with QPACK scratch allocated for the split literal string.
+            const std::vector<std::uint8_t> partial(response.data(), response.data() + (response.size() / 2));
+            feed_stream(h3.quic(), exchange.stream_id(), partial, false);
+
+            auto head = co_await exchange.read_header(40ms);
+            EXPECT_FALSE(head.has_value());
+            if (!head) {
+                EXPECT_EQ(head.error(), fiber::common::IoErr::TimedOut);
+            }
+            EXPECT_TRUE(client_req->inbound_buffer_empty());
         }
     });
 }
