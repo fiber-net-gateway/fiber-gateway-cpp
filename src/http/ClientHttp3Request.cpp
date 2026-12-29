@@ -1,6 +1,7 @@
 #include "http/ClientHttp3Request.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstring>
@@ -72,17 +73,6 @@ TimePoint deadline_after(std::chrono::milliseconds timeout) noexcept {
         return TimePoint::max();
     }
     return now + timeout;
-}
-
-std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
-    if (deadline == TimePoint::max()) {
-        return std::chrono::milliseconds::max();
-    }
-    const TimePoint now = event::EventLoop::current().now();
-    if (now >= deadline) {
-        return std::chrono::milliseconds::zero();
-    }
-    return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
 }
 
 [[nodiscard]] std::uint64_t error_value(Http3ErrorCode error) noexcept { return static_cast<std::uint64_t>(error); }
@@ -248,89 +238,81 @@ Http3ExtendedConnectSupport ClientHttp3Request::extended_connect_support() const
                                                           : Http3ExtendedConnectSupport::Disabled;
 }
 
-async::Task<common::IoResult<void>> ClientHttp3Request::write_frame(mem::IoBufChain &frame,
-                                                                    std::chrono::milliseconds timeout) noexcept {
-    const TimePoint deadline = deadline_after(timeout);
+common::IoResult<bool> ClientHttp3Request::try_write_chain_all(mem::IoBufChain &frame) noexcept {
     while (frame.readable_bytes() != 0 || frame.complete()) {
         auto written = stream_.try_write(frame);
         if (!written) {
             if (written.error() == common::IoErr::WouldBlock) {
-                auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
-                if (!ready) {
-                    handle_write_error(ready.error());
-                    co_return std::unexpected(ready.error());
-                }
-                continue;
+                return false;
             }
             handle_write_error(written.error());
-            co_return std::unexpected(written.error());
+            return std::unexpected(written.error());
         }
         if (*written == 0 && (frame.readable_bytes() != 0 || frame.complete())) {
             handle_write_error(common::IoErr::WouldBlock);
-            co_return std::unexpected(common::IoErr::WouldBlock);
+            return std::unexpected(common::IoErr::WouldBlock);
         }
     }
-    co_return common::IoResult<void>{};
+    return true;
 }
 
-async::Task<common::IoResult<void>>
-ClientHttp3Request::write_data_frame_header(std::size_t payload_len, std::chrono::milliseconds timeout) noexcept {
-    auto header = http3_build_data_frame_header(payload_len);
-    if (!header) {
-        co_return std::unexpected(header.error());
+common::IoResult<bool> ClientHttp3Request::try_write_bytes_all(const std::uint8_t *data, std::size_t len,
+                                                               std::size_t &offset) noexcept {
+    while (offset < len) {
+        auto written = stream_.try_write(data + offset, len - offset, false);
+        if (!written) {
+            if (written.error() == common::IoErr::WouldBlock) {
+                return false;
+            }
+            handle_write_error(written.error());
+            return std::unexpected(written.error());
+        }
+        if (*written == 0) {
+            handle_write_error(common::IoErr::WouldBlock);
+            return std::unexpected(common::IoErr::WouldBlock);
+        }
+        offset += *written;
     }
-    if (!*header) {
-        co_return common::IoResult<void>{};
-    }
-#if FIBER_ENABLE_QLOG
-    emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
-                       static_cast<std::uint64_t>(Http3FrameType::Data), payload_len);
-#endif
-
-    mem::IoBufChain frame;
-    if (!frame.append(std::move(*header))) {
-        co_return std::unexpected(common::IoErr::NoMem);
-    }
-    co_return co_await write_frame(frame, timeout);
+    return true;
 }
 
-async::Task<common::IoResult<void>>
-ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_stream,
-                                        std::chrono::milliseconds timeout) noexcept {
+common::IoResult<void> ClientHttp3Request::prepare_request_header(const Http3RequestHead &head, bool end_stream,
+                                                                  mem::IoBufChain &frame,
+                                                                  WriteOperationGuard &guard) noexcept {
     if (terminal_error_ != common::IoErr::None) {
-        co_return std::unexpected(terminal_error_);
+        return std::unexpected(terminal_error_);
     }
     if (stream_.send_aborted()) {
-        co_return std::unexpected(common::IoErr::BrokenPipe);
+        return std::unexpected(common::IoErr::BrokenPipe);
     }
     if (conn_ == nullptr || !stream_.stream_id_assigned() || !request_entry_.link.linked()) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
     if (writing_) {
-        co_return std::unexpected(common::IoErr::Busy);
+        return std::unexpected(common::IoErr::Busy);
     }
-    BoolOperationGuard guard(writing_);
+    guard.acquire(writing_);
     if (request_headers_sent_ || request_finished_) {
-        co_return std::unexpected(common::IoErr::Already);
+        return std::unexpected(common::IoErr::Already);
     }
     if (head.method == HttpMethod::Unknown) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
     if (head.protocol.empty()) {
         if (head.method == HttpMethod::Connect) {
             if (head.authority.empty() || !head.scheme.empty() || !head.path.empty()) {
-                co_return std::unexpected(common::IoErr::Invalid);
+                return std::unexpected(common::IoErr::Invalid);
             }
         } else if (head.scheme.empty() || head.path.empty()) {
-            co_return std::unexpected(common::IoErr::Invalid);
+            return std::unexpected(common::IoErr::Invalid);
         }
     } else if (head.method != HttpMethod::Connect || head.scheme.empty() || head.authority.empty() ||
                head.path.empty()) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     } else if (extended_connect_support() == Http3ExtendedConnectSupport::Unknown) {
-        co_return std::unexpected(common::IoErr::WouldBlock);
+        return std::unexpected(common::IoErr::WouldBlock);
     } else if (extended_connect_support() == Http3ExtendedConnectSupport::Disabled) {
-        co_return std::unexpected(common::IoErr::NotSupported);
+        return std::unexpected(common::IoErr::NotSupported);
     }
 
     bool content_length_seen = false;
@@ -346,7 +328,7 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
         (!head.path.empty() && !account_outgoing_field(field_section_size, ":path", head.path, peer_field_limit)) ||
         (!head.protocol.empty() &&
          !account_outgoing_field(field_section_size, ":protocol", head.protocol, peer_field_limit))) {
-        co_return std::unexpected(common::IoErr::MessageTooLarge);
+        return std::unexpected(common::IoErr::MessageTooLarge);
     }
     if (head.headers != nullptr) {
         for (const auto &field: *head.headers) {
@@ -355,15 +337,15 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
             if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
                 is_forbidden_connection_header(name) ||
                 (name == "te" && !http_header_name_equals_ci(value, "trailers"))) {
-                co_return std::unexpected(common::IoErr::Invalid);
+                return std::unexpected(common::IoErr::Invalid);
             }
             if (!account_outgoing_field(field_section_size, name, value, peer_field_limit)) {
-                co_return std::unexpected(common::IoErr::MessageTooLarge);
+                return std::unexpected(common::IoErr::MessageTooLarge);
             }
             if (name == "content-length") {
                 auto parsed = parse_content_length(value);
                 if (!parsed || (content_length_seen && content_length != *parsed)) {
-                    co_return std::unexpected(common::IoErr::Invalid);
+                    return std::unexpected(common::IoErr::Invalid);
                 }
                 content_length_seen = true;
                 content_length = *parsed;
@@ -371,7 +353,7 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
         }
     }
     if (end_stream && content_length_seen && content_length != 0) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
 
     Http3QpackEncoderIoBufWriter writer(Http3QpackEncoder::Options{.max_string_size = conn_->max_qpack_string_size()},
@@ -391,7 +373,7 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
     }
     if (err != common::IoErr::None) {
         writer.abort();
-        co_return std::unexpected(err);
+        return std::unexpected(err);
     }
 
     if (head.headers != nullptr) {
@@ -400,12 +382,11 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
             err = writer.encode_field(name, field.name_hash, field.value_view());
             if (err != common::IoErr::None) {
                 writer.abort();
-                co_return std::unexpected(err);
+                return std::unexpected(err);
             }
         }
     }
 
-    mem::IoBufChain frame;
 #if FIBER_ENABLE_QLOG
     std::size_t payload_len = 0;
     auto finished = http3_finish_headers_frame(writer, frame, end_stream, &payload_len);
@@ -413,7 +394,7 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
     auto finished = http3_finish_headers_frame(writer, frame, end_stream);
 #endif
     if (!finished) {
-        co_return std::unexpected(finished.error());
+        return std::unexpected(finished.error());
     }
 #if FIBER_ENABLE_QLOG
     emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
@@ -424,62 +405,83 @@ ClientHttp3Request::send_request_header(const Http3RequestHead &head, bool end_s
     request_content_length_seen_ = content_length_seen;
     request_content_length_ = content_length;
     outcome_ = Http3RequestOutcome::PossiblyProcessed;
-    auto written = co_await write_frame(frame, timeout);
-    if (!written) {
-        co_return written;
-    }
-
-    request_headers_sent_ = true;
-    request_finished_ = end_stream;
-    co_return common::IoResult<void>{};
+    return {};
 }
 
-async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(mem::IoBufChain chunk,
-                                                                         std::chrono::milliseconds timeout) noexcept {
+void ClientHttp3Request::finish_request_header_send(bool end_stream) noexcept {
+    request_headers_sent_ = true;
+    request_finished_ = end_stream;
+}
+
+common::IoResult<void> ClientHttp3Request::validate_write_body(std::size_t body_len, bool end_stream,
+                                                               WriteOperationGuard &guard) noexcept {
     if (terminal_error_ != common::IoErr::None) {
-        co_return std::unexpected(terminal_error_);
+        return std::unexpected(terminal_error_);
     }
     if (stream_.send_aborted()) {
-        co_return std::unexpected(common::IoErr::BrokenPipe);
+        return std::unexpected(common::IoErr::BrokenPipe);
     }
     if (conn_ == nullptr || !request_headers_sent_) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
     if (writing_) {
-        co_return std::unexpected(common::IoErr::Busy);
+        return std::unexpected(common::IoErr::Busy);
     }
-    BoolOperationGuard guard(writing_);
+    guard.acquire(writing_);
     if (request_finished_) {
-        co_return std::unexpected(common::IoErr::Already);
+        return std::unexpected(common::IoErr::Already);
     }
-
-    const std::size_t body_len = chunk.readable_bytes();
-    const bool end_stream = chunk.complete();
     if (static_cast<std::uint64_t>(body_len) > kMaxHttp3FramePayloadLength) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
     if (request_content_length_seen_) {
         if (request_body_sent_ > request_content_length_ || body_len > request_content_length_ - request_body_sent_ ||
             (end_stream && body_len != request_content_length_ - request_body_sent_)) {
-            co_return std::unexpected(common::IoErr::Invalid);
+            return std::unexpected(common::IoErr::Invalid);
         }
+    }
+    if (request_data_frame_active_ &&
+        (body_len != request_data_frame_remaining_ || end_stream != request_data_frame_end_)) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    return {};
+}
+
+async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(mem::IoBufChain chunk,
+                                                                         std::chrono::milliseconds timeout) noexcept {
+    const std::size_t body_len = chunk.readable_bytes();
+    const bool end_stream = chunk.complete();
+    WriteOperationGuard guard;
+    if (auto valid = validate_write_body(body_len, end_stream, guard); !valid) {
+        co_return std::unexpected(valid.error());
     }
 
     const TimePoint deadline = deadline_after(timeout);
     if (request_data_frame_active_) {
-        if (body_len != request_data_frame_remaining_ || end_stream != request_data_frame_end_) {
-            co_return std::unexpected(common::IoErr::Invalid);
-        }
-        guard.release();
-        std::size_t total = 0;
-        while (request_data_frame_active_ || chunk.readable_bytes() != 0 || chunk.complete()) {
-            auto written = co_await write(chunk, remaining_timeout(deadline));
-            if (!written) {
-                co_return std::unexpected(written.error());
+        for (;;) {
+            const std::size_t before = chunk.readable_bytes();
+            auto step = try_write_chain_all(chunk);
+            const std::size_t delta = before - chunk.readable_bytes();
+            request_data_frame_remaining_ -= delta;
+            request_body_sent_ += delta;
+            if (!step) {
+                co_return std::unexpected(step.error());
             }
-            total += *written;
+            if (*step) {
+                break;
+            }
+            auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+            if (!ready) {
+                handle_write_error(ready.error());
+                co_return std::unexpected(ready.error());
+            }
         }
-        co_return total;
+        request_data_frame_active_ = false;
+        request_data_frame_end_ = false;
+        if (end_stream) {
+            request_finished_ = true;
+        }
+        co_return body_len;
     }
 
     if (body_len == 0) {
@@ -506,52 +508,133 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(mem::Io
                            static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
     }
 #endif
-    auto written = co_await write_frame(chunk, remaining_timeout(deadline));
-    if (!written) {
-        co_return std::unexpected(written.error());
+    for (;;) {
+        auto step = try_write_chain_all(chunk);
+        if (!step) {
+            co_return std::unexpected(step.error());
+        }
+        if (*step) {
+            break;
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
     }
     request_body_sent_ += body_len;
     request_finished_ = end_stream;
     co_return body_len;
 }
 
-async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufChain &chunk,
-                                                                     std::chrono::milliseconds timeout) noexcept {
-    if (terminal_error_ != common::IoErr::None) {
-        co_return std::unexpected(terminal_error_);
-    }
-    if (stream_.send_aborted()) {
-        co_return std::unexpected(common::IoErr::BrokenPipe);
-    }
-    if (conn_ == nullptr || !request_headers_sent_) {
+async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write_all(const std::uint8_t *buf, std::size_t len,
+                                                                         bool end_stream,
+                                                                         std::chrono::milliseconds timeout) noexcept {
+    if (len != 0 && buf == nullptr) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
-    if (writing_) {
-        co_return std::unexpected(common::IoErr::Busy);
-    }
-    BoolOperationGuard guard(writing_);
-    if (request_finished_) {
-        co_return std::unexpected(common::IoErr::Already);
-    }
-
-    const std::size_t body_len = chunk.readable_bytes();
-    const bool end_stream = chunk.complete();
-    if (static_cast<std::uint64_t>(body_len) > kMaxHttp3FramePayloadLength) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    if (request_content_length_seen_) {
-        if (request_body_sent_ > request_content_length_ || body_len > request_content_length_ - request_body_sent_ ||
-            (end_stream && body_len != request_content_length_ - request_body_sent_)) {
-            co_return std::unexpected(common::IoErr::Invalid);
-        }
+    WriteOperationGuard guard;
+    if (auto valid = validate_write_body(len, end_stream, guard); !valid) {
+        co_return std::unexpected(valid.error());
     }
 
     const TimePoint deadline = deadline_after(timeout);
-    if (request_data_frame_active_) {
-        if (body_len != request_data_frame_remaining_ || end_stream != request_data_frame_end_) {
-            co_return std::unexpected(common::IoErr::Invalid);
+    if (!request_data_frame_active_ && len == 0) {
+        if (!end_stream) {
+            co_return 0;
         }
-    } else {
+        auto written = stream_.try_write(nullptr, 0, true);
+        if (!written) {
+            handle_write_error(written.error());
+            co_return std::unexpected(written.error());
+        }
+        request_finished_ = true;
+        co_return 0;
+    }
+
+    mem::IoBufChain chunk;
+    if (end_stream) {
+        chunk.mark_complete();
+    }
+    if (len != 0) {
+        mem::IoBuf owned = mem::IoBuf::allocate(len);
+        if (!owned) {
+            co_return std::unexpected(common::IoErr::NoMem);
+        }
+        std::memcpy(owned.writable_data(), buf, len);
+        owned.commit(len);
+        if (!chunk.append(std::move(owned))) {
+            co_return std::unexpected(common::IoErr::NoMem);
+        }
+    }
+
+    if (request_data_frame_active_) {
+        for (;;) {
+            const std::size_t before = chunk.readable_bytes();
+            auto step = try_write_chain_all(chunk);
+            const std::size_t delta = before - chunk.readable_bytes();
+            request_data_frame_remaining_ -= delta;
+            request_body_sent_ += delta;
+            if (!step) {
+                co_return std::unexpected(step.error());
+            }
+            if (*step) {
+                break;
+            }
+            auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+            if (!ready) {
+                handle_write_error(ready.error());
+                co_return std::unexpected(ready.error());
+            }
+        }
+        request_data_frame_active_ = false;
+        request_data_frame_end_ = false;
+        if (end_stream) {
+            request_finished_ = true;
+        }
+        co_return len;
+    }
+
+    auto prepared = http3_prepare_data_frame(chunk);
+    if (!prepared) {
+        co_return std::unexpected(prepared.error());
+    }
+#if FIBER_ENABLE_QLOG
+    if (len > 0) {
+        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
+                           static_cast<std::uint64_t>(Http3FrameType::Data), len);
+    }
+#endif
+    for (;;) {
+        auto step = try_write_chain_all(chunk);
+        if (!step) {
+            co_return std::unexpected(step.error());
+        }
+        if (*step) {
+            break;
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
+    }
+    request_body_sent_ += len;
+    request_finished_ = end_stream;
+    co_return len;
+}
+
+async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufChain &chunk,
+                                                                     std::chrono::milliseconds timeout) noexcept {
+    const std::size_t body_len = chunk.readable_bytes();
+    const bool end_stream = chunk.complete();
+    WriteOperationGuard guard;
+    if (auto valid = validate_write_body(body_len, end_stream, guard); !valid) {
+        co_return std::unexpected(valid.error());
+    }
+
+    const TimePoint deadline = deadline_after(timeout);
+    if (!request_data_frame_active_) {
         if (body_len == 0) {
             if (!end_stream) {
                 co_return 0;
@@ -565,9 +648,29 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufC
             request_finished_ = true;
             co_return 0;
         }
-        auto header = co_await write_data_frame_header(body_len, remaining_timeout(deadline));
-        if (!header) {
-            co_return std::unexpected(header.error());
+        std::array<std::uint8_t, kHttp3FrameHeaderReserve> header_buf{};
+        auto header_len = http3_encode_data_frame_header(body_len, header_buf.data(), header_buf.size());
+        if (!header_len) {
+            co_return std::unexpected(header_len.error());
+        }
+#if FIBER_ENABLE_QLOG
+        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
+                           static_cast<std::uint64_t>(Http3FrameType::Data), body_len);
+#endif
+        std::size_t header_offset = 0;
+        for (;;) {
+            auto step = try_write_bytes_all(header_buf.data(), *header_len, header_offset);
+            if (!step) {
+                co_return std::unexpected(step.error());
+            }
+            if (*step) {
+                break;
+            }
+            auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+            if (!ready) {
+                handle_write_error(ready.error());
+                co_return std::unexpected(ready.error());
+            }
         }
         request_data_frame_active_ = true;
         request_data_frame_remaining_ = body_len;
@@ -614,41 +717,16 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(mem::IoBufC
 async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::uint8_t *buf, std::size_t len,
                                                                      bool end_stream,
                                                                      std::chrono::milliseconds timeout) noexcept {
-    if (terminal_error_ != common::IoErr::None) {
-        co_return std::unexpected(terminal_error_);
-    }
-    if (stream_.send_aborted()) {
-        co_return std::unexpected(common::IoErr::BrokenPipe);
-    }
     if (len != 0 && buf == nullptr) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
-    if (conn_ == nullptr || !request_headers_sent_) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    if (writing_) {
-        co_return std::unexpected(common::IoErr::Busy);
-    }
-    BoolOperationGuard guard(writing_);
-    if (request_finished_) {
-        co_return std::unexpected(common::IoErr::Already);
-    }
-    if (static_cast<std::uint64_t>(len) > kMaxHttp3FramePayloadLength) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    if (request_content_length_seen_) {
-        if (request_body_sent_ > request_content_length_ || len > request_content_length_ - request_body_sent_ ||
-            (end_stream && len != request_content_length_ - request_body_sent_)) {
-            co_return std::unexpected(common::IoErr::Invalid);
-        }
+    WriteOperationGuard guard;
+    if (auto valid = validate_write_body(len, end_stream, guard); !valid) {
+        co_return std::unexpected(valid.error());
     }
 
     const TimePoint deadline = deadline_after(timeout);
-    if (request_data_frame_active_) {
-        if (len != request_data_frame_remaining_ || end_stream != request_data_frame_end_) {
-            co_return std::unexpected(common::IoErr::Invalid);
-        }
-    } else {
+    if (!request_data_frame_active_) {
         if (len == 0) {
             if (!end_stream) {
                 co_return 0;
@@ -661,9 +739,29 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::
             request_finished_ = true;
             co_return 0;
         }
-        auto header = co_await write_data_frame_header(len, remaining_timeout(deadline));
-        if (!header) {
-            co_return std::unexpected(header.error());
+        std::array<std::uint8_t, kHttp3FrameHeaderReserve> header_buf{};
+        auto header_len = http3_encode_data_frame_header(len, header_buf.data(), header_buf.size());
+        if (!header_len) {
+            co_return std::unexpected(header_len.error());
+        }
+#if FIBER_ENABLE_QLOG
+        emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
+                           static_cast<std::uint64_t>(Http3FrameType::Data), len);
+#endif
+        std::size_t header_offset = 0;
+        for (;;) {
+            auto step = try_write_bytes_all(header_buf.data(), *header_len, header_offset);
+            if (!step) {
+                co_return std::unexpected(step.error());
+            }
+            if (*step) {
+                break;
+            }
+            auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+            if (!ready) {
+                handle_write_error(ready.error());
+                co_return std::unexpected(ready.error());
+            }
         }
         request_data_frame_active_ = true;
         request_data_frame_remaining_ = len;
@@ -703,29 +801,29 @@ async::Task<common::IoResult<std::size_t>> ClientHttp3Request::write(const std::
     co_return accepted;
 }
 
-async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const HttpHeaders &headers,
-                                                                      std::chrono::milliseconds timeout) noexcept {
+common::IoResult<void> ClientHttp3Request::prepare_trailer_frame(const HttpHeaders &headers, mem::IoBufChain &frame,
+                                                                 WriteOperationGuard &guard) noexcept {
     if (terminal_error_ != common::IoErr::None) {
-        co_return std::unexpected(terminal_error_);
+        return std::unexpected(terminal_error_);
     }
     if (stream_.send_aborted()) {
-        co_return std::unexpected(common::IoErr::BrokenPipe);
+        return std::unexpected(common::IoErr::BrokenPipe);
     }
     if (conn_ == nullptr || !request_headers_sent_) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
     if (writing_) {
-        co_return std::unexpected(common::IoErr::Busy);
+        return std::unexpected(common::IoErr::Busy);
     }
-    BoolOperationGuard guard(writing_);
+    guard.acquire(writing_);
     if (request_finished_) {
-        co_return std::unexpected(common::IoErr::Already);
+        return std::unexpected(common::IoErr::Already);
     }
     if (request_data_frame_active_) {
-        co_return std::unexpected(common::IoErr::Busy);
+        return std::unexpected(common::IoErr::Busy);
     }
     if (request_content_length_seen_ && request_body_sent_ != request_content_length_) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return std::unexpected(common::IoErr::Invalid);
     }
 
     Http3QpackEncoderIoBufWriter writer(Http3QpackEncoder::Options{.max_string_size = conn_->max_qpack_string_size()},
@@ -739,20 +837,19 @@ async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const Http
         if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
             is_forbidden_connection_header(name) || name == "content-length" || name == "te") {
             writer.abort();
-            co_return std::unexpected(common::IoErr::Invalid);
+            return std::unexpected(common::IoErr::Invalid);
         }
         if (!account_outgoing_field(field_section_size, name, value, peer_field_limit)) {
             writer.abort();
-            co_return std::unexpected(common::IoErr::MessageTooLarge);
+            return std::unexpected(common::IoErr::MessageTooLarge);
         }
         common::IoErr err = writer.encode_field(name, field.name_hash, value);
         if (err != common::IoErr::None) {
             writer.abort();
-            co_return std::unexpected(err);
+            return std::unexpected(err);
         }
     }
 
-    mem::IoBufChain frame;
 #if FIBER_ENABLE_QLOG
     std::size_t payload_len = 0;
     auto finished = http3_finish_headers_frame(writer, frame, true, &payload_len);
@@ -760,15 +857,37 @@ async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const Http
     auto finished = http3_finish_headers_frame(writer, frame, true);
 #endif
     if (!finished) {
-        co_return std::unexpected(finished.error());
+        return std::unexpected(finished.error());
     }
 #if FIBER_ENABLE_QLOG
     emit_h3_qlog_frame(conn_ != nullptr ? &conn_->quic() : nullptr, stream_, true,
                        static_cast<std::uint64_t>(Http3FrameType::Headers), payload_len);
 #endif
-    auto written = co_await write_frame(frame, timeout);
-    if (!written) {
-        co_return written;
+    return {};
+}
+
+async::Task<common::IoResult<void>> ClientHttp3Request::write_trailer(const HttpHeaders &headers,
+                                                                      std::chrono::milliseconds timeout) noexcept {
+    WriteOperationGuard guard;
+    mem::IoBufChain frame;
+    if (auto prepared = prepare_trailer_frame(headers, frame, guard); !prepared) {
+        co_return std::unexpected(prepared.error());
+    }
+
+    const TimePoint deadline = deadline_after(timeout);
+    for (;;) {
+        auto step = try_write_chain_all(frame);
+        if (!step) {
+            co_return std::unexpected(step.error());
+        }
+        if (*step) {
+            break;
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(stream_, deadline);
+        if (!ready) {
+            handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
     }
     request_finished_ = true;
     co_return common::IoResult<void>{};
@@ -792,46 +911,53 @@ Http3ParseStatus ClientHttp3Request::parse_frame_header_once() noexcept {
     return status;
 }
 
-async::Task<common::IoResult<void>> ClientHttp3Request::read_more_input(std::chrono::milliseconds timeout) noexcept {
+common::IoErr ClientHttp3Request::try_read_more_input() noexcept {
     if (inbound_buf_.complete()) {
-        co_return common::IoResult<void>{};
+        return common::IoErr::None;
     }
-    const TimePoint deadline = deadline_after(timeout);
-    for (;;) {
-        auto read = stream_.try_read(kHttp3ReadChunkSize, inbound_buf_);
-        if (read || read.error() != common::IoErr::WouldBlock) {
-            if (!read) {
-                handle_io_error(read.error());
-                co_return std::unexpected(read.error());
-            }
-            co_return common::IoResult<void>{};
-        }
-        auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
-        if (!ready) {
-            handle_io_error(ready.error());
-            co_return std::unexpected(ready.error());
-        }
+    auto read = stream_.try_read(kHttp3ReadChunkSize, inbound_buf_);
+    if (read) {
+        return common::IoErr::None;
     }
+    if (read.error() != common::IoErr::WouldBlock) {
+        handle_io_error(read.error());
+    }
+    return read.error();
 }
 
-async::Task<common::IoResult<void>> ClientHttp3Request::skip_frame_payload(std::uint64_t payload_length,
-                                                                           TimePoint deadline) noexcept {
+bool ClientHttp3Request::try_skip_buffered_payload(std::uint64_t &remaining) noexcept {
+    if (remaining == 0) {
+        return true;
+    }
+    const std::uint64_t available = inbound_buf_.readable_bytes();
+    if (available == 0) {
+        return false;
+    }
+    const std::uint64_t take = std::min(available, remaining);
+    inbound_buf_.consume_and_compact(static_cast<std::size_t>(take));
+    remaining -= take;
+    return remaining == 0;
+}
+
+async::Task<common::IoResult<void>> ClientHttp3Request::skip_frame_payload_slow(std::uint64_t payload_length,
+                                                                                TimePoint deadline) noexcept {
     std::uint64_t remaining = payload_length;
-    while (remaining != 0) {
-        const std::uint64_t available = inbound_buf_.readable_bytes();
-        if (available == 0) {
-            if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
-                co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
-            }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
-                co_return read;
-            }
-            continue;
+    while (!try_skip_buffered_payload(remaining)) {
+        if (inbound_buf_.complete() && inbound_buf_.readable_bytes() == 0) {
+            co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
         }
-        const std::uint64_t take = std::min(available, remaining);
-        inbound_buf_.consume_and_compact(static_cast<std::size_t>(take));
-        remaining -= take;
+        common::IoErr read_err = try_read_more_input();
+        while (read_err == common::IoErr::WouldBlock) {
+            auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+            if (!ready) {
+                handle_io_error(ready.error());
+                co_return std::unexpected(ready.error());
+            }
+            read_err = try_read_more_input();
+        }
+        if (read_err != common::IoErr::None) {
+            co_return std::unexpected(read_err);
+        }
     }
     co_return common::IoResult<void>{};
 }
@@ -858,8 +984,48 @@ common::IoErr ClientHttp3Request::begin_header_block(bool trailer) noexcept {
     return common::IoErr::None;
 }
 
-async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool trailer, std::uint64_t payload_length,
-                                                                           TimePoint deadline) noexcept {
+common::IoResult<void> ClientHttp3Request::parse_header_block_sync(bool trailer,
+                                                                   std::uint64_t payload_length) noexcept {
+    FIBER_ASSERT(inbound_buf_.readable_bytes() >= payload_length);
+    struct DecoderReleaseGuard {
+        Http3QpackDecoder &decoder;
+        ~DecoderReleaseGuard() { decoder.release(); }
+    } release_guard{.decoder = qpack_decoder_};
+
+    common::IoErr err = begin_header_block(trailer);
+    if (err != common::IoErr::None) {
+        return std::unexpected(err);
+    }
+
+    std::uint64_t remaining = payload_length;
+    if (remaining == 0) {
+        err = qpack_decoder_.decode(nullptr, 0, true);
+    }
+    while (err == common::IoErr::None && remaining != 0) {
+        mem::IoBuf *buf = inbound_buf_.first_readable();
+        FIBER_ASSERT(buf != nullptr && buf->readable() != 0);
+        const std::size_t take = std::min<std::uint64_t>(buf->readable(), remaining);
+        err = qpack_decoder_.decode(buf->readable_data(), take, static_cast<std::uint64_t>(take) == remaining);
+        inbound_buf_.consume_and_compact(take);
+        remaining -= take;
+    }
+    if (err != common::IoErr::None) {
+        if (qpack_decoder_.string_limit_exceeded()) {
+            err = fail_response(Http3ErrorCode::ExcessiveLoad, common::IoErr::MessageTooLarge);
+        } else if (response_parse_error_ == Http3ErrorCode::GeneralProtocolError) {
+            (void) fail_response(Http3ErrorCode::QpackDecompressionFailed, err);
+        }
+        return std::unexpected(err);
+    }
+    err = complete_header_block();
+    if (err != common::IoErr::None) {
+        return std::unexpected(err);
+    }
+    return {};
+}
+
+async::Task<common::IoResult<void>>
+ClientHttp3Request::parse_header_block_slow(bool trailer, std::uint64_t payload_length, TimePoint deadline) noexcept {
     struct DecoderReleaseGuard {
         Http3QpackDecoder &decoder;
         ~DecoderReleaseGuard() { decoder.release(); }
@@ -881,11 +1047,20 @@ async::Task<common::IoResult<void>> ClientHttp3Request::parse_header_block(bool 
                 err = fail_response(Http3ErrorCode::RequestIncomplete);
                 break;
             }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
+            common::IoErr read_err = try_read_more_input();
+            while (read_err == common::IoErr::WouldBlock) {
+                auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+                if (!ready) {
+                    handle_io_error(ready.error());
+                    read_err = ready.error();
+                    break;
+                }
+                read_err = try_read_more_input();
+            }
+            if (read_err != common::IoErr::None) {
                 // Not a protocol violation: the caller resets the stream as a cancelled request.
                 response_parse_error_ = Http3ErrorCode::RequestCancelled;
-                co_return read;
+                co_return std::unexpected(read_err);
             }
             continue;
         }
@@ -1202,9 +1377,17 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                 }
                 co_return static_cast<const Http3ResponseHead *>(nullptr);
             }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
-                co_return std::unexpected(read.error());
+            common::IoErr read_err = try_read_more_input();
+            while (read_err == common::IoErr::WouldBlock) {
+                auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+                if (!ready) {
+                    handle_io_error(ready.error());
+                    co_return std::unexpected(ready.error());
+                }
+                read_err = try_read_more_input();
+            }
+            if (read_err != common::IoErr::None) {
+                co_return std::unexpected(read_err);
             }
             continue;
         }
@@ -1219,7 +1402,12 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                 co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
             }
             const bool trailer = final_head_received_;
-            auto parsed = co_await parse_header_block(trailer, header.length, deadline);
+            common::IoResult<void> parsed;
+            if (inbound_buf_.readable_bytes() >= header.length) {
+                parsed = parse_header_block_sync(trailer, header.length);
+            } else {
+                parsed = co_await parse_header_block_slow(trailer, header.length, deadline);
+            }
             if (!parsed) {
                 stream_.close(error_value(response_parse_error_));
                 co_return std::unexpected(parsed.error());
@@ -1255,9 +1443,12 @@ ClientHttp3Request::read_header(std::chrono::milliseconds timeout) noexcept {
                                           ? Http3ErrorCode::IdError
                                           : Http3ErrorCode::FrameUnexpected));
         }
-        auto skipped = co_await skip_frame_payload(header.length, deadline);
-        if (!skipped) {
-            co_return std::unexpected(skipped.error());
+        std::uint64_t skip_remaining = header.length;
+        if (!try_skip_buffered_payload(skip_remaining)) {
+            auto skipped = co_await skip_frame_payload_slow(skip_remaining, deadline);
+            if (!skipped) {
+                co_return std::unexpected(skipped.error());
+            }
         }
     }
 }
@@ -1327,9 +1518,17 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
             if (inbound_buf_.complete()) {
                 co_return std::unexpected(fail_response(Http3ErrorCode::RequestIncomplete));
             }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
-                co_return std::unexpected(read.error());
+            common::IoErr read_err = try_read_more_input();
+            while (read_err == common::IoErr::WouldBlock) {
+                auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+                if (!ready) {
+                    handle_io_error(ready.error());
+                    co_return std::unexpected(ready.error());
+                }
+                read_err = try_read_more_input();
+            }
+            if (read_err != common::IoErr::None) {
+                co_return std::unexpected(read_err);
             }
             continue;
         }
@@ -1347,9 +1546,17 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                 out.mark_complete();
                 co_return out;
             }
-            auto read = co_await read_more_input(remaining_timeout(deadline));
-            if (!read) {
-                co_return std::unexpected(read.error());
+            common::IoErr read_err = try_read_more_input();
+            while (read_err == common::IoErr::WouldBlock) {
+                auto ready = co_await async::ReadableAwaiter<quic::QuicStream>(stream_, deadline);
+                if (!ready) {
+                    handle_io_error(ready.error());
+                    co_return std::unexpected(ready.error());
+                }
+                read_err = try_read_more_input();
+            }
+            if (read_err != common::IoErr::None) {
+                co_return std::unexpected(read_err);
             }
             continue;
         }
@@ -1370,7 +1577,12 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
             if (trailer_received_) {
                 co_return std::unexpected(fail_response(Http3ErrorCode::FrameUnexpected));
             }
-            auto parsed = co_await parse_header_block(true, header.length, deadline);
+            common::IoResult<void> parsed;
+            if (inbound_buf_.readable_bytes() >= header.length) {
+                parsed = parse_header_block_sync(true, header.length);
+            } else {
+                parsed = co_await parse_header_block_slow(true, header.length, deadline);
+            }
             if (!parsed) {
                 stream_.close(error_value(response_parse_error_));
                 co_return std::unexpected(parsed.error());
@@ -1393,9 +1605,12 @@ ClientHttp3Request::read_body(std::size_t max_bytes, std::chrono::milliseconds t
                                           ? Http3ErrorCode::IdError
                                           : Http3ErrorCode::FrameUnexpected));
         }
-        auto skipped = co_await skip_frame_payload(header.length, deadline);
-        if (!skipped) {
-            co_return std::unexpected(skipped.error());
+        std::uint64_t skip_remaining = header.length;
+        if (!try_skip_buffered_payload(skip_remaining)) {
+            auto skipped = co_await skip_frame_payload_slow(skip_remaining, deadline);
+            if (!skipped) {
+                co_return std::unexpected(skipped.error());
+            }
         }
     }
 }

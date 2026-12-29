@@ -68,8 +68,6 @@ public:
     [[nodiscard]] const quic::QuicStream *stream() const noexcept;
 
 private:
-    async::Task<common::IoResult<ClientHttp3Request *>>
-    ensure_request_opened(std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] ClientHttp3Request *request() noexcept { return request_; }
     [[nodiscard]] const ClientHttp3Request *request() const noexcept { return request_; }
 

@@ -3320,3 +3320,361 @@ TEST(Http3ServerConnectionTest, LazyIdleTimerCancelledWhenClosingDuringActiveReq
         group.join();
     });
 }
+
+TEST(Http3ServerConnectionTest, ServerHeaderSlowPathCoversSplitFrameHeaderSplitHeaderBlockAndSplitUnknownFrame) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        auto paths = std::make_shared<std::vector<std::string>>();
+        auto completed = std::make_shared<std::atomic<int>>(0);
+        auto all_done = std::make_shared<std::promise<void>>();
+        auto all_done_future = all_done->get_future();
+
+        ServerRequestContext ctx;
+        ctx.handler = [paths, completed, all_done](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            paths->emplace_back(exchange.uri().path);
+            auto sent = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .headers = nullptr,
+                    .body = fiber::http::HttpBodySpec::ContentLength(0),
+                    .end_stream = true,
+            });
+            EXPECT_TRUE(sent);
+            if (completed->fetch_add(1, std::memory_order_acq_rel) + 1 == 3) {
+                all_done->set_value();
+            }
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> fed;
+        auto fed_future = fed.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto make_unknown_frame = [](std::uint64_t type, std::size_t len) {
+                std::vector<std::uint8_t> out;
+                append_varint(out, type);
+                append_varint(out, len);
+                out.insert(out.end(), len, static_cast<std::uint8_t>('g'));
+                return out;
+            };
+
+            // Stream 0: FrameHeader split across packets (1 byte first, then remainder).
+            auto req0 = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/split-frame-header"},
+            });
+            EXPECT_GT(req0.size(), 4U);
+            feed_stream(quic, 0, std::vector<std::uint8_t>(req0.begin(), req0.begin() + 1), false, 0);
+
+            // Stream 4: HEADERS frame header complete, QPACK payload split across packets.
+            auto req4 = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/split-header-block"},
+            });
+            EXPECT_GT(req4.size(), 6U);
+            const std::size_t split4 = req4.size() / 2;
+            feed_stream(quic, 4,
+                        std::vector<std::uint8_t>(req4.begin(), req4.begin() + static_cast<std::ptrdiff_t>(split4)),
+                        false, 0);
+
+            // Stream 8: Unknown/GREASE frame payload split across packets, followed by 0-byte GREASE + HEADERS.
+            auto req8 = make_unknown_frame(0x21, 24);
+            const std::size_t split8 = 10;
+            append_frame(req8, make_unknown_frame(0x40, 0));
+            append_frame(req8, headers_frame({
+                                       {":method", "GET"},
+                                       {":scheme", "https"},
+                                       {":authority", "example.com"},
+                                       {":path", "/split-unknown-frame"},
+                               }));
+            feed_stream(quic, 8,
+                        std::vector<std::uint8_t>(req8.begin(), req8.begin() + static_cast<std::ptrdiff_t>(split8)),
+                        false, 0);
+
+            co_await fiber::async::sleep(10ms);
+
+            feed_stream(quic, 0, std::vector<std::uint8_t>(req0.begin() + 1, req0.end()), true, 1);
+            feed_stream(quic, 4,
+                        std::vector<std::uint8_t>(req4.begin() + static_cast<std::ptrdiff_t>(split4), req4.end()), true,
+                        split4);
+            feed_stream(quic, 8,
+                        std::vector<std::uint8_t>(req8.begin() + static_cast<std::ptrdiff_t>(split8), req8.end()), true,
+                        split8);
+            fed.set_value();
+        });
+
+        ASSERT_EQ(fed_future.wait_for(5s), std::future_status::ready);
+        ASSERT_EQ(all_done_future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(paths->size(), 3U);
+        EXPECT_NE(std::find(paths->begin(), paths->end(), "/split-frame-header"), paths->end());
+        EXPECT_NE(std::find(paths->begin(), paths->end(), "/split-header-block"), paths->end());
+        EXPECT_NE(std::find(paths->begin(), paths->end(), "/split-unknown-frame"), paths->end());
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerMalformedTruncatedHeaderReportsProtocolErrorNotRequestIncomplete) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        ServerRequestContext ctx;
+        ctx.handler = [](fiber::http::HttpExchange &) -> fiber::async::Task<void> {
+            ADD_FAILURE() << "handler must not run for malformed header";
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        std::promise<void> done;
+        auto future = done.get_future();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            // HEADERS declaring 32 bytes, but containing only a 2-byte prefix with
+            // non-zero QPACK Required Insert Count (invalid when dynamic table capacity is 0) + FIN.
+            std::vector<std::uint8_t> malformed;
+            append_varint(malformed, static_cast<std::uint64_t>(fiber::http::Http3FrameType::Headers));
+            append_varint(malformed, 32);
+            malformed.push_back(0x01);
+            malformed.push_back(0x00);
+            feed_stream(quic, 0, malformed, true, 0);
+
+            for (int i = 0; i < 100 && !h3.closing(); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            EXPECT_TRUE(h3.closing());
+            EXPECT_EQ(h3.close_error(), fiber::http::Http3ErrorCode::QpackDecompressionFailed);
+            done.set_value();
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerBodySkipsZeroAndBufferedUnknownFramesAndReadsSplitTrailers) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        struct Outcome {
+            std::string body;
+            std::string trailer;
+            bool complete = false;
+            bool trailers_complete = false;
+        };
+        auto promise = std::make_shared<std::promise<Outcome>>();
+        auto future = promise->get_future();
+
+        ServerRequestContext ctx;
+        ctx.handler = [promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            Outcome out{};
+            for (;;) {
+                auto chunk = co_await exchange.read_body(1024, 2s);
+                EXPECT_TRUE(chunk);
+                if (!chunk) {
+                    break;
+                }
+                const bool done = chunk->complete();
+                auto bytes = chain_to_bytes(std::move(*chunk));
+                out.body.append(bytes.begin(), bytes.end());
+                if (done) {
+                    out.complete = true;
+                    break;
+                }
+            }
+            out.trailers_complete = exchange.request_trailers_complete();
+            out.trailer = std::string(exchange.request_trailers().get("x-checksum"));
+            auto sent = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .headers = nullptr,
+                    .body = fiber::http::HttpBodySpec::ContentLength(0),
+                    .end_stream = true,
+            });
+            EXPECT_TRUE(sent);
+            promise->set_value(std::move(out));
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto make_unknown_frame = [](std::uint64_t type, std::size_t len) {
+                std::vector<std::uint8_t> out;
+                append_varint(out, type);
+                append_varint(out, len);
+                out.insert(out.end(), len, static_cast<std::uint8_t>('z'));
+                return out;
+            };
+
+            std::vector<std::uint8_t> part1;
+            append_frame(part1, make_unknown_frame(0x21, 0));
+            append_frame(part1, make_unknown_frame(0x40, 6));
+            append_frame(part1, headers_frame({
+                                        {":method", "POST"},
+                                        {":scheme", "https"},
+                                        {":authority", "example.com"},
+                                        {":path", "/grease-body"},
+                                }));
+            append_frame(part1, make_unknown_frame(0x21, 0));
+            append_frame(part1, make_unknown_frame(0x40, 5));
+            append_frame(part1, data_frame("hello"));
+
+            auto trailers = headers_frame({{"x-checksum", "ok"}});
+            EXPECT_GT(trailers.size(), 4U);
+            const std::size_t trailer_split = trailers.size() / 2;
+            part1.insert(part1.end(), trailers.begin(), trailers.begin() + static_cast<std::ptrdiff_t>(trailer_split));
+
+            std::vector<std::uint8_t> part2(trailers.begin() + static_cast<std::ptrdiff_t>(trailer_split),
+                                            trailers.end());
+            append_frame(part2, make_unknown_frame(0x21, 0));
+            append_frame(part2, make_unknown_frame(0x40, 4));
+
+            feed_stream(quic, 0, part1, false, 0);
+            co_await fiber::async::sleep(10ms);
+            feed_stream(quic, 0, part2, true, part1.size());
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        auto out = future.get();
+        EXPECT_TRUE(out.complete);
+        EXPECT_TRUE(out.trailers_complete);
+        EXPECT_EQ(out.body, "hello");
+        EXPECT_EQ(out.trailer, "ok");
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}
+
+TEST(Http3ServerConnectionTest, ServerWriteDataFrameHeaderPartialFlowControlAndResumeWithWriteAll) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoopGroup group(1);
+        group.start();
+        auto options = fiber::test::quic_options();
+        fiber::test::QuicTestEndpoint endpoint(group.at(0));
+
+        struct Outcome {
+            bool header_ok = false;
+            std::size_t first_written = 0;
+            std::size_t second_written = 0;
+            bool ok = false;
+        };
+        auto header_sent = std::make_shared<std::atomic<bool>>(false);
+        auto promise = std::make_shared<std::promise<Outcome>>();
+        auto future = promise->get_future();
+
+        ServerRequestContext ctx;
+        ctx.handler = [header_sent, promise](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            Outcome out{};
+            auto hdr = co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .headers = nullptr,
+                    .body = fiber::http::HttpBodySpec::ContentLength(8),
+                    .end_stream = false,
+            });
+            out.header_ok = hdr.has_value();
+            header_sent->store(true, std::memory_order_release);
+            if (!hdr) {
+                promise->set_value(out);
+                co_return;
+            }
+
+            const std::string payload = "abcdefgh";
+            auto first = co_await exchange.write(reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size(),
+                                                 true, 2s);
+            if (!first) {
+                promise->set_value(out);
+                co_return;
+            }
+            out.first_written = *first;
+
+            const std::size_t rem = payload.size() - *first;
+            auto second = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(payload.data() + *first),
+                                                      rem, true, 2s);
+            if (second) {
+                out.second_written = *second;
+                out.ok = true;
+            }
+            promise->set_value(out);
+            co_return;
+        };
+
+        ServerFixture fixture(endpoint.get(), options, ctx.options, ctx.handler);
+        auto &h3 = fixture.connection();
+        auto &quic = h3.quic();
+        // ":status 200" HEADERS frame is 5 bytes (type 0x01 + len 0x03 + 0x00 0x00 0xd9).
+        // Give exactly 6 bytes of bidi_local credit so only 1 byte remains for the 2-byte DATA frame header.
+        auto start = start_h3_on_loop(group.at(0), quic, options, h3, 6, 1024);
+        ASSERT_TRUE(start.ok) << static_cast<int>(start.error);
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto req = headers_frame({
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "/partial-data-header"},
+            });
+            feed_stream(quic, 0, req, true, 0);
+
+            for (int i = 0; i < 100 && !header_sent->load(std::memory_order_acquire); ++i) {
+                co_await fiber::async::sleep(5ms);
+            }
+            co_await fiber::async::sleep(10ms);
+
+            // Grant +1 byte (7 total): finishes the 2-byte DATA frame header, payload still blocked.
+            EXPECT_TRUE(quic.recv_max_stream_data_frame({.id = 0, .limit = 7}).has_value());
+            co_await fiber::async::sleep(10ms);
+
+            // Grant +3 bytes (10 total): lets write() accept exactly 3 payload bytes and return.
+            EXPECT_TRUE(quic.recv_max_stream_data_frame({.id = 0, .limit = 10}).has_value());
+            co_await fiber::async::sleep(10ms);
+
+            // Grant ample credit so write_all() finishes the remaining 5 payload bytes + FIN.
+            EXPECT_TRUE(quic.recv_max_stream_data_frame({.id = 0, .limit = 128}).has_value());
+        });
+
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        const auto out = future.get();
+        EXPECT_TRUE(out.header_ok);
+        EXPECT_TRUE(out.ok);
+        EXPECT_EQ(out.first_written, 3U);
+        EXPECT_EQ(out.second_written, 5U);
+
+        fixture.finish();
+        group.stop();
+        group.join();
+    });
+}

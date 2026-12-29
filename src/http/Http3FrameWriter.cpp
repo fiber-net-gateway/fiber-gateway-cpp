@@ -68,6 +68,36 @@ common::IoResult<void> http3_finish_headers_frame(Http3QpackEncoderIoBufWriter &
     return {};
 }
 
+common::IoResult<std::size_t> http3_encode_data_frame_header(std::size_t payload_len, std::uint8_t *dst,
+                                                             std::size_t capacity) noexcept {
+    if (static_cast<std::uint64_t>(payload_len) > kMaxHttp3FramePayloadLength) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    if (payload_len == 0) {
+        return 0;
+    }
+
+    const std::uint64_t frame_type = static_cast<std::uint64_t>(Http3FrameType::Data);
+    const std::size_t frame_header_len = quic::quic_varint_len(frame_type) + quic::quic_varint_len(payload_len);
+    if (dst == nullptr || capacity < frame_header_len) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+
+    quic::QuicWriteCursor out(dst, frame_header_len);
+    auto wrote = quic::quic_write_varint(out, frame_type);
+    if (!wrote) {
+        return std::unexpected(wrote.error());
+    }
+    wrote = quic::quic_write_varint(out, payload_len);
+    if (!wrote) {
+        return std::unexpected(wrote.error());
+    }
+    if (out.offset() != frame_header_len) {
+        return std::unexpected(common::IoErr::Invalid);
+    }
+    return frame_header_len;
+}
+
 common::IoResult<mem::IoBuf> http3_build_data_frame_header(std::size_t payload_len) noexcept {
     if (static_cast<std::uint64_t>(payload_len) > kMaxHttp3FramePayloadLength) {
         return std::unexpected(common::IoErr::Invalid);
@@ -83,19 +113,11 @@ common::IoResult<mem::IoBuf> http3_build_data_frame_header(std::size_t payload_l
         return std::unexpected(common::IoErr::NoMem);
     }
 
-    quic::QuicWriteCursor out(frame_header.writable_data(), frame_header_len);
-    auto wrote = quic::quic_write_varint(out, frame_type);
-    if (!wrote) {
-        return std::unexpected(wrote.error());
+    auto encoded = http3_encode_data_frame_header(payload_len, frame_header.writable_data(), frame_header_len);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
     }
-    wrote = quic::quic_write_varint(out, payload_len);
-    if (!wrote) {
-        return std::unexpected(wrote.error());
-    }
-    if (out.offset() != frame_header_len) {
-        return std::unexpected(common::IoErr::Invalid);
-    }
-    frame_header.commit(frame_header_len);
+    frame_header.commit(*encoded);
     return frame_header;
 }
 

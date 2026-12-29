@@ -74,6 +74,7 @@ public:
 private:
     enum class HeaderBlockTarget : std::uint8_t;
     enum class BodyRecvState : std::uint8_t;
+    enum class RequestHeaderResume : std::uint8_t;
     class HeaderBlockParser;
 
     ServerHttp3Request(std::uint64_t stream_id, Http3ServerConnection &conn, const Http3ServerOptions &http_options,
@@ -85,12 +86,28 @@ private:
     async::DetachedTask run_read_loop() noexcept;
     void finish_read_loop() noexcept;
     void release_after_read_loop() noexcept;
-    async::Task<common::IoResult<void>> parse_request_header() noexcept;
-    async::Task<common::IoResult<void>> parse_header_block(HeaderBlockTarget target, std::uint64_t payload_length,
-                                                           std::chrono::steady_clock::time_point deadline) noexcept;
-    async::Task<common::IoResult<void>> skip_frame_payload(std::uint64_t payload_length,
-                                                           std::chrono::steady_clock::time_point deadline) noexcept;
-    async::Task<common::IoResult<void>> read_more_input(std::chrono::milliseconds timeout) noexcept;
+    [[nodiscard]] common::IoErr try_read_more_input() noexcept;
+    [[nodiscard]] bool try_skip_buffered_payload(std::uint64_t &remaining) noexcept;
+    [[nodiscard]] common::IoErr try_parse_request_header_sync(RequestHeaderResume &resume,
+                                                              std::uint64_t &resume_remaining) noexcept;
+    [[nodiscard]] common::IoResult<void> parse_header_block_sync(HeaderBlockTarget target,
+                                                                 std::uint64_t payload_length) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    async::Task<common::IoResult<void>> parse_request_header_slow(RequestHeaderResume resume,
+                                                                  std::uint64_t resume_remaining) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    async::Task<common::IoResult<void>>
+    parse_header_block_slow(HeaderBlockTarget target, std::uint64_t payload_length,
+                            std::chrono::steady_clock::time_point deadline) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    async::Task<common::IoResult<void>>
+    skip_frame_payload_slow(std::uint64_t payload_length, std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] Http3ParseStatus parse_frame_header_once() noexcept;
     [[nodiscard]] common::IoErr begin_body_frame(const Http3FrameHeader &header) noexcept;
     [[nodiscard]] common::IoErr fail_request(Http3ErrorCode error,
@@ -98,8 +115,15 @@ private:
     [[nodiscard]] common::IoResult<mem::IoBufChain>
     fail_read_body(Http3ErrorCode error, common::IoErr reason = common::IoErr::Invalid) noexcept;
     [[nodiscard]] common::IoResult<void> take_body_payload(mem::IoBufChain &out, std::size_t bytes) noexcept;
-    async::Task<common::IoResult<void>>
-    write_data_frame_header(std::size_t payload_len, std::chrono::steady_clock::time_point deadline) noexcept;
+    [[nodiscard]] common::IoResult<void> prepare_response_header(HttpExchange &exchange,
+                                                                 const OutgoingHeaderBlockView &header,
+                                                                 HttpBodySpec &final_body_spec,
+                                                                 mem::IoBufChain &frame) noexcept;
+    [[nodiscard]] common::IoResult<void> validate_write_body(HttpExchange &exchange, std::size_t body_len,
+                                                             bool end_stream) noexcept;
+    [[nodiscard]] common::IoResult<bool> try_write_chain_all(mem::IoBufChain &frame) noexcept;
+    [[nodiscard]] common::IoResult<bool> try_write_bytes_all(const std::uint8_t *data, std::size_t len,
+                                                             std::size_t &offset) noexcept;
 
     // Set when the read loop starts; Http3ServerConnection joins
     // server_request_group_ before destroying itself.

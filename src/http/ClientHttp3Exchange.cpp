@@ -1,10 +1,10 @@
 #include <fiber/http/ClientHttp3Exchange.h>
 
-#include <cstring>
 #include <expected>
 #include <memory>
 #include <utility>
 
+#include <fiber/async/ReadyAwaiter.h>
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/Http3ClientConnection.h>
@@ -20,10 +20,15 @@ TimePoint deadline_after(std::chrono::milliseconds timeout) noexcept {
     if (timeout == std::chrono::milliseconds::max()) {
         return TimePoint::max();
     }
-    if (timeout < std::chrono::milliseconds::zero()) {
-        timeout = std::chrono::milliseconds::zero();
+    const TimePoint now = event::EventLoop::current().now();
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return now;
     }
-    return event::EventLoop::current().now() + timeout;
+    const auto max_delta = std::chrono::duration_cast<std::chrono::milliseconds>(TimePoint::max() - now);
+    if (timeout >= max_delta) {
+        return TimePoint::max();
+    }
+    return now + timeout;
 }
 
 std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
@@ -34,7 +39,12 @@ std::chrono::milliseconds remaining_timeout(TimePoint deadline) noexcept {
     if (now >= deadline) {
         return std::chrono::milliseconds::zero();
     }
-    return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+}
+
+template<typename T>
+async::Task<common::IoResult<T>> make_error_task(common::IoErr err) noexcept {
+    co_return std::unexpected(err);
 }
 
 } // namespace
@@ -77,98 +87,132 @@ async::Task<common::IoResult<void>>
 ClientHttp3Exchange::send_request_header(const Http3RequestHead &head, bool end_stream,
                                          std::chrono::milliseconds timeout) noexcept {
     const TimePoint deadline = deadline_after(timeout);
-    auto opened = co_await ensure_request_opened(deadline);
-    if (!opened) {
-        co_return std::unexpected(opened.error());
+    ClientHttp3Request *req = request_;
+    if (req == nullptr) {
+        if (conn_ == nullptr || pool_ == nullptr || !conn_->accepting_requests()) {
+            co_return std::unexpected(conn_ == nullptr || pool_ == nullptr ? common::IoErr::Invalid
+                                                                           : common::IoErr::Canceled);
+        }
+
+        std::unique_ptr<ClientHttp3Request> owned(ClientHttp3Request::create(*conn_, *pool_));
+        if (!owned) {
+            co_return std::unexpected(common::IoErr::NoMem);
+        }
+
+        auto attached = conn_->local_stream_gate().try_attach(owned->stream(), quic::QuicStreamType::Bidirectional);
+        if (!attached && attached.error() == common::IoErr::Busy) {
+            attached = co_await conn_->local_stream_gate().attach(owned->stream(), quic::QuicStreamType::Bidirectional,
+                                                                  remaining_timeout(deadline));
+        }
+        if (!attached) {
+            co_return std::unexpected(attached.error());
+        }
+
+        req = owned.release();
+        request_ = req;
+        auto registered = req->register_attached();
+        if (!registered) {
+            request_ = nullptr;
+            req->detach_exchange();
+            co_return std::unexpected(registered.error());
+        }
     }
-    co_return co_await (*opened)->send_request_header(head, end_stream, remaining_timeout(deadline));
+
+    ClientHttp3Request::WriteOperationGuard write_guard;
+    mem::IoBufChain frame;
+    auto prepared = req->prepare_request_header(head, end_stream, frame, write_guard);
+    if (!prepared) {
+        co_return std::unexpected(prepared.error());
+    }
+
+    for (;;) {
+        auto step = req->try_write_chain_all(frame);
+        if (!step) {
+            co_return std::unexpected(step.error());
+        }
+        if (*step) {
+            break;
+        }
+        auto ready = co_await async::WritableAwaiter<quic::QuicStream>(req->stream(), deadline);
+        if (!ready) {
+            req->handle_write_error(ready.error());
+            co_return std::unexpected(ready.error());
+        }
+    }
+
+    req->finish_request_header_send(end_stream);
+    co_return common::IoResult<void>{};
 }
 
 async::Task<common::IoResult<std::size_t>> ClientHttp3Exchange::write_all(mem::IoBufChain chunk,
                                                                           std::chrono::milliseconds timeout) noexcept {
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
-    co_return co_await req->write_all(std::move(chunk), timeout);
+    return req->write_all(std::move(chunk), timeout);
 }
 
 async::Task<common::IoResult<std::size_t>> ClientHttp3Exchange::write_all(const std::uint8_t *buf, std::size_t len,
                                                                           bool end_stream,
                                                                           std::chrono::milliseconds timeout) noexcept {
     if (len != 0 && buf == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
-
-    mem::IoBufChain chunk;
-    if (end_stream) {
-        chunk.mark_complete();
-    }
-    if (len != 0) {
-        mem::IoBuf owned = mem::IoBuf::allocate(len);
-        if (!owned) {
-            co_return std::unexpected(common::IoErr::NoMem);
-        }
-        std::memcpy(owned.writable_data(), buf, len);
-        owned.commit(len);
-        if (!chunk.append(std::move(owned))) {
-            co_return std::unexpected(common::IoErr::NoMem);
-        }
-    }
-    co_return co_await req->write_all(std::move(chunk), timeout);
+    return req->write_all(buf, len, end_stream, timeout);
 }
 
 async::Task<common::IoResult<std::size_t>> ClientHttp3Exchange::write(mem::IoBufChain &chunk,
                                                                       std::chrono::milliseconds timeout) noexcept {
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
-    co_return co_await req->write(chunk, timeout);
+    return req->write(chunk, timeout);
 }
 
 async::Task<common::IoResult<std::size_t>> ClientHttp3Exchange::write(const std::uint8_t *buf, std::size_t len,
                                                                       bool end_stream,
                                                                       std::chrono::milliseconds timeout) noexcept {
     if (len != 0 && buf == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
-    co_return co_await req->write(buf, len, end_stream, timeout);
+    return req->write(buf, len, end_stream, timeout);
 }
 
 async::Task<common::IoResult<void>> ClientHttp3Exchange::write_trailer(const HttpHeaders &headers,
                                                                        std::chrono::milliseconds timeout) noexcept {
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<void>(common::IoErr::Invalid);
     }
-    co_return co_await req->write_trailer(headers, timeout);
+    return req->write_trailer(headers, timeout);
 }
 
 async::Task<common::IoResult<const Http3ResponseHead *>>
 ClientHttp3Exchange::read_header(std::chrono::milliseconds timeout) noexcept {
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<const Http3ResponseHead *>(common::IoErr::Invalid);
     }
-    co_return co_await req->read_header(timeout);
+    return req->read_header(timeout);
 }
 
 async::Task<common::IoResult<mem::IoBufChain>>
 ClientHttp3Exchange::read_body(std::size_t max_bytes, std::chrono::milliseconds timeout) noexcept {
     ClientHttp3Request *req = request();
     if (req == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return make_error_task<mem::IoBufChain>(common::IoErr::Invalid);
     }
-    co_return co_await req->read_body(max_bytes, timeout);
+    return req->read_body(max_bytes, timeout);
 }
 
 common::IoResult<void> ClientHttp3Exchange::abort(common::IoErr reason) noexcept {
@@ -207,37 +251,6 @@ quic::QuicStream *ClientHttp3Exchange::stream() noexcept { return request_ == nu
 
 const quic::QuicStream *ClientHttp3Exchange::stream() const noexcept {
     return request_ == nullptr ? nullptr : &request_->stream();
-}
-
-async::Task<common::IoResult<ClientHttp3Request *>>
-ClientHttp3Exchange::ensure_request_opened(TimePoint deadline) noexcept {
-    if (request_ != nullptr) {
-        co_return common::IoResult<ClientHttp3Request *>(request_);
-    }
-    if (conn_ == nullptr || pool_ == nullptr || !conn_->accepting_requests()) {
-        co_return std::unexpected(conn_ == nullptr || pool_ == nullptr ? common::IoErr::Invalid
-                                                                       : common::IoErr::Canceled);
-    }
-
-    std::unique_ptr<ClientHttp3Request> owned(ClientHttp3Request::create(*conn_, *pool_));
-    if (!owned) {
-        co_return std::unexpected(common::IoErr::NoMem);
-    }
-    auto attached = co_await conn_->local_stream_gate().attach(owned->stream(), quic::QuicStreamType::Bidirectional,
-                                                               remaining_timeout(deadline));
-    if (!attached) {
-        co_return std::unexpected(attached.error());
-    }
-
-    ClientHttp3Request *req = owned.release();
-    request_ = req;
-    auto registered = req->register_attached();
-    if (!registered) {
-        request_ = nullptr;
-        req->detach_exchange();
-        co_return std::unexpected(registered.error());
-    }
-    co_return req;
 }
 
 } // namespace fiber::http

@@ -24,6 +24,27 @@ class HttpHeaders;
 
 class ClientHttp3Request : public common::NonCopyable, public common::NonMovable {
 public:
+    class WriteOperationGuard final : public common::NonCopyable, public common::NonMovable {
+    public:
+        WriteOperationGuard() noexcept = default;
+        ~WriteOperationGuard() { release(); }
+
+        void acquire(bool &active) noexcept {
+            active_ = &active;
+            active = true;
+        }
+
+        void release() noexcept {
+            if (active_ != nullptr) {
+                *active_ = false;
+                active_ = nullptr;
+            }
+        }
+
+    private:
+        bool *active_ = nullptr;
+    };
+
     ~ClientHttp3Request();
 
     [[nodiscard]] static ClientHttp3Request *create(Http3ClientConnection &conn, mem::BufPool &pool) noexcept;
@@ -32,9 +53,16 @@ public:
 
     [[nodiscard]] common::IoResult<void> register_attached() noexcept;
 
-    async::Task<common::IoResult<void>> send_request_header(const Http3RequestHead &head, bool end_stream,
-                                                            std::chrono::milliseconds timeout) noexcept;
+    [[nodiscard]] common::IoResult<void> prepare_request_header(const Http3RequestHead &head, bool end_stream,
+                                                                mem::IoBufChain &frame,
+                                                                WriteOperationGuard &guard) noexcept;
+    [[nodiscard]] common::IoResult<bool> try_write_chain_all(mem::IoBufChain &frame) noexcept;
+    void finish_request_header_send(bool end_stream) noexcept;
+    void handle_write_error(common::IoErr error) noexcept;
+
     async::Task<common::IoResult<std::size_t>> write_all(mem::IoBufChain chunk,
+                                                         std::chrono::milliseconds timeout) noexcept;
+    async::Task<common::IoResult<std::size_t>> write_all(const std::uint8_t *buf, std::size_t len, bool end_stream,
                                                          std::chrono::milliseconds timeout) noexcept;
     async::Task<common::IoResult<std::size_t>> write(mem::IoBufChain &chunk,
                                                      std::chrono::milliseconds timeout) noexcept;
@@ -81,14 +109,26 @@ private:
     static common::IoErr on_value_raw(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
     static common::IoErr on_value_huffman(void *owner, const std::uint8_t *data, std::size_t len) noexcept;
 
-    async::Task<common::IoResult<void>> write_frame(mem::IoBufChain &frame, std::chrono::milliseconds timeout) noexcept;
-    async::Task<common::IoResult<void>> write_data_frame_header(std::size_t payload_len,
-                                                                std::chrono::milliseconds timeout) noexcept;
-    async::Task<common::IoResult<void>> read_more_input(std::chrono::milliseconds timeout) noexcept;
-    async::Task<common::IoResult<void>> skip_frame_payload(std::uint64_t payload_length,
-                                                           std::chrono::steady_clock::time_point deadline) noexcept;
-    async::Task<common::IoResult<void>> parse_header_block(bool trailer, std::uint64_t payload_length,
-                                                           std::chrono::steady_clock::time_point deadline) noexcept;
+    [[nodiscard]] common::IoResult<void> validate_write_body(std::size_t body_len, bool end_stream,
+                                                             WriteOperationGuard &guard) noexcept;
+    [[nodiscard]] common::IoResult<void> prepare_trailer_frame(const HttpHeaders &headers, mem::IoBufChain &frame,
+                                                               WriteOperationGuard &guard) noexcept;
+    [[nodiscard]] common::IoResult<bool> try_write_bytes_all(const std::uint8_t *data, std::size_t len,
+                                                             std::size_t &offset) noexcept;
+    [[nodiscard]] common::IoErr try_read_more_input() noexcept;
+    [[nodiscard]] bool try_skip_buffered_payload(std::uint64_t &remaining) noexcept;
+    [[nodiscard]] common::IoResult<void> parse_header_block_sync(bool trailer, std::uint64_t payload_length) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    async::Task<common::IoResult<void>>
+    skip_frame_payload_slow(std::uint64_t payload_length, std::chrono::steady_clock::time_point deadline) noexcept;
+#if defined(__clang__) || defined(__GNUC__)
+    [[gnu::noinline]]
+#endif
+    async::Task<common::IoResult<void>>
+    parse_header_block_slow(bool trailer, std::uint64_t payload_length,
+                            std::chrono::steady_clock::time_point deadline) noexcept;
     [[nodiscard]] Http3ParseStatus parse_frame_header_once() noexcept;
     [[nodiscard]] common::IoErr begin_header_block(bool trailer) noexcept;
     [[nodiscard]] common::IoErr complete_header_block() noexcept;
@@ -104,7 +144,6 @@ private:
     [[nodiscard]] common::IoResult<void> finish_response() noexcept;
     void finish_observation() noexcept;
     void release_response_buffers() noexcept;
-    void handle_write_error(common::IoErr error) noexcept;
     void handle_io_error(common::IoErr error) noexcept;
     void reject_from_goaway(std::uint64_t goaway_id) noexcept;
     void handle_connection_close(Http3ErrorCode error) noexcept;

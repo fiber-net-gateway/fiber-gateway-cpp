@@ -1704,3 +1704,326 @@ TEST(Http3ClientConnectionTest, ClientHttp3ExchangeIsMovableAndNonCopyable) {
     static_assert(!std::is_base_of_v<fiber::common::NonMovable, fiber::http::ClientHttp3Exchange>);
     SUCCEED();
 }
+
+TEST(Http3ClientConnectionTest, ClientExchangeUnopenedMethodsReturnInvalidWithoutSideEffects) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        EXPECT_EQ(exchange.stream(), nullptr);
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::NotSent);
+
+        // Constructing a send_request_header task without co_await must remain lazy (no stream opened).
+        {
+            fiber::http::Http3RequestHead req{
+                    .method = fiber::http::HttpMethod::Get,
+                    .scheme = "https",
+                    .authority = "example.com",
+                    .path = "/never-awaited",
+            };
+            auto lazy_task = exchange.send_request_header(req, true, 1s);
+            (void) lazy_task;
+        }
+        EXPECT_EQ(exchange.stream(), nullptr);
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::NotSent);
+
+        fiber::mem::IoBufChain empty_chain;
+        auto r1 = co_await exchange.write_all(std::move(empty_chain), 1s);
+        EXPECT_FALSE(r1);
+        EXPECT_EQ(r1.error(), fiber::common::IoErr::Invalid);
+
+        const std::uint8_t byte = 'a';
+        auto r2 = co_await exchange.write_all(&byte, 1, true, 1s);
+        EXPECT_FALSE(r2);
+        EXPECT_EQ(r2.error(), fiber::common::IoErr::Invalid);
+
+        fiber::mem::IoBufChain write_chain;
+        auto r3 = co_await exchange.write(write_chain, 1s);
+        EXPECT_FALSE(r3);
+        EXPECT_EQ(r3.error(), fiber::common::IoErr::Invalid);
+
+        auto r4 = co_await exchange.write(&byte, 1, false, 1s);
+        EXPECT_FALSE(r4);
+        EXPECT_EQ(r4.error(), fiber::common::IoErr::Invalid);
+
+        fiber::http::HttpHeaders trailers(pool);
+        auto r5 = co_await exchange.write_trailer(trailers, 1s);
+        EXPECT_FALSE(r5);
+        EXPECT_EQ(r5.error(), fiber::common::IoErr::Invalid);
+
+        auto r6 = co_await exchange.read_header(1s);
+        EXPECT_FALSE(r6);
+        EXPECT_EQ(r6.error(), fiber::common::IoErr::Invalid);
+
+        auto r7 = co_await exchange.read_body(1024, 1s);
+        EXPECT_FALSE(r7);
+        EXPECT_EQ(r7.error(), fiber::common::IoErr::Invalid);
+
+        EXPECT_EQ(exchange.stream(), nullptr);
+    });
+}
+
+TEST(Http3ClientConnectionTest, ClientSendRequestHeaderFallsBackToStreamGateWhenBidiCreditExhausted) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        auto params = valid_peer_transport_params(options);
+        params.has_original_destination_connection_id = true;
+        params.original_destination_connection_id = options.original_destination_connection_id;
+        params.initial_max_streams_bidi = 1;
+        EXPECT_TRUE(h3.quic().adopt_server_initial_source_connection_id(options.remote_connection_id));
+        EXPECT_TRUE(h3.quic().apply_peer_transport_params(params));
+        EXPECT_TRUE(h3.quic().mark_established());
+        EXPECT_TRUE(co_await fiber::http::Http3ClientConnectionTestAccess::start(h3));
+
+        fiber::mem::BufPool pool;
+        auto ex1 = h3.open_exchange(pool);
+        auto ex2 = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/credit-test",
+        };
+        // First request takes the single bidi slot via try_attach() fast path.
+        EXPECT_TRUE(co_await ex1.send_request_header(req, true, 1s));
+        EXPECT_EQ(ex1.stream_id(), 0U);
+
+        // Second request hits Busy and parks in local_stream_gate().attach() until MAX_STREAMS arrives.
+        std::atomic<bool> second_done{false};
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto res = co_await ex2.send_request_header(req, true, 2s);
+            EXPECT_TRUE(res);
+            second_done.store(true, std::memory_order_release);
+        });
+
+        co_await fiber::async::sleep(15ms);
+        EXPECT_FALSE(second_done.load(std::memory_order_acquire));
+        EXPECT_TRUE(h3.quic().recv_max_streams_frame({.limit = 2, .bidirectional = true}).has_value());
+
+        for (int i = 0; i < 100 && !second_done.load(std::memory_order_acquire); ++i) {
+            co_await fiber::async::sleep(5ms);
+        }
+        EXPECT_TRUE(second_done.load(std::memory_order_acquire));
+        EXPECT_EQ(ex2.stream_id(), 4U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientWriteDataFrameHeaderPartialFlowControlAndWriteAllBufOverload) {
+    fiber::event::EventLoopGroup group(1);
+    group.start();
+    fiber::test::QuicTestEndpoint endpoint(group.at(0));
+    auto options = fiber::test::quic_options();
+    options.role = fiber::quic::QuicConnectionRole::Client;
+    options.original_destination_connection_id = connection_id_from({1, 2, 3, 4});
+    options.remote_connection_id = connection_id_from({5, 6, 7, 8});
+    ClientFixture fixture(endpoint.get(), options);
+    auto &h3 = fixture.connection();
+
+    std::promise<void> done;
+    auto future = done.get_future();
+    fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+        // Determine exact encoded HEADERS size for a simple POST, then leave only 1 byte
+        // of bidi_remote credit so write() blocks mid-DATA-frame-header on WritableAwaiter.
+        auto params = valid_peer_transport_params(options, 1024, 1024);
+        params.has_original_destination_connection_id = true;
+        params.original_destination_connection_id = options.original_destination_connection_id;
+        // Start with 1 byte credit so send_request_header itself reveals exact header length via credit bump.
+        // Even simpler: compute exact size using the same QPACK encoding (or use 1-byte increment after header).
+        // ":method POST" + ":scheme https" + ":authority example.com" + ":path /p" -> ~25 bytes.
+        // We set initial_max_stream_data_bidi_remote = 32, send headers, check stream().write_available(),
+        // then pad with a DATA frame until exactly 1 byte of window remains!
+        params.initial_max_stream_data_bidi_remote = 64;
+        EXPECT_TRUE(h3.quic().adopt_server_initial_source_connection_id(options.remote_connection_id));
+        EXPECT_TRUE(h3.quic().apply_peer_transport_params(params));
+        EXPECT_TRUE(h3.quic().mark_established());
+        EXPECT_TRUE(co_await fiber::http::Http3ClientConnectionTestAccess::start(h3));
+
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Post,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/p",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, false, 1s));
+        EXPECT_NE(exchange.stream(), nullptr);
+        if (exchange.stream() == nullptr) {
+            done.set_value();
+            co_return;
+        }
+        const std::size_t avail_after_headers = exchange.stream()->write_available();
+        EXPECT_GT(avail_after_headers, 3U);
+        if (avail_after_headers <= 3U) {
+            done.set_value();
+            co_return;
+        }
+        // Consume (avail_after_headers - 1) bytes with a DATA frame (2-byte frame header + payload),
+        // leaving exactly 1 byte in the stream send window for the next 2-byte DATA frame header.
+        const std::size_t pad_payload = avail_after_headers - 3U;
+        const std::string pad(pad_payload, 'p');
+        auto pad_written =
+                co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(pad.data()), pad.size(), false, 1s);
+        EXPECT_TRUE(pad_written);
+        EXPECT_EQ(exchange.stream()->write_available(), 1U);
+
+        const std::string payload = "123456";
+        std::atomic<std::size_t> first_written{0};
+        std::atomic<std::size_t> second_written{0};
+        std::atomic<bool> writes_done{false};
+
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto first = co_await exchange.write(reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size(),
+                                                 true, 2s);
+            EXPECT_TRUE(first);
+            if (first) {
+                first_written.store(*first, std::memory_order_release);
+                const std::size_t rem = payload.size() - *first;
+                auto second = co_await exchange.write_all(
+                        reinterpret_cast<const std::uint8_t *>(payload.data() + *first), rem, true, 2s);
+                EXPECT_TRUE(second);
+                if (second) {
+                    second_written.store(*second, std::memory_order_release);
+                }
+            }
+            writes_done.store(true, std::memory_order_release);
+        });
+
+        co_await fiber::async::sleep(10ms);
+        EXPECT_FALSE(writes_done.load(std::memory_order_acquire));
+
+        // Grant +1 byte (65): finishes the 2-byte DATA frame header, still blocked on payload.
+        EXPECT_TRUE(h3.quic().recv_max_stream_data_frame({.id = exchange.stream_id(), .limit = 65}).has_value());
+        co_await fiber::async::sleep(10ms);
+        EXPECT_EQ(first_written.load(std::memory_order_acquire), 0U);
+
+        // Grant +2 bytes (67): lets write() accept 2 payload bytes and return.
+        EXPECT_TRUE(h3.quic().recv_max_stream_data_frame({.id = exchange.stream_id(), .limit = 67}).has_value());
+        co_await fiber::async::sleep(10ms);
+        EXPECT_EQ(first_written.load(std::memory_order_acquire), 2U);
+
+        // Grant ample credit so write_all(buf, len) finishes remaining 4 payload bytes + FIN.
+        EXPECT_TRUE(h3.quic().recv_max_stream_data_frame({.id = exchange.stream_id(), .limit = 256}).has_value());
+        for (int i = 0; i < 100 && !writes_done.load(std::memory_order_acquire); ++i) {
+            co_await fiber::async::sleep(5ms);
+        }
+        EXPECT_TRUE(writes_done.load(std::memory_order_acquire));
+        EXPECT_EQ(second_written.load(std::memory_order_acquire), 4U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+    fixture.finish();
+    group.stop();
+    group.join();
+}
+
+TEST(Http3ClientConnectionTest, ClientResponseSlowPathSplitHeadersAndZeroAndBufferedGreaseFrames) {
+    check_client_request([](fiber::http::Http3ClientConnection &h3) -> fiber::async::Task<void> {
+        fiber::mem::BufPool pool;
+        auto exchange = h3.open_exchange(pool);
+        fiber::http::Http3RequestHead req{
+                .method = fiber::http::HttpMethod::Get,
+                .scheme = "https",
+                .authority = "example.com",
+                .path = "/client-slow-path",
+        };
+        EXPECT_TRUE(co_await exchange.send_request_header(req, true, 1s));
+
+        auto make_unknown_frame = [](std::uint64_t type, std::size_t len) {
+            std::vector<std::uint8_t> out;
+            append_varint(out, type);
+            append_varint(out, len);
+            out.insert(out.end(), len, static_cast<std::uint8_t>('u'));
+            return out;
+        };
+
+        auto resp_headers = headers_frame({{":status", "200"}, {"x-test", "split-resp"}});
+        auto split_unknown = make_unknown_frame(0x21, 16);
+        auto trailers = headers_frame({{"x-trailer", "done"}});
+
+        std::vector<std::uint8_t> part1;
+        append_frame(part1, make_unknown_frame(0x21, 0));
+        append_frame(part1, make_unknown_frame(0x40, 5));
+        const std::size_t hdr_split = resp_headers.size() / 2;
+        part1.insert(part1.end(), resp_headers.begin(), resp_headers.begin() + static_cast<std::ptrdiff_t>(hdr_split));
+
+        std::vector<std::uint8_t> part2(resp_headers.begin() + static_cast<std::ptrdiff_t>(hdr_split),
+                                        resp_headers.end());
+        append_frame(part2, make_unknown_frame(0x21, 0));
+        const std::size_t unk_split = 8;
+        part2.insert(part2.end(), split_unknown.begin(),
+                     split_unknown.begin() + static_cast<std::ptrdiff_t>(unk_split));
+
+        std::vector<std::uint8_t> part3(split_unknown.begin() + static_cast<std::ptrdiff_t>(unk_split),
+                                        split_unknown.end());
+        append_frame(part3, data_frame("world"));
+        const std::size_t tr_split = trailers.size() / 2;
+        part3.insert(part3.end(), trailers.begin(), trailers.begin() + static_cast<std::ptrdiff_t>(tr_split));
+
+        std::vector<std::uint8_t> part4(trailers.begin() + static_cast<std::ptrdiff_t>(tr_split), trailers.end());
+        append_frame(part4, make_unknown_frame(0x21, 0));
+
+        const std::uint64_t sid = exchange.stream_id();
+        fiber::async::spawn(h3.quic().loop(), [&h3, sid, part1, part2, part3, part4]() -> fiber::async::DetachedTask {
+            std::uint64_t offset = 0;
+            feed_stream(h3.quic(), sid, part1, false, offset);
+            offset += part1.size();
+            co_await fiber::async::sleep(10ms);
+            feed_stream(h3.quic(), sid, part2, false, offset);
+            offset += part2.size();
+            co_await fiber::async::sleep(10ms);
+            feed_stream(h3.quic(), sid, part3, false, offset);
+            offset += part3.size();
+            co_await fiber::async::sleep(10ms);
+            feed_stream(h3.quic(), sid, part4, true, offset);
+        });
+
+        auto head = co_await exchange.read_header(2s);
+        EXPECT_TRUE(head && *head != nullptr);
+        if (head && *head != nullptr) {
+            EXPECT_EQ((*head)->status_code, 200);
+            EXPECT_EQ((*head)->headers.get("x-test"), "split-resp");
+        }
+
+        std::string body;
+        for (;;) {
+            auto chunk = co_await exchange.read_body(1024, 2s);
+            EXPECT_TRUE(chunk);
+            if (!chunk) {
+                break;
+            }
+            const bool done = chunk->complete();
+            auto bytes = chain_to_bytes(std::move(*chunk));
+            body.append(bytes.begin(), bytes.end());
+            if (done) {
+                break;
+            }
+        }
+        EXPECT_EQ(body, "world");
+
+        auto trailer_head = co_await exchange.read_header(2s);
+        EXPECT_TRUE(trailer_head && *trailer_head != nullptr);
+        if (trailer_head && *trailer_head != nullptr) {
+            EXPECT_EQ((*trailer_head)->kind, fiber::http::OutgoingHeaderKind::Trailer);
+            EXPECT_EQ((*trailer_head)->headers.get("x-trailer"), "done");
+        }
+        EXPECT_EQ(exchange.outcome(), fiber::http::Http3RequestOutcome::Complete);
+    });
+}

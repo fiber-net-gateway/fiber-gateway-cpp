@@ -24,6 +24,9 @@ inline constexpr std::uint64_t kMaxHttp3FramePayloadLength = (1ULL << 62U) - 1U;
                                                                 mem::IoBufChain &frame, bool end_stream) noexcept;
 #endif
 
+[[nodiscard]] common::IoResult<std::size_t> http3_encode_data_frame_header(std::size_t payload_len, std::uint8_t *dst,
+                                                                           std::size_t capacity) noexcept;
+
 [[nodiscard]] common::IoResult<mem::IoBuf> http3_build_data_frame_header(std::size_t payload_len) noexcept;
 
 [[nodiscard]] common::IoResult<void> http3_prepare_data_frame(mem::IoBufChain &chunk) noexcept;
