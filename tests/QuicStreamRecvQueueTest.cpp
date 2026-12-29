@@ -465,3 +465,20 @@ TEST(QuicStreamRecvQueueTest, DoesNotExtendMaxStreamDataOnceFinalSizeIsKnown) {
         EXPECT_FALSE(queue.should_extend_max_stream_data());
     });
 }
+
+TEST(QuicStreamRecvQueueTest, ResetFinalSizeExceedingMaxStreamDataIsRejected) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::quic::QuicStreamRecvQueue queue(pool, {
+                                                             .buffer_limit = 8,
+                                                             .low_water = 4,
+                                                             .max_stream_data = 8,
+                                                     });
+
+        auto rejected = fiber::quic::QuicStreamRecvQueueTestAccess::recv_reset(queue, 42, 9);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), fiber::common::IoErr::MessageTooLarge);
+        EXPECT_FALSE(queue.reset_received());
+        EXPECT_FALSE(queue.has_final_size());
+        EXPECT_EQ(queue.received_end_offset(), 0U);
+    });
+}

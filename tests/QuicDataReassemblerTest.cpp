@@ -250,6 +250,43 @@ TEST(QuicDataReassemblerTest, ExtentLimitRejectsInsertWithoutChangingBufferedDat
     });
 }
 
+TEST(QuicDataReassemblerTest, ExtentLimitCompactsAdjacentRunsBeforeRejecting) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
+        fiber::mem::IoBufStorageBudget budget(1024);
+        fiber::quic::QuicDataReassembler reassembler(
+                pool, {
+                              .buffer_limit = 64,
+                              .max_active_extents = 4,
+                              .buffer_accounting = fiber::quic::QuicDataReassembler::BufferAccounting::AllRetained,
+                              .storage_budget = &budget,
+                              .compact_min_backing_capacity = std::numeric_limits<std::size_t>::max(),
+                      });
+
+        // Four contiguous extents from distinct buffers saturate max_active_extents.
+        ASSERT_TRUE(reassembler.insert(0, trackable_slice_of("aa", 2)).has_value());
+        ASSERT_TRUE(reassembler.insert(2, trackable_slice_of("bb", 2)).has_value());
+        ASSERT_TRUE(reassembler.insert(4, trackable_slice_of("cc", 2)).has_value());
+        ASSERT_TRUE(reassembler.insert(6, trackable_slice_of("dd", 2)).has_value());
+        EXPECT_EQ(reassembler.active_extent_count(), 4U);
+
+        // Fifth insert triggers compaction of the 4 adjacent extents into 1 before inserting.
+        auto fifth = reassembler.insert(8, trackable_slice_of("ee", 2));
+        ASSERT_TRUE(fifth.has_value()) << static_cast<int>(fifth.error());
+        EXPECT_EQ(*fifth, 2U);
+        EXPECT_EQ(reassembler.active_extent_count(), 2U);
+        EXPECT_EQ(reassembler.buffered_bytes(), 10U);
+        EXPECT_EQ(budget.retained_capacity(), 10U);
+
+        fiber::mem::IoBufChain out;
+        auto taken = reassembler.take_contiguous(out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, 10U);
+        EXPECT_EQ(chain_to_string(out), "aabbccddee");
+        EXPECT_EQ(reassembler.active_extent_count(), 0U);
+        EXPECT_EQ(budget.retained_capacity(), 0U);
+    });
+}
+
 TEST(QuicDataReassemblerTest, ClearDropsBufferedDataAndResetsOffset) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &pool) {
         fiber::quic::QuicDataReassembler reassembler;

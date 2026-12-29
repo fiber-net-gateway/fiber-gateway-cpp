@@ -1124,3 +1124,174 @@ TEST(QuicConnectionShutdownTest, LifecycleTimerMultiplexesCloseAndIdleDeadlines)
         co_return;
     });
 }
+
+// Disjoint out-of-order STREAM fragments beyond the per-stream active extent
+// cap (4096) cannot be coalesced; closing with INTERNAL_ERROR avoids silently
+// dropping packets without ACK and permanently stalling the stream.
+TEST(QuicConnectionShutdownTest, StreamExtentLimitOverflowClosesInternalError) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ShutdownCallbackState state{};
+        auto options = established_server_options(state);
+        options.recv_flow.stream_buffer_limit = static_cast<std::size_t>(64) * 1024;
+        options.recv_flow.conn_recv_limit = static_cast<std::size_t>(128) * 1024;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        mark_established_with_app_keys(conn);
+
+        for (std::size_t i = 0; i < fiber::quic::kQuicStreamRecvMaxActiveExtents; ++i) {
+            fiber::quic::QuicStreamFrame frame{};
+            frame.stream_id = 0;
+            frame.offset = static_cast<std::uint64_t>((i + 1) * 2);
+            frame.has_offset = true;
+            frame.length = 1;
+            ASSERT_TRUE(conn.recv_stream_frame(frame, slice_of("x")).has_value()) << "i=" << i;
+        }
+
+        // Next disjoint fragment (even at offset 0 filling the front hole) exceeds
+        // kQuicStreamRecvMaxActiveExtents and must close the connection cleanly.
+        fiber::quic::QuicStreamFrame overflow{};
+        overflow.stream_id = 0;
+        overflow.offset = 0;
+        overflow.has_offset = true;
+        overflow.length = 1;
+        auto received = conn.recv_stream_frame(overflow, slice_of("h"));
+
+        ASSERT_FALSE(received.has_value());
+        EXPECT_EQ(received.error(), fiber::common::IoErr::MessageTooLarge);
+        EXPECT_TRUE(conn.terminal_closing());
+        EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::InternalError);
+
+        const auto *cc = find_pending_frame_of_type(conn, fiber::quic::QuicEncryptionLevel::Application,
+                                                    fiber::quic::QuicFrameType::ConnectionClose);
+        ASSERT_NE(cc, nullptr);
+        EXPECT_EQ(cc->u.close.error_code, static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::InternalError));
+        EXPECT_EQ(cc->u.close.frame_type, static_cast<std::uint64_t>(fiber::quic::QuicFrameType::Stream));
+    });
+}
+
+// Contiguous small STREAM frames from distinct buffers compact their adjacent
+// extents when reaching kQuicStreamRecvMaxActiveExtents instead of closing.
+TEST(QuicConnectionShutdownTest, ContiguousStreamFramesBeyondExtentCapCompactWithoutClosing) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ShutdownCallbackState state{};
+        auto options = established_server_options(state);
+        options.recv_flow.stream_buffer_limit = static_cast<std::size_t>(64) * 1024;
+        options.recv_flow.conn_recv_limit = static_cast<std::size_t>(128) * 1024;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        mark_established_with_app_keys(conn);
+
+        constexpr std::size_t kTotalFrames = fiber::quic::kQuicStreamRecvMaxActiveExtents + 16;
+        for (std::size_t i = 0; i < kTotalFrames; ++i) {
+            fiber::quic::QuicStreamFrame frame{};
+            frame.stream_id = 0;
+            frame.offset = static_cast<std::uint64_t>(i);
+            frame.has_offset = true;
+            frame.length = 1;
+            const char byte = static_cast<char>('a' + (i % 26));
+            ASSERT_TRUE(conn.recv_stream_frame(frame, slice_of(std::string_view(&byte, 1))).has_value()) << "i=" << i;
+        }
+
+        EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Established);
+        auto *stream = conn.find_stream(0);
+        ASSERT_NE(stream, nullptr);
+
+        fiber::mem::IoBufChain out;
+        auto taken = stream->try_read(kTotalFrames, out);
+        ASSERT_TRUE(taken.has_value());
+        EXPECT_EQ(*taken, kTotalFrames);
+    });
+}
+
+// RFC 9000 §4.1 & §4.5: RESET_STREAM final_size exceeding per-stream
+// max_stream_data (even when within connection-level max_data) must close with
+// FLOW_CONTROL_ERROR.
+TEST(QuicConnectionShutdownTest, ResetStreamFinalSizeExceedingMaxStreamDataClosesFlowControl) {
+    ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+        ShutdownCallbackState state{};
+        auto options = established_server_options(state);
+        options.recv_flow.stream_buffer_limit = 8;
+        options.recv_flow.conn_recv_limit = 1024;
+        fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+        mark_established_with_app_keys(conn);
+
+        fiber::quic::QuicResetStreamFrame reset{};
+        reset.id = 0;
+        reset.error_code = 1;
+        reset.final_size = 9; // 9 > per-stream max_stream_data (8), <= conn max_data (1024)
+        auto received = conn.recv_reset_stream_frame(reset);
+
+        ASSERT_FALSE(received.has_value());
+        EXPECT_EQ(received.error(), fiber::common::IoErr::MessageTooLarge);
+        EXPECT_TRUE(conn.terminal_closing());
+        EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::FlowControlError);
+
+        const auto *cc = find_pending_frame_of_type(conn, fiber::quic::QuicEncryptionLevel::Application,
+                                                    fiber::quic::QuicFrameType::ConnectionClose);
+        ASSERT_NE(cc, nullptr);
+        EXPECT_EQ(cc->u.close.error_code, static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::FlowControlError));
+        EXPECT_EQ(cc->u.close.frame_type, static_cast<std::uint64_t>(fiber::quic::QuicFrameType::ResetStream));
+    });
+}
+
+// RFC 9000 §19.11: MAX_STREAMS > 2^60 closes with FRAME_ENCODING_ERROR even
+// when invoked directly on QuicConnection.
+TEST(QuicConnectionShutdownTest, MaxStreamsAboveProtocolLimitClosesFrameEncodingError) {
+    for (const bool bidi: {true, false}) {
+        ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+            ShutdownCallbackState state{};
+            auto options = established_server_options(state);
+            fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+            mark_established_with_app_keys(conn);
+
+            fiber::quic::QuicMaxStreamsFrame frame{};
+            frame.bidirectional = bidi;
+            frame.limit = fiber::quic::kQuicMaxStreamLimit + 1;
+            auto received = conn.recv_max_streams_frame(frame);
+
+            ASSERT_FALSE(received.has_value());
+            EXPECT_EQ(received.error(), fiber::common::IoErr::Invalid);
+            EXPECT_TRUE(conn.terminal_closing());
+            EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::FrameEncodingError);
+
+            const auto *cc = find_pending_frame_of_type(conn, fiber::quic::QuicEncryptionLevel::Application,
+                                                        fiber::quic::QuicFrameType::ConnectionClose);
+            ASSERT_NE(cc, nullptr);
+            EXPECT_EQ(cc->u.close.error_code,
+                      static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::FrameEncodingError));
+            const auto expected_type =
+                    bidi ? fiber::quic::QuicFrameType::MaxStreamsBidi : fiber::quic::QuicFrameType::MaxStreamsUni;
+            EXPECT_EQ(cc->u.close.frame_type, static_cast<std::uint64_t>(expected_type));
+        });
+    }
+}
+
+// RFC 9000 §19.14: STREAMS_BLOCKED > 2^60 closes with FRAME_ENCODING_ERROR even
+// when invoked directly on QuicConnection.
+TEST(QuicConnectionShutdownTest, StreamsBlockedAboveProtocolLimitClosesFrameEncodingError) {
+    for (const bool bidi: {true, false}) {
+        ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+            ShutdownCallbackState state{};
+            auto options = established_server_options(state);
+            fiber::quic::QuicConnection conn(fiber::test::quic_endpoint(), options);
+            mark_established_with_app_keys(conn);
+
+            fiber::quic::QuicStreamsBlockedFrame frame{};
+            frame.bidirectional = bidi;
+            frame.limit = fiber::quic::kQuicMaxStreamLimit + 1;
+            auto received = conn.recv_streams_blocked_frame(frame);
+
+            ASSERT_FALSE(received.has_value());
+            EXPECT_EQ(received.error(), fiber::common::IoErr::Invalid);
+            EXPECT_TRUE(conn.terminal_closing());
+            EXPECT_EQ(conn.close_error(), fiber::quic::QuicErrorCode::FrameEncodingError);
+
+            const auto *cc = find_pending_frame_of_type(conn, fiber::quic::QuicEncryptionLevel::Application,
+                                                        fiber::quic::QuicFrameType::ConnectionClose);
+            ASSERT_NE(cc, nullptr);
+            EXPECT_EQ(cc->u.close.error_code,
+                      static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::FrameEncodingError));
+            const auto expected_type = bidi ? fiber::quic::QuicFrameType::StreamsBlockedBidi
+                                            : fiber::quic::QuicFrameType::StreamsBlockedUni;
+            EXPECT_EQ(cc->u.close.frame_type, static_cast<std::uint64_t>(expected_type));
+        });
+    }
+}

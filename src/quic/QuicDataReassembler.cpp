@@ -256,7 +256,20 @@ common::IoResult<std::size_t> QuicDataReassembler::insert(std::uint64_t offset, 
     }
     if ((!starts_at_next_offset || buffer_accounting_ == BufferAccounting::AllRetained) &&
         cost.extents > max_active_extents_ - std::min(active_extent_count_, max_active_extents_)) [[unlikely]] {
-        return std::unexpected(common::IoErr::MessageTooLarge);
+        if (cost.extents > max_active_extents_ || !compact_adjacent_extents() ||
+            cost.extents > max_active_extents_ - std::min(active_extent_count_, max_active_extents_)) {
+            return std::unexpected(common::IoErr::MessageTooLarge);
+        }
+        if (tail_ == nullptr || offset >= tail_->offset + tail_->buf.readable()) {
+            start = {.prev = tail_, .cur = nullptr};
+            fast_single_hole = true;
+        } else if (data_end <= head_->offset) {
+            start = {.prev = nullptr, .cur = head_};
+            fast_single_hole = true;
+        } else {
+            start = locate(offset);
+            fast_single_hole = false;
+        }
     }
     if (cost.extents == 0) {
         return 0;
@@ -645,6 +658,84 @@ bool QuicDataReassembler::try_merge_with_next(mem::IoBufNode *extent) noexcept {
     --active_extent_count_;
     pool_->release(right);
     return true;
+}
+
+bool QuicDataReassembler::compact_adjacent_extents() noexcept {
+    if (head_ == nullptr || active_extent_count_ < 2) {
+        return false;
+    }
+
+    bool compacted_any = false;
+    mem::IoBufNode *node = head_;
+    while (node != nullptr && node->next != nullptr) {
+        std::size_t run_count = 1;
+        std::size_t run_bytes = node->buf.readable();
+        std::uint64_t expected_next = node->offset + run_bytes;
+        mem::IoBufNode *end = node->next;
+        while (end != nullptr && end->offset == expected_next) {
+            const std::size_t len = end->buf.readable();
+            if (len > std::numeric_limits<std::size_t>::max() - run_bytes) {
+                break;
+            }
+            run_bytes += len;
+            expected_next += len;
+            ++run_count;
+            end = end->next;
+        }
+        if (run_count < 2) {
+            node = node->next;
+            continue;
+        }
+
+        mem::IoBuf merged = storage_budget_ != nullptr ? mem::IoBuf::allocate_trackable(run_bytes)
+                                                       : mem::IoBuf::allocate(run_bytes);
+        if (!merged) [[unlikely]] {
+            node = end;
+            continue;
+        }
+        if (storage_budget_ != nullptr && !storage_budget_->try_retain(merged, 1)) [[unlikely]] {
+            node = end;
+            continue;
+        }
+
+        for (mem::IoBufNode *cur = node; cur != end; cur = cur->next) {
+            const std::size_t len = cur->buf.readable();
+            if (len != 0) {
+                std::memcpy(merged.writable_data(), cur->buf.readable_data(), len);
+                merged.commit(len);
+            }
+        }
+        FIBER_ASSERT(merged.readable() == run_bytes);
+
+        if (storage_budget_ != nullptr) {
+            storage_budget_->release(node->buf);
+        }
+        node->buf = std::move(merged);
+
+        mem::IoBufNode *cur = node->next;
+        node->next = end;
+        while (cur != end) {
+            mem::IoBufNode *next = cur->next;
+            index_erase(cur->offset);
+            if (tail_ == cur) {
+                tail_ = node;
+            }
+            if (last_insert_ == cur) {
+                last_insert_ = node;
+            }
+            if (storage_budget_ != nullptr) {
+                storage_budget_->release(cur->buf);
+            }
+            --active_extent_count_;
+            pool_->release(cur);
+            cur = next;
+        }
+
+        compacted_any = true;
+        node = end;
+    }
+
+    return compacted_any;
 }
 
 void QuicDataReassembler::unlink_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept {

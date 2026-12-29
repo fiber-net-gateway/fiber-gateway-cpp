@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <coroutine>
 #include <future>
 #include <optional>
 
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
+#include <fiber/common/Assert.h>
 #include <fiber/event/EventLoopGroup.h>
 #include <fiber/quic/QuicConnection.h>
 
@@ -32,6 +34,40 @@ fiber::async::DetachedTask wait_established_into(QuicConnection *conn, std::chro
 fiber::async::DetachedTask wait_confirmed_into(QuicConnection *conn, std::chrono::milliseconds timeout,
                                                std::promise<IoErr> *done) {
     done->set_value(to_err(co_await conn->wait_confirmed(timeout)));
+}
+
+// Owns a coroutine frame so tests can destroy a suspended wait_established()
+// coroutine mid-flight (mirroring when_any discarding a losing branch).
+struct DestroyableWait {
+    struct promise_type {
+        DestroyableWait get_return_object() noexcept {
+            return DestroyableWait{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() { FIBER_PANIC("unhandled exception in DestroyableWait"); }
+    };
+
+    DestroyableWait(const DestroyableWait &) = delete;
+    DestroyableWait &operator=(const DestroyableWait &) = delete;
+    explicit DestroyableWait(std::coroutine_handle<promise_type> handle) noexcept : handle_(handle) {}
+    ~DestroyableWait() {
+        if (handle_) {
+            handle_.destroy();
+        }
+    }
+
+    void start() const { handle_.resume(); }
+
+    std::coroutine_handle<promise_type> handle_{};
+};
+
+DestroyableWait park_wait_established(QuicConnection *conn, std::chrono::milliseconds timeout, int *resumes,
+                                      std::optional<IoErr> *outcome) {
+    auto result = co_await conn->wait_established(timeout);
+    ++(*resumes);
+    *outcome = to_err(result);
 }
 
 } // namespace
@@ -149,4 +185,66 @@ TEST(QuicHandshakeGateTest, WaitOnAnEstablishedConnectionReturnsImmediately) {
 
     group.stop();
     group.join();
+}
+
+// Destroying a coroutine parked inside wait_established() must unlink its
+// waiter and cancel its timeout timer so subsequent handshake transitions and
+// connection teardown leave no dangling pointers.
+TEST(QuicHandshakeGateTest, DestroyingSuspendedWaitEstablishedUnlinksWaiter) {
+    fiber::event::EventLoop loop;
+    fiber::test::QuicTestEndpoint endpoint(loop);
+    QuicConnection conn(endpoint.get(), client_options());
+    int resumes = 0;
+    std::optional<IoErr> outcome;
+
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        EXPECT_TRUE(conn.start_handshake().has_value());
+        {
+            DestroyableWait task = park_wait_established(&conn, std::chrono::milliseconds(15), &resumes, &outcome);
+            task.start();
+            // Drop the suspended coroutine before the timeout or handshake fires.
+        }
+        // Sleep past the destroyed waiter's 15ms deadline to verify the timer
+        // was canceled cleanly and never fires into freed memory.
+        co_await fiber::async::sleep(std::chrono::milliseconds(30));
+        EXPECT_TRUE(conn.mark_established().has_value());
+        co_await fiber::async::sleep(std::chrono::milliseconds(10));
+        fiber::event::EventLoop::current().stop();
+    });
+
+    loop.run();
+
+    EXPECT_EQ(resumes, 0);
+    EXPECT_FALSE(outcome.has_value());
+    EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Established);
+}
+
+// Destroying a wait_established() coroutine after mark_established() has
+// already queued its deferred resume must retract the resume before the loop
+// runs it.
+TEST(QuicHandshakeGateTest, DestroyingWaitEstablishedAfterNotifyRetractsQueuedResume) {
+    fiber::event::EventLoop loop;
+    fiber::test::QuicTestEndpoint endpoint(loop);
+    QuicConnection conn(endpoint.get(), client_options());
+    int resumes = 0;
+    std::optional<IoErr> outcome;
+
+    fiber::async::spawn(loop, [&]() -> fiber::async::DetachedTask {
+        EXPECT_TRUE(conn.start_handshake().has_value());
+        {
+            DestroyableWait task = park_wait_established(&conn, std::chrono::seconds(5), &resumes, &outcome);
+            task.start();
+            // Transitions to Established and queues a deferred resume on loop.
+            EXPECT_TRUE(conn.mark_established().has_value());
+            // Destroy the coroutine before the loop runs the queued resume.
+        }
+        co_await fiber::async::sleep(std::chrono::milliseconds(10));
+        fiber::event::EventLoop::current().stop();
+    });
+
+    loop.run();
+
+    EXPECT_EQ(resumes, 0);
+    EXPECT_FALSE(outcome.has_value());
+    EXPECT_EQ(conn.state(), fiber::quic::QuicConnectionState::Established);
 }

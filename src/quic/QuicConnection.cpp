@@ -2396,6 +2396,14 @@ common::IoResult<void> QuicConnection::recv_stream_frame(const QuicStreamFrame &
     QuicStream::DispatchGuard guard(*stream);
     auto received = stream->on_stream_data_recv(std::move(data), frame.offset, frame.fin);
     if (!received) {
+        // Per-stream flow control and final-size checks already ran above, so
+        // MessageTooLarge here means the stream reassembler hit its hard
+        // active-extent or buffer cap after coalescing adjacent runs. Closing
+        // with INTERNAL_ERROR prevents silently dropping packets without an
+        // ACK and permanently stalling the stream.
+        if (received.error() == common::IoErr::MessageTooLarge && !terminal_closing()) {
+            close(QuicErrorCode::InternalError, static_cast<std::uint64_t>(QuicFrameType::Stream));
+        }
         return std::unexpected(received.error());
     }
     commit_recv_data_delta(*received);
@@ -2447,13 +2455,18 @@ common::IoResult<void> QuicConnection::recv_reset_stream_frame(const QuicResetSt
         close(QuicErrorCode::FinalSizeError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
         return std::unexpected(common::IoErr::Invalid);
     }
-    // Connection-level flow control (max_data). nginx skips the per-stream
-    // max_stream_data check for RESET_STREAM (recv_state is RESET_RECVD before
-    // ngx_quic_control_flow runs), so only the connection-level limit applies.
+    // Connection-level flow control (max_data).
     auto allowed = check_recv_data_delta(frame.final_size - old_end);
     if (!allowed) {
         close(QuicErrorCode::FlowControlError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
         return std::unexpected(allowed.error());
+    }
+    // RFC 9000 §4.1 & §4.5: final_size is the flow-control credit consumed by
+    // the stream. Exceeding the advertised per-stream max_stream_data before
+    // the final size is established is a FLOW_CONTROL_ERROR.
+    if (!stream->has_final_size() && frame.final_size > stream->recv_queue_.max_stream_data()) {
+        close(QuicErrorCode::FlowControlError, static_cast<std::uint64_t>(QuicFrameType::ResetStream));
+        return std::unexpected(common::IoErr::MessageTooLarge);
     }
     // FINAL_SIZE_ERROR: reset final size conflicts with a previously-known
     // final size (recv_final_size != final_size in nginx).
@@ -2597,6 +2610,12 @@ QuicConnection::recv_stream_data_blocked_frame(const QuicStreamDataBlockedFrame 
 
 common::IoResult<void> QuicConnection::recv_max_streams_frame(const QuicMaxStreamsFrame &frame) noexcept {
     if (frame.limit > kQuicMaxStreamLimit) {
+        // RFC 9000 §19.11: a value greater than 2^60 MUST trigger a connection
+        // error of type FRAME_ENCODING_ERROR or STREAM_LIMIT_ERROR. The frame
+        // decoder rejects this on wire packets; enforce defensively here too.
+        const QuicFrameType frame_type =
+                frame.bidirectional ? QuicFrameType::MaxStreamsBidi : QuicFrameType::MaxStreamsUni;
+        close(QuicErrorCode::FrameEncodingError, static_cast<std::uint64_t>(frame_type));
         return std::unexpected(common::IoErr::Invalid);
     }
 
@@ -2624,6 +2643,11 @@ common::IoResult<void> QuicConnection::recv_max_data_frame(const QuicMaxDataFram
 
 common::IoResult<void> QuicConnection::recv_streams_blocked_frame(const QuicStreamsBlockedFrame &frame) noexcept {
     if (frame.limit > kQuicMaxStreamLimit) {
+        // RFC 9000 §19.14: a value greater than 2^60 MUST trigger a connection
+        // error of type FRAME_ENCODING_ERROR or STREAM_LIMIT_ERROR.
+        const QuicFrameType frame_type =
+                frame.bidirectional ? QuicFrameType::StreamsBlockedBidi : QuicFrameType::StreamsBlockedUni;
+        close(QuicErrorCode::FrameEncodingError, static_cast<std::uint64_t>(frame_type));
         return std::unexpected(common::IoErr::Invalid);
     }
     return {};
@@ -3060,10 +3084,11 @@ common::IoResult<bool> QuicConnection::handle_retry(const QuicPacketHeader &pack
 
     auto valid_tag = quic_validate_retry_integrity_tag(version_spec(), original_destination_connection_id_,
                                                        packet.packet_data, packet.packet_len);
-    if (!valid_tag) {
-        return std::unexpected(valid_tag.error());
-    }
-    if (!*valid_tag) {
+    // RFC 9000 §17.2.5.2: clients MUST discard Retry packets whose Retry
+    // Integrity Tag cannot be validated (including oversized packets that
+    // exceed the pseudo-packet validation buffer), rather than treating an
+    // unauthenticated packet as a fatal connection error.
+    if (!valid_tag || !*valid_tag) {
         return false;
     }
 

@@ -92,6 +92,11 @@ struct QuicUdpEndpointTestAccess {
                                       std::chrono::steady_clock::time_point now) noexcept {
         return endpoint.allow_stateless_response(QuicUdpEndpoint::QuicStatelessResponseKind::StatelessReset, peer, now);
     }
+    static common::IoResult<QuicUdpReceiveResult> process_datagram(QuicUdpEndpoint &endpoint, std::uint8_t *data,
+                                                                   net::UdpPacketRecvResult recv,
+                                                                   std::chrono::steady_clock::time_point now) noexcept {
+        return endpoint.process_datagram(data, recv, now);
+    }
 };
 
 } // namespace fiber::quic
@@ -5541,4 +5546,75 @@ TEST(QuicUdpEndpointTest, CompactHeaderCacheKeyAndServerOnlyStatelessRateState) 
 
     endpoint.close();
     EXPECT_FALSE(fiber::quic::QuicUdpEndpointTestAccess::has_stateless_rate(endpoint));
+}
+
+// RFC 9000 §17.2.5.2: an oversized Retry packet (> ~1512 bytes without tag)
+// whose integrity tag cannot be validated must be silently discarded rather
+// than killing the client's handshaking connection via fail_client_connect.
+TEST(QuicUdpEndpointTest, OversizedRetryPacketIsDiscardedWithoutFailingClientConnect) {
+    fiber::test::run_in_quic_loop([&](fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoop &loop = fiber::event::EventLoop::current();
+        fiber::quic::QuicUdpEndpoint endpoint(loop);
+        ASSERT_TRUE(endpoint.init(make_endpoint_options()).has_value());
+
+        auto client_id = endpoint.allocate_client_identity();
+        ASSERT_TRUE(client_id.has_value());
+
+        const fiber::net::SocketAddress server_addr(fiber::net::IpAddress::loopback_v4(), 4433);
+        const fiber::net::SocketAddress local_addr = endpoint.local_addr();
+
+        fiber::quic::QuicConnection::Options opts = fiber::test::quic_options();
+        opts.role = fiber::quic::QuicConnectionRole::Client;
+        opts.local_addr = local_addr;
+        opts.remote_addr = server_addr;
+        opts.original_destination_connection_id = client_id->original_destination_connection_id;
+        opts.local_connection_id = client_id->local_connection_id;
+        opts.remote_connection_id = client_id->original_destination_connection_id;
+
+        auto conn = std::make_unique<fiber::quic::QuicConnection>(endpoint, opts);
+        ASSERT_TRUE(fiber::quic::QuicUdpEndpointTestAccess::attach(endpoint, *conn).has_value());
+        ASSERT_TRUE(conn->start_handshake().has_value());
+        ASSERT_EQ(conn->state(), fiber::quic::QuicConnectionState::Handshaking);
+
+        // Build an oversized Retry packet: 1-byte flags + 4-byte v1 + DCID (8B)
+        // + SCID (8B) + 1600-byte token + 16-byte tag = 1639 bytes (> 1528 B).
+        const auto retry_scid =
+                fiber::quic::QuicConnectionId::from_bytes(reinterpret_cast<const std::uint8_t *>("retrycid"), 8);
+        ASSERT_TRUE(retry_scid.has_value());
+
+        std::array<std::uint8_t, 1664> wire{};
+        fiber::quic::QuicWriteCursor cursor(wire.data(), wire.size());
+        ASSERT_TRUE(cursor.write_u8(fiber::quic::kPacketFlagLong | fiber::quic::kPacketFlagFixed |
+                                    fiber::quic::kQuicV1Spec.retry_type_bits)
+                            .has_value());
+        ASSERT_TRUE(cursor.write_be32(fiber::quic::kQuicVersion1).has_value());
+        ASSERT_TRUE(cursor.write_u8(client_id->local_connection_id.size()).has_value());
+        ASSERT_TRUE(cursor.write_bytes(client_id->local_connection_id.data(), client_id->local_connection_id.size())
+                            .has_value());
+        ASSERT_TRUE(cursor.write_u8(retry_scid->size()).has_value());
+        ASSERT_TRUE(cursor.write_bytes(retry_scid->data(), retry_scid->size()).has_value());
+        ASSERT_TRUE(cursor.fill(0xab, 1600).has_value());
+        ASSERT_TRUE(cursor.fill(0xcd, fiber::quic::kAeadTagLength).has_value());
+
+        const std::size_t dropped_before = endpoint.dropped_datagram_count();
+        fiber::net::UdpPacketRecvResult recv{};
+        recv.size = cursor.offset();
+        recv.peer = server_addr;
+        recv.local = local_addr;
+
+        auto processed =
+                fiber::quic::QuicUdpEndpointTestAccess::process_datagram(endpoint, wire.data(), recv, loop.now());
+        ASSERT_FALSE(processed.has_value());
+        EXPECT_EQ(processed.error(), fiber::common::IoErr::WouldBlock);
+        EXPECT_EQ(endpoint.dropped_datagram_count(), dropped_before + 1);
+
+        // Connection must remain alive in Handshaking with no connect failure.
+        EXPECT_EQ(conn->state(), fiber::quic::QuicConnectionState::Handshaking);
+        EXPECT_EQ(conn->connect_failure(), fiber::common::IoErr::None);
+        EXPECT_FALSE(conn->retry_processed());
+        EXPECT_TRUE(conn->attached_to_endpoint());
+
+        EXPECT_TRUE(endpoint.remove_connection(client_id->local_connection_id).has_value());
+        endpoint.close();
+    });
 }

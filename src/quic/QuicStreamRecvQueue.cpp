@@ -89,6 +89,9 @@ common::IoResult<void> QuicStreamRecvQueue::recv_reset(std::uint64_t error_code,
     if (received_end_offset_ > final_size) {
         return std::unexpected(common::IoErr::Invalid);
     }
+    if (!has_final_size_ && final_size > max_stream_data_) [[unlikely]] {
+        return std::unexpected(common::IoErr::MessageTooLarge);
+    }
     auto fixed = set_final_size_from_reset(final_size);
     if (!fixed) {
         return std::unexpected(fixed.error());

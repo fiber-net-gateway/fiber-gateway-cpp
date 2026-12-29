@@ -84,6 +84,7 @@ private:
     void release_nodes(mem::IoBufNode *nodes) noexcept;
     void insert_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept;
     bool try_merge_with_next(mem::IoBufNode *extent) noexcept;
+    bool compact_adjacent_extents() noexcept;
     void unlink_after(mem::IoBufNode *prev, mem::IoBufNode &extent) noexcept;
     void destroy_index() noexcept;
     void maybe_build_index() noexcept;

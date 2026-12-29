@@ -1401,3 +1401,46 @@ TEST(QuicPacketProcessorTest, ReusesRxPlaintextBufferAcrossControlPacketsAndMove
                   "hello");
     });
 }
+
+// RFC 9000 §19.11 / §19.14: wire-encoded MAX_STREAMS and STREAMS_BLOCKED frames
+// carrying a limit > 2^60 must close the connection with FRAME_ENCODING_ERROR.
+TEST(QuicPacketProcessorTest, MaxStreamsAndStreamsBlockedAboveProtocolLimitCloseFrameEncodingError) {
+    const std::array<fiber::quic::QuicFrameType, 4> frame_types{
+            fiber::quic::QuicFrameType::MaxStreamsBidi,
+            fiber::quic::QuicFrameType::MaxStreamsUni,
+            fiber::quic::QuicFrameType::StreamsBlockedBidi,
+            fiber::quic::QuicFrameType::StreamsBlockedUni,
+    };
+
+    for (const auto frame_type: frame_types) {
+        ::fiber::test::run_in_quic_loop([&](::fiber::mem::IoBufNodePool &) {
+            ApplicationPacketTestContext context;
+            ASSERT_TRUE(context.init_keys());
+            context.server.confirm_handshake();
+
+            std::array<std::uint8_t, 16> payload{};
+            fiber::quic::QuicWriteCursor cursor(payload.data(), payload.size());
+            ASSERT_TRUE(fiber::quic::quic_write_varint(cursor, static_cast<std::uint64_t>(frame_type)).has_value());
+            ASSERT_TRUE(fiber::quic::quic_write_varint(cursor, fiber::quic::kQuicMaxStreamLimit + 1).has_value());
+
+            auto encoded = context.encode(payload.data(), cursor.offset(), 1);
+            ASSERT_TRUE(encoded.has_value()) << static_cast<int>(encoded.error());
+
+            auto received = received_datagram(context.datagram.data(), encoded->packet_len);
+            auto result = fiber::quic::quic_process_datagram(context.server, received,
+                                                             static_cast<std::uint8_t>(context.server_cid.size()));
+
+            EXPECT_FALSE(result.has_value());
+            EXPECT_EQ(result.error(), fiber::common::IoErr::Invalid);
+            EXPECT_EQ(context.server.state(), fiber::quic::QuicConnectionState::Closing);
+            EXPECT_EQ(context.server.close_error(), fiber::quic::QuicErrorCode::FrameEncodingError);
+
+            const fiber::quic::QuicOutputFrame *close = context.server.application_space().pending_frames.front();
+            ASSERT_NE(close, nullptr);
+            EXPECT_EQ(close->type, fiber::quic::QuicFrameType::ConnectionClose);
+            EXPECT_EQ(close->u.close.error_code,
+                      static_cast<std::uint64_t>(fiber::quic::QuicErrorCode::FrameEncodingError));
+            EXPECT_EQ(close->u.close.frame_type, static_cast<std::uint64_t>(frame_type));
+        });
+    }
+}
