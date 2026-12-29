@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4、P2 3.5 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -51,7 +51,7 @@
 | **P0** | 超时 / 异常安全 | ~~`ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时~~**[已修复，`7c8fbf4c`]**；~~`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配~~**[已修复，`d26ab9ba`]**；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；~~丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s~~**[已修复，`33c45959`]**；~~服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险~~**[已修复，`1a0a0c24`]** |
 | **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；~~DATA 帧头每块独立堆分配 + 两次 `stream_.write`~~**[已落地，`746cd40d`]** |
-| **P2** | CPU 深度优化 | `ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB |
+| **P2** | CPU 深度优化 | ~~`ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB~~**[已落地，`b76df3ab`]** |
 | **P2** | 内存瘦身 | `Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化（省 1–1.5 KiB/连接）；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
 
 ---
@@ -462,7 +462,14 @@ Http3Endpoint (options_, tls_param_, handler_)
 
 ---
 
-### 3.5 QPACK 编解码、帧头解析与头部查表热路径优化
+### 3.5 QPACK 编解码、帧头解析与头部查表热路径优化 —— **[已落地，commit `b76df3ab`]**
+- **修复与验证**：
+  - **Huffman 消除重复扫描 & 失败清理保护**：`ClientHttp3Request::on_name_huffman` / `on_value_huffman` 改为单次计算 `hpack_huffman_decoded_length()` 并透传至 `detail::materialize_*_huffman(..., decoded_len, ...)`（由 3 遍降至 2 遍；`ServerHttp3Request` 同步复用该实现并删除死函数 `copy_to_pool`）；同时修复回归测试暴露出的 `ClientHttp3Request::parse_header_block_sync/slow` 在回调 `fail_response()` 清空 `inbound_buf_` 后仍误调 `consume_and_compact()` 的缺陷。
+  - **QPACK 静态表 `consteval` 索引与预计算标志**：`Http3QpackTableEntryView` 新增 `flags`（伪头/合法常规名/合法值/禁用连接头/`te`/`content-length`）；`Http3QpackStaticTable` 的 99 项静态表（24 B/项）与 `uint8_t` 分链哈希索引（1,420 B → 355 B，逆序插入保持桶链升序）改为 `constexpr`/`consteval` 落入 `.rodata`；`Http3QpackDecoder::Ops::on_indexed_name` 改为传 `TableEntryView`；双端命中静态常规项跳过逐字符校验与策略查表，并保留 index 4（`content-length: 0`）在请求/响应与 Trailers 中的完整校验语义。
+  - **QPACK 编码器批量 `commit`**：`Http3QpackEncoder` 新增 `output_pending_` 与 `flush_output()`，仅在 `ensure_output()` 切块 `acquire` 前与 `finish()` 时批量回调 `output_ops_.commit()`，并合并 2 B 前缀写入与单字节整数/连续写快路径。
+  - **`Http3Codec` 批量读取**：`Http3FrameHeaderParser` 在单 `IoBuf` 内合并解码 `Type + Length` 并单次 `consume_and_compact(n1 + n2)`；`Http3VarintParser`、`Http3FrameVarintParser`、`Http3SettingsParser`、`Http3QpackPrefixIntParser` 全部改为按 `IoBuf` 节点批量消费。
+  - **去每请求 `shared_ptr` 拷贝与其余热点**：`Http3ServerConnection::create_peer_stream()` 统一传 `*self.handler_`，移除 `ServerHttp3Request::handler_owner_`（省 16 B/请求与 `shared_ptr` 建连路径每请求 2 次原子 CAS）；`ClientHttp3Request::prepare_request_header()` 合并为单遍校验+编码；`:protocol`/`host` 哈希提为 `constexpr`；客户端 `kHttp3ReadChunkSize` 提升至 `128 KiB` 且 `read_body()` 按 `clamp(max_bytes, 16 KiB, 128 KiB)` 读取。
+  - **测试与验证**：在 `tests/Http3QpackDecoderTest.cpp`、`tests/Http3QpackEncoderTest.cpp`、`tests/Http3CodecTest.cpp`、`tests/Http3ServerConnectionTest.cpp`、`tests/Http3ClientConnectionTest.cpp` 新增 6 组回归用例；全量 `ctest` 3440/3440 通过、ASan HTTP/3 288/288 通过、`build-qlog` 编译通过、`./run_tidy.sh -j 4` 30 TU 0 finding。
 
 1. **`ClientHttp3Request` Huffman 解码做 3 遍全扫描**（`src/http/ClientHttp3Request.cpp:1022-1081`）
    - `on_name_huffman` / `on_value_huffman` 先调用 `hpack_huffman_decoded_length()` 校验 `max_field`，紧接着调用 `detail::materialize_name_huffman(pool, data, len, name, hash)`（5 参重载），而该重载内部**又调用了一次 `hpack_huffman_decoded_length()`**，随后才调用 `hpack_huffman_decode_exact()`！
