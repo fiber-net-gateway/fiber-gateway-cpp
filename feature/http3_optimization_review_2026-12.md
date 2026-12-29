@@ -4,7 +4,7 @@
 - **审查范围**：`include/fiber/http/*Http3*`（13 个公开头文件）、`include/fiber/http/endpoint/Http3Endpoint.h`、`src/http/*Http3*`（24 个内部头与源文件）、`src/http/endpoint/Http3Endpoint.cpp`，共 39 个文件 **8,772 行代码**，以及直接交互的 `HttpHeaders`、`HttpExchange`、`Http2HeaderDecodeUtil`、`TlsAlpn`、`QuicStream` 与 `QuicUdpEndpoint` 边界逻辑
 - **审查方式**：基于当前代码库从零进行的一阶源码审查、编译期 `sizeof`/`alignof` 与 Clang `-fdump-record-layouts` 实测、以及 Release (`-O3`) 二进制协程帧体积实测
 - **审查维度**：正确性与协议合规性（RFC 9114 / RFC 9204 / RFC 9220）、成员变量生命周期与所有权、CPU 热路径性能、内存占用与结构体布局
-- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.3 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
+- **状态更新**：2026-12-29（P0 1.1–1.8、P1 2.1–2.3、P1 3.1–3.4 已修复/落地并补充回归单测；其余各项待后续落地，下文逐项标注状态）
 
 ---
 
@@ -50,7 +50,7 @@
 | **P0** | 协议安全 / 合规 | ~~`ServerHttp3Request` 全程未校验 `Content-Length` 与实际接收体字节数一致（RFC 9114 §4.1.2）~~**[已修复，`18e2e8a2`]**；~~连接级错误仅关单流未关连接且双端漏拒 HTTP/2 保留帧 `0x02/0x06/0x08/0x09`~~**[已修复，`a721c88c`]**；~~单向流未收类型前关闭/重置误撕毁整连接（违反 RFC 9114 §6.2）~~**[已修复，`db54a760`]**；~~服务端误拒合法 header token 字符（`_`/`.`/`+` 等）且漏拒 `proxy-connection` / Trailers 连接头~~**[已修复，`6935eece`]** |
 | **P0** | 超时 / 异常安全 | ~~`ClientHttp3Request` 读路径与 `ServerHttp3Request` 写路径循环未换算总 `deadline`，慢速对端可无限绕过超时~~**[已修复，`7c8fbf4c`]**；~~`Http3ClientConnection`/`Http3Client`/`Http3Endpoint` 在 `noexcept` 函数内调用可抛 `std::bad_alloc` 的 STL 分配~~**[已修复，`d26ab9ba`]**；`HeaderField::lowcase_view()` 存在潜在空指针解引用风险 |
 | **P1** | 生命周期 / 内存滞留 | ~~服务端 `create_connection` 握手前即 `start()` 提前建协程/流/定时器~~**[已修复，`bfd09f37`]**；~~`ServerHttp3Request` handler 结束后等待 QUIC 交付尾包期间滞留 `inbound_buf_`（最高 128 KiB）与 `exchange_.pool_`~~**[已修复，`bfd09f37`]**；~~丢弃未完成 `ClientHttp3Exchange` 留悬垂 `pool_` 并阻塞 `graceful_shutdown` 3s~~**[已修复，`33c45959`]**；~~服务端默认 `initial_max_streams_uni = 128` 存在单包 110 KiB 放大风险~~**[已修复，`1a0a0c24`]** |
-| **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；DATA 帧头每块独立堆分配 + 两次 `stream_.write`（其中 `write()` 栈编码帧头已随 §3.3 落地） |
+| **P1** | CPU 热路径 | ~~`Http3QpackDecoder::parse_string_data` 对所有字面量头部强制 `new[]` + `memcpy`（零拷贝快路径缺失且线性增长重分配）~~**[已落地，`7d9c9ac8`]**；~~`Http3ServerConnection::update_idle_timer` 每请求 2 次 Timer 二叉堆变更~~**[已落地，`eec99541`]**；~~`ClientHttp3Exchange` 纯包装协程与缺少 `try_read`/`try_write` 快路径导致单请求 4–5 层嵌套协程帧~~**[已落地，`de9be09f`]**；~~DATA 帧头每块独立堆分配 + 两次 `stream_.write`~~**[已落地，`746cd40d`]** |
 | **P2** | CPU 深度优化 | `ClientHttp3Request` Huffman 长度双次扫描（未复用已有 6 参重载）；`Http3QpackStaticTable` 未预计算合法性标志与 `consteval` 哈希桶；`Http3QpackEncoder` 逐字段 `commit` 间接调用；`Http3Codec` 逐字节 `consume_and_compact(1)`；每请求冗余 2 次 `shared_ptr` 原子 CAS；客户端 `kHttp3ReadChunkSize` 仅 16 KiB |
 | **P2** | 内存瘦身 | `Http3ControlStreams::run_peer_uni_stream` 拆小或事件化 + `Http3ControlStreamDecoder` `union` 化（省 1–1.5 KiB/连接）；`ServerHttp3Request`（1,240 B → ~1,128 B）与 `ClientHttp3Request`（736 B → ~584 B）去重复配置、死字段与常驻解析器；`Http3QpackEncoderIoBufWriter` 默认 `chunk_size` 减去 16 B 控制块对齐 512 B 尺寸类 |
 
@@ -438,13 +438,19 @@ Http3Endpoint (options_, tls_param_, handler_)
 
 ---
 
-### 3.4 DATA 帧头每块独立堆分配 `IoBuf` + 双段 `IoBufNode` + 两次 `stream_.write()`
+### 3.4 DATA 帧头每块独立堆分配 `IoBuf` + 双段 `IoBufNode` + 两次 `stream_.write()` —— **[已落地，commit `746cd40d`]**
 - **类别**：CPU / 内存分配热路径
 - **位置**：
-  - `src/http/Http3FrameWriter.cpp:66-114`
-  - `src/http/ServerHttp3Request.cpp:1544-1695`
-  - `src/http/ClientHttp3Exchange.cpp:74-103`
-  - `src/http/ClientHttp3Request.cpp:311-330, 540-720`
+  - `include/fiber/common/mem/IoBuf.h`、`src/common/mem/IoBuf.cpp`
+  - `include/fiber/common/mem/IoBufChain.h`、`src/common/mem/IoBufChain.cpp`
+  - `src/http/Http3FrameWriter.h`、`src/http/Http3FrameWriter.cpp`
+  - `src/http/ServerHttp3Request.h`、`src/http/ServerHttp3Request.cpp`
+  - `src/http/ClientHttp3Request.h`、`src/http/ClientHttp3Request.cpp`
+- **修复与验证**：
+  - **`IoBuf` / `IoBufChain` 独占前置空间原地前插**：为 `IoBuf` 新增 `storage_headroom()` 与 `prepend_headroom(size_t)`（仅 `unique()` 时允许回退 `pos_` 并在需要时向 `storage_begin` 收窄 `view_begin_`，同时将 `use_count()` 加载内存序加固为 `acquire`），使 `retain_slice()` 产生的 H2/H3 切片在独占后同样可原地复用物理前置空间；为 `IoBufChain` 新增 `try_prepend_headroom(size_t)` 自动清理前导空节点并维护 `readable_bytes_`。
+  - **统一 `Http3FrameWriter` 原地前插、单块构造与小帧同步合并**：`http3_prepare_data_frame()` 优先走 `try_prepend_headroom()` 原地写帧头（0 堆分配、0 新 `IoBufNode`），共享或空间不足时回退 `prepend`；新增 `http3_data_frame_header_len()`、`http3_build_data_frame()`（支持 `copy_len <= declared_payload_len` 单次精确分配）及 `[[gnu::noinline]]` 同步非协程辅助 `http3_try_write_small_data_frame()`（`<= 512 B` 栈上拼装 `[hdr | body]` 单次 `stream_.try_write()`，可直接合并进 `HEADERS` 尾部 `IoBuf` 且绝不膨胀调用方协程帧）。
+  - **双端 `write_all` / `write` 消除双次分配与 1008 B 独立帧头浪费**：双端 `write_all(buf, len)` 在 `*_data_frame_active_` 续写分支改为直接 `try_write_bytes_all(..., end)`，在 `!active` 分支小包走 `http3_try_write_small_data_frame()`、大包走单次分配 `http3_build_data_frame()`；双端 `write(IoBufChain &)` 在 `write_available() > hdr_len` 且命中 headroom 时单次 `stream_.try_write(chunk)`（失败自动 `chunk.consume(hdr_len)` 无损回滚）；双端 `write(buf, len)` 小包走 `http3_try_write_small_data_frame()`、中大包按 `min(len, available - hdr_len)` 单块构造单次 `try_write(std::move(*frame), fin)`；窗口 `<= hdr_len` 时保持既有路径确保 `STREAM_DATA_BLOCKED` 上报语义不变。
+  - **测试与验证**：在 `tests/IoBufTest.cpp`、`tests/IoBufChainTest.cpp`、`tests/Http3CodecTest.cpp`、`tests/Http3ServerConnectionTest.cpp`、`tests/Http3ClientConnectionTest.cpp` 新增 13 项单测与回归用例（含 `ScopedNothrowAllocFailure` 零分配与 `NoMem` 回滚校验）；全量 `ctest` 3434/3434 通过、ASan 169/169 通过、`build-qlog` 编译通过、`./run_tidy.sh -j 4` 0 finding；Release (`-O3 -DNDEBUG`) 协程帧实测双端 `write_all`/`write` 维持在 272–352 B（512 B 小帧栈缓冲未逸出）。
 - **问题分析**：
   1. **`write_all(const uint8_t *buf, size_t len, ...)` 双次分配**：服务端（`ServerHttp3Request.cpp:1572-1595`）与客户端（`ClientHttp3Exchange.cpp:74-103`）先分配 `IoBuf::allocate(len)` 并 `memcpy`，再调用 `http3_prepare_data_frame(chunk)` 分配**第二个** 2–9 字节的 `IoBuf` 并 `prepend` 第二个 `IoBufNode`！
   2. **`write(buf, len)` / `write(chain)` 拆成两次独立 `stream_.write()`**：先 `co_await write_data_frame_header()` 分配 2–9 B `IoBuf` + 构造 `IoBufChain` + `co_await stream_.write(chain)`，再 `co_await stream_.write(buf, len)`。这不仅多出 2 层协程与 1 次堆分配，还会把 2–9 B 帧头作为独立小 extent 塞入 `QuicStreamSendQueue`（而 `QuicStreamSendQueue::try_append_bytes` 原本具备小块合并能力，传 `IoBufChain` 反而绕过了合并！）。
