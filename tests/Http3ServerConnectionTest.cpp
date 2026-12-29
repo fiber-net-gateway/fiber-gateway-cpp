@@ -2468,6 +2468,62 @@ TEST(Http3ServerConnectionTest, ServerRequestRejectsAuthorityWithUserinfo) {
     });
 }
 
+TEST(Http3ServerConnectionTest, ServerRequestValidatesAuthorityAsteriskAndNginxValues) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        {
+            SCOPED_TRACE("invalid :authority characters and port");
+            for (const std::string_view bad_auth: {"bad host", "example.com:99999", "a..b"}) {
+                HeaderList headers{
+                        {":method", "GET"},
+                        {":scheme", "https"},
+                        {":authority", std::string(bad_auth)},
+                        {":path", "/"},
+                };
+                Http3RequestRunResult result = run_http3_request_headers(headers, false);
+                EXPECT_EQ(result.handler_status, std::future_status::timeout) << bad_auth;
+            }
+        }
+        {
+            SCOPED_TRACE("GET * rejected");
+            HeaderList headers{
+                    {":method", "GET"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "*"},
+            };
+            Http3RequestRunResult result = run_http3_request_headers(headers, false);
+            EXPECT_EQ(result.handler_status, std::future_status::timeout);
+        }
+        {
+            SCOPED_TRACE("CR/LF/NUL beyond 16-byte SIMD lane rejected");
+            const std::string prefix(20, 'v');
+            for (const char bad: {'\0', '\r', '\n'}) {
+                std::string value = prefix;
+                value.push_back(bad);
+                value.append("end");
+                HeaderList headers{
+                        {":method", "GET"}, {":scheme", "https"}, {":authority", "example.com"},
+                        {":path", "/"},     {"x-long", value},
+                };
+                Http3RequestRunResult result = run_http3_request_headers(headers, false);
+                EXPECT_EQ(result.handler_status, std::future_status::timeout);
+            }
+        }
+        {
+            SCOPED_TRACE("OPTIONS * and Nginx-permissive header values accepted");
+            HeaderList headers{
+                    {":method", "OPTIONS"},
+                    {":scheme", "https"},
+                    {":authority", "example.com"},
+                    {":path", "*"},
+                    {"x-nginx", " \tval\x7f\x80\xff "},
+            };
+            Http3RequestRunResult result = run_http3_request_headers(headers, false);
+            EXPECT_EQ(result.handler_status, std::future_status::ready);
+        }
+    });
+}
+
 TEST(Http3ServerConnectionTest, ServerReadBodyRejectsForbiddenHeadersInTrailers) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         const HeaderList forbidden_trailers{

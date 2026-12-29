@@ -6,6 +6,7 @@
 
 #include <fiber/http/HttpHeaderHash.h>
 #include "http/detail/Http2HeaderDecodeUtil.h"
+#include "http/detail/HttpHeaderValidation.h"
 
 namespace fiber::http {
 
@@ -23,17 +24,7 @@ struct StaticEntry {
 static_assert(sizeof(StaticEntry) <= 24U);
 
 [[nodiscard]] constexpr bool is_valid_static_header_value(std::string_view value) noexcept {
-    if (!value.empty() &&
-        (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' || value.back() == '\t')) {
-        return false;
-    }
-    for (char ch: value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c == 0x7fU || (c < 0x20U && c != '\t')) {
-            return false;
-        }
-    }
-    return true;
+    return detail::is_valid_header_value_strict(value);
 }
 
 [[nodiscard]] consteval std::uint8_t classify_static_field(std::string_view name, std::uint64_t name_hash,

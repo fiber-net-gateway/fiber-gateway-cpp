@@ -16,6 +16,7 @@ struct Http2HpackTableEntryView {
     static constexpr std::uint8_t kFlagForbiddenConnectionName = 1U << 1U;
     static constexpr std::uint8_t kFlagIsTeName = 1U << 2U;
     static constexpr std::uint8_t kFlagValidRegularField = 1U << 3U;
+    static constexpr std::uint8_t kFlagValidValue = 1U << 4U;
 
     std::string_view name;
     std::string_view value;
@@ -30,6 +31,7 @@ struct Http2HpackTableEntryView {
     }
     [[nodiscard]] bool is_te_name() const noexcept { return (flags & kFlagIsTeName) != 0; }
     [[nodiscard]] bool valid_regular_field() const noexcept { return (flags & kFlagValidRegularField) != 0; }
+    [[nodiscard]] bool valid_value() const noexcept { return (flags & kFlagValidValue) != 0; }
 };
 
 } // namespace fiber::http

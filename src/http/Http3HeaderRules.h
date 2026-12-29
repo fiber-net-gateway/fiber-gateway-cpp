@@ -5,56 +5,17 @@
 #include <string_view>
 
 #include "http/Http3FrameWriter.h"
+#include "http/detail/HttpHeaderValidation.h"
 
 namespace fiber::http::h3_rules {
 
-// Outgoing field-name check (RFC 9114 section 4.2): a lowercase token.
+// Field-name check (RFC 9114 section 4.2): a lowercase HTTP token.
 [[nodiscard]] inline bool is_valid_header_name(std::string_view name) noexcept {
-    if (name.empty()) {
-        return false;
-    }
-    for (char ch: name) {
-        const auto c = static_cast<unsigned char>(ch);
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-            continue;
-        }
-        switch (c) {
-            case '!':
-            case '#':
-            case '$':
-            case '%':
-            case '&':
-            case '\'':
-            case '*':
-            case '+':
-            case '-':
-            case '.':
-            case '^':
-            case '_':
-            case '`':
-            case '|':
-            case '~':
-                continue;
-            default:
-                break;
-        }
-        return false;
-    }
-    return true;
+    return detail::is_valid_lowercase_tchar_name(name);
 }
 
 [[nodiscard]] inline bool is_valid_header_value(std::string_view value) noexcept {
-    if (!value.empty() &&
-        (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' || value.back() == '\t')) {
-        return false;
-    }
-    for (char ch: value) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c == 0x7fU || (c < 0x20U && c != '\t')) {
-            return false;
-        }
-    }
-    return true;
+    return detail::is_valid_header_value_strict(value);
 }
 
 // RFC 9114 section 4.2: connection-specific fields MUST NOT be generated.

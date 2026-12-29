@@ -18,6 +18,7 @@
 #include <fiber/http/Http3QpackDecoder.h>
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/HttpHeaderLimits.h>
+#include <fiber/http/HttpHost.h>
 #include <fiber/http/HttpUriParse.h>
 #if FIBER_ENABLE_QLOG
 #include <fiber/quic/QuicQlog.h>
@@ -28,6 +29,7 @@
 #include "http/Http3ServerConnection.h"
 #include "http/Huffman.h"
 #include "http/detail/Http2HeaderDecodeUtil.h"
+#include "http/detail/HttpHeaderValidation.h"
 
 namespace fiber::http {
 
@@ -138,29 +140,7 @@ HttpMethod parse_method(std::string_view method) noexcept {
 
 bool is_pseudo_header(std::string_view name) noexcept { return !name.empty() && name.front() == ':'; }
 
-bool is_valid_header_name_char(unsigned char ch) noexcept { return detail::kHttp2RegularHeaderNameTable[ch] != 0; }
-
-bool is_valid_method_char(unsigned char ch) noexcept {
-    return detail::kHttp2RegularHeaderNameTable[ch] != 0 || (ch >= 'A' && ch <= 'Z');
-}
-
-bool is_valid_scheme(std::string_view value) noexcept {
-    if (value.empty()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const auto ch = static_cast<unsigned char>(value[i]);
-        const auto lower = static_cast<unsigned char>(ch | 0x20U);
-        if (lower >= 'a' && lower <= 'z') {
-            continue;
-        }
-        if (i != 0 && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.')) {
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
+bool is_valid_header_name_char(unsigned char ch) noexcept { return detail::kLowercaseTcharTable[ch] != 0; }
 
 bool equals_ascii_ci(std::string_view left, std::string_view right) noexcept {
     if (left.size() != right.size()) {
@@ -394,6 +374,7 @@ private:
     std::size_t current_field_section_size_ = 0;
     bool saw_regular_header_in_block_ = false;
     bool te_seen_ = false;
+    bool path_is_asterisk_ = false;
     std::uint8_t pseudo_seen_ = 0;
     std::uint8_t pending_name_flags_ = 0;
     std::string_view path_;
@@ -530,10 +511,8 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::account_field(std::string_v
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::validate_value(std::string_view value) noexcept {
-    for (char ch: value) {
-        if (ch == '\0' || ch == '\r' || ch == '\n') {
-            return fail(Http3ErrorCode::MessageError);
-        }
+    if (!detail::is_valid_header_value_nginx(value)) {
+        return fail(Http3ErrorCode::MessageError);
     }
     return common::IoErr::None;
 }
@@ -561,6 +540,9 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() n
     if ((pseudo_seen_ & MethodSeen) == 0) {
         return fail(Http3ErrorCode::MessageError);
     }
+    if (path_is_asterisk_ && request_.exchange_.method_ != HttpMethod::Options) {
+        return fail(Http3ErrorCode::MessageError);
+    }
     const bool connect = request_.exchange_.method_ == HttpMethod::Connect;
     const bool extended_connect = (pseudo_seen_ & ProtocolSeen) != 0;
     // RFC 9220 section 3: :protocol only extends CONNECT, and then keeps :scheme and :path.
@@ -579,19 +561,26 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::finalize_pseudo_headers() n
         if ((pseudo_seen_ & (PathSeen | SchemeSeen)) != (PathSeen | SchemeSeen)) {
             return fail(Http3ErrorCode::MessageError);
         }
-        err = http_process_uri(path_, uri_state_, request_.exchange_.uri_, &request_.exchange_.pool());
-        if (err != common::IoErr::None) {
-            return fail(Http3ErrorCode::MessageError, err);
+        if (path_is_asterisk_) {
+            request_.exchange_.uri_.unparsed_uri = "*";
+            request_.exchange_.uri_.path = "*";
+            request_.exchange_.uri_.query = {};
+            request_.exchange_.uri_.exten = {};
+        } else {
+            err = http_process_uri(path_, uri_state_, request_.exchange_.uri_, &request_.exchange_.pool());
+            if (err != common::IoErr::None) {
+                return fail(Http3ErrorCode::MessageError, err);
+            }
         }
     }
 
     const HttpHeaders::HeaderField *host = request_.exchange_.host_header();
     if ((pseudo_seen_ & AuthoritySeen) != 0) {
-        // RFC 9114 section 4.3.1: :authority must not include deprecated userinfo for http/https (or classic CONNECT).
-        const bool forbid_userinfo = (connect && !extended_connect) ||
-                                     equals_ascii_ci(request_.exchange_.scheme_view_, "http") ||
-                                     equals_ascii_ci(request_.exchange_.scheme_view_, "https");
-        if (forbid_userinfo && authority_.contains('@')) {
+        // RFC 9114 section 4.3.1: :authority must be a valid host[:port] without userinfo for http/https/CONNECT.
+        const bool validate_http_host = (connect && !extended_connect) ||
+                                        equals_ascii_ci(request_.exchange_.scheme_view_, "http") ||
+                                        equals_ascii_ci(request_.exchange_.scheme_view_, "https");
+        if (validate_http_host && !http_validate_host(authority_)) {
             return fail(Http3ErrorCode::MessageError);
         }
         if (host != nullptr) {
@@ -869,20 +858,21 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_pseudo_header(std::s
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_method(std::string_view value) noexcept {
-    if (value.empty()) {
+    const HttpMethod parsed = parse_method(value);
+    if (parsed == HttpMethod::Unknown && !detail::is_valid_token(value)) {
         return fail(Http3ErrorCode::MessageError);
     }
-    for (char ch: value) {
-        if (!is_valid_method_char(static_cast<unsigned char>(ch))) {
-            return fail(Http3ErrorCode::MessageError);
-        }
-    }
     request_.exchange_.method_view_ = value;
-    request_.exchange_.method_ = parse_method(value);
+    request_.exchange_.method_ = parsed;
     return common::IoErr::None;
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_path(std::string_view value) noexcept {
+    if (value == "*") {
+        path_is_asterisk_ = true;
+        path_ = "*";
+        return common::IoErr::None;
+    }
     if (value.empty()) {
         return fail(Http3ErrorCode::MessageError);
     }
@@ -897,7 +887,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_path(std::string_vie
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_scheme(std::string_view value) noexcept {
-    if (!is_valid_scheme(value)) {
+    if (!detail::is_valid_scheme(value)) {
         return fail(Http3ErrorCode::MessageError);
     }
     request_.exchange_.scheme_view_ = value;
@@ -910,7 +900,7 @@ common::IoErr ServerHttp3Request::HeaderBlockParser::handle_authority(std::strin
 }
 
 common::IoErr ServerHttp3Request::HeaderBlockParser::handle_protocol(std::string_view value) noexcept {
-    if (!request_.conn_.extended_connect_enabled()) {
+    if (!request_.conn_.extended_connect_enabled() || !detail::is_valid_token(value)) {
         return fail(Http3ErrorCode::MessageError);
     }
     request_.exchange_.protocol_view_ = value;
@@ -1748,8 +1738,7 @@ common::IoResult<void> ServerHttp3Request::prepare_response_header(HttpExchange 
             }
             const std::string_view name = field.lowcase_view();
             const std::string_view value = field.value_view();
-            if (!h3_rules::is_valid_header_name(name) || !h3_rules::is_valid_header_value(value) ||
-                h3_rules::is_forbidden_connection_header(name) || name == "te") {
+            if (name.front() == ':' || h3_rules::is_forbidden_connection_header(name) || name == "te") {
                 return std::unexpected(common::IoErr::Invalid);
             }
             if (!h3_rules::account_outgoing_field(field_section_size, name, value, peer_field_limit)) {

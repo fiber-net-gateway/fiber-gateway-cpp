@@ -302,6 +302,9 @@ Http1Connection::parse_request(HttpExchange &exchange, mem::IoBufChain &header_b
                 if (!line.header_name_start || !line.header_name_end || line.header_name_end < line.header_name_start) {
                     co_return ParseCode::InvalidHeader;
                 }
+                if (line.invalid_header && options_.ignore_invalid_headers) {
+                    continue;
+                }
                 std::size_t name_len = static_cast<std::size_t>(line.header_name_end - line.header_name_start);
                 std::string_view name(reinterpret_cast<char *>(line.header_name_start), name_len);
                 std::string_view value;

@@ -13,11 +13,13 @@
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/Http2Connection.h>
 #include <fiber/http/HttpHeaderLimits.h>
+#include <fiber/http/HttpHost.h>
 #include <fiber/http/HttpUriParse.h>
 #include "http/Http2HeadersFrameEncoder.h"
 #include "http/Huffman.h"
 #include "http/detail/Http2DataSendOps.h"
 #include "http/detail/Http2HeaderDecodeUtil.h"
+#include "http/detail/HttpHeaderValidation.h"
 
 namespace fiber::http {
 
@@ -51,7 +53,48 @@ HttpMethod parse_method(std::string_view method) noexcept {
     if (method == "TRACE") {
         return HttpMethod::Trace;
     }
+    if (method == "MKCOL") {
+        return HttpMethod::MKCOL;
+    }
+    if (method == "COPY") {
+        return HttpMethod::Copy;
+    }
+    if (method == "MOVE") {
+        return HttpMethod::Move;
+    }
+    if (method == "PROPFIND") {
+        return HttpMethod::PropFind;
+    }
+    if (method == "PROPPATCH") {
+        return HttpMethod::PropPatch;
+    }
+    if (method == "LOCK") {
+        return HttpMethod::Lock;
+    }
+    if (method == "UNLOCK") {
+        return HttpMethod::Unlock;
+    }
     return HttpMethod::Unknown;
+}
+
+bool equals_ascii_ci(std::string_view left, std::string_view right) noexcept {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        auto a = static_cast<unsigned char>(left[i]);
+        auto b = static_cast<unsigned char>(right[i]);
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<unsigned char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<unsigned char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool is_pseudo_header(std::string_view name) noexcept { return !name.empty() && name.front() == ':'; }
@@ -858,6 +901,9 @@ common::IoErr ServerHttp2Request::finalize_pseudo_headers() noexcept {
     if ((pseudo_seen_ & MethodSeen) == 0) {
         return common::IoErr::Invalid;
     }
+    if (path_is_asterisk_ && exchange_.method_ != HttpMethod::Options) {
+        return common::IoErr::Invalid;
+    }
     const bool connect = exchange_.method_ == HttpMethod::Connect;
     const bool extended_connect = (pseudo_seen_ & ProtocolSeen) != 0;
     // RFC 8441 section 4: :protocol only extends CONNECT, and then keeps :scheme and :path.
@@ -873,6 +919,33 @@ common::IoErr ServerHttp2Request::finalize_pseudo_headers() noexcept {
         // RFC 9113 section 8.3.1: every other request carries :method, :scheme and :path.
         return common::IoErr::Invalid;
     }
+
+    if ((pseudo_seen_ & AuthoritySeen) != 0) {
+        const bool validate_http_host = (connect && !extended_connect) ||
+                                        equals_ascii_ci(exchange_.scheme_view_, "http") ||
+                                        equals_ascii_ci(exchange_.scheme_view_, "https");
+        if (validate_http_host) {
+            if (!http_validate_host(authority_)) {
+                return common::IoErr::Invalid;
+            }
+        } else if (!detail::is_valid_header_value_nginx(authority_)) {
+            return common::IoErr::Invalid;
+        }
+
+        const HttpHeaders::HeaderField *host = exchange_.host_header();
+        if (host != nullptr) {
+            if (host->value_view() != authority_) {
+                return common::IoErr::Invalid;
+            }
+        } else {
+            static constexpr std::uint64_t kHostHeaderHash = http_header_name_hash("host");
+            common::IoErr err = commit_regular_header("host", kHostHeaderHash, authority_, true, true, true);
+            if (err != common::IoErr::None) {
+                return err;
+            }
+        }
+    }
+
     if (connect) {
         // RFC 9110 section 9.3.6: a CONNECT request has no content; its stream carries tunnel bytes.
         exchange_.request_body_spec_ = HttpBodySpec::Raw();
@@ -941,18 +1014,31 @@ common::IoErr ServerHttp2Request::apply_regular_header_policy(std::string_view n
 
 common::IoErr ServerHttp2Request::handle_method(ServerHttp2Request &request, std::string_view value,
                                                 bool value_stable) noexcept {
+    const HttpMethod parsed = parse_method(value);
+    if (parsed == HttpMethod::Unknown && !detail::is_valid_token(value)) {
+        return common::IoErr::Invalid;
+    }
     std::string_view method = value_stable ? value : request.copy_to_pool(value);
     if (method.data() == nullptr && !method.empty()) {
         return common::IoErr::NoMem;
     }
     request.exchange_.method_view_ = method;
-    request.exchange_.method_ = parse_method(method);
+    request.exchange_.method_ = parsed;
     request.exchange_.version_ = HttpVersion::HTTP_2_0;
     return common::IoErr::None;
 }
 
 common::IoErr ServerHttp2Request::handle_path(ServerHttp2Request &request, std::string_view value,
                                               bool value_stable) noexcept {
+    if (value == "*") {
+        request.path_is_asterisk_ = true;
+        request.exchange_.uri_.unparsed_uri = "*";
+        request.exchange_.uri_.path = "*";
+        request.exchange_.uri_.query = {};
+        request.exchange_.uri_.exten = {};
+        request.exchange_.version_ = HttpVersion::HTTP_2_0;
+        return common::IoErr::None;
+    }
     std::string_view path = value_stable ? value : request.copy_to_pool(value);
     if (path.data() == nullptr && !path.empty()) {
         return common::IoErr::NoMem;
@@ -972,6 +1058,9 @@ common::IoErr ServerHttp2Request::handle_path(ServerHttp2Request &request, std::
 
 common::IoErr ServerHttp2Request::handle_scheme(ServerHttp2Request &request, std::string_view value,
                                                 bool value_stable) noexcept {
+    if (!detail::is_valid_scheme(value)) {
+        return common::IoErr::Invalid;
+    }
     std::string_view scheme = value_stable ? value : request.copy_to_pool(value);
     if (scheme.data() == nullptr && !scheme.empty()) {
         return common::IoErr::NoMem;
@@ -983,12 +1072,20 @@ common::IoErr ServerHttp2Request::handle_scheme(ServerHttp2Request &request, std
 
 common::IoErr ServerHttp2Request::handle_authority(ServerHttp2Request &request, std::string_view value,
                                                    bool value_stable) noexcept {
-    return request.commit_regular_header("host", http_header_name_hash("host"), value, true, value_stable, true);
+    std::string_view authority = value_stable ? value : request.copy_to_pool(value);
+    if (authority.data() == nullptr && !value.empty()) {
+        return common::IoErr::NoMem;
+    }
+    request.authority_ = authority;
+    return common::IoErr::None;
 }
 
 common::IoErr ServerHttp2Request::handle_protocol(ServerHttp2Request &request, std::string_view value,
                                                   bool value_stable) noexcept {
     if (request.conn_ == nullptr || !request.conn_->local_enable_connect_protocol()) {
+        return common::IoErr::Invalid;
+    }
+    if (!detail::is_valid_token(value)) {
         return common::IoErr::Invalid;
     }
     std::string_view protocol = value_stable ? value : request.copy_to_pool(value);

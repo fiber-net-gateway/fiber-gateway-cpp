@@ -359,8 +359,7 @@ common::IoResult<void> ClientHttp3Request::prepare_request_header(const Http3Req
         for (const auto &field: *head.headers) {
             const std::string_view name = field.lowcase_view();
             const std::string_view value = field.value_view();
-            if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
-                is_forbidden_connection_header(name) ||
+            if (name.empty() || name.front() == ':' || is_forbidden_connection_header(name) ||
                 (name == "te" && !http_header_name_equals_ci(value, "trailers"))) {
                 writer.abort();
                 return std::unexpected(common::IoErr::Invalid);
@@ -935,8 +934,8 @@ common::IoResult<void> ClientHttp3Request::prepare_trailer_frame(const HttpHeade
     for (const auto &field: headers) {
         const std::string_view name = field.lowcase_view();
         const std::string_view value = field.value_view();
-        if (!is_valid_header_name(name) || !is_valid_header_value(value) || name.front() == ':' ||
-            is_forbidden_connection_header(name) || name == "content-length" || name == "te") {
+        if (name.empty() || name.front() == ':' || is_forbidden_connection_header(name) || name == "content-length" ||
+            name == "te") {
             writer.abort();
             return std::unexpected(common::IoErr::Invalid);
         }
