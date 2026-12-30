@@ -23,8 +23,19 @@ install_dir="$temp_dir/nginx-install"
 cert_dir="$project_root/build/http3-demo"
 cert_path="$cert_dir/cert.pem"
 key_path="$cert_dir/key.pem"
-boringssl_source_dir="$temp_dir/_deps/boringssl-src"
-boringssl_build_dir="$temp_dir/_deps/boringssl-build"
+boringssl_source_dir="${BORINGSSL_SRC:-$temp_dir/_deps/boringssl-src}"
+boringssl_build_dir="${BORINGSSL_BUILD:-}"
+if [[ -z "$boringssl_build_dir" ]]; then
+    for candidate in \
+        "$project_root/build/_deps/boringssl-build" \
+        "$project_root/build-release/_deps/boringssl-build" \
+        "$temp_dir/_deps/boringssl-build"; do
+        if [[ -f "$candidate/libssl.a" && -f "$candidate/libcrypto.a" ]]; then
+            boringssl_build_dir="$candidate"
+            break
+        fi
+    done
+fi
 zlib_source_dir="$temp_dir/zlib-reference/1.3.2"
 
 fail() {

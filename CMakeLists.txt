@@ -7,8 +7,8 @@ project(fiber)
 # Export compile_commands.json in every build tree (clang-tidy via ./run_tidy.sh).
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(FIBER_DEPS_DIR "${CMAKE_CURRENT_LIST_DIR}/temp/_deps" CACHE PATH "Shared deps download directory")
-set(FETCHCONTENT_BASE_DIR "${FIBER_DEPS_DIR}" CACHE PATH "FetchContent base directory")
+set(FIBER_DEPS_DIR "${CMAKE_CURRENT_LIST_DIR}/temp/_deps" CACHE PATH "Shared deps source cache directory")
+set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps" CACHE PATH "FetchContent per-build directory")
 option(FIBER_FETCH_DEPS "Allow CMake to download third-party dependencies" ON)
 option(FIBER_USE_JEMALLOC "Link final executables against jemalloc" OFF)
 option(FIBER_ENABLE_UDP_GSO "Compile Linux UDP GSO support when available" ON)
@@ -215,6 +215,7 @@ if(FIBER_BUILD_TESTS)
                 googletest
                 URL "${FIBER_GOOGLETEST_URL}"
                 URL_HASH "SHA256=${FIBER_GOOGLETEST_SHA256}"
+                SOURCE_DIR "${FIBER_DEPS_DIR}/googletest-src"
             )
             set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
             FetchContent_MakeAvailable(googletest)

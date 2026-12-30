@@ -91,12 +91,23 @@ else
     mkdir -p "$src_root" "$install_root" "$build_root"
 
     boringssl_src="${BORINGSSL_SRC:-$temp_dir/bench-openresty-deps/boringssl-src}"
-    boringssl_build="${BORINGSSL_BUILD:-$temp_dir/bench-openresty-deps/boringssl-build}"
-    if [[ ! -f "$boringssl_build/libssl.a" ]]; then
+    if [[ ! -f "$boringssl_src/include/openssl/ssl.h" && -f "$temp_dir/_deps/boringssl-src/include/openssl/ssl.h" ]]; then
         boringssl_src="$temp_dir/_deps/boringssl-src"
-        boringssl_build="$temp_dir/_deps/boringssl-build"
     fi
-    [[ -f "$boringssl_build/libssl.a" ]] || fail "BoringSSL build required to build H3 h2load"
+    boringssl_build="${BORINGSSL_BUILD:-}"
+    if [[ -z "$boringssl_build" ]]; then
+        for candidate in \
+            "$project_root/build-bench-openresty/_deps/boringssl-build" \
+            "$temp_dir/bench-openresty-deps/boringssl-build" \
+            "$project_root/build/_deps/boringssl-build" \
+            "$temp_dir/_deps/boringssl-build"; do
+            if [[ -f "$candidate/libssl.a" ]]; then
+                boringssl_build="$candidate"
+                break
+            fi
+        done
+    fi
+    [[ -n "$boringssl_build" && -f "$boringssl_build/libssl.a" ]] || fail "BoringSSL build required to build H3 h2load"
 
     # Prefer cached git trees under temp/http3-bench-tools/src if available.
     for repo in nghttp3 ngtcp2 nghttp2; do

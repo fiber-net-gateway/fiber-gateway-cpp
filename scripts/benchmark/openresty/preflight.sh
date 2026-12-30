@@ -40,10 +40,14 @@ echo "=== [Tier 0.1] Build & Binary Audit ==="
 if [[ -f "$PROJECT_ROOT/build-bench-openresty/CMakeCache.txt" ]]; then
     btype="$(grep '^CMAKE_BUILD_TYPE:' "$PROJECT_ROOT/build-bench-openresty/CMakeCache.txt" | cut -d= -f2 || true)"
     [[ "$btype" == "Release" ]] || fail "build-bench-openresty CMAKE_BUILD_TYPE='$btype' (must be Release)"
-    deps_dir="$(grep '^FIBER_DEPS_DIR:' "$PROJECT_ROOT/build-bench-openresty/CMakeCache.txt" | cut -d= -f2 || true)"
-    if [[ -n "$deps_dir" && -f "$deps_dir/boringssl-build/CMakeCache.txt" ]]; then
-        if grep -q 'CMAKE_BUILD_TYPE:STRING=Debug' "$deps_dir/boringssl-build/CMakeCache.txt"; then
-            fail "BoringSSL dependency build contaminated with Debug flags in $deps_dir/boringssl-build"
+    bssl_dir="$(grep '^BORINGSSL_LIBRARY_DIR:' "$PROJECT_ROOT/build-bench-openresty/CMakeCache.txt" | cut -d= -f2 || true)"
+    if [[ -n "$bssl_dir" && -f "$bssl_dir/CMakeFiles/crypto.dir/flags.make" ]]; then
+        if ! grep -q -- '-O3' "$bssl_dir/CMakeFiles/crypto.dir/flags.make"; then
+            fail "BoringSSL dependency build missing -O3 in $bssl_dir"
+        fi
+    elif [[ -n "$bssl_dir" && -f "$bssl_dir/CMakeCache.txt" ]]; then
+        if grep -q 'CMAKE_BUILD_TYPE:STRING=Debug' "$bssl_dir/CMakeCache.txt"; then
+            fail "BoringSSL dependency build contaminated with Debug flags in $bssl_dir"
         fi
     fi
 fi

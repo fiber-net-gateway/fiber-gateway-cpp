@@ -56,9 +56,10 @@ cmake --build build-fuzz -j
   `-DFIBER_USE_LIBCXX=ON` instead and let the libstdc++-built runtime resolve
   against the real libstdc++:
   `-DCMAKE_EXE_LINKER_FLAGS='-Wl,--no-as-needed -lstdc++'`.
-- Use a separate `FETCHCONTENT_BASE_DIR` (or a fresh checkout) if another
-  build tree shares `temp/_deps`: the dependency *build* directories live
-  there and differently-flagged trees overwrite each other.
+- Dependency sources are cached under `FIBER_DEPS_DIR` (`temp/_deps`), while
+  each build tree keeps its own dependency build directory under
+  `${CMAKE_BINARY_DIR}/_deps`, so differently-flagged trees do not overwrite
+  each other.
 
 ## Run
 

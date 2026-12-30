@@ -192,16 +192,34 @@ if [[ "$mode" == "openssl" ]]; then
     )
 else
     boringssl_src="${BORINGSSL_SRC:-$temp_dir/bench-openresty-deps/boringssl-src}"
-    boringssl_build="${BORINGSSL_BUILD:-$temp_dir/bench-openresty-deps/boringssl-build}"
-    if [[ ! -f "$boringssl_build/libssl.a" || ! -f "$boringssl_build/libcrypto.a" ]]; then
-        # Fallback to default _deps if dedicated bench deps not yet built.
-        if [[ -f "$temp_dir/_deps/boringssl-build/libssl.a" && -f "$temp_dir/_deps/boringssl-build/libcrypto.a" ]]; then
-            echo "WARNING: dedicated bench-openresty-deps BoringSSL not found; falling back to temp/_deps" >&2
-            boringssl_src="$temp_dir/_deps/boringssl-src"
-            boringssl_build="$temp_dir/_deps/boringssl-build"
-        else
-            fail "BoringSSL build not found. Build lite_nginx first or set BORINGSSL_SRC and BORINGSSL_BUILD."
-        fi
+    if [[ ! -f "$boringssl_src/include/openssl/ssl.h" && -f "$temp_dir/_deps/boringssl-src/include/openssl/ssl.h" ]]; then
+        boringssl_src="$temp_dir/_deps/boringssl-src"
+    fi
+    boringssl_build="${BORINGSSL_BUILD:-}"
+    if [[ -z "$boringssl_build" ]]; then
+        for candidate in \
+            "$project_root/build-bench-openresty/_deps/boringssl-build" \
+            "$temp_dir/bench-openresty-deps/boringssl-build"; do
+            if [[ -f "$candidate/libssl.a" && -f "$candidate/libcrypto.a" ]]; then
+                boringssl_build="$candidate"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$boringssl_build" || ! -f "$boringssl_build/libssl.a" || ! -f "$boringssl_build/libcrypto.a" ]]; then
+        # Fallback to default build or legacy _deps if dedicated bench build not yet built.
+        for candidate in \
+            "$project_root/build/_deps/boringssl-build" \
+            "$temp_dir/_deps/boringssl-build"; do
+            if [[ -f "$candidate/libssl.a" && -f "$candidate/libcrypto.a" ]]; then
+                echo "WARNING: dedicated build-bench-openresty BoringSSL not found; falling back to $candidate" >&2
+                boringssl_build="$candidate"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$boringssl_build" || ! -f "$boringssl_build/libssl.a" || ! -f "$boringssl_build/libcrypto.a" ]]; then
+        fail "BoringSSL build not found. Build lite_nginx first or set BORINGSSL_SRC and BORINGSSL_BUILD."
     fi
     [[ -f "$boringssl_src/include/openssl/ssl.h" ]] || fail "BoringSSL headers missing at $boringssl_src/include"
 

@@ -28,8 +28,11 @@ set(FIBER_JEMALLOC_SHA256
     "2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa"
     CACHE STRING "jemalloc source archive SHA-256")
 
+if (NOT DEFINED FIBER_DEPS_DIR)
+    set(FIBER_DEPS_DIR "${CMAKE_CURRENT_LIST_DIR}/../temp/_deps" CACHE PATH "Shared deps source cache directory")
+endif()
 if (NOT DEFINED FETCHCONTENT_BASE_DIR)
-    set(FETCHCONTENT_BASE_DIR "${CMAKE_CURRENT_LIST_DIR}/../temp/_deps" CACHE PATH "FetchContent base directory")
+    set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps" CACHE PATH "FetchContent per-build directory")
 endif()
 
 function(fiber_clear_invalid_source_dir name)
@@ -47,10 +50,13 @@ function(fiber_use_cached_content name)
     set(var "FETCHCONTENT_SOURCE_DIR_${name_upper}")
     fiber_clear_invalid_source_dir("${name}")
     if (NOT DEFINED ${var})
-        set(src "${FETCHCONTENT_BASE_DIR}/${name}-src")
-        if (EXISTS "${src}/CMakeLists.txt")
-            set(${var} "${src}" CACHE PATH "Use cached ${name} source directory")
-        endif()
+        foreach(base_dir IN ITEMS "${FIBER_DEPS_DIR}" "${FETCHCONTENT_BASE_DIR}")
+            set(src "${base_dir}/${name}-src")
+            if (EXISTS "${src}/CMakeLists.txt")
+                set(${var} "${src}" CACHE PATH "Use cached ${name} source directory")
+                break()
+            endif()
+        endforeach()
     endif()
 endfunction()
 
@@ -68,7 +74,7 @@ function(fiber_prepare_jemalloc_target)
         return()
     endif()
 
-    set(FIBER_JEMALLOC_SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/jemalloc-src")
+    set(FIBER_JEMALLOC_SOURCE_DIR "${FIBER_DEPS_DIR}/jemalloc-src")
     set(FIBER_JEMALLOC_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/jemalloc-build")
     set(FIBER_JEMALLOC_INSTALL_DIR "${CMAKE_BINARY_DIR}/_deps/jemalloc-install")
 
@@ -109,6 +115,7 @@ FetchContent_Declare(
     boringssl
     URL "${FIBER_BORINGSSL_URL}"
     URL_HASH "SHA256=${FIBER_BORINGSSL_SHA256}"
+    SOURCE_DIR "${FIBER_DEPS_DIR}/boringssl-src"
 )
 FetchContent_MakeAvailable(boringssl)
 
@@ -152,6 +159,7 @@ function(fiber_prepare_protobuf_target)
         protobuf
         URL "${FIBER_PROTOBUF_URL}"
         URL_HASH "SHA256=${FIBER_PROTOBUF_SHA256}"
+        SOURCE_DIR "${FIBER_DEPS_DIR}/protobuf-src"
     )
     FetchContent_MakeAvailable(protobuf)
 
