@@ -17,7 +17,8 @@
 
 ### 2.1 P0 — 严重缺陷（协议损坏、UAF、`noexcept` 终止、挂起与饥饿）
 
-#### L-1. `HEADERS` / `CONTINUATION` 空有效载荷传入未切片 `buf`（协议 Bug + 无效原子开销）
+#### L-1. [已修复] `HEADERS` / `CONTINUATION` 空有效载荷传入未切片 `buf`（协议 Bug + 无效原子开销）
+* **状态**：✅ **已修复**（`Http2Stream::on_headers_payload_recv` 改为 `(const std::uint8_t *, std::size_t)`，`consume_read_buffer` 0 长度帧统一传空 `IoBuf`，同时修复首 chunk 仅含 prefix 或 0 长度 `HEADERS` 后接 `CONTINUATION` 漏调 `block_start` 与 `BlockStartRejected` 后连接关闭边界，并补充 `Http2ConnectionTest` 6 个回归用例）。
 * **位置**：`src/http/Http2Connection.cpp:400-406, 1214-1228, 1272-1286`，`src/http/Http2Stream.cpp:41-89`
 * **根因**：
   1. 当 `deliver_len == 0` 且 `end_headers == true`（例如 0 长度 `HEADERS`/`CONTINUATION` 帧后紧跟同一 TCP read 中的下一帧，或带 padding 的末尾 chunk）时，调用 `stream->on_headers_payload_recv(deliver_len != 0 ? payload : buf, ...)` 会把未切片的 `buf` 传下去。而在 `consume_read_buffer` 中，0 长度帧构造的 `empty_view` 是 `read_buf.front() ? *read_buf.front() : kEmptyPayload`（当链上还有下一帧字节时 `empty_view.readable() != 0`）。`on_headers_payload_recv` 会直接把 `buf.readable_data()` 整段喂给 HPACK 解码器，污染动态表并导致协议解析错乱。
@@ -213,7 +214,7 @@
 ## 6. 建议落地路线图
 
 ### Phase 0（P0 — 正确性与生命周期安全，优先合入）
-1. `Http2Stream::on_headers_payload_recv` 改为 `(const uint8_t *, size_t)`（修复空/padding 帧 HPACK 污染 Bug + 消除 `retain_slice`）。
+1. ~~`Http2Stream::on_headers_payload_recv` 改为 `(const uint8_t *, size_t)`（修复空/padding 帧 HPACK 污染 Bug + 消除 `retain_slice`）。~~（✅ 已完成）
 2. `~ClientHttp2Exchange()` 及移动赋值自动取消未完结流防 `BufPool` UAF；移除 `ServerHttp2Request::conn_` / `ClientHttp2Request::conn_` 改用 `stream_.conn_`。
 3. 修复 `Http2SendAwaiter::on_timeout` 多批次丢超时、`Http2ClientConnection::connect_impl` 挂起竞态、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
 4. 修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。

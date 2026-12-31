@@ -36,8 +36,9 @@ namespace {
 
 } // namespace
 
-Http2Stream::HeadersRecvStatus Http2Stream::on_headers_payload_recv(const mem::IoBuf &payload, bool block_start,
-                                                                    bool end_headers, bool end_stream) noexcept {
+Http2Stream::HeadersRecvStatus Http2Stream::on_headers_payload_recv(const std::uint8_t *data, std::size_t len,
+                                                                    bool block_start, bool end_headers,
+                                                                    bool end_stream) noexcept {
     if (remote_rst_ || local_rst_ || remote_end_stream_) {
         return block_start ? HeadersRecvStatus::BlockStartRejected : HeadersRecvStatus::CompressionError;
     }
@@ -56,14 +57,10 @@ Http2Stream::HeadersRecvStatus Http2Stream::on_headers_payload_recv(const mem::I
         conn_->inbound_hpack_decoder().begin_block(sink.ctx, sink.ops);
     }
 
-    if (payload.readable() != 0) {
+    if (len != 0 || end_headers) {
+        FIBER_ASSERT(len == 0 || data != nullptr);
         const Http2HpackDecoder::DecodeStatus status =
-                conn_->inbound_hpack_decoder().decode(payload.readable_data(), payload.readable(), end_headers);
-        if (status != Http2HpackDecoder::DecodeStatus::Ok) {
-            return map_hpack_decode_status(status);
-        }
-    } else if (end_headers) {
-        const Http2HpackDecoder::DecodeStatus status = conn_->inbound_hpack_decoder().decode(nullptr, 0, true);
+                conn_->inbound_hpack_decoder().decode(len != 0 ? data : nullptr, len, end_headers);
         if (status != Http2HpackDecoder::DecodeStatus::Ok) {
             return map_hpack_decode_status(status);
         }

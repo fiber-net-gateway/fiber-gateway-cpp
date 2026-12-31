@@ -21,6 +21,7 @@
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
 #include <fiber/async/Timeout.h>
+#include <fiber/async/WaitGroup.h>
 #include <fiber/common/IoError.h>
 #include <fiber/event/EventLoopGroup.h>
 
@@ -9186,5 +9187,356 @@ TEST(Http2ConnectionTest, ServerValidatesIndexedStaticAndDynamicHeaders) {
         for (std::uint32_t sid: {9U, 11U}) {
             EXPECT_NE(find_frame(frames, kHeadersFrameType, sid), nullptr) << describe_frames(frames);
         }
+    });
+}
+
+TEST(Http2ConnectionTest, ServerHandlesZeroLengthContinuationFollowedByNextFrameInSameChunk) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        std::string stream1_block;
+        stream1_block.push_back(static_cast<char>(0x82)); // :method: GET
+        stream1_block.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream1_block.append("\x01\x0b"
+                             "example.com",
+                             13); // :authority: example.com
+        stream1_block.push_back(static_cast<char>(0x84)); // :path: /
+        stream1_block.append("\x40\x06x-keep\x05"
+                             "alive",
+                             14); // dynamic index 62: x-keep: alive
+        wire += make_frame(static_cast<std::uint32_t>(stream1_block.size()), kHeadersFrameType, 0x1, 1, stream1_block);
+        wire += make_frame(0, static_cast<std::uint8_t>(fiber::http::Http2FrameType::Continuation), 0x4, 1, {});
+        wire += make_frame(8, 0x6, 0x0, 0, "12345678");
+
+        std::string stream3_block;
+        stream3_block.push_back(static_cast<char>(0x82)); // :method: GET
+        stream3_block.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream3_block.append("\x01\x0b"
+                             "example.com",
+                             13); // :authority: example.com
+        stream3_block.push_back(static_cast<char>(0x84)); // :path: /
+        stream3_block.push_back(static_cast<char>(0xbe)); // dynamic index 62: x-keep: alive
+        wire += make_frame(static_cast<std::uint32_t>(stream3_block.size()), kHeadersFrameType, 0x5, 3, stream3_block);
+
+        auto seen = std::make_shared<std::vector<std::pair<std::size_t, std::string>>>();
+        fiber::http::HttpHandler handler = [seen](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            seen->emplace_back(exchange.request_headers().size(),
+                               std::string(exchange.request_headers().get("x-keep")));
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(seen->size(), 2U);
+        EXPECT_EQ((*seen)[0], std::make_pair(std::size_t{2}, std::string("alive")));
+        EXPECT_EQ((*seen)[1], std::make_pair(std::size_t{2}, std::string("alive")));
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *ping_ack = find_frame(frames, 0x6, 0);
+        ASSERT_NE(ping_ack, nullptr) << describe_frames(frames);
+        EXPECT_EQ(ping_ack->flags, 0x1);
+        EXPECT_EQ(ping_ack->payload, "12345678");
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 1), nullptr) << describe_frames(frames);
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 3), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerHandlesZeroLengthTrailerHeadersFollowedByNextFrameInSameChunk) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        wire += build_headers_frame_bytes(1,
+                                          {
+                                                  {":method", "POST"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/upload"},
+                                          },
+                                          false);
+        wire += make_frame(0, kHeadersFrameType, 0x5, 1, {});
+        wire += make_frame(8, 0x6, 0x0, 0, "abcdefgh");
+
+        auto trailer_count = std::make_shared<std::size_t>(99);
+        auto eof_seen = std::make_shared<bool>(false);
+        fiber::http::HttpHandler handler = [trailer_count,
+                                            eof_seen](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            auto chunk = co_await exchange.read_body(1024);
+            if (chunk && chunk->readable_bytes() == 0 && exchange.request_trailers_complete()) {
+                *eof_seen = true;
+                *trailer_count = exchange.request_trailers().size();
+            }
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        EXPECT_TRUE(*eof_seen);
+        EXPECT_EQ(*trailer_count, 0U);
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *ping_ack = find_frame(frames, 0x6, 0);
+        ASSERT_NE(ping_ack, nullptr) << describe_frames(frames);
+        EXPECT_EQ(ping_ack->flags, 0x1);
+        EXPECT_EQ(ping_ack->payload, "abcdefgh");
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 1), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerHandlesPaddedHeadersWithTrailingPaddingOnlyChunkAndNextFrame) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string fragment;
+        fragment.push_back(static_cast<char>(0x82)); // :method: GET
+        fragment.push_back(static_cast<char>(0x87)); // :scheme: https
+        fragment.append("\x01\x0b"
+                        "example.com",
+                        13); // :authority: example.com
+        fragment.push_back(static_cast<char>(0x84)); // :path: /
+        fragment.append("\x00\x05x-pad\x02ok", 10);
+
+        constexpr std::uint8_t kPadLen = 4;
+        std::string full_payload;
+        full_payload.push_back(static_cast<char>(kPadLen));
+        full_payload += fragment;
+        full_payload.append("\xaa\xbb\xcc\xdd", kPadLen);
+
+        // Flags: END_STREAM (0x1) | END_HEADERS (0x4) | PADDED (0x8) = 0x0d.
+        std::string headers_frame =
+                make_frame(static_cast<std::uint32_t>(full_payload.size()), kHeadersFrameType, 0x0d, 1, full_payload);
+        const std::size_t split_pos = headers_frame.size() - kPadLen;
+
+        std::string chunk1 = std::string(kClientConnectionPreface);
+        chunk1 += make_frame(0, 0x4, 0x0, 0, {});
+        chunk1.append(headers_frame.data(), split_pos);
+
+        std::string chunk2(headers_frame.data() + split_pos, kPadLen);
+        chunk2 += make_frame(8, 0x6, 0x0, 0, "padcheck");
+
+        auto seen_pad = std::make_shared<std::string>();
+        auto seen_count = std::make_shared<std::size_t>(0);
+        fiber::http::HttpHandler handler =
+                [seen_pad, seen_count](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            *seen_count = exchange.request_headers().size();
+            *seen_pad = std::string(exchange.request_headers().get("x-pad"));
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome =
+                execute_server_request({std::move(chunk1), std::move(chunk2)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        EXPECT_EQ(*seen_count, 2U);
+        EXPECT_EQ(*seen_pad, "ok");
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *ping_ack = find_frame(frames, 0x6, 0);
+        ASSERT_NE(ping_ack, nullptr) << describe_frames(frames);
+        EXPECT_EQ(ping_ack->flags, 0x1);
+        EXPECT_EQ(ping_ack->payload, "padcheck");
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 1), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerHandlesPaddedZeroFragmentTrailerHeadersWithNextFrameInSameChunk) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+        wire += build_headers_frame_bytes(1,
+                                          {
+                                                  {":method", "POST"},
+                                                  {":scheme", "https"},
+                                                  {":authority", "example.com"},
+                                                  {":path", "/upload"},
+                                          },
+                                          false);
+
+        // Padded empty trailer: pad_length=4 + 4 bytes padding, 0-byte header block fragment.
+        std::string padded_trailer("\x04\xaa\xbb\xcc\xdd", 5);
+        wire += make_frame(static_cast<std::uint32_t>(padded_trailer.size()), kHeadersFrameType, 0x0d, 1,
+                           padded_trailer);
+        wire += make_frame(8, 0x6, 0x0, 0, "padempty");
+
+        auto trailer_count = std::make_shared<std::size_t>(99);
+        auto eof_seen = std::make_shared<bool>(false);
+        fiber::http::HttpHandler handler = [trailer_count,
+                                            eof_seen](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            auto chunk = co_await exchange.read_body(1024);
+            if (chunk && chunk->readable_bytes() == 0 && exchange.request_trailers_complete()) {
+                *eof_seen = true;
+                *trailer_count = exchange.request_trailers().size();
+            }
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        EXPECT_TRUE(*eof_seen);
+        EXPECT_EQ(*trailer_count, 0U);
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *ping_ack = find_frame(frames, 0x6, 0);
+        ASSERT_NE(ping_ack, nullptr) << describe_frames(frames);
+        EXPECT_EQ(ping_ack->flags, 0x1);
+        EXPECT_EQ(ping_ack->payload, "padempty");
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 1), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerStartsHeaderBlockWhenFirstChunkHasZeroFragmentBytes) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        // Stream 1: 0-length HEADERS (END_STREAM, no END_HEADERS) followed by CONTINUATION carrying the entire block.
+        std::string cont_block;
+        cont_block.push_back(static_cast<char>(0x82)); // :method: GET
+        cont_block.push_back(static_cast<char>(0x87)); // :scheme: https
+        cont_block.append("\x01\x0b"
+                          "example.com",
+                          13); // :authority: example.com
+        cont_block.push_back(static_cast<char>(0x84)); // :path: /
+        cont_block.append("\x00\x0bx-from-cont\x03yes", 17);
+
+        // Stream 3: PADDED | PRIORITY | END_HEADERS | END_STREAM split right after the 6-byte prefix.
+        std::string stream3_fragment;
+        stream3_fragment.push_back(static_cast<char>(0x82)); // :method: GET
+        stream3_fragment.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream3_fragment.append("\x01\x0b"
+                                "example.com",
+                                13); // :authority: example.com
+        stream3_fragment.push_back(static_cast<char>(0x84)); // :path: /
+        stream3_fragment.append("\x00\x0ex-after-prefix\x03yes", 20);
+
+        constexpr std::uint8_t kPadLen = 3;
+        std::string stream3_payload;
+        stream3_payload.push_back(static_cast<char>(kPadLen)); // pad_length
+        stream3_payload.append("\x00\x00\x00\x00\x10", 5); // priority (5 bytes)
+        stream3_payload += stream3_fragment;
+        stream3_payload.append("\x55\x66\x77", kPadLen);
+
+        // Flags: END_STREAM (0x1) | END_HEADERS (0x4) | PADDED (0x8) | PRIORITY (0x20) = 0x2d.
+        std::string stream3_frame = make_frame(static_cast<std::uint32_t>(stream3_payload.size()), kHeadersFrameType,
+                                               0x2d, 3, stream3_payload);
+        constexpr std::size_t kHeaderAndPrefixLen = 9 + 6;
+
+        std::string chunk1 = std::string(kClientConnectionPreface);
+        chunk1 += make_frame(0, 0x4, 0x0, 0, {});
+        chunk1 += make_frame(0, kHeadersFrameType, 0x1, 1, {});
+        chunk1 += make_frame(static_cast<std::uint32_t>(cont_block.size()),
+                             static_cast<std::uint8_t>(fiber::http::Http2FrameType::Continuation), 0x4, 1, cont_block);
+        chunk1.append(stream3_frame.data(), kHeaderAndPrefixLen);
+
+        std::string chunk2(stream3_frame.data() + kHeaderAndPrefixLen, stream3_frame.size() - kHeaderAndPrefixLen);
+
+        auto seen = std::make_shared<std::vector<std::pair<std::string, std::string>>>();
+        fiber::http::HttpHandler handler = [seen](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            seen->emplace_back(std::string(exchange.request_headers().get("x-from-cont")),
+                               std::string(exchange.request_headers().get("x-after-prefix")));
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome =
+                execute_server_request({std::move(chunk1), std::move(chunk2)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(seen->size(), 2U);
+        EXPECT_EQ((*seen)[0], std::make_pair(std::string("yes"), std::string("")));
+        EXPECT_EQ((*seen)[1], std::make_pair(std::string(""), std::string("yes")));
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 1), nullptr) << describe_frames(frames);
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 3), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ServerDiscardsRejectedZeroFragmentHeadersAndSyncsDynamicTable) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string wire = std::string(kClientConnectionPreface);
+        wire += make_frame(0, 0x4, 0x0, 0, {});
+
+        // Stream 1: CONNECT request (raw body -> trailers rejected at on_header_block_start).
+        // Encoded directly without a dynamic-table-size=0 update so the default 4096-byte table remains active.
+        std::string connect_block;
+        connect_block.append("\x02\x07"
+                             "CONNECT",
+                             9); // :method: CONNECT
+        connect_block.append("\x01\x0f"
+                             "example.com:443",
+                             17); // :authority: example.com:443
+        wire += make_frame(static_cast<std::uint32_t>(connect_block.size()), kHeadersFrameType, 0x4, 1, connect_block);
+
+        // Stream 1 rejected trailer starts with 0-length HEADERS (no END_HEADERS) + CONTINUATION updating dynamic
+        // table.
+        wire += make_frame(0, kHeadersFrameType, 0x1, 1, {});
+        const std::string cont_payload("\x40\x0ex-after-reject\x06synced", 23); // dynamic index 62
+        wire += make_frame(static_cast<std::uint32_t>(cont_payload.size()),
+                           static_cast<std::uint8_t>(fiber::http::Http2FrameType::Continuation), 0x4, 1, cont_payload);
+
+        // Stream 3 references dynamic index 62 (0xbe) inserted while discarding stream 1's rejected trailer.
+        std::string stream3_block;
+        stream3_block.push_back(static_cast<char>(0x82)); // :method: GET
+        stream3_block.push_back(static_cast<char>(0x87)); // :scheme: https
+        stream3_block.append("\x01\x0b"
+                             "example.com",
+                             13); // :authority: example.com
+        stream3_block.push_back(static_cast<char>(0x84)); // :path: /
+        stream3_block.push_back(static_cast<char>(0xbe)); // dynamic index 62: x-after-reject: synced
+        wire += make_frame(static_cast<std::uint32_t>(stream3_block.size()), kHeadersFrameType, 0x5, 3, stream3_block);
+
+        auto seen_stream3_val = std::make_shared<std::string>();
+        auto stream3_done = std::make_shared<fiber::async::WaitGroup>();
+        stream3_done->add(1);
+        fiber::http::HttpHandler handler =
+                [seen_stream3_val, stream3_done](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+            if (exchange.method() == fiber::http::HttpMethod::Connect) {
+                (void) co_await exchange.read_body(1024);
+                co_await stream3_done->join();
+                co_return;
+            }
+            *seen_stream3_val = std::string(exchange.request_headers().get("x-after-reject"));
+            (void) co_await exchange.send_header({
+                    .kind = fiber::http::OutgoingHeaderKind::Final,
+                    .status_code = 200,
+                    .end_stream = true,
+            });
+            stream3_done->done();
+            co_return;
+        };
+
+        ServerHeaderRunOutcome outcome = execute_server_request({std::move(wire)}, std::move(handler), {});
+        ASSERT_TRUE(outcome.result.has_value());
+        EXPECT_EQ(*seen_stream3_val, "synced");
+
+        const auto frames = parse_frames(outcome.written);
+        EXPECT_EQ(find_frame(frames, 0x7, 0), nullptr) << describe_frames(frames);
+        const auto *rst1 = find_frame(frames, kRstStreamFrameType, 1);
+        ASSERT_NE(rst1, nullptr) << describe_frames(frames);
+        EXPECT_EQ(frame_payload_u32(*rst1), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
+        EXPECT_NE(find_frame(frames, kHeadersFrameType, 3), nullptr) << describe_frames(frames);
     });
 }

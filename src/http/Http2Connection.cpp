@@ -310,11 +310,10 @@ Http2Connection::InboundResult Http2Connection::consume_read_buffer() noexcept {
             inbound_io_.payload_remaining = current_header.length;
             inbound_io_.payload_offset = 0;
             if (inbound_io_.payload_remaining == 0) {
-                // Length 0 keeps every handler off the payload buffer; a fresh
-                // empty node stands in when the chain happens to be drained.
-                static const mem::IoBuf kEmptyPayload{};
-                const mem::IoBuf &empty_view = read_buf.front() ? *read_buf.front() : kEmptyPayload;
-                InboundResult res = consume_incoming_frame_payload(current_header, empty_view, 0, 0);
+                // Zero-length frames carry no payload bytes; never expose bytes of
+                // a following frame that may already sit at read_buf.front().
+                const mem::IoBuf empty_payload{};
+                InboundResult res = consume_incoming_frame_payload(current_header, empty_payload, 0, 0);
                 if (!res.ok() || state_ == State::Closing || state_ == State::Closed) {
                     return res;
                 }
@@ -1043,6 +1042,9 @@ Http2Connection::InboundResult Http2Connection::handle_headers_recv_status(Http2
         case Http2Stream::HeadersRecvStatus::BlockStartRejected: {
             FIBER_ASSERT(offset == 0 && fhr.type == Http2FrameType::Headers);
             handle_stream_error(fhr.stream_id, Http2ErrorCode::ProtocolError, common::IoErr::Invalid);
+            if (state_ == State::Closing || state_ == State::Closed) {
+                return InboundResult::keep_going();
+            }
             inbound_stream_.payload_mode = PayloadMode::Discard;
             inbound_stream_.lease.reset();
             const common::IoErr discard_err = begin_discard_headers();
@@ -1193,18 +1195,11 @@ Http2Connection::InboundResult Http2Connection::handle_headers_payload(const Fra
     bool end_headers = ((fhr.flags & kFlagEndHeaders) != 0) && (frame_end >= fhr.length);
     bool end_stream = end_headers && inbound_stream_.end_stream_pending;
 
-    if (deliver_len != 0 || end_headers || end_stream) {
-        // Zero-length deliveries (end flags only) must not slice: the empty
-        // stand-in for a drained chain has no control block to retain.
-        mem::IoBuf payload;
-        if (deliver_len != 0) {
-            payload = buf.retain_slice(chunk_begin, deliver_len);
-            if (!payload) {
-                return InboundResult::close_now(common::IoErr::NoMem);
-            }
-        }
+    const bool block_start = (offset == 0);
+    if (block_start || deliver_len != 0 || end_headers || end_stream) {
+        const std::uint8_t *payload_data = deliver_len != 0 ? buf.readable_data() + chunk_begin : nullptr;
         const Http2Stream::HeadersRecvStatus status =
-                stream->on_headers_payload_recv(deliver_len != 0 ? payload : buf, offset == 0, end_headers, end_stream);
+                stream->on_headers_payload_recv(payload_data, deliver_len, block_start, end_headers, end_stream);
         if (status != Http2Stream::HeadersRecvStatus::Ok) {
             return handle_headers_recv_status(status, fhr, buf, offset, length);
         }
@@ -1248,17 +1243,9 @@ Http2Connection::InboundResult Http2Connection::handle_continuation_payload(cons
     bool end_headers = ((fhr.flags & kFlagEndHeaders) != 0) && (frame_end >= fhr.length);
     bool end_stream = end_headers && inbound_stream_.end_stream_pending;
     if (length != 0 || end_headers || end_stream) {
-        // Zero-length deliveries (end flags only) must not slice: the empty
-        // stand-in for a drained chain has no control block to retain.
-        mem::IoBuf payload;
-        if (length != 0) {
-            payload = buf.retain_slice(0, length);
-            if (!payload) {
-                return InboundResult::close_now(common::IoErr::NoMem);
-            }
-        }
+        const std::uint8_t *payload_data = length != 0 ? buf.readable_data() : nullptr;
         const Http2Stream::HeadersRecvStatus status =
-                stream->on_headers_payload_recv(length != 0 ? payload : buf, false, end_headers, end_stream);
+                stream->on_headers_payload_recv(payload_data, length, false, end_headers, end_stream);
         if (status != Http2Stream::HeadersRecvStatus::Ok) {
             return handle_headers_recv_status(status, fhr, buf, offset, length);
         }

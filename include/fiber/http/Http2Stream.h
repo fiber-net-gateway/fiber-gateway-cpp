@@ -126,7 +126,7 @@ public:
     [[nodiscard]] bool active() const noexcept { return active_; }
     void set_active(bool active) noexcept { active_ = active; }
 
-    [[nodiscard]] HeadersRecvStatus on_headers_payload_recv(const mem::IoBuf &payload, bool block_start,
+    [[nodiscard]] HeadersRecvStatus on_headers_payload_recv(const std::uint8_t *data, std::size_t len, bool block_start,
                                                             bool end_headers, bool end_stream) noexcept;
     common::IoErr on_data_payload_recv(mem::IoBuf payload, std::size_t offset, std::size_t length,
                                        bool end_stream) noexcept;
