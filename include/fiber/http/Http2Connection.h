@@ -437,8 +437,8 @@ private:
     // The transport's write direction is not ready: blocked, or still holding
     // bytes it accepted (TLS sealed records the socket has not taken).
     [[nodiscard]] bool transport_write_blocked() const noexcept;
-    [[nodiscard]] ReadPumpResult pump_read(std::size_t operation_budget, std::size_t byte_budget) noexcept;
-    [[nodiscard]] InboundResult consume_read_buffer(std::size_t &operation_budget, std::size_t &byte_budget) noexcept;
+    [[nodiscard]] ReadPumpResult pump_read(std::size_t byte_budget) noexcept;
+    [[nodiscard]] InboundResult consume_read_buffer() noexcept;
     void handle_read_eof() noexcept;
     [[nodiscard]] std::chrono::milliseconds current_read_timeout() const noexcept;
     common::IoErr handle_read_timeout() noexcept;

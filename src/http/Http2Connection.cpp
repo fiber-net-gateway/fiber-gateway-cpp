@@ -44,7 +44,6 @@ constexpr std::uint32_t kMaxFrameSizeLimit = 16777215;
 constexpr std::uint32_t kMaxStreamId = 0x7fffffffU;
 constexpr std::int64_t kMaxFlowControlWindow = 0x7fffffffLL;
 constexpr std::int32_t kInitialFlowControlWindow = 65535;
-constexpr std::size_t kIoPumpOperationBudget = 64;
 constexpr std::size_t kIoPumpByteBudget = static_cast<const std::size_t>(256 * 1024);
 // Bytes one connection may move per event-loop turn before its pump yields
 // with post_next (nginx sendfile_max_chunk-like). Continuations under this
@@ -260,10 +259,9 @@ Http2Connection::~Http2Connection() {
     close_finished_ = true;
 }
 
-Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t &operation_budget,
-                                                                    std::size_t &byte_budget) noexcept {
+Http2Connection::InboundResult Http2Connection::consume_read_buffer() noexcept {
     mem::IoBufChain &read_buf = inbound_io_.read_buf;
-    while (operation_budget != 0 && byte_budget != 0) {
+    while (state_ == State::Start || state_ == State::Running || state_ == State::Draining) {
         if (inbound_io_.phase == ParsePhase::Preface) {
             if (read_buf.readable_bytes() < kClientPreface.size()) {
                 return InboundResult::keep_going();
@@ -278,8 +276,6 @@ Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t 
                 return InboundResult::close_now(common::IoErr::Invalid);
             }
             read_buf.consume_and_compact(kClientPreface.size());
-            --operation_budget;
-            byte_budget -= std::min(byte_budget, kClientPreface.size());
             common::IoErr err = send_initial_flight();
             if (err != common::IoErr::None) {
                 return InboundResult::close_now(err);
@@ -311,8 +307,6 @@ Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t 
             }
 
             read_buf.consume_and_compact(kFrameHeaderSize);
-            --operation_budget;
-            byte_budget -= std::min(byte_budget, kFrameHeaderSize);
             inbound_io_.payload_remaining = current_header.length;
             inbound_io_.payload_offset = 0;
             if (inbound_io_.payload_remaining == 0) {
@@ -356,8 +350,7 @@ Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t 
         }
         mem::IoBuf *front = read_buf.front();
         const std::size_t chunk_len =
-                std::min({front->readable(), static_cast<std::size_t>(inbound_io_.payload_remaining),
-                          std::max(byte_budget, prefix)});
+                std::min(front->readable(), static_cast<std::size_t>(inbound_io_.payload_remaining));
         InboundResult res = consume_incoming_frame_payload(inbound_io_.current_header, *front,
                                                            inbound_io_.payload_offset, chunk_len);
         // Processing GOAWAY or the final stream payload can finish a draining
@@ -368,21 +361,14 @@ Http2Connection::InboundResult Http2Connection::consume_read_buffer(std::size_t 
         read_buf.consume_and_compact(chunk_len);
         inbound_io_.payload_remaining -= static_cast<std::uint32_t>(chunk_len);
         inbound_io_.payload_offset += chunk_len;
-        --operation_budget;
-        byte_budget -= std::min(byte_budget, chunk_len);
         if (inbound_io_.payload_remaining == 0) {
             inbound_io_.phase = ParsePhase::FrameHeader;
-        }
-        if (state_ == State::Closing || state_ == State::Closed) {
-            return InboundResult::keep_going();
         }
     }
     return InboundResult::keep_going();
 }
 
-Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t operation_budget,
-                                                           std::size_t byte_budget) noexcept {
-    operation_budget = std::max<std::size_t>(operation_budget, 1);
+Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t byte_budget) noexcept {
     byte_budget = std::max<std::size_t>(byte_budget, 1);
     ReadPumpResult result;
     if (inbound_eof_) {
@@ -391,16 +377,8 @@ Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t operation
     const std::size_t read_size = std::max(options_.read_buffer_size, kClientPreface.size());
 
     while (state_ == State::Start || state_ == State::Running || state_ == State::Draining) {
-        InboundResult consume_res = consume_read_buffer(operation_budget, byte_budget);
-        if (!consume_res.ok()) {
-            result.inbound = consume_res;
-            return result;
-        }
-        if (state_ == State::Closing || state_ == State::Closed) {
-            return result;
-        }
-        if (operation_budget == 0 || byte_budget == 0) {
-            result.needs_reschedule = true;
+        if (result.bytes_read >= byte_budget) {
+            result.needs_reschedule = transport_->read_ready();
             return result;
         }
 
@@ -415,7 +393,6 @@ Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t operation
         // try_readv appends a fresh node; WouldBlock leaves the chain
         // untouched, so a pending retry has no buffer to keep stable.
         common::IoResult<std::size_t> read_result = transport_->try_readv(read_size, inbound_io_.read_buf);
-        --operation_budget;
         if (!read_result) {
             if (read_result.error() == common::IoErr::WouldBlock) {
                 return result; // the transport now tests not ready
@@ -429,13 +406,14 @@ Http2Connection::ReadPumpResult Http2Connection::pump_read(std::size_t operation
         }
 
         result.bytes_read += *read_result;
-        byte_budget -= std::min(byte_budget, *read_result);
         inbound_io_.last_inbound_at = transport_->loop().now();
         // Any inbound bytes are proof of life: they settle an outstanding
         // keepalive probe and restart the idle window from this timestamp.
         keepalive_ping_outstanding_ = false;
-        if (operation_budget == 0 || byte_budget == 0) {
-            result.needs_reschedule = true;
+
+        InboundResult consume_res = consume_read_buffer();
+        if (!consume_res.ok()) {
+            result.inbound = consume_res;
             return result;
         }
     }
@@ -543,7 +521,7 @@ void Http2Connection::drive_io() noexcept {
         if (!inbound_wanted()) {
             return true;
         }
-        read_result = pump_read(kIoPumpOperationBudget, byte_budget);
+        read_result = pump_read(byte_budget);
         if (!read_result.inbound.ok()) {
             if (read_result.inbound.close_with_goaway()) {
                 close_after_connection_error(read_result.inbound.wire_code);

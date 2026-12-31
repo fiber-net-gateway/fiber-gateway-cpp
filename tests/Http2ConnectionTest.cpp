@@ -3002,17 +3002,57 @@ TEST(Http2ConnectionTest, ReportsZeroLengthFrames) {
     });
 }
 
-TEST(Http2ConnectionTest, ReschedulesAfterParsingExactlyOneOperationBudget) {
+TEST(Http2ConnectionTest, ConsumesManyZeroLengthFramesInSingleRead) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         std::string input(kClientConnectionPreface);
-        for (std::size_t i = 0; i < 62; ++i) {
+        for (std::size_t i = 0; i < 128; ++i) {
             input += make_frame(0, 0xA, 0x0, 1, {});
         }
 
         RunOutcome outcome = execute_connection({std::move(input)});
 
         ASSERT_TRUE(outcome.result.has_value());
-        EXPECT_EQ(outcome.chunks.size(), 62U);
+        EXPECT_EQ(outcome.chunks.size(), 128U);
+    });
+}
+
+TEST(Http2ConnectionTest, ReschedulesAcrossInboundByteBudgetWithoutSplittingFrames) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        constexpr std::size_t kFrameSize = 10 * 1024;
+        constexpr std::size_t kPayloadSize = kFrameSize - 9;
+        constexpr std::size_t kFramesPerChunk = 10;
+        constexpr std::size_t kChunkSize = kFramesPerChunk * kFrameSize; // 100 KiB
+        constexpr std::size_t kChunkCount = 4; // 400 KiB (> 256 KiB per-pump byte budget)
+
+        fiber::http::Http2Connection::Options options;
+        options.role = fiber::http::Http2Connection::ConnectionRole::Client;
+        options.read_buffer_size = kChunkSize;
+
+        // Chunk 3 crosses the 256 KiB per-pump byte budget mid-chunk (at 200 ->
+        // 300 KiB). Every frame already read into the buffer must be consumed
+        // whole without splitting on the budget boundary before rescheduling.
+        std::vector<std::string> chunks;
+        chunks.reserve(kChunkCount);
+        for (std::size_t c = 0; c < kChunkCount; ++c) {
+            std::string chunk;
+            chunk.reserve(kChunkSize);
+            for (std::size_t f = 0; f < kFramesPerChunk; ++f) {
+                const char fill = static_cast<char>('a' + ((c * kFramesPerChunk + f) % 26));
+                chunk += make_frame(kPayloadSize, 0xA, 0x0, 1, std::string(kPayloadSize, fill));
+            }
+            chunks.push_back(std::move(chunk));
+        }
+
+        RunOutcome outcome = execute_connection(std::move(chunks), options);
+
+        ASSERT_TRUE(outcome.result.has_value());
+        ASSERT_EQ(outcome.chunks.size(), kChunkCount * kFramesPerChunk);
+        EXPECT_EQ(outcome.read_into_call_count, kChunkCount + 1);
+        for (std::size_t i = 0; i < outcome.chunks.size(); ++i) {
+            EXPECT_EQ(outcome.chunks[i].offset, 0U);
+            EXPECT_EQ(outcome.chunks[i].length, kPayloadSize);
+            EXPECT_EQ(outcome.chunks[i].payload.readable(), kPayloadSize);
+        }
     });
 }
 
