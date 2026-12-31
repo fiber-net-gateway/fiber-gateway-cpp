@@ -133,36 +133,50 @@ private:
 class Http2ConnectionPoolCore::JoinAwaiter {
 public:
     explicit JoinAwaiter(Http2ConnectionPoolCore &pool) noexcept : pool_(pool) {}
-    ~JoinAwaiter() {
-        if (linked_) {
-            auto **pos = &pool_.join_head_;
-            while (*pos != this)
-                pos = &(*pos)->next_;
-            *pos = next_;
-        }
-        if (posted_)
-            pool_.loop().cancel<JoinAwaiter, &JoinAwaiter::notify_>(*this);
-    }
-    bool await_ready() const noexcept { return pool_.conn_total_ == 0 && pool_.acquire_count_ == 0; }
+    ~JoinAwaiter() { pool_.remove_drain_waiter(waiter_); }
+    bool await_ready() const noexcept { return pool_.is_drained(); }
     void await_suspend(std::coroutine_handle<> handle) noexcept {
         handle_ = handle;
-        next_ = pool_.join_head_;
-        pool_.join_head_ = this;
-        linked_ = true;
+        waiter_.cb_ = &JoinAwaiter::on_drained;
+        waiter_.ctx_ = this;
+        pool_.add_drain_waiter(waiter_);
     }
     void await_resume() const noexcept {}
-    static void resume(JoinAwaiter *waiter) noexcept {
-        waiter->posted_ = false;
-        auto handle = std::exchange(waiter->handle_, {});
+    static void on_drained(DrainWaiter *waiter) noexcept {
+        auto *self = static_cast<JoinAwaiter *>(waiter->ctx_);
+        auto handle = std::exchange(self->handle_, {});
         handle.resume();
     }
+
     Http2ConnectionPoolCore &pool_;
-    JoinAwaiter *next_ = nullptr;
+    DrainWaiter waiter_{};
     std::coroutine_handle<> handle_{};
-    event::EventLoop::DeferEntry notify_{};
-    bool linked_ = false;
-    bool posted_ = false;
 };
+
+void Http2ConnectionPoolCore::add_drain_waiter(DrainWaiter &waiter) noexcept {
+    FIBER_ASSERT(loop_->in_loop());
+    FIBER_ASSERT(!waiter.linked_ && !waiter.posted_);
+    FIBER_ASSERT(waiter.cb_ != nullptr);
+    waiter.pool_ = this;
+    waiter.next_ = join_head_;
+    join_head_ = &waiter;
+    waiter.linked_ = true;
+}
+
+void Http2ConnectionPoolCore::remove_drain_waiter(DrainWaiter &waiter) noexcept {
+    if (waiter.linked_) {
+        auto **pos = &join_head_;
+        while (*pos != &waiter)
+            pos = &(*pos)->next_;
+        *pos = waiter.next_;
+        waiter.next_ = nullptr;
+        waiter.linked_ = false;
+    }
+    if (waiter.posted_) {
+        loop_->cancel<DrainWaiter, &DrainWaiter::notify_>(waiter);
+        waiter.posted_ = false;
+    }
+}
 
 Http2ConnectionPoolCore::Lease::Lease(Lease &&other) noexcept : entry_(std::exchange(other.entry_, nullptr)) {}
 Http2ConnectionPoolCore::Lease &Http2ConnectionPoolCore::Lease::operator=(Lease &&other) noexcept {
@@ -600,9 +614,10 @@ void Http2ConnectionPoolCore::notify_drained() noexcept {
     while (join_head_) {
         auto *waiter = join_head_;
         join_head_ = waiter->next_;
+        waiter->next_ = nullptr;
         waiter->linked_ = false;
         waiter->posted_ = true;
-        loop_->post_local<JoinAwaiter, &JoinAwaiter::notify_, &JoinAwaiter::resume>(*waiter);
+        loop_->post_local<DrainWaiter, &DrainWaiter::notify_, &DrainWaiter::on_defer>(*waiter);
     }
 }
 void Http2ConnectionPoolCore::on_retry(Http2ConnectionPoolGroupBucket *bucket) noexcept {

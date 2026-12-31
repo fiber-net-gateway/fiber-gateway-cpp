@@ -58,10 +58,26 @@ public:
 
 private:
     class AdminAwaiter;
+    struct ClearState;
+
+    struct ShardOp {
+        void *owner = nullptr;
+        Http2ConnectionPoolCore *core = nullptr;
+        event::EventLoop::NotifyEntry notify{};
+        Http2ConnectionPoolCore::DrainWaiter drain_waiter{};
+    };
 
     struct alignas(Http2ConnectionPoolCore) Slot {
         std::byte storage[sizeof(Http2ConnectionPoolCore)];
+        ShardOp shutdown_op{};
     };
+
+    void start_shutdown_shards() noexcept;
+    static void on_shutdown_shard_notify(ShardOp *op) noexcept;
+    static void on_shutdown_shard_drained(Http2ConnectionPoolCore::DrainWaiter *waiter) noexcept;
+    static void run_shutdown_shard(ShardOp &op) noexcept;
+    void on_shutdown_shard_done() noexcept;
+    void on_admin_op_complete(bool is_shutdown) noexcept;
 
     [[nodiscard]] Http2ConnectionPoolCore &current_core() noexcept {
         auto *loop = event::EventLoop::current_or_null();
@@ -89,6 +105,9 @@ private:
     std::unique_ptr<Slot[]> storage_{};
     std::atomic<bool> shutdown_requested_{false};
     std::mutex shutdown_mu_{};
+    std::size_t active_clear_ops_ = 0;
+    bool shutdown_op_done_ = false;
+    std::atomic<std::size_t> shutdown_remaining_{0};
     async::WaitGroup shutdown_wg_{};
 };
 

@@ -2250,6 +2250,7 @@ bool Http2Connection::cancel_queued_stream_send(Http2Stream &stream) noexcept {
     }
     hook.state_ = Http2OutboundHook::State::Idle;
     stream.outbound_kind_ = Http2OutboundKind::None;
+    stream.outbound_pending_flow_controlled_bytes_ = 0;
     return true;
 }
 

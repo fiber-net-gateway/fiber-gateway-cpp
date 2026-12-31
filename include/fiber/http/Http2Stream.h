@@ -15,6 +15,7 @@
 
 namespace fiber::http {
 
+class ClientHttp2Exchange;
 class Http2Connection;
 class ServerHttp2Request;
 
@@ -152,6 +153,9 @@ private:
     [[nodiscard]] bool cancel_queued_outbound() noexcept;
     // Unbinds an operation whose send has finished.
     void disarm_outbound(void *ctx) noexcept;
+    // Stops a multi-batch send after an in-flight batch finishes so the
+    // connection does not requeue the remaining payload.
+    void stop_outbound_continuation(void *ctx) noexcept;
     // Unbinds an operation that is going away before its send finished. The
     // send is withdrawn where it can be and otherwise left to drain without an
     // operation, and the stream is canceled.
@@ -194,6 +198,7 @@ private:
     bool attached_to_connection_ = false;
     common::IoErr close_reason_ = common::IoErr::None;
 
+    friend class ClientHttp2Exchange;
     friend class Http2Connection;
     friend class ServerHttp2Request;
     template<class Op>

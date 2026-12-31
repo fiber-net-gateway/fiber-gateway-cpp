@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <limits>
+#include <new>
 
 #include <fiber/common/Assert.h>
 
@@ -364,7 +365,7 @@ bool Http2HpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
     if (size > std::numeric_limits<std::uint32_t>::max()) {
         return false;
     }
-    auto next = std::make_unique<std::uint8_t[]>(size);
+    std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[size]);
     if (!next) {
         return false;
     }

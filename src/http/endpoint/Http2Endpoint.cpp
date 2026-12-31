@@ -23,16 +23,12 @@ common::IoResult<void> Http2Endpoint::on_start(Server &server) noexcept {
     }
 
     const HttpHandler &handler = options_.handler ? options_.handler : server.default_handler();
-    handler_ = std::make_shared<const HttpHandler>(handler);
+    handler_ = detail::SharedHttpHandler::create(handler);
     if (!handler_) {
         TcpEndpointBase::on_stop();
         return std::unexpected(common::IoErr::NoMem);
     }
-    request_factory_ = std::unique_ptr<ServerRequestFactory>(new (std::nothrow) ServerRequestFactory(handler_));
-    if (!request_factory_) {
-        TcpEndpointBase::on_stop();
-        return std::unexpected(common::IoErr::NoMem);
-    }
+    request_factory_.emplace(handler_);
     return {};
 }
 
@@ -94,7 +90,7 @@ async::Task<void> Http2Endpoint::serve_http1(Http2EndpointWorker &worker,
                                              std::unique_ptr<HttpTransport> transport) noexcept {
     // Same shape as Http1Endpoint: the session lives on this coroutine's frame
     // and the worker reaches it through its intrusive hook.
-    Http1Connection connection(std::move(transport), *handler_, options_.http1, handler_);
+    Http1Connection connection(std::move(transport), *handler_, options_.http1);
     worker.http1_connections().link(connection);
     if (worker.draining()) {
         connection.request_drain();
@@ -108,6 +104,10 @@ async::Task<void> Http2Endpoint::serve_http1(Http2EndpointWorker &worker,
 
 async::Task<void> Http2Endpoint::serve_http2(Http2EndpointWorker &worker,
                                              std::unique_ptr<HttpTransport> transport) noexcept {
+    if (!request_factory_) {
+        transport->close();
+        co_return;
+    }
     Http2ServerConnection connection(worker.loop(), make_connection_options(), *request_factory_,
                                      options_.http2.idle_timeout);
     if (connection.start(std::move(transport)) != common::IoErr::None) {

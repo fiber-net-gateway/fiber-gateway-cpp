@@ -251,6 +251,16 @@ void Http2Stream::disarm_outbound(void *ctx) noexcept {
     outbound_pending_flow_controlled_bytes_ = 0;
 }
 
+void Http2Stream::stop_outbound_continuation(void *ctx) noexcept {
+    if (outbound_operation_.ctx != ctx) {
+        return;
+    }
+    FIBER_ASSERT(outbound_hook_.state_ == Http2OutboundHook::State::Idle);
+    outbound_kind_ = Http2OutboundKind::None;
+    outbound_pending_flow_controlled_bytes_ = 0;
+    outbound_operation_ = {};
+}
+
 void Http2Stream::abandon_outbound(void *ctx) noexcept {
     if (outbound_operation_.ctx != ctx) {
         return;

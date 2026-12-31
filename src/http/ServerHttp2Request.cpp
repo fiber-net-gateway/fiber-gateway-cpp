@@ -163,8 +163,8 @@ const HeaderMap<ServerHttp2Request::PseudoHeaderRule> &ServerHttp2Request::pseud
 }
 
 ServerHttp2Request::ServerHttp2Request(std::uint32_t stream_id, Http2Connection &conn, const HttpHandler &handler,
-                                       std::shared_ptr<const HttpHandler> handler_owner) noexcept :
-    conn_(&conn), handler_(&handler), handler_owner_(std::move(handler_owner)), stream_(this, stream_ops()),
+                                       detail::SharedHttpHandler handler_owner) noexcept :
+    handler_(&handler), handler_owner_(std::move(handler_owner)), stream_(this, stream_ops()),
     exchange_(conn.transport().remote_addr()), request_body_recv_() {
     FIBER_ASSERT(handler_ != nullptr);
     exchange_.request_body_spec_ = HttpBodySpec::Stream();
@@ -199,7 +199,7 @@ Http2Stream::Lease ServerHttp2Request::create(std::uint32_t stream_id, Http2Conn
 }
 
 Http2Stream::Lease ServerHttp2Request::create(std::uint32_t stream_id, Http2Connection &conn,
-                                              std::shared_ptr<const HttpHandler> handler) noexcept {
+                                              detail::SharedHttpHandler handler) noexcept {
     if (!handler) {
         return {};
     }
@@ -472,14 +472,14 @@ fiber::async::Task<common::IoResult<void>> ServerHttp2Request::send_header(HttpE
     if (abort_reason_ != common::IoErr::None) {
         co_return std::unexpected(abort_reason_);
     }
-    if (conn_ == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
     if (!handler_started_ || stream_.local_rst() || stream_.remote_rst()) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
     if (stream_.local_end_stream()) {
         co_return std::unexpected(common::IoErr::Already);
+    }
+    if (stream_.conn_ == nullptr) {
+        co_return std::unexpected(common::IoErr::Invalid);
     }
     if (header.kind == OutgoingHeaderKind::Trailer && response_raw_) {
         // RFC 9113 section 8.5: a connected stream carries only DATA and stream management frames.
@@ -512,7 +512,7 @@ fiber::async::Task<common::IoResult<void>> ServerHttp2Request::send_header(HttpE
 fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write_all(HttpExchange &exchange,
                                                                            mem::IoBufChain chunk,
                                                                            std::chrono::milliseconds timeout) noexcept {
-    if (conn_ == nullptr || &exchange != &exchange_) {
+    if (&exchange != &exchange_) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
     if (stream_.local_end_stream()) {
@@ -523,6 +523,9 @@ fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write_all(HttpE
     }
     if (stream_.local_rst() || stream_.remote_rst()) {
         co_return std::unexpected(common::IoErr::Canceled);
+    }
+    if (stream_.conn_ == nullptr) {
+        co_return std::unexpected(common::IoErr::Invalid);
     }
 
     co_return co_await BodyWriteAllAwaiter(stream_, timeout, std::move(chunk));
@@ -557,7 +560,7 @@ fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write_all(HttpE
 
 fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write(HttpExchange &exchange, mem::IoBufChain &chunk,
                                                                        std::chrono::milliseconds timeout) noexcept {
-    if (conn_ == nullptr || &exchange != &exchange_) {
+    if (&exchange != &exchange_) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
     if (stream_.local_end_stream()) {
@@ -568,6 +571,9 @@ fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write(HttpExcha
     }
     if (stream_.local_rst() || stream_.remote_rst()) {
         co_return std::unexpected(common::IoErr::Canceled);
+    }
+    if (stream_.conn_ == nullptr) {
+        co_return std::unexpected(common::IoErr::Invalid);
     }
 
     co_return co_await BodyWriteSomeAwaiter(stream_, timeout, chunk);
@@ -579,7 +585,7 @@ fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write(HttpExcha
     if (len != 0 && buf == nullptr) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
-    if (conn_ == nullptr || &exchange != &exchange_) {
+    if (&exchange != &exchange_) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
     if (stream_.local_end_stream()) {
@@ -591,12 +597,15 @@ fiber::async::Task<common::IoResult<size_t>> ServerHttp2Request::write(HttpExcha
     if (stream_.local_rst() || stream_.remote_rst()) {
         co_return std::unexpected(common::IoErr::Canceled);
     }
+    if (stream_.conn_ == nullptr) {
+        co_return std::unexpected(common::IoErr::Invalid);
+    }
 
     co_return co_await BodyWriteSomeAwaiter(stream_, timeout, buf, len, end);
 }
 
 common::IoResult<void> ServerHttp2Request::abort(HttpExchange &exchange, common::IoErr reason) noexcept {
-    if (&exchange != &exchange_ || conn_ == nullptr) {
+    if (&exchange != &exchange_) {
         return std::unexpected(common::IoErr::Invalid);
     }
     const common::IoErr err = stream_.close_rst(Http2ErrorCode::Cancel, reason);
@@ -608,8 +617,9 @@ common::IoResult<void> ServerHttp2Request::abort(HttpExchange &exchange, common:
 
 ServerHttp2Request::DecodeStatus ServerHttp2Request::account_field(std::size_t name_len,
                                                                    std::size_t value_len) noexcept {
-    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
-    const std::size_t max_list = conn_ != nullptr ? conn_->local_max_header_list_size() : 0;
+    const Http2Connection *conn = stream_.conn_;
+    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
+    const std::size_t max_list = conn != nullptr ? conn->local_max_header_list_size() : 0;
     if (value_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
         name_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value_len) {
         return DecodeStatus::LimitExceeded;
@@ -656,7 +666,8 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_name(const s
             return DecodeStatus::CompressionError;
         }
     }
-    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
+    Http2Connection *conn = stream_.conn_;
+    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
     if (max_field != 0) {
         const std::size_t hard_field_limit = max_field > std::numeric_limits<std::size_t>::max() / 2
                                                      ? std::numeric_limits<std::size_t>::max()
@@ -669,7 +680,7 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_name(const s
         }
     }
 
-    const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+    const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
     if (header_block_reject_ != HeaderBlockReject::None && decoded_len > max_table) {
         pending_name_ = {};
         pending_name_hash_ = 0;
@@ -733,7 +744,8 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_value(const 
         if (out == nullptr) {
             return DecodeStatus::Ok;
         }
-        const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+        Http2Connection *conn = stream_.conn_;
+        const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
         if (pending_name_discarded || pending_name_len + decoded_len + kHttpHeaderFieldOverhead > max_table) {
             out->clear_dynamic_table = true;
             return DecodeStatus::Ok;
@@ -1082,7 +1094,8 @@ common::IoErr ServerHttp2Request::handle_authority(ServerHttp2Request &request, 
 
 common::IoErr ServerHttp2Request::handle_protocol(ServerHttp2Request &request, std::string_view value,
                                                   bool value_stable) noexcept {
-    if (request.conn_ == nullptr || !request.conn_->local_enable_connect_protocol()) {
+    const Http2Connection *conn = request.stream_.conn_;
+    if (conn == nullptr || !conn->local_enable_connect_protocol()) {
         return common::IoErr::Invalid;
     }
     if (!detail::is_valid_token(value)) {

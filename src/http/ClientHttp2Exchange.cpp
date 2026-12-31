@@ -123,12 +123,9 @@ public:
 
     ~State() = default;
 
-    [[nodiscard]] static State *create(Http2Connection &conn) noexcept { return new (std::nothrow) State(conn); }
+    [[nodiscard]] static State *create() noexcept { return new (std::nothrow) State(); }
 
     [[nodiscard]] common::IoErr check_can_send_request_header() const noexcept {
-        if (conn_ == nullptr) {
-            return common::IoErr::Invalid;
-        }
         if (request_headers_sent_ || stream_.local_end_stream()) {
             return common::IoErr::Already;
         }
@@ -137,6 +134,9 @@ public:
         }
         if (stream_.local_rst() || stream_.remote_rst()) {
             return common::IoErr::Canceled;
+        }
+        if (stream_.conn_ == nullptr) {
+            return common::IoErr::Invalid;
         }
         return common::IoErr::None;
     }
@@ -158,7 +158,6 @@ public:
 
     [[nodiscard]] Http2Stream &stream() noexcept { return stream_; }
     [[nodiscard]] const Http2Stream &stream() const noexcept { return stream_; }
-    [[nodiscard]] Http2ExtendedConnectSupport extended_connect_support() const noexcept;
 
 private:
     enum class HeaderBlockReject : std::uint8_t {
@@ -169,8 +168,7 @@ private:
 
     using DecodeStatus = Http2HpackDecoder::DecodeStatus;
 
-    explicit State(Http2Connection &conn) noexcept :
-        conn_(&conn), stream_(this, stream_ops()), response_header_recv_(pool_) {}
+    State() noexcept : stream_(this, stream_ops()), response_header_recv_(pool_) {}
 
     static const Http2Stream::Ops &stream_ops() noexcept;
     static const Http2HpackDecoder::Ops &decoder_ops() noexcept;
@@ -217,7 +215,6 @@ private:
                                                          std::size_t decoded_len, std::string_view &out) noexcept;
     [[nodiscard]] std::string_view copy_to_pool(std::string_view value) noexcept;
 
-    Http2Connection *conn_ = nullptr;
     // Declared before response_header_recv_ so the arena outlives queued
     // response header nodes during construction and destruction.
     mem::BufPool pool_{};
@@ -264,16 +261,8 @@ const Http2HpackDecoder::Ops &ClientHttp2Exchange::State::decoder_ops() noexcept
     return kOps;
 }
 
-Http2ExtendedConnectSupport ClientHttp2Exchange::State::extended_connect_support() const noexcept {
-    if (!conn_ || !conn_->peer_settings_received()) {
-        return Http2ExtendedConnectSupport::Unknown;
-    }
-    return conn_->peer_enable_connect_protocol() ? Http2ExtendedConnectSupport::Enabled
-                                                 : Http2ExtendedConnectSupport::Disabled;
-}
-
 common::IoErr ClientHttp2Exchange::State::check_can_write_body() const noexcept {
-    if (conn_ == nullptr || !request_headers_sent_) {
+    if (!request_headers_sent_) {
         return common::IoErr::Invalid;
     }
     if (stream_.local_end_stream()) {
@@ -284,6 +273,9 @@ common::IoErr ClientHttp2Exchange::State::check_can_write_body() const noexcept 
     }
     if (stream_.local_rst() || stream_.remote_rst()) {
         return common::IoErr::Canceled;
+    }
+    if (stream_.conn_ == nullptr) {
+        return common::IoErr::Invalid;
     }
     return common::IoErr::None;
 }
@@ -342,18 +334,12 @@ ClientHttp2Exchange::State::write_trailer(const HttpHeaders &headers, std::chron
 
 fiber::async::Task<common::IoResult<mem::IoBufChain>>
 ClientHttp2Exchange::State::read_body(std::size_t max_bytes, std::chrono::milliseconds timeout) noexcept {
-    if (conn_ == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    co_return co_await response_body_recv_.read_body(stream_, max_bytes, timeout);
+    return response_body_recv_.read_body(stream_, max_bytes, timeout);
 }
 
 fiber::async::Task<common::IoResult<const Http2ResponseHead *>>
 ClientHttp2Exchange::State::read_header(std::chrono::milliseconds timeout) noexcept {
-    if (conn_ == nullptr) {
-        co_return std::unexpected(common::IoErr::Invalid);
-    }
-    co_return co_await response_header_recv_.read_header(timeout);
+    return response_header_recv_.read_header(timeout);
 }
 
 common::IoErr ClientHttp2Exchange::State::on_header_block_start(void *owner, Http2HpackDecoder::Sink &sink) noexcept {
@@ -480,8 +466,9 @@ common::IoErr ClientHttp2Exchange::State::on_body(void *owner, mem::IoBuf &&buf,
 
 ClientHttp2Exchange::State::DecodeStatus ClientHttp2Exchange::State::account_field(std::size_t name_len,
                                                                                    std::size_t value_len) noexcept {
-    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
-    const std::size_t max_list = conn_ != nullptr ? conn_->local_max_header_list_size() : 0;
+    const Http2Connection *conn = stream_.conn_;
+    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
+    const std::size_t max_list = conn != nullptr ? conn->local_max_header_list_size() : 0;
     if (value_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
         name_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value_len) {
         return DecodeStatus::LimitExceeded;
@@ -528,7 +515,8 @@ ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::s
             return DecodeStatus::CompressionError;
         }
     }
-    const std::size_t max_field = conn_ != nullptr ? conn_->local_max_header_field_size() : 0;
+    Http2Connection *conn = stream_.conn_;
+    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
     if (max_field != 0) {
         const std::size_t hard_field_limit = max_field > std::numeric_limits<std::size_t>::max() / 2
                                                      ? std::numeric_limits<std::size_t>::max()
@@ -541,7 +529,7 @@ ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::s
         }
     }
 
-    const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+    const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
     if (header_block_reject_ != HeaderBlockReject::None && decoded_len > max_table) {
         pending_name_ = {};
         pending_name_hash_ = 0;
@@ -605,7 +593,8 @@ ClientHttp2Exchange::State::handle_literal_value(const std::uint8_t *data, std::
         if (out == nullptr) {
             return DecodeStatus::Ok;
         }
-        const std::size_t max_table = conn_ != nullptr ? conn_->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+        Http2Connection *conn = stream_.conn_;
+        const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
         if (pending_name_discarded || pending_name_len + decoded_len + kHttpHeaderFieldOverhead > max_table) {
             out->clear_dynamic_table = true;
             return DecodeStatus::Ok;
@@ -996,7 +985,7 @@ ClientHttp2Exchange::send_request_header(const Http2RequestHead &head, bool end_
         if (gate_ == nullptr) {
             co_return std::unexpected(common::IoErr::Invalid);
         }
-        std::unique_ptr<State> pending(State::create(gate_->connection()));
+        std::unique_ptr<State> pending(State::create());
         if (!pending) {
             co_return std::unexpected(common::IoErr::NoMem);
         }
@@ -1128,14 +1117,17 @@ common::IoResult<void> ClientHttp2Exchange::abort(common::IoErr reason) noexcept
 void ClientHttp2Exchange::cancel(common::IoErr reason) noexcept { (void) abort(reason); }
 
 Http2ExtendedConnectSupport ClientHttp2Exchange::extended_connect_support() const noexcept {
-    if (const State *req = state()) {
-        return req->extended_connect_support();
+    const Http2Connection *conn = nullptr;
+    if (stream_ && stream_->conn_) {
+        conn = stream_->conn_;
+    } else if (gate_) {
+        conn = &gate_->connection();
     }
-    if (!gate_ || !gate_->connection().peer_settings_received()) {
+    if (!conn || !conn->peer_settings_received()) {
         return Http2ExtendedConnectSupport::Unknown;
     }
-    return gate_->connection().peer_enable_connect_protocol() ? Http2ExtendedConnectSupport::Enabled
-                                                              : Http2ExtendedConnectSupport::Disabled;
+    return conn->peer_enable_connect_protocol() ? Http2ExtendedConnectSupport::Enabled
+                                                : Http2ExtendedConnectSupport::Disabled;
 }
 
 ClientHttp2Exchange::State *ClientHttp2Exchange::state() noexcept {

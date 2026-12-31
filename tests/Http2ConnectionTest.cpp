@@ -7408,8 +7408,9 @@ struct RawDataSendOp {
 using RawDataSendAwaiter = fiber::http::detail::Http2SendAwaiter<RawDataSendOp>;
 
 fiber::async::Task<fiber::common::IoResult<std::size_t>>
-send_raw_data(fiber::http::Http2Stream *stream, RawSendProbe *probe, std::size_t total, std::size_t batch) {
-    auto result = co_await RawDataSendAwaiter(*stream, std::chrono::seconds(30), *probe, total, batch);
+send_raw_data(fiber::http::Http2Stream *stream, RawSendProbe *probe, std::size_t total, std::size_t batch,
+              std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+    auto result = co_await RawDataSendAwaiter(*stream, timeout, *probe, total, batch);
     ++probe->resumed;
     co_return result;
 }
@@ -9668,5 +9669,305 @@ TEST(Http2ConnectionTest, ClientHttp2ExchangeResponseHeadOutlivesStreamDetachmen
             co_return;
         });
         loop.run();
+    });
+}
+
+TEST(Http2ConnectionTest, ClientHttp2ExchangeDetachedStreamPreservesBufferedReadsAndWriteErrorCodes) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoop loop;
+        fiber::async::spawn(loop, [&]() -> DetachedTask {
+            std::string server_wire;
+            server_wire += make_frame(0, 0x4, 0x0, 0, {});
+            std::string resp_block;
+            resp_block.push_back(static_cast<char>(0x88)); // :status: 200
+            server_wire +=
+                    make_frame(static_cast<std::uint32_t>(resp_block.size()), kHeadersFrameType, 0x4, 1, resp_block);
+            server_wire += make_frame(5, kDataFrameType, 0x1, 1, "hello");
+
+            auto transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(server_wire)},
+                                                                 std::vector<std::size_t>{}, false, true);
+            auto *transport_ptr = transport.get();
+            fiber::http::Http2Connection::Options options;
+            options.role = fiber::http::Http2Connection::ConnectionRole::Client;
+            {
+                SendingHttp2Connection connection(std::move(transport), transport_ptr, options);
+
+                fiber::http::ClientHttp2Exchange exchange(connection.gate());
+                const fiber::http::Http2RequestHead req_head{
+                        .method = fiber::http::HttpMethod::Get,
+                        .scheme = "https",
+                        .authority = "example.com",
+                        .path = "/detached-buffered",
+                };
+                auto sent = co_await exchange.send_request_header(req_head, true);
+                EXPECT_TRUE(sent.has_value());
+
+                // Wait until the server response completes and detaches the
+                // stream (clearing stream_.conn_) before reading.
+                for (int i = 0; i < 100 && connection.local_active_stream_count() != 0; ++i) {
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                }
+                EXPECT_EQ(connection.local_active_stream_count(), 0U);
+                EXPECT_NE(exchange.stream(), nullptr);
+                if (exchange.stream() != nullptr) {
+                    EXPECT_FALSE(exchange.stream()->attached_to_connection());
+                }
+
+                auto head = co_await exchange.read_header(std::chrono::seconds(1));
+                EXPECT_TRUE(head.has_value());
+                if (head && *head) {
+                    EXPECT_EQ((*head)->status_code, 200);
+                }
+
+                auto body = co_await exchange.read_body(1024, std::chrono::seconds(1));
+                EXPECT_TRUE(body.has_value());
+                if (body) {
+                    std::string body_str;
+                    for (const auto *node = body->front_node(); node != nullptr; node = node->next) {
+                        body_str += iobuf_to_string(node->buf);
+                    }
+                    EXPECT_EQ(body_str, "hello");
+                }
+
+                auto write_after_done = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>("x"), 1,
+                                                                    true, std::chrono::seconds(1));
+                EXPECT_FALSE(write_after_done.has_value());
+                if (!write_after_done) {
+                    EXPECT_EQ(write_after_done.error(), fiber::common::IoErr::Already);
+                }
+
+                auto header_after_done = co_await exchange.send_request_header(req_head, true);
+                EXPECT_FALSE(header_after_done.has_value());
+                if (!header_after_done) {
+                    EXPECT_EQ(header_after_done.error(), fiber::common::IoErr::Already);
+                }
+
+                co_await connection.stop_and_join();
+            }
+            loop.stop();
+            co_return;
+        });
+        loop.run();
+    });
+}
+
+TEST(Http2ConnectionTest, ServerHttp2RequestSurvivesConnectionDestructionWithoutDanglingConn) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoop loop;
+        std::atomic<bool> handler_entered{false};
+        std::atomic<bool> conn_destroyed{false};
+        std::atomic<bool> handler_finished{false};
+        fiber::common::IoResult<void> header_res;
+        fiber::common::IoResult<std::size_t> write_res;
+        fiber::common::IoResult<void> abort_res;
+
+        fiber::async::spawn(loop, [&]() -> DetachedTask {
+            std::string client_wire{kClientConnectionPreface};
+            client_wire += make_frame(0, 0x4, 0x0, 0, {});
+            std::string req_block;
+            req_block.push_back(static_cast<char>(0x82)); // :method: GET
+            req_block.push_back(static_cast<char>(0x86)); // :scheme: http
+            req_block.push_back(static_cast<char>(0x84)); // :path: /
+            client_wire +=
+                    make_frame(static_cast<std::uint32_t>(req_block.size()), kHeadersFrameType, 0x5, 1, req_block);
+
+            fiber::http::HttpHandler handler = [&](fiber::http::HttpExchange &exchange) -> fiber::async::Task<void> {
+                handler_entered.store(true, std::memory_order_release);
+                while (!conn_destroyed.load(std::memory_order_acquire)) {
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                }
+                header_res = co_await exchange.send_header({
+                        .kind = fiber::http::OutgoingHeaderKind::Final,
+                        .status_code = 200,
+                        .end_stream = false,
+                });
+                write_res = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>("hi"), 2, true);
+                abort_res = exchange.abort(fiber::common::IoErr::Canceled);
+                handler_finished.store(true, std::memory_order_release);
+                co_return;
+            };
+
+            {
+                auto transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(client_wire)},
+                                                                     std::vector<std::size_t>{}, false, true);
+                auto *transport_ptr = transport.get();
+                fiber::http::Http2Connection::Options options;
+                options.role = fiber::http::Http2Connection::ConnectionRole::Server;
+                fiber::http::ServerRequestFactory factory(handler);
+                TestHttp2Connection connection(options, &factory, fiber::http::ServerRequestFactory::ops());
+                fiber::http::Http2CloseGate close_gate(fiber::event::EventLoop::current(), connection);
+                connection.observe_close_gate(close_gate);
+                EXPECT_EQ(connection.start(std::move(transport)), fiber::common::IoErr::None);
+                while (!handler_entered.load(std::memory_order_acquire)) {
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                }
+                transport_ptr->release_eof();
+                (void) co_await close_gate.join();
+            }
+            conn_destroyed.store(true, std::memory_order_release);
+
+            while (!handler_finished.load(std::memory_order_acquire)) {
+                co_await fiber::async::sleep(std::chrono::milliseconds(1));
+            }
+            loop.stop();
+            co_return;
+        });
+        loop.run();
+
+        EXPECT_TRUE(handler_finished.load(std::memory_order_acquire));
+        EXPECT_FALSE(header_res.has_value());
+        EXPECT_FALSE(write_res.has_value());
+        EXPECT_TRUE(abort_res.has_value());
+    });
+}
+
+TEST(Http2ConnectionTest, MultiBatchSendTimeoutWhileInFlightStopsContinuationWithoutHang) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        run_client_send_scenario(
+                {}, [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw = attach_raw_stream(connection);
+                    fiber::http::Http2Stream &stream = *raw.stream;
+                    RawSendProbe probe;
+
+                    transport.limit_writes(1);
+                    auto send_task = send_raw_data(&stream, &probe, 10, 5, std::chrono::milliseconds(20));
+                    auto handle = start_task(send_task);
+
+                    for (int i = 0; i < 50 && stream.outbound_hook_.state_ != Http2HookState::InFlight; ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_EQ(stream.outbound_hook_.state_, Http2HookState::InFlight);
+                    EXPECT_EQ(probe.encode_calls, 1U);
+
+                    // Let the timeout expire while Batch 1 is still InFlight.
+                    co_await fiber::async::sleep(std::chrono::milliseconds(40));
+                    EXPECT_EQ(probe.resumed, 0U);
+                    EXPECT_EQ(stream.outbound_hook_.state_, Http2HookState::InFlight);
+
+                    // Drain Batch 1: the awaiter must stop continuation and
+                    // complete with TimedOut instead of requeuing Batch 2.
+                    transport.release_writes();
+                    for (int i = 0; i < 100 && !handle.done(); ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_TRUE(handle.done());
+                    EXPECT_EQ(probe.resumed, 1U);
+                    EXPECT_EQ(probe.encode_calls, 1U);
+                    if (handle.done()) {
+                        auto result = handle.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::TimedOut);
+                        }
+                    }
+                    EXPECT_EQ(stream.outbound_hook_.state_, Http2HookState::Idle);
+                    EXPECT_EQ(stream.outbound_kind_, fiber::http::Http2OutboundKind::None);
+                    EXPECT_EQ(stream.outbound_pending_flow_controlled_bytes_, 0U);
+                    EXPECT_FALSE(stream.outbound_operation_);
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, MultiBatchClientWriteAllTimeoutWhileInFlightResetsStream) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.initial_stream_send_window = 16384;
+        options.initial_connection_send_window = 16384;
+        run_client_send_scenario(
+                options,
+                [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    fiber::http::ClientHttp2Exchange exchange(connection.gate());
+                    auto head_res = co_await exchange.send_request_header(
+                            {
+                                    .method = fiber::http::HttpMethod::Post,
+                                    .scheme = "https",
+                                    .authority = "example.com",
+                                    .path = "/multi-batch-timeout",
+                            },
+                            false);
+                    EXPECT_TRUE(head_res.has_value());
+                    EXPECT_NE(exchange.stream(), nullptr);
+                    if (exchange.stream() == nullptr) {
+                        co_return;
+                    }
+
+                    // Payload exceeds the 16 KiB send window so write_all splits
+                    // into multiple batches; Batch 2 would block forever on zero
+                    // send window if timeout were dropped during Batch 1 InFlight.
+                    std::string payload(32768, 'a');
+                    transport.limit_writes(1);
+                    auto write_task = exchange.write_all(reinterpret_cast<const std::uint8_t *>(payload.data()),
+                                                         payload.size(), true, std::chrono::milliseconds(20));
+                    auto handle = start_task(write_task);
+
+                    for (int i = 0; i < 50 && exchange.stream()->outbound_hook_.state_ != Http2HookState::InFlight;
+                         ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_EQ(exchange.stream()->outbound_hook_.state_, Http2HookState::InFlight);
+
+                    co_await fiber::async::sleep(std::chrono::milliseconds(40));
+                    EXPECT_FALSE(handle.done());
+
+                    transport.release_writes();
+                    for (int i = 0; i < 100 && !handle.done(); ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_TRUE(handle.done());
+                    if (handle.done()) {
+                        auto result = handle.promise().result();
+                        EXPECT_FALSE(result.has_value());
+                        if (!result) {
+                            EXPECT_EQ(result.error(), fiber::common::IoErr::TimedOut);
+                        }
+                    }
+
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    const auto stream1_frames = frames_for_stream(strip_client_initial_flight(transport.written()), 1);
+                    EXPECT_EQ(count_frames(stream1_frames, kRstStreamFrameType), 1U) << describe_frames(stream1_frames);
+
+                    auto retry = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>("x"), 1, true,
+                                                             std::chrono::milliseconds(20));
+                    EXPECT_FALSE(retry.has_value());
+                    if (!retry) {
+                        EXPECT_EQ(retry.error(), fiber::common::IoErr::TimedOut);
+                    }
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, FinalBatchInFlightTimeoutStillCompletesSuccessAfterDrain) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        run_client_send_scenario(
+                {}, [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    RawStream raw = attach_raw_stream(connection);
+                    fiber::http::Http2Stream &stream = *raw.stream;
+                    RawSendProbe probe;
+
+                    transport.limit_writes(1);
+                    auto send_task = send_raw_data(&stream, &probe, 5, 5, std::chrono::milliseconds(20));
+                    auto handle = start_task(send_task);
+
+                    for (int i = 0; i < 50 && stream.outbound_hook_.state_ != Http2HookState::InFlight; ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_EQ(stream.outbound_hook_.state_, Http2HookState::InFlight);
+
+                    co_await fiber::async::sleep(std::chrono::milliseconds(40));
+                    EXPECT_EQ(probe.resumed, 0U);
+
+                    transport.release_writes();
+                    for (int i = 0; i < 100 && !handle.done(); ++i) {
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    }
+                    EXPECT_TRUE(handle.done());
+                    if (handle.done()) {
+                        auto result = handle.promise().result();
+                        EXPECT_TRUE(result.has_value());
+                        if (result) {
+                            EXPECT_EQ(*result, 5U);
+                        }
+                    }
+                });
     });
 }

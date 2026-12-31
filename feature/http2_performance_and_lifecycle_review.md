@@ -34,12 +34,14 @@
   * 调用方 `BufPool` 析构后，服务端响应 `HEADERS` 到达 `ClientHttp2Request::on_header_block_start()` → `response_header_recv_.allocate_node()` → `pool_->alloc(...)` 直接触发 **Use-After-Free**；同时泄漏对端并发流槽位与接收窗口缓冲。
 * **建议方案**：在 `~ClientHttp2Exchange()` 及移动赋值覆盖旧 `stream_` 前，对尚未满足释放条件的附着流执行 `close_rst(Http2ErrorCode::Cancel, common::IoErr::Canceled)`；并在 `ClientHttp2Request` 的 `on_header_block_start` / `on_body` 入口拦截已中止/已解绑状态。
 
-#### L-3. `ServerHttp2Request::conn_` 与 `ClientHttp2Request::conn_` 冗余且在流解绑后悬空
+#### L-3. [已修复] `ServerHttp2Request::conn_` 与 `ClientHttp2Request::conn_` 冗余且在流解绑后悬空
+* **状态**：✅ **已修复**（删除 `ServerHttp2Request::conn_` 与 `ClientHttp2Exchange::State::conn_`，将 `ClientHttp2Exchange` 加为 `Http2Stream` 友元并统一读取 `stream_.conn_`；移除 `ClientHttp2Exchange::State::read_body`/`read_header` 中阻断解绑后读取缓冲数据的死判空，调整写路径 `stream_.conn_ == nullptr` 检查至 `local_end_stream`/`abort_reason_`/`rst` 之后以保持错误码语义，`ClientHttp2Exchange::extended_connect_support()` 优先读 `stream_->conn_` 并回退至 `gate_->connection()`；补充 `Http2ConnectionTest` 2 个回归用例并通过 ASan 验证）。
 * **位置**：`src/http/ServerHttp2Request.h:153`，`include/fiber/http/ClientHttp2Request.h:117`，`src/http/ClientHttp2Request.cpp:104-110`
 * **根因**：`Http2Connection::detach_stream()` 与 `~Http2Connection()` 仅置空 `Http2Stream::conn_`，不会清空请求对象自身缓存的 `conn_`。由于 `Http2Stream::Lease` 允许请求对象比连接活得更久，连接销毁后调用 `ClientHttp2Exchange::extended_connect_support()` → `ClientHttp2Request::extended_connect_support()` 会解引用悬空 `conn_->peer_settings_received()`（UAF）；此外两文件中约 20 处 `if (conn_ == nullptr)` 均为失效防御。
 * **建议方案**：删除 `ServerHttp2Request::conn_` 与 `ClientHttp2Request::conn_`，直接读取 `stream_.conn_`（二者已是 `Http2Stream` 的友元），既消除 UAF 又每流节省 8B。
 
-#### L-4. `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF、关闭竞态与多处 `noexcept` 抛异常分配
+#### L-4. [已修复] `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF、关闭竞态与多处 `noexcept` 抛异常分配
+* **状态**：✅ **已修复**（`Http2ConnectionPoolCore` 新增侵入式 `DrainWaiter` 替代 `async::spawn`/`DetachedTask`；`LocalHttp2ConnectionPoolSet` 为 `clear_async` 引入引用计数 `ClearState` 与原子取消状态机、为 `shutdown_async` 在 `Slot` 内嵌零分配 `shutdown_op` 并让 leader 与 follower 统一等待 `shutdown_wg_.join()`、通过 `active_clear_ops_` + `shutdown_op_done_` 保证 `shutdown_async` 等待所有在途及已取消的 `clear_async` 分片结束，并将 `storage_` 改为 `new (std::nothrow)`；`Http2HpackDecoder::ensure_scratch_capacity()` 改为 `new (std::nothrow)`；新增侵入式引用计数 `detail::SharedHttpHandler` 替换 `Http2Endpoint`/`ServerRequestFactory`/`ServerHttp2Request` 中的 `std::make_shared` 并将 `Http2Endpoint::request_factory_` 改为 `std::optional`；补充 `LocalHttp2ConnectionPoolSetTest` 3 个回归用例并通过 ASan 验证）。
 * **位置**：`src/http/LocalHttp2ConnectionPoolSet.cpp:13-135, 159-182`，`src/http/Http2HpackDecoder.cpp:366-380`，`src/http/endpoint/Http2Endpoint.cpp:25-35`
 * **根因**：
   1. `AdminAwaiter` 驻留在 `clear_async()` / `shutdown_async()` 协程帧上且无析构函数；`await_suspend` 向其他分片 `EventLoop` 投递 `ops_[i]` 并 `spawn` 捕获裸 `this` 的 `DetachedTask`。协程在挂起期间被销毁会立即导致跨线程 UAF。
@@ -47,7 +49,8 @@
   3. `Http2HpackDecoder::ensure_scratch_capacity()`（`make_unique<uint8_t[]>`）、`LocalHttp2ConnectionPoolSet`（`make_unique<Slot[]>` / `make_unique<ShardOp[]>`）、`Http2Endpoint::on_start()`（`make_shared`）在 `noexcept` 函数内使用抛异常分配，OOM 时直接 `std::terminate()`，违背项目无异常约定（且随后的 `if (!ptr)` 为死代码）。
 * **建议方案**：为 `AdminAwaiter` 分配引用计数共享状态并在 `shutdown_async()` 中等待活跃 clear 结束；所有 `noexcept` 路径统一替换为 `new (std::nothrow)`。
 
-#### L-5. `Http2SendAwaiter::on_timeout` 在多批次写 `InFlight` 期间丢弃超时导致永久挂起
+#### L-5. [已修复] `Http2SendAwaiter::on_timeout` 在多批次写 `InFlight` 期间丢弃超时导致永久挂起
+* **状态**：✅ **已修复**（`Http2SendAwaiter` 新增 `timed_out_` 标记，在 `on_timeout` 无法撤回 `InFlight` 批次时置位；`Http2Stream` 新增 `stop_outbound_continuation()`，在非终批 `on_send_done` 时立即清零 `outbound_kind_`/`outbound_pending_flow_controlled_bytes_`/`outbound_operation_` 并完成 `TimedOut`，防止 `on_stream_outbound_idle` 重入队后续批次；同步加固 `timeout <= 0`、同步路径 `complete()` 不无效 `post_local` 及 `cancel_queued_stream_send` 清零 pending 计数；补充 `Http2ConnectionTest` 3 个回归用例并通过 ASan 验证）。
 * **位置**：`include/fiber/http/detail/Http2SendAwaiter.h:101-124`
 * **根因**：`on_timeout()` 仅在 `stream_.cancel_queued_outbound()` 返回 `true` 时调用 `complete(TimedOut)`。当多批次 `Http2DataSendAllOp`（payload > 64 KiB 或被流控拆分）的 Batch 1 正处于 `InFlight` 状态时超时，`cancel_queued_outbound()` 返回 `false`，超时事件被直接丢弃且不再重挂定时器。Batch 1 完成后续传 Batch 2 若被窗口阻塞，协程将永久挂起。
 * **建议方案**：在 `Http2SendAwaiter` 中增加 `bool timed_out_ = false;`；`on_timeout()` 无法撤回 `InFlight` 批次时置位 `timed_out_ = true`，在 `on_send_done` 收到非终批完成回调时立即中止续传并 `complete(TimedOut)`。
@@ -216,9 +219,9 @@
 
 ### Phase 0（P0 — 正确性与生命周期安全，优先合入）
 1. ~~`Http2Stream::on_headers_payload_recv` 改为 `(const uint8_t *, size_t)`（修复空/padding 帧 HPACK 污染 Bug + 消除 `retain_slice`）。~~（✅ 已完成）
-2. `~ClientHttp2Exchange()` 及移动赋值自动取消未完结流防 `BufPool` UAF；移除 `ServerHttp2Request::conn_` / `ClientHttp2Request::conn_` 改用 `stream_.conn_`。
-3. 修复 `Http2SendAwaiter::on_timeout` 多批次丢超时、`Http2ClientConnection::connect_impl` 挂起竞态、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
-4. 修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。
+2. ~~`~ClientHttp2Exchange()` 及移动赋值自动取消未完结流防 `BufPool` UAF；移除 `ServerHttp2Request::conn_` / `ClientHttp2Request::conn_` 改用 `stream_.conn_`。~~（✅ 已完成）
+3. ~~修复 `Http2SendAwaiter::on_timeout` 多批次丢超时~~（✅ 已完成）、`Http2ClientConnection::connect_impl` 挂起竞态、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
+4. ~~修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。~~（✅ 已完成）
 5. 修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`，以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题。
 
 ### Phase 1（P1 — 核心内存与 CPU 性能红利）

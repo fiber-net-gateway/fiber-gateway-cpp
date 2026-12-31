@@ -49,12 +49,12 @@ public:
 
     bool await_ready() noexcept {
         start();
-        if (completed_ || timeout_.count() != 0) {
+        if (completed_ || timeout_.count() > 0) {
             return completed_;
         }
 
-        // A zero timeout never waits, and a send only just queued has nothing
-        // encoded yet.
+        // A non-positive timeout never waits, and a send only just queued has
+        // nothing encoded yet.
         const bool canceled = stream_.cancel_queued_outbound();
         FIBER_ASSERT(canceled);
         complete(common::IoErr::TimedOut);
@@ -100,7 +100,13 @@ private:
         if (result.error != common::IoErr::None) {
             awaiter->complete(result.error);
         } else if (result.operation_final_batch) {
+            // The final batch already reached the wire (and may have set
+            // local_end_stream_), so report completion rather than TimedOut.
             awaiter->complete(common::IoErr::None);
+        } else if (awaiter->timed_out_) {
+            awaiter->armed_ = false;
+            awaiter->stream_.stop_outbound_continuation(awaiter);
+            awaiter->complete(common::IoErr::TimedOut);
         }
     }
 
@@ -114,10 +120,13 @@ private:
             return;
         }
         // An encoded batch must reach the wire, so the timeout only withdraws
-        // a send that is still queued.
+        // a send that is still queued. If a non-final batch is currently
+        // in-flight, defer timeout completion until that batch drains.
         if (awaiter->stream_.cancel_queued_outbound()) {
             awaiter->complete(common::IoErr::TimedOut);
+            return;
         }
+        awaiter->timed_out_ = true;
     }
 
     void start() noexcept {
@@ -145,7 +154,12 @@ private:
         }
         completed_ = true;
         result_ = result;
-        loop_.post_local<Http2SendAwaiter, &Http2SendAwaiter::notify_entry_, &Http2SendAwaiter::on_notify>(*this);
+        if (timer_entry_.is_in_heap()) {
+            loop_.cancel<Http2SendAwaiter, &Http2SendAwaiter::timer_entry_>(*this);
+        }
+        if (handle_) {
+            loop_.post_local<Http2SendAwaiter, &Http2SendAwaiter::notify_entry_, &Http2SendAwaiter::on_notify>(*this);
+        }
     }
 
     // `abandon` is the destructor path, where the send may still be pending:
@@ -197,6 +211,7 @@ private:
     std::size_t sent_bytes_ = 0;
     bool armed_ = false;
     bool completed_ = false;
+    bool timed_out_ = false;
 };
 
 } // namespace fiber::http::detail

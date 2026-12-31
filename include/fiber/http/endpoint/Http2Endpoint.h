@@ -3,11 +3,13 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 #include "../Http1ServerOptions.h"
 #include "../Http2Connection.h"
 #include "../Http2ServerOptions.h"
 #include "../ServerRequestFactory.h"
+#include "../detail/SharedHttpHandler.h"
 #include "Http1ConnectionRegistry.h"
 #include "Http2ConnectionRegistry.h"
 #include "TcpEndpointBase.h"
@@ -91,10 +93,10 @@ private:
     async::Task<void> serve_http2(Http2EndpointWorker &worker, std::unique_ptr<HttpTransport> transport) noexcept;
 
     Options options_;
-    // Both resolved in on_start(); shared so a session outlives this facade if
-    // the endpoint is ever torn down first.
-    std::shared_ptr<const HttpHandler> handler_{};
-    std::unique_ptr<ServerRequestFactory> request_factory_{};
+    // Resolved in on_start(); shared so detached H2 request handlers can
+    // outlive this facade if the endpoint is torn down first.
+    detail::SharedHttpHandler handler_{};
+    std::optional<ServerRequestFactory> request_factory_{};
 };
 
 } // namespace fiber::http

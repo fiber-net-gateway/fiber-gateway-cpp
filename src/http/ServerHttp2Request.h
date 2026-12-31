@@ -17,6 +17,7 @@
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/detail/Http2BodyRecvState.h>
 #include <fiber/http/detail/Http2SendAwaiter.h>
+#include <fiber/http/detail/SharedHttpHandler.h>
 
 namespace fiber::http {
 
@@ -34,7 +35,7 @@ public:
     [[nodiscard]] static Http2Stream::Lease create(std::uint32_t stream_id, Http2Connection &conn,
                                                    const HttpHandler &handler) noexcept;
     [[nodiscard]] static Http2Stream::Lease create(std::uint32_t stream_id, Http2Connection &conn,
-                                                   std::shared_ptr<const HttpHandler> handler) noexcept;
+                                                   detail::SharedHttpHandler handler) noexcept;
 
     [[nodiscard]] Http2Stream &stream() noexcept { return stream_; }
     [[nodiscard]] const Http2Stream &stream() const noexcept { return stream_; }
@@ -97,7 +98,7 @@ private:
     static const Http2HpackDecoder::Ops &decoder_ops() noexcept;
     static const HeaderMap<PseudoHeaderRule> &pseudo_header_map() noexcept;
     ServerHttp2Request(std::uint32_t stream_id, Http2Connection &conn, const HttpHandler &handler,
-                       std::shared_ptr<const HttpHandler> handler_owner = {}) noexcept;
+                       detail::SharedHttpHandler handler_owner = {}) noexcept;
     static common::IoErr on_header_block_start(void *owner, Http2HpackDecoder::Sink &sink) noexcept;
     static common::IoErr on_header_block_complete(void *owner, bool end_stream) noexcept;
     static common::IoErr on_body(void *owner, mem::IoBuf &&buf, bool end_stream) noexcept;
@@ -150,9 +151,8 @@ private:
     void on_stream_aborted(common::IoErr reason) noexcept;
     void mark_response_channel_closed() noexcept;
 
-    [[maybe_unused]] Http2Connection *conn_ = nullptr;
     const HttpHandler *handler_ = nullptr;
-    std::shared_ptr<const HttpHandler> handler_owner_{};
+    detail::SharedHttpHandler handler_owner_{};
     Http2Stream stream_;
     HttpExchange exchange_;
     detail::Http2BodyRecvState request_body_recv_;

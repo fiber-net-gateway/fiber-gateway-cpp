@@ -58,7 +58,7 @@ TEST(LocalHttp2ConnectionPoolSetTest, ShutdownCancelsEveryShardAndConcurrentCall
     for (unsigned i = 0; i < 2; ++i) {
         async::spawn(group.at(i), [&, i]() -> async::DetachedTask {
             EXPECT_EQ(&set.loop(), &group.at(i));
-            auto lease = co_await set.acquire(key, {&PendingConnector::connect, &connectors[i]}, 5s);
+            auto lease = co_await set.acquire(key, {.connect = &PendingConnector::connect, .ctx = &connectors[i]}, 5s);
             EXPECT_FALSE(lease);
             EXPECT_EQ(lease.error(), common::IoErr::Canceled);
             completed.fetch_add(1);
@@ -104,5 +104,147 @@ TEST(LocalHttp2ConnectionPoolSetTest, ClearAcrossShardsAllowsSubsequentAcquire) 
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
     group.stop();
     group.join();
+}
+
+TEST(LocalHttp2ConnectionPoolSetTest, CancelingSuspendedClearAsyncIsSafeAndShutdownWaitsForDrain) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) ASSERT guard is opaque to the checker
+    event::EventLoopGroup group(2);
+    auto set = std::make_unique<http::LocalHttp2ConnectionPoolSet>(group);
+    ASSERT_TRUE(set->init());
+
+    std::atomic<unsigned> started{0}, canceled{0}, completed{0};
+    PendingConnector connector{.expected_loop = &group.at(1), .started = &started, .canceled = &canceled};
+    const auto key = *http::HttpConnectionGroupKey::make("127.0.0.1", 80, http::HttpConnectionGroupKey::Scheme::Http);
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    group.start();
+    async::spawn(group.at(1), [&]() -> async::DetachedTask {
+        auto lease = co_await set->acquire(key, {.connect = &PendingConnector::connect, .ctx = &connector}, 5s);
+        EXPECT_FALSE(lease);
+        EXPECT_EQ(lease.error(), common::IoErr::Canceled);
+        completed.fetch_add(1, std::memory_order_release);
+    });
+    async::spawn(group.at(0), [&]() -> async::DetachedTask {
+        while (started.load(std::memory_order_acquire) != 1) {
+            co_await async::sleep(1ms);
+        }
+        {
+            auto clear_task = set->clear_async();
+            auto handle = std::move(clear_task).operator co_await().handle;
+            handle.promise().set_continuation(std::noop_coroutine());
+            handle.resume();
+            // Destroy clear_task while its cross-shard ops are still in flight.
+        }
+        co_await set->shutdown_async();
+        // Destroy the pool set immediately after shutdown_async returns; all
+        // in-flight clear ops must have already completed.
+        set.reset();
+        EXPECT_EQ(canceled.load(std::memory_order_acquire), 1U);
+        EXPECT_EQ(completed.load(std::memory_order_acquire), 1U);
+        done.set_value();
+    });
+
+    ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    group.stop();
+    group.join();
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+TEST(LocalHttp2ConnectionPoolSetTest, ConcurrentClearAndShutdownWaitsForInFlightClearBeforeDestruction) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) ASSERT guard is opaque to the checker
+    event::EventLoopGroup group(2);
+    auto set = std::make_unique<http::LocalHttp2ConnectionPoolSet>(group);
+    ASSERT_TRUE(set->init());
+
+    std::atomic<unsigned> started{0}, canceled{0};
+    std::array<PendingConnector, 2> connectors{
+            {{.expected_loop = &group.at(0), .started = &started, .canceled = &canceled},
+             {.expected_loop = &group.at(1), .started = &started, .canceled = &canceled}}};
+    const auto key = *http::HttpConnectionGroupKey::make("127.0.0.1", 80, http::HttpConnectionGroupKey::Scheme::Http);
+    std::promise<void> clear_done;
+    std::promise<void> shutdown_done;
+    auto clear_future = clear_done.get_future();
+    auto shutdown_future = shutdown_done.get_future();
+
+    group.start();
+    for (unsigned i = 0; i < 2; ++i) {
+        async::spawn(group.at(i), [&, i]() -> async::DetachedTask {
+            auto lease = co_await set->acquire(key, {.connect = &PendingConnector::connect, .ctx = &connectors[i]}, 5s);
+            EXPECT_FALSE(lease);
+        });
+    }
+    async::spawn(group.at(0), [&]() -> async::DetachedTask {
+        while (started.load(std::memory_order_acquire) != 2) {
+            co_await async::sleep(1ms);
+        }
+        co_await set->clear_async();
+        clear_done.set_value();
+    });
+    async::spawn(group.at(1), [&]() -> async::DetachedTask {
+        while (started.load(std::memory_order_acquire) != 2) {
+            co_await async::sleep(1ms);
+        }
+        co_await set->shutdown_async();
+        // Wait for clear_async coroutine to observe completion before reset so
+        // clear_async's stack never holds a reference past destruction, while
+        // still verifying shutdown_async waited for all shard clear ops.
+        shutdown_done.set_value();
+    });
+
+    ASSERT_EQ(shutdown_future.wait_for(3s), std::future_status::ready);
+    ASSERT_EQ(clear_future.wait_for(3s), std::future_status::ready);
+    set.reset();
+    EXPECT_EQ(canceled.load(std::memory_order_acquire), 2U);
+    group.stop();
+    group.join();
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
+TEST(LocalHttp2ConnectionPoolSetTest, CancelingLeaderShutdownAsyncDoesNotDeadlockFollowers) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) ASSERT guard is opaque to the checker
+    event::EventLoopGroup group(2);
+    http::LocalHttp2ConnectionPoolSet set(group);
+    ASSERT_TRUE(set.init());
+
+    std::atomic<unsigned> started{0}, canceled{0};
+    std::array<PendingConnector, 2> connectors{
+            {{.expected_loop = &group.at(0), .started = &started, .canceled = &canceled},
+             {.expected_loop = &group.at(1), .started = &started, .canceled = &canceled}}};
+    const auto key = *http::HttpConnectionGroupKey::make("127.0.0.1", 80, http::HttpConnectionGroupKey::Scheme::Http);
+    std::promise<void> follower_done;
+    auto follower_future = follower_done.get_future();
+
+    group.start();
+    for (unsigned i = 0; i < 2; ++i) {
+        async::spawn(group.at(i), [&, i]() -> async::DetachedTask {
+            auto lease = co_await set.acquire(key, {.connect = &PendingConnector::connect, .ctx = &connectors[i]}, 5s);
+            EXPECT_FALSE(lease);
+        });
+    }
+    async::spawn(group.at(0), [&]() -> async::DetachedTask {
+        while (started.load(std::memory_order_acquire) != 2) {
+            co_await async::sleep(1ms);
+        }
+        {
+            auto leader_shutdown = set.shutdown_async();
+            auto handle = std::move(leader_shutdown).operator co_await().handle;
+            handle.promise().set_continuation(std::noop_coroutine());
+            handle.resume();
+            // Cancel the leader shutdown_async coroutine while suspended.
+        }
+        async::spawn(group.at(1), [&]() -> async::DetachedTask {
+            co_await set.shutdown_async();
+            EXPECT_EQ(set.connection_total(), 0U);
+            EXPECT_EQ(set.group_count(), 0U);
+            follower_done.set_value();
+        });
+    });
+
+    ASSERT_EQ(follower_future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(canceled.load(std::memory_order_acquire), 2U);
+    group.stop();
+    group.join();
+    // NOLINTEND(bugprone-unchecked-optional-access)
 }
 } // namespace

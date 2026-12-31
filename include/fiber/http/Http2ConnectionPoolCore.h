@@ -112,8 +112,27 @@ public:
 
 private:
     friend class Http2PoolAcquireWaiter;
+    friend class LocalHttp2ConnectionPoolSet;
     class DialGuard;
     class JoinAwaiter;
+    struct DrainWaiter {
+        using Callback = void (*)(DrainWaiter *) noexcept;
+        Http2ConnectionPoolCore *pool_ = nullptr;
+        DrainWaiter *next_ = nullptr;
+        Callback cb_ = nullptr;
+        void *ctx_ = nullptr;
+        event::EventLoop::DeferEntry notify_{};
+        bool linked_ = false;
+        bool posted_ = false;
+
+        static void on_defer(DrainWaiter *waiter) noexcept {
+            waiter->posted_ = false;
+            waiter->cb_(waiter);
+        }
+    };
+    [[nodiscard]] bool is_drained() const noexcept { return conn_total_ == 0 && acquire_count_ == 0; }
+    void add_drain_waiter(DrainWaiter &waiter) noexcept;
+    void remove_drain_waiter(DrainWaiter &waiter) noexcept;
     static Options normalize_options(Options options) noexcept;
     Http2ConnectionPoolGroupBucket *get_bucket(const HttpConnectionGroupKey &key) noexcept;
     Http2ConnectionPoolEntry *allocate_entry(Http2ConnectionPoolGroupBucket &bucket) noexcept;
@@ -152,7 +171,7 @@ private:
     std::size_t conn_total_ = 0;
     std::size_t idle_total_ = 0;
     std::size_t acquire_count_ = 0;
-    JoinAwaiter *join_head_ = nullptr;
+    DrainWaiter *join_head_ = nullptr;
     const std::atomic<bool> *external_shutdown_flag_ = nullptr;
     ConnCountChangedCallback count_cb_ = nullptr;
     void *count_ctx_ = nullptr;
