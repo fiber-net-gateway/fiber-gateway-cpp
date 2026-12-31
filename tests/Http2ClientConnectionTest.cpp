@@ -77,8 +77,7 @@ DetachedTask run_client_connect_and_shutdown(fiber::event::EventLoop *loop, std:
                                              &no_delay_len) == 0 &&
                                 no_delay == 1);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange = connection.open_exchange(pool);
+    fiber::http::ClientHttp2Exchange exchange = connection.open_exchange();
     auto send_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,

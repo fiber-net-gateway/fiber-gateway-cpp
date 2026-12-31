@@ -280,9 +280,8 @@ DetachedTask wait_for_client_connection(fiber::nacos::detail::grpc::GrpcClient *
 
 fiber::async::Task<fiber::common::IoResult<fiber::nacos::detail::grpc::GrpcStatus>>
 call_unary(fiber::nacos::detail::grpc::GrpcClient &client, std::string_view service, std::string_view method,
-           const google::protobuf::MessageLite &request, google::protobuf::MessageLite &response,
-           fiber::mem::BufPool &pool) {
-    fiber::nacos::detail::grpc::GrpcStream stream = client.open_stream(service, method, pool);
+           const google::protobuf::MessageLite &request, google::protobuf::MessageLite &response) {
+    fiber::nacos::detail::grpc::GrpcStream stream = client.open_stream(service, method);
     if (auto result = co_await stream.open(); !result) {
         co_return std::unexpected(result.error());
     }
@@ -340,10 +339,9 @@ DetachedTask run_client(fiber::event::EventLoop *loop, std::uint16_t port, std::
     }
     fiber::async::spawn(*loop, [&client]() { return wait_for_client_connection(&client); });
 
-    fiber::mem::BufPool pool;
     const helloworld::HelloRequest &req = request;
     helloworld::HelloReply reply;
-    auto call_result = co_await call_unary(client, service, method, req, reply, pool);
+    auto call_result = co_await call_unary(client, service, method, req, reply);
     if (!call_result) {
         result.err = call_result.error();
     } else {
@@ -382,11 +380,10 @@ DetachedTask run_client_two_calls(fiber::event::EventLoop *loop, std::uint16_t p
     }
     fiber::async::spawn(*loop, [&client]() { return wait_for_client_connection(&client); });
 
-    fiber::mem::BufPool pool;
     const helloworld::HelloRequest &req = request;
     for (int call = 0; call < 2; ++call) {
         helloworld::HelloReply reply;
-        auto call_result = co_await call_unary(client, "helloworld.Greeter", "SayHello", req, reply, pool);
+        auto call_result = co_await call_unary(client, "helloworld.Greeter", "SayHello", req, reply);
         if (!call_result) {
             result.err = call_result.error();
             break;
@@ -436,8 +433,7 @@ DetachedTask run_client_lifecycle(fiber::event::EventLoop *loop, std::uint16_t p
     fiber::async::spawn(*loop,
                         [&client, &result]() { return wait_for_client_connection(&client, &result.wait_returned); });
     {
-        fiber::mem::BufPool pool;
-        fiber::nacos::detail::grpc::GrpcStream original = client.open_stream("helloworld.Greeter", "SayHello", pool);
+        fiber::nacos::detail::grpc::GrpcStream original = client.open_stream("helloworld.Greeter", "SayHello");
         fiber::nacos::detail::grpc::GrpcStream moved = std::move(original);
         // NOLINTNEXTLINE(bugprone-use-after-move) the moved-from state is exactly what is being asserted
         result.moved_from_invalid = !original.valid() && moved.valid();

@@ -169,10 +169,9 @@ std::expected<NacosRpc::MetadataSnapshot, NacosRpcError> NacosRpc::current_metad
 }
 
 async::Task<std::expected<proto::Payload, NacosRpcError>>
-NacosRpc::request_payload(const proto::Payload &request, mem::BufPool &pool,
-                          std::chrono::milliseconds timeout) noexcept {
+NacosRpc::request_payload(const proto::Payload &request, std::chrono::milliseconds timeout) noexcept {
     grpc::GrpcStream stream =
-            client_.open_stream("Request", "request", pool,
+            client_.open_stream("Request", "request",
                                 {
                                         .deadline = timeout,
                                         .max_inbound_message_bytes = options_->max_inbound_message_bytes,
@@ -297,11 +296,11 @@ async::Task<NacosRpcCloseResult> NacosRpc::run(const NacosBiRequestHandler &hand
     if (!check_payload) {
         co_return co_await finish_run_error(std::move(check_payload.error()));
     }
-    mem::BufPool check_pool;
-    auto check_response_payload = co_await request_payload(*check_payload, check_pool, request_timeout);
+    auto check_response_payload = co_await request_payload(*check_payload, request_timeout);
     if (!check_response_payload) {
         co_return co_await finish_run_error(std::move(check_response_payload.error()));
     }
+    mem::BufPool check_pool;
     dto::resp::ServerCheckResponse check_response;
     auto decoded =
             decode_payload(*check_response_payload, options_->max_inbound_message_bytes, check_pool, check_response);
@@ -325,7 +324,7 @@ async::Task<NacosRpcCloseResult> NacosRpc::run(const NacosBiRequestHandler &hand
     support_ability_negotiation_ = check_response.support_ability_negotiation;
 
     set_state(NacosRpcState::Handshaking);
-    stream_ = client_.open_stream("BiRequestStream", "requestBiStream", stream_pool_,
+    stream_ = client_.open_stream("BiRequestStream", "requestBiStream",
                                   {.max_inbound_message_bytes = options_->max_inbound_message_bytes});
     auto remaining = remaining_until(handshake_deadline, event::EventLoop::current().now());
     if (remaining <= std::chrono::milliseconds::zero()) {

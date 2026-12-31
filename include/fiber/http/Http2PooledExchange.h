@@ -10,7 +10,7 @@ namespace fiber::http {
 class Http2PooledExchange : public common::NonCopyable {
 public:
     Http2PooledExchange() noexcept = default;
-    Http2PooledExchange(Http2ConnectionPoolCore::Lease lease, mem::BufPool &pool) noexcept;
+    explicit Http2PooledExchange(Http2ConnectionPoolCore::Lease lease) noexcept;
     Http2PooledExchange(Http2PooledExchange &&other) noexcept;
     Http2PooledExchange &operator=(Http2PooledExchange &&other) noexcept;
     ~Http2PooledExchange();

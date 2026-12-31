@@ -25,7 +25,8 @@
   2. `on_headers_payload_recv` 仅同步读取字节指针并立刻返回，却在每次 `HEADERS`/`CONTINUATION` 分片上调用 `buf.retain_slice(...)`，产生 2 次无意义的原子引用计数 RMW。
 * **建议方案**：将 `Http2Stream::on_headers_payload_recv` 的入参由 `const mem::IoBuf &` 直接改为 `(const std::uint8_t *data, std::size_t len, ...)`，根除 Bug 并消除每次头帧解析的 `retain_slice` 开销。
 
-#### L-2. `~ClientHttp2Exchange()` 未取消未完成流，导致 `BufPool *pool_` 悬空 UAF
+#### L-2. [已修复] `~ClientHttp2Exchange()` 未取消未完成流，导致 `BufPool *pool_` 悬空 UAF
+* **状态**：✅ **已修复**（将 `ClientHttp2Request` 合并为 `ClientHttp2Exchange::State` 并由其内部直接持有 `mem::BufPool`，同步移除外部 `BufPool &` 传参；补齐 `~ClientHttp2Exchange()` 与移动赋值的 `release_stream()` 自动对未完成附着流发送 `RST_STREAM(Cancel)`；同时移除误继承的 `common::NonMovable` 并压平客户端多余转发协程帧，补充 `Http2ConnectionTest` 3 个回归用例并通过 ASan 验证）。
 * **位置**：`include/fiber/http/ClientHttp2Exchange.h:35`，`include/fiber/http/ClientHttp2Request.h:119`，`src/http/ClientHttp2Request.cpp:265-268`
 * **根因**：
   * `ClientHttp2Exchange` 借用调用方传入的 `mem::BufPool &pool`（通常为栈对象），并将裸指针 `pool_` 交给 `ClientHttp2Request` 与 `Http2HeaderBlockQueue`。

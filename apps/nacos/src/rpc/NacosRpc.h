@@ -159,8 +159,7 @@ public:
         if (!payload) {
             co_return std::unexpected(std::move(payload.error()));
         }
-        mem::BufPool transport_pool;
-        auto response_payload = co_await request_payload(*payload, transport_pool, options_->request_timeout);
+        auto response_payload = co_await request_payload(*payload, options_->request_timeout);
         if (!response_payload) {
             co_return std::unexpected(std::move(response_payload.error()));
         }
@@ -176,7 +175,7 @@ public:
 
 private:
     [[nodiscard]] async::Task<std::expected<proto::Payload, NacosRpcError>>
-    request_payload(const proto::Payload &request, mem::BufPool &pool, std::chrono::milliseconds timeout) noexcept;
+    request_payload(const proto::Payload &request, std::chrono::milliseconds timeout) noexcept;
     [[nodiscard]] async::Task<NacosRpcCloseResult> finish_run() noexcept;
     [[nodiscard]] async::Task<NacosRpcCloseResult> finish_run_error(NacosRpcError error) noexcept;
     [[nodiscard]] async::Task<void> run_server_requests(const NacosBiRequestHandler &handlers) noexcept;
@@ -199,7 +198,6 @@ private:
     NacosRpcEndpoint endpoint_;
     NacosRpcModule module_ = NacosRpcModule::Config;
     grpc::GrpcClient client_;
-    mem::BufPool stream_pool_;
     grpc::GrpcStream stream_;
     async::WaitGroup operations_;
     async::Watch<bool> stop_watch_{false};

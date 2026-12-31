@@ -12,7 +12,6 @@
 #include <fiber/common/IoError.h>
 #include <fiber/common/NonCopyable.h>
 #include <fiber/common/NonMovable.h>
-#include <fiber/common/mem/BufPool.h>
 #include <fiber/event/EventLoop.h>
 #include <fiber/http/Http2ClientConnection.h>
 #include <fiber/http/Http2Connection.h>
@@ -66,7 +65,7 @@ public:
     // stream; call open() on it next. The returned stream borrows the connection
     // and must not outlive this client. Must be called on the loop before
     // shutdown begins.
-    GrpcStream open_stream(std::string_view service, std::string_view method, mem::BufPool &pool,
+    GrpcStream open_stream(std::string_view service, std::string_view method,
                            GrpcStream::Options options = {}) noexcept(false);
 
     [[nodiscard]] const std::optional<net::SocketAddress> &local_addr() const noexcept { return conn_.local_addr(); }

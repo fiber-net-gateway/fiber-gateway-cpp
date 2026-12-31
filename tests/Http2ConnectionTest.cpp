@@ -1252,7 +1252,7 @@ DetachedTask run_client_request_header_send(std::shared_ptr<std::promise<ClientR
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
     fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     fiber::http::HttpHeaders headers(pool);
     if (headers.set("user-agent", "fiber-test") == nullptr) {
         outcome.result = std::unexpected(fiber::common::IoErr::NoMem);
@@ -1292,8 +1292,7 @@ DetachedTask run_client_exchange_abort(std::shared_ptr<std::promise<ClientAbortR
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1339,7 +1338,7 @@ run_client_extended_connect_header_send(std::shared_ptr<std::promise<ClientExten
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
     fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     fiber::http::HttpHeaders headers(pool);
     if (headers.set("sec-websocket-version", "13") == nullptr) {
         outcome.header_result = std::unexpected(fiber::common::IoErr::NoMem);
@@ -1385,8 +1384,7 @@ DetachedTask run_client_request_body_send(std::shared_ptr<std::promise<ClientReq
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1418,8 +1416,7 @@ DetachedTask run_client_body_cancel_before_write(std::shared_ptr<std::promise<Cl
     fiber::http::Http2Connection::Options options;
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1456,8 +1453,7 @@ DetachedTask run_client_partial_request_body_send(std::shared_ptr<std::promise<C
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     options.initial_connection_send_window = 2;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1502,8 +1498,7 @@ run_client_body_waiting_for_connection_window(std::shared_ptr<std::promise<Clien
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     options.initial_connection_send_window = 0;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1544,8 +1539,7 @@ DetachedTask run_client_request_trailer_send(std::shared_ptr<std::promise<Client
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,
@@ -1600,8 +1594,7 @@ DetachedTask run_client_response_body_read(std::shared_ptr<std::promise<ClientRe
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -1656,8 +1649,7 @@ run_client_response_headers_and_trailers_read(std::shared_ptr<std::promise<Clien
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -1715,8 +1707,7 @@ run_client_response_header_end_stream_read(std::shared_ptr<std::promise<ClientRe
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -1764,8 +1755,7 @@ run_client_response_read_after_rst_stream(std::shared_ptr<std::promise<ClientRes
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+    fiber::http::ClientHttp2Exchange exchange(connection.gate());
     outcome.header_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -1805,8 +1795,7 @@ DetachedTask run_client_exchange_open_after_goaway(std::shared_ptr<std::promise<
     options.role = fiber::http::Http2Connection::ConnectionRole::Client;
     SendingHttp2Connection connection(std::move(fake_transport), fake_transport_ptr, options);
 
-    fiber::mem::BufPool first_pool;
-    fiber::http::ClientHttp2Exchange first_exchange(connection.gate(), first_pool);
+    fiber::http::ClientHttp2Exchange first_exchange(connection.gate());
     auto first_send_result = co_await first_exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -1841,8 +1830,7 @@ DetachedTask run_client_exchange_open_after_goaway(std::shared_ptr<std::promise<
 
     outcome.state = connection.state();
     if (outcome.state == fiber::http::Http2Connection::State::Draining) {
-        fiber::mem::BufPool pool;
-        fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+        fiber::http::ClientHttp2Exchange exchange(connection.gate());
         outcome.send_result = co_await exchange.send_request_header(
                 {
                         .method = fiber::http::HttpMethod::Get,
@@ -2659,8 +2647,7 @@ DetachedTask run_client_exchange_attach_wait(std::shared_ptr<std::promise<Client
     ControlHttp2Connection connection(std::move(transport), fake_transport, options);
 
     ClientExchangeAttachWaitOutcome outcome;
-    fiber::mem::BufPool first_pool;
-    fiber::http::ClientHttp2Exchange first_exchange(connection.gate(), first_pool);
+    fiber::http::ClientHttp2Exchange first_exchange(connection.gate());
     outcome.first_result = co_await first_exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -2678,8 +2665,7 @@ DetachedTask run_client_exchange_attach_wait(std::shared_ptr<std::promise<Client
         });
     }
 
-    fiber::mem::BufPool second_pool;
-    fiber::http::ClientHttp2Exchange second_exchange(connection.gate(), second_pool);
+    fiber::http::ClientHttp2Exchange second_exchange(connection.gate());
     outcome.second_result = co_await second_exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -7797,9 +7783,8 @@ TEST(Http2ConnectionTest, ConcurrentHeadersShareOneBuffer) {
         std::string client_wire;
         run_client_send_scenario(
                 {}, [&](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
-                    fiber::mem::BufPool pool;
-                    fiber::http::ClientHttp2Exchange first(connection.gate(), pool);
-                    fiber::http::ClientHttp2Exchange second(connection.gate(), pool);
+                    fiber::http::ClientHttp2Exchange first(connection.gate());
+                    fiber::http::ClientHttp2Exchange second(connection.gate());
                     const fiber::http::Http2RequestHead head{
                             .method = fiber::http::HttpMethod::Get,
                             .scheme = "https",
@@ -7884,8 +7869,7 @@ TEST(Http2ConnectionTest, ClientWriteAllWithEndFinishesTheRequest) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
         run_client_send_scenario(
                 {}, [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
-                    fiber::mem::BufPool pool;
-                    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+                    fiber::http::ClientHttp2Exchange exchange(connection.gate());
                     auto header = co_await exchange.send_request_header(
                             {
                                     .method = fiber::http::HttpMethod::Post,
@@ -8113,8 +8097,7 @@ TEST(Http2ConnectionTest, ClientWriteAllTaskDestroyedWithFirstBatchInFlightStops
         run_client_send_scenario(
                 options,
                 [](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
-                    fiber::mem::BufPool pool;
-                    fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+                    fiber::http::ClientHttp2Exchange exchange(connection.gate());
                     auto header = co_await exchange.send_request_header(
                             {
                                     .method = fiber::http::HttpMethod::Post,
@@ -8299,8 +8282,7 @@ void exercise_canceled_queued_initial_headers(bool explicit_abort) {
     std::string client_wire;
     run_client_send_scenario(
             {}, [&](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
-                fiber::mem::BufPool pool;
-                fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+                fiber::http::ClientHttp2Exchange exchange(connection.gate());
                 const fiber::http::Http2RequestHead head{
                         .method = fiber::http::HttpMethod::Get,
                         .scheme = "https",
@@ -8340,7 +8322,7 @@ void exercise_canceled_queued_initial_headers(bool explicit_abort) {
 
                 // The same connection can open a later stream; the canceled ID
                 // was never exposed to the peer and needs no RST_STREAM.
-                fiber::http::ClientHttp2Exchange next(connection.gate(), pool);
+                fiber::http::ClientHttp2Exchange next(connection.gate());
                 auto result = co_await next.send_request_header(head, true);
                 EXPECT_TRUE(result.has_value());
                 EXPECT_EQ(next.stream_id(), 3U);
@@ -8360,8 +8342,7 @@ void exercise_abandoned_in_flight_initial_headers(std::size_t bytes_before_block
     std::string client_wire;
     run_client_send_scenario(
             {}, [&](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
-                fiber::mem::BufPool pool;
-                fiber::http::ClientHttp2Exchange exchange(connection.gate(), pool);
+                fiber::http::ClientHttp2Exchange exchange(connection.gate());
                 const fiber::http::Http2RequestHead head{
                         .method = fiber::http::HttpMethod::Get,
                         .scheme = "https",
@@ -9538,5 +9519,154 @@ TEST(Http2ConnectionTest, ServerDiscardsRejectedZeroFragmentHeadersAndSyncsDynam
         ASSERT_NE(rst1, nullptr) << describe_frames(frames);
         EXPECT_EQ(frame_payload_u32(*rst1), static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::ProtocolError));
         EXPECT_NE(find_frame(frames, kHeadersFrameType, 3), nullptr) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, ClientHttp2ExchangeDestructorAndMoveAssignCancelUnfinishedStream) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.local_concurrent_streams_limit = 1;
+        run_client_send_scenario(
+                options,
+                [&](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    const fiber::http::Http2RequestHead head{
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/auto-cancel",
+                    };
+
+                    {
+                        fiber::http::ClientHttp2Exchange first(connection.gate());
+                        auto sent = co_await first.send_request_header(head, true);
+                        EXPECT_TRUE(sent.has_value());
+                        EXPECT_EQ(first.stream_id(), 1U);
+                        EXPECT_EQ(connection.local_active_stream_count(), 1U);
+                    }
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(connection.local_active_stream_count(), 0U);
+                    const auto stream1_frames = frames_for_stream(strip_client_initial_flight(transport.written()), 1);
+                    EXPECT_EQ(count_frames(stream1_frames, kRstStreamFrameType), 1U) << describe_frames(stream1_frames);
+
+                    fiber::http::ClientHttp2Exchange second(connection.gate());
+                    auto sent2 = co_await second.send_request_header(head, false);
+                    EXPECT_TRUE(sent2.has_value());
+                    EXPECT_EQ(second.stream_id(), 3U);
+                    EXPECT_EQ(connection.local_active_stream_count(), 1U);
+
+                    second = fiber::http::ClientHttp2Exchange(connection.gate());
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(connection.local_active_stream_count(), 0U);
+                    const auto stream3_frames = frames_for_stream(strip_client_initial_flight(transport.written()), 3);
+                    EXPECT_EQ(count_frames(stream3_frames, kRstStreamFrameType), 1U) << describe_frames(stream3_frames);
+
+                    auto sent3 = co_await second.send_request_header(head, true);
+                    EXPECT_TRUE(sent3.has_value());
+                    EXPECT_EQ(second.stream_id(), 5U);
+                });
+    });
+}
+
+TEST(Http2ConnectionTest, ClientHttp2ExchangeDestructionWhileInFlightDrainsSafely) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        std::string client_wire;
+        run_client_send_scenario(
+                {}, [&](SendingHttp2Connection &connection, FakeHttpTransport &transport) -> fiber::async::Task<void> {
+                    const fiber::http::Http2RequestHead head{
+                            .method = fiber::http::HttpMethod::Get,
+                            .scheme = "https",
+                            .authority = "example.com",
+                            .path = "/destroy-in-flight",
+                    };
+
+                    transport.limit_writes(1);
+                    {
+                        fiber::http::ClientHttp2Exchange exchange(connection.gate());
+                        auto send = exchange.send_request_header(head, false);
+                        (void) start_task(send);
+                        co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                        EXPECT_NE(exchange.stream(), nullptr);
+                        if (exchange.stream() != nullptr) {
+                            EXPECT_EQ(exchange.stream()->outbound_hook_.state_, Http2HookState::InFlight);
+                        }
+                        send = {};
+                    }
+                    // Exchange is destroyed while the connection still holds
+                    // the stream state (and its owned BufPool) until the
+                    // encoded batch drains.
+                    EXPECT_EQ(connection.local_active_stream_count(), 1U);
+
+                    transport.release_writes();
+                    co_await fiber::async::sleep(std::chrono::milliseconds(1));
+                    EXPECT_EQ(connection.local_active_stream_count(), 0U);
+
+                    fiber::http::ClientHttp2Exchange next(connection.gate());
+                    auto next_sent = co_await next.send_request_header(head, true);
+                    EXPECT_TRUE(next_sent.has_value());
+                    EXPECT_EQ(next.stream_id(), 3U);
+
+                    client_wire = transport.written();
+                    const auto stream1_frames = frames_for_stream(strip_client_initial_flight(client_wire), 1);
+                    EXPECT_EQ(count_frames(stream1_frames, kHeadersFrameType), 1U) << describe_frames(stream1_frames);
+                    EXPECT_EQ(count_frames(stream1_frames, kRstStreamFrameType), 1U) << describe_frames(stream1_frames);
+                });
+
+        auto peer = execute_connection({std::move(client_wire)});
+        EXPECT_TRUE(peer.result.has_value());
+    });
+}
+
+TEST(Http2ConnectionTest, ClientHttp2ExchangeResponseHeadOutlivesStreamDetachment) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::event::EventLoop loop;
+        fiber::async::spawn(loop, [&]() -> DetachedTask {
+            std::string server_wire;
+            server_wire += make_frame(0, 0x4, 0x0, 0, {});
+            std::string resp_block;
+            resp_block.push_back(static_cast<char>(0x88)); // :status: 200
+            resp_block.append("\x00\x0fx-custom-header\x0eowned-by-state", 32);
+            server_wire +=
+                    make_frame(static_cast<std::uint32_t>(resp_block.size()), kHeadersFrameType, 0x5, 1, resp_block);
+
+            auto transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{std::move(server_wire)},
+                                                                 std::vector<std::size_t>{}, false, true);
+            auto *transport_ptr = transport.get();
+            fiber::http::Http2Connection::Options options;
+            options.role = fiber::http::Http2Connection::ConnectionRole::Client;
+            {
+                SendingHttp2Connection connection(std::move(transport), transport_ptr, options);
+
+                fiber::http::ClientHttp2Exchange exchange(connection.gate());
+                auto sent = co_await exchange.send_request_header(
+                        {
+                                .method = fiber::http::HttpMethod::Get,
+                                .scheme = "https",
+                                .authority = "example.com",
+                                .path = "/detached-head",
+                        },
+                        true);
+                EXPECT_TRUE(sent.has_value());
+
+                auto head = co_await exchange.read_header(std::chrono::seconds(1));
+                EXPECT_TRUE(head.has_value());
+                if (head && *head) {
+                    EXPECT_EQ((*head)->status_code, 200);
+                    EXPECT_TRUE((*head)->end_stream);
+                    EXPECT_NE(exchange.stream(), nullptr);
+                    if (exchange.stream() != nullptr) {
+                        EXPECT_FALSE(exchange.stream()->attached_to_connection());
+                    }
+                    EXPECT_EQ(connection.local_active_stream_count(), 0U);
+                    // Response header storage lives in the exchange state's owned
+                    // BufPool and stays valid after stream detachment.
+                    EXPECT_EQ((*head)->headers.get("x-custom-header"), "owned-by-state");
+                }
+
+                co_await connection.stop_and_join();
+            }
+            loop.stop();
+            co_return;
+        });
+        loop.run();
     });
 }

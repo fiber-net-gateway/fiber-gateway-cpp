@@ -110,11 +110,11 @@ fiber::async::Task<GrpcClient::CloseResult> GrpcClient::graceful_shutdown() noex
     co_return result;
 }
 
-GrpcStream GrpcClient::open_stream(std::string_view service, std::string_view method, mem::BufPool &pool,
+GrpcStream GrpcClient::open_stream(std::string_view service, std::string_view method,
                                    GrpcStream::Options options) noexcept(false) {
     FIBER_ASSERT(loop_->in_loop());
     FIBER_ASSERT(state_ == State::Connected);
-    return {conn_, authority_, scheme_, service, method, pool, options};
+    return {conn_, authority_, scheme_, service, method, options};
 }
 
 } // namespace fiber::nacos::detail::grpc

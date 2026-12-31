@@ -11,7 +11,6 @@
 #include "../event/EventLoop.h"
 #include "../net/SocketAddress.h"
 #include "../net/TcpSocketOptions.h"
-#include "ClientHttp2Request.h"
 #include "Http2CloseGate.h"
 #include "Http2Connection.h"
 #include "Http2LocalStreamGate.h"
@@ -43,7 +42,7 @@ public:
     // wait_closed() joiner resumes.
     [[nodiscard]] Http2CloseGate &close_gate() noexcept { return close_gate_; }
 
-    [[nodiscard]] ClientHttp2Exchange open_exchange(mem::BufPool &pool) noexcept;
+    [[nodiscard]] ClientHttp2Exchange open_exchange() noexcept;
 
     void shutdown(common::IoErr reason = common::IoErr::Canceled) noexcept;
     fiber::async::Task<Http2Connection::CloseResult> graceful_shutdown() noexcept;

@@ -12,7 +12,6 @@
 
 #include <fiber/async/Task.h>
 #include <fiber/common/IoError.h>
-#include <fiber/common/mem/BufPool.h>
 #include <fiber/http/ClientHttp2Exchange.h>
 #include <fiber/http/ClientHttp2Types.h>
 #include <fiber/http/Http2ClientConnection.h>
@@ -63,7 +62,7 @@ public:
 
     GrpcStream() noexcept = default;
     GrpcStream(http::Http2ClientConnection &conn, std::string_view authority, std::string_view scheme,
-               std::string_view service, std::string_view method, mem::BufPool &pool, Options options);
+               std::string_view service, std::string_view method, Options options);
 
     GrpcStream(const GrpcStream &) = delete;
     GrpcStream &operator=(const GrpcStream &) = delete;
@@ -120,7 +119,6 @@ private:
     static constexpr std::size_t kReadChunk = std::size_t{64} * 1024;
 
     http::Http2ClientConnection *conn_ = nullptr;
-    mem::BufPool *pool_ = nullptr;
     http::ClientHttp2Exchange exchange_;
     GrpcFrameReader reader_;
     std::string authority_;

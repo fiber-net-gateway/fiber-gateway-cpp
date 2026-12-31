@@ -267,8 +267,7 @@ fiber::async::DetachedTask open_idle_http2_client(fiber::event::EventLoop *loop,
                         [connection, close_promise]() { return watch_http2_client_close(connection, close_promise); });
 
     {
-        fiber::mem::BufPool pool;
-        fiber::http::ClientHttp2Exchange exchange(*connection, pool);
+        fiber::http::ClientHttp2Exchange exchange(*connection);
         auto send_result = co_await exchange.send_request_header(
                 {
                         .method = fiber::http::HttpMethod::Get,

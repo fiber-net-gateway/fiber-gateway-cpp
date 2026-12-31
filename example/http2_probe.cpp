@@ -1328,7 +1328,7 @@ int run_client_mode(const ClientConfig &cfg) {
                 const std::size_t idx = (round * cfg.concurrency) + c;
                 fiber::async::spawn(loop, [&, idx]() -> fiber::async::DetachedTask {
                     fiber::mem::BufPool pool;
-                    auto exchange = conn.open_exchange(pool);
+                    auto exchange = conn.open_exchange();
                     co_await execute_client_exchange(loop, exchange, pool, cfg, idx, local_port, outcomes[idx]);
                     wg.done();
                 });
@@ -1340,8 +1340,7 @@ int run_client_mode(const ClientConfig &cfg) {
         }
 
         {
-            fiber::mem::BufPool tmp_pool;
-            auto probe_ex = conn.open_exchange(tmp_pool);
+            auto probe_ex = conn.open_exchange();
             ext_connect = std::string(extended_connect_name(probe_ex.extended_connect_support()));
         }
         peer_goaway = conn.http2().peer_goaway_received();
@@ -1513,7 +1512,7 @@ int run_pool_mode(const ClientConfig &cfg) {
                         local_ports.insert(lp);
                     }
                     fiber::mem::BufPool buf_pool;
-                    auto exchange = lease.open_exchange(buf_pool);
+                    auto exchange = lease.open_exchange();
                     co_await execute_client_exchange(loop, exchange, buf_pool, cfg, idx, lp, outcomes[idx]);
                     lease.reset();
                     wg.done();

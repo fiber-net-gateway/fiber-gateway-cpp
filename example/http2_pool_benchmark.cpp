@@ -537,7 +537,7 @@ Task<IoErr> Shard::request(mem::BufPool &buffers, std::size_t key_id, std::uint6
             ++s.stats.released;
         }
     } lease_guard{.s = *this, .record = record};
-    http::Http2PooledExchange exchange(std::move(*lease), buffers);
+    http::Http2PooledExchange exchange(std::move(*lease));
     if (o.hold_ms)
         co_await async::sleep(std::min(Ms(o.hold_ms), remaining(deadline)));
     char request_id[80];

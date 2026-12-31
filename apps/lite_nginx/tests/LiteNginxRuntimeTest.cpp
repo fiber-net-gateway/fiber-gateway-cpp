@@ -1422,8 +1422,7 @@ fiber::async::DetachedTask run_http2_websocket_client(fiber::event::EventLoop *l
     auto run_state = std::make_shared<Http2RunState>();
     fiber::async::spawn(*loop, [connection, run_state]() { return run_http2_connection(connection, run_state); });
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(*connection, pool);
+    fiber::http::ClientHttp2Exchange exchange(*connection);
     for (int i = 0; i < 500; ++i) {
         if (exchange.extended_connect_support() == fiber::http::Http2ExtendedConnectSupport::Enabled) {
             outcome.extended_connect_enabled = true;
@@ -1435,6 +1434,7 @@ fiber::async::DetachedTask run_http2_websocket_client(fiber::event::EventLoop *l
     if (!outcome.extended_connect_enabled) {
         outcome.error = fiber::common::IoErr::NotSupported;
     } else {
+        fiber::mem::BufPool pool;
         fiber::http::HttpHeaders headers(pool);
         headers.set("Sec-WebSocket-Version", "13");
         headers.set("Sec-WebSocket-Protocol", "chat");
@@ -1519,7 +1519,7 @@ fiber::async::DetachedTask run_http2_gzip_client(fiber::event::EventLoop *loop, 
     fiber::mem::BufPool pool;
     fiber::http::HttpHeaders headers(pool);
     headers.set("Accept-Encoding", "gzip");
-    fiber::http::ClientHttp2Exchange exchange(*connection, pool);
+    fiber::http::ClientHttp2Exchange exchange(*connection);
     auto send_result = co_await exchange.send_request_header(
             {
                     .method = method,
@@ -1722,11 +1722,11 @@ fiber::async::DetachedTask run_http2_upload_timeout_client(fiber::event::EventLo
     } else {
         fiber::mem::BufPool pool;
         {
-            fiber::http::ClientHttp2Exchange exchange(connection, pool);
+            fiber::http::ClientHttp2Exchange exchange(connection);
             co_await read_upload_timeout_response(exchange, pool, out, true);
         }
         if (out.error == fiber::common::IoErr::None) {
-            fiber::http::ClientHttp2Exchange exchange(connection, pool);
+            fiber::http::ClientHttp2Exchange exchange(connection);
             co_await read_upload_timeout_response(exchange, pool, out, false);
         }
         connection.shutdown();
@@ -4526,7 +4526,7 @@ fiber::async::DetachedTask run_http2_post(fiber::event::EventLoop *loop, std::ui
     if (declared_length) {
         headers.set("content-length", std::to_string(*declared_length));
     }
-    fiber::http::ClientHttp2Exchange exchange(*connection, pool);
+    fiber::http::ClientHttp2Exchange exchange(*connection);
     auto send_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,

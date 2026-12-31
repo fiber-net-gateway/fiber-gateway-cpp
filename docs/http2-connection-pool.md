@@ -31,7 +31,7 @@ acquire 按值持有 key 和 Connector，因此支持临时参数，也不会在
 
 每个 Lease 对应一个 exchange。不要在同一 Lease 上创建多个并行 exchange，也不要绕过池在该连接上额外创建请求。使用裸 `Lease::open_exchange()` 时，须在响应完成或请求取消后先销毁 exchange，再 reset Lease。
 
-`Http2PooledExchange` 将这个顺序封装起来。析构、reset 和移动赋值都会先取消尚未完成的流、释放 exchange，再归还名额。仅析构原始 `ClientHttp2Exchange` 并不会取消仍由连接持有的流。
+`Http2PooledExchange` 将这个顺序封装起来。析构、reset 和移动赋值都会先取消尚未完成的流（若取消入队失败则关闭连接）、释放 exchange，再归还名额。直接析构未完成的原始 `ClientHttp2Exchange` 也会尽力发送 `RST_STREAM(Cancel)`，但不会在失败时替连接池关停连接。
 
 Lease 本身在连接关闭后仍然有效，直到 reset；随后的读写错误由 exchange 返回。关闭观察者只摘链，最后一个 Lease 归还后通过 `post_local` 延迟销毁连接。池必须比所有 Lease、acquire 协程和 join 协程活得更久。
 
@@ -54,12 +54,12 @@ struct Endpoint {
 
 async::Task<common::IoResult<void>> request(
         http::Http2ConnectionPoolCore &connections, Endpoint &endpoint,
-        http::HttpConnectionGroupKey key, mem::BufPool &buffers) noexcept {
+        http::HttpConnectionGroupKey key) noexcept {
     auto lease = co_await connections.acquire(
         key, {&Endpoint::dial, &endpoint}, std::chrono::seconds(5));
     if (!lease) co_return std::unexpected(lease.error());
 
-    http::Http2PooledExchange exchange(std::move(*lease), buffers);
+    http::Http2PooledExchange exchange(std::move(*lease));
     auto sent = co_await exchange->send_request_header(
         {.method = http::HttpMethod::Get, .scheme = "http",
          .authority = "localhost", .path = "/"}, true, std::chrono::seconds(5));

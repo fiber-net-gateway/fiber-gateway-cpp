@@ -674,7 +674,6 @@ DetachedTask run_client(fiber::event::EventLoop *loop, std::uint16_t port, Scena
         result.err = connect_result.error();
     } else {
         fiber::async::spawn(*loop, [&client]() { return wait_for_client_connection(&client); });
-        fiber::mem::BufPool pool;
         const char *service = "helloworld.Greeter";
         const char *method = nullptr;
         switch (sc) {
@@ -702,7 +701,7 @@ DetachedTask run_client(fiber::event::EventLoop *loop, std::uint16_t port, Scena
         if (sc == Scenario::Deadline) {
             stream_opts.deadline = 100ms;
         }
-        fiber::nacos::detail::grpc::GrpcStream stream = client.open_stream(service, method, pool, stream_opts);
+        fiber::nacos::detail::grpc::GrpcStream stream = client.open_stream(service, method, stream_opts);
         result = co_await drive(stream, sc);
     }
 

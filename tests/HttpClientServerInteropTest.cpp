@@ -473,8 +473,7 @@ DetachedTask run_http2_client_no_body(fiber::event::EventLoop *loop, std::uint16
     fiber::async::spawn(
             *loop, [conn = &connection, state = run_state.get()]() { return run_http2_connection_task(conn, state); });
 
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection, pool);
+    fiber::http::ClientHttp2Exchange exchange(connection);
     auto send_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Get,
@@ -541,8 +540,7 @@ DetachedTask run_http2_client_with_body(fiber::event::EventLoop *loop, std::uint
             *loop, [conn = &connection, state = run_state.get()]() { return run_http2_connection_task(conn, state); });
 
     constexpr std::string_view kBody = "http2-client-body";
-    fiber::mem::BufPool pool;
-    fiber::http::ClientHttp2Exchange exchange(connection, pool);
+    fiber::http::ClientHttp2Exchange exchange(connection);
     auto send_result = co_await exchange.send_request_header(
             {
                     .method = fiber::http::HttpMethod::Post,

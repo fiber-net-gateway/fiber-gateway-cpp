@@ -181,9 +181,7 @@ const HttpConnectionGroupKey &Http2ConnectionPoolCore::Lease::key() const noexce
     FIBER_ASSERT(entry_);
     return *entry_->pool_->bucket_index_.key_at(entry_->bucket_->slot_index());
 }
-ClientHttp2Exchange Http2ConnectionPoolCore::Lease::open_exchange(mem::BufPool &pool) noexcept {
-    return connection().open_exchange(pool);
-}
+ClientHttp2Exchange Http2ConnectionPoolCore::Lease::open_exchange() noexcept { return connection().open_exchange(); }
 void Http2ConnectionPoolCore::Lease::reset() noexcept {
     if (auto *entry = std::exchange(entry_, nullptr))
         entry->pool_->release_slot(*entry);

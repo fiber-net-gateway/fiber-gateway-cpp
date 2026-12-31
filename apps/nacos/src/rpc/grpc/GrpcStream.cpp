@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <utility>
 
+#include <fiber/common/mem/BufPool.h>
 #include <fiber/http/HttpHeaderHash.h>
 
 namespace fiber::nacos::detail::grpc {
@@ -43,8 +44,8 @@ void assign_grpc_message(std::string &dst, std::string_view src) {
 } // namespace
 
 GrpcStream::GrpcStream(http::Http2ClientConnection &conn, std::string_view authority, std::string_view scheme,
-                       std::string_view service, std::string_view method, mem::BufPool &pool, Options options) :
-    conn_(&conn), pool_(&pool), exchange_(conn, pool), reader_(options.max_inbound_message_bytes) {
+                       std::string_view service, std::string_view method, Options options) :
+    conn_(&conn), exchange_(conn), reader_(options.max_inbound_message_bytes) {
     authority_.assign(authority.data(), authority.size());
     scheme_.assign(scheme.data(), scheme.size());
     path_.reserve(service.size() + method.size() + 2);
@@ -70,7 +71,6 @@ GrpcStream &GrpcStream::operator=(GrpcStream &&other) noexcept {
     }
 
     conn_ = std::exchange(other.conn_, nullptr);
-    pool_ = std::exchange(other.pool_, nullptr);
     exchange_ = std::move(other.exchange_);
     reader_ = std::move(other.reader_);
     authority_ = std::move(other.authority_);
@@ -149,7 +149,8 @@ fiber::async::Task<common::IoResult<void>> GrpcStream::open() noexcept {
         co_return std::unexpected(common::IoErr::Already);
     }
 
-    http::HttpHeaders headers(*pool_);
+    mem::BufPool header_pool;
+    http::HttpHeaders headers(header_pool);
     headers.set("content-type", "application/grpc");
     headers.set("te", "trailers");
     headers.set("grpc-encoding", "identity");

@@ -215,9 +215,8 @@ DetachedTask run_http2_client(fiber::event::EventLoop *loop, std::uint16_t port,
     auto run_state = std::make_shared<Http2RunState>();
     fiber::async::spawn(*loop, [conn = &connection, state = run_state.get()]() { return run_connection(conn, state); });
 
-    fiber::mem::BufPool pool;
     {
-        fiber::http::ClientHttp2Exchange exchange(connection, pool);
+        fiber::http::ClientHttp2Exchange exchange(connection);
         auto sent = co_await exchange.send_request_header(
                 {
                         .method = fiber::http::HttpMethod::Get,
@@ -446,9 +445,8 @@ TEST(Http2EndpointTest, PlaintextWithoutHttp1ServesPriorKnowledgeH2c) {
         fiber::async::spawn(client_group.at(0),
                             [conn = &connection, state = run_state.get()]() { return run_connection(conn, state); });
 
-        fiber::mem::BufPool pool;
         {
-            fiber::http::ClientHttp2Exchange exchange(connection, pool);
+            fiber::http::ClientHttp2Exchange exchange(connection);
             auto sent = co_await exchange.send_request_header(
                     {
                             .method = fiber::http::HttpMethod::Get,
@@ -800,9 +798,8 @@ TEST(Http2EndpointTest, ConcurrentTlsHandshakesAndStopReleaseEveryConnection) {
                     fiber::async::spawn(loop,
                                         [connection, state] { return run_connection(connection.get(), state.get()); });
 
-                    fiber::mem::BufPool pool;
                     {
-                        fiber::http::ClientHttp2Exchange exchange(*connection, pool);
+                        fiber::http::ClientHttp2Exchange exchange(*connection);
                         auto sent = co_await exchange.send_request_header(
                                 {
                                         .method = fiber::http::HttpMethod::Get,
@@ -938,9 +935,8 @@ DetachedTask run_http2_streaming_client(fiber::event::EventLoop *loop, std::uint
     auto run_state = std::make_shared<Http2RunState>();
     fiber::async::spawn(*loop, [conn = &connection, state = run_state.get()]() { return run_connection(conn, state); });
 
-    fiber::mem::BufPool pool;
     {
-        fiber::http::ClientHttp2Exchange exchange(connection, pool);
+        fiber::http::ClientHttp2Exchange exchange(connection);
         auto sent = co_await exchange.send_request_header(
                 {
                         .method = fiber::http::HttpMethod::Get,

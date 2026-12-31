@@ -56,7 +56,7 @@ public:
         [[nodiscard]] Http2ClientConnection &connection() noexcept;
         // The reference is invalidated by index growth or another group erase.
         [[nodiscard]] const HttpConnectionGroupKey &key() const noexcept;
-        [[nodiscard]] ClientHttp2Exchange open_exchange(mem::BufPool &pool) noexcept;
+        [[nodiscard]] ClientHttp2Exchange open_exchange() noexcept;
         void reset() noexcept;
 
     private:

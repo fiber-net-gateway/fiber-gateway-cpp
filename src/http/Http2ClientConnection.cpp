@@ -136,7 +136,7 @@ fiber::async::Task<Http2Connection::CloseResult> Http2ClientConnection::wait_clo
     co_return co_await close_gate_.join();
 }
 
-ClientHttp2Exchange Http2ClientConnection::open_exchange(mem::BufPool &pool) noexcept { return {*this, pool}; }
+ClientHttp2Exchange Http2ClientConnection::open_exchange() noexcept { return ClientHttp2Exchange(*this); }
 
 void Http2ClientConnection::shutdown(common::IoErr reason) noexcept { conn_.shutdown(reason); }
 

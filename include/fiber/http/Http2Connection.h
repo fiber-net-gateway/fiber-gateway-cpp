@@ -557,7 +557,7 @@ private:
 
     friend class Http2Stream;
     friend class ServerHttp2Request;
-    friend class ClientHttp2Request;
+    friend class ClientHttp2Exchange;
 };
 
 } // namespace fiber::http

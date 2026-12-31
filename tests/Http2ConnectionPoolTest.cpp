@@ -243,8 +243,7 @@ TEST(Http2ConnectionPoolTest, ConcurrentRequestsShareSingleDialAndConnection) {
                 auto lease = co_await h.acquire();
                 EXPECT_TRUE(lease);
                 if (lease) {
-                    mem::BufPool buffers;
-                    http::Http2PooledExchange ex(std::move(*lease), buffers);
+                    http::Http2PooledExchange ex(std::move(*lease));
                     auto sent = co_await ex->send_request_header(
                             {.method = http::HttpMethod::Get, .scheme = "http", .authority = "localhost", .path = "/"},
                             true, 1s);
@@ -436,9 +435,8 @@ TEST(Http2ConnectionPoolTest, PeerGoawayDrainsInFlightRequestAndAllowsReplacemen
             co_return;
         co_await h.settled(*lease);
         auto *old = &lease->connection();
-        mem::BufPool buffers;
         h.hold_responses = true;
-        http::Http2PooledExchange ex(std::move(*lease), buffers);
+        http::Http2PooledExchange ex(std::move(*lease));
         auto sent = co_await ex->send_request_header(
                 {.method = http::HttpMethod::Get, .scheme = "http", .authority = "localhost", .path = "/"}, true, 1s);
         EXPECT_TRUE(sent);
@@ -683,8 +681,7 @@ TEST(Http2ConnectionPoolTest, PooledExchangeMoveAssignmentReleasesOldSlotFirst) 
                 EXPECT_TRUE(a && b);
                 if (!a || !b)
                     co_return;
-                mem::BufPool buffers;
-                http::Http2PooledExchange left(std::move(*a), buffers), right(std::move(*b), buffers);
+                http::Http2PooledExchange left(std::move(*a)), right(std::move(*b));
                 left = std::move(right);
                 EXPECT_TRUE(left.valid());
                 // NOLINTNEXTLINE(bugprone-use-after-move) moved-from inspection is the test subject
@@ -884,10 +881,9 @@ TEST(Http2ConnectionPoolTest, AbandonedPooledExchangeCancelsStreamBeforeReturnin
                     co_return;
                 co_await h.settled(*lease);
                 auto *connection = &lease->connection();
-                mem::BufPool buffers;
                 h.hold_responses = true;
                 {
-                    http::Http2PooledExchange ex(std::move(*lease), buffers);
+                    http::Http2PooledExchange ex(std::move(*lease));
                     auto sent = co_await ex->send_request_header(
                             {.method = http::HttpMethod::Get, .scheme = "http", .authority = "localhost", .path = "/"},
                             true, 1s);
