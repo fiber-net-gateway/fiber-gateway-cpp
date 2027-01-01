@@ -507,4 +507,34 @@ TEST(Http2HpackEncoderTest, EncodesRepeatedSetCookieAsSeparateFieldLines) {
     });
 }
 
+TEST(Http2HpackEncoderTest, UnbegunWriterAbortDoesNotCancelSharedEncoderBlock) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        Http2HpackEncoder encoder({});
+        Http2HpackEncoderIoBufWriter active_writer(encoder);
+        Http2HpackEncoderIoBufWriter idle_writer(encoder);
+
+        ASSERT_EQ(active_writer.begin(), IoErr::None);
+        // Aborting an idle writer sharing the encoder must not cancel active_writer's block.
+        idle_writer.abort();
+
+        ASSERT_EQ(active_writer.encode_status(200), IoErr::None);
+        IoBufChain block;
+        ASSERT_EQ(active_writer.finish(block), IoErr::None);
+        EXPECT_EQ(chain_to_bytes(std::move(block)), (std::vector<std::uint8_t>{0x20, 0x88}));
+    });
+}
+
+TEST(Http2HpackEncoderTest, AppendNullNonEmptyFieldReturnsInvalid) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        Http2HpackEncoder encoder({.huffman_threshold = 64});
+        Http2HpackEncoderIoBufWriter writer(encoder);
+        ASSERT_EQ(writer.begin(), IoErr::None);
+
+        const std::string_view null_non_empty(nullptr, 4);
+        EXPECT_EQ(writer.encode_field("x-null", fiber::http::http_header_name_hash("x-null"), null_non_empty),
+                  IoErr::Invalid);
+        writer.abort();
+    });
+}
+
 } // namespace

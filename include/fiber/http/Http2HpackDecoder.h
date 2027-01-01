@@ -61,7 +61,7 @@ public:
     void begin_block(void *ctx, const Ops *ops) noexcept;
     [[nodiscard]] DecodeStatus decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
     [[nodiscard]] bool block_complete() const noexcept { return block_complete_; }
-    [[nodiscard]] std::uint32_t max_dynamic_table_size() const noexcept { return max_dynamic_table_size_; }
+    [[nodiscard]] std::uint32_t max_dynamic_table_size() const noexcept { return decode_table_.storage_capacity(); }
 
 private:
     enum class State : std::uint8_t {
@@ -94,6 +94,7 @@ private:
     [[nodiscard]] DecodeStatus prepare_string_accumulator(std::uint32_t string_length, State data_state) noexcept;
     [[nodiscard]] bool resolve_index(std::uint32_t index, TableEntryView &entry) const noexcept;
     [[nodiscard]] bool ensure_scratch_capacity(std::size_t size) noexcept;
+    void clear_sink() noexcept;
     void reset_block_state() noexcept;
     void reset_string_accumulator() noexcept;
     void finish_literal_field() noexcept;
@@ -101,7 +102,6 @@ private:
     Http2HpackDecodeTable decode_table_;
     std::unique_ptr<std::uint8_t[]> scratch_;
     std::uint32_t scratch_cap_ = 0;
-    std::uint32_t max_dynamic_table_size_ = 4096U;
     std::uint32_t max_string_size_ = static_cast<std::uint32_t>(kDefaultMaxHeaderFieldSize);
     void *ctx_ = nullptr;
     const Ops *ops_ = nullptr;
@@ -109,10 +109,8 @@ private:
     LiteralMode literal_mode_ = LiteralMode::WithoutIndexing;
     bool string_huffman_ = false;
     bool allow_table_size_update_ = true;
-    bool have_literal_name_ = false;
     bool block_complete_ = false;
     std::uint32_t integer_value_ = 0;
-    std::uint32_t integer_prefix_max_ = 0;
     std::uint32_t integer_shift_ = 0;
     std::uint32_t string_length_ = 0;
     std::uint32_t string_received_ = 0;

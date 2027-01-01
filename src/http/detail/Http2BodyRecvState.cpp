@@ -41,7 +41,7 @@ public:
         if (state.kind != PollResult::Kind::Wait) {
             return true;
         }
-        if (timeout_.count() == 0) {
+        if (timeout_.count() <= 0) {
             timed_out_ = true;
             return true;
         }
@@ -109,6 +109,16 @@ private:
             awaiter->state_->waiter_ = nullptr;
         }
         awaiter->post_resume();
+    }
+
+    void notify() noexcept {
+        if (loop_ && timer_entry_.is_in_heap()) {
+            loop_->cancel<BodyReadAwaiter, &BodyReadAwaiter::timer_entry_>(*this);
+        }
+        if (state_ && state_->waiter_ == this) {
+            state_->waiter_ = nullptr;
+        }
+        post_resume();
     }
 
     void post_resume() noexcept {
@@ -220,8 +230,11 @@ Http2BodyRecvState::read_body(Http2Stream &stream, std::size_t max_bytes, std::c
     if (!queue_.take_prefix(take, out)) {
         co_return std::unexpected(common::IoErr::NoMem);
     }
-    if (common::IoErr err = stream.maybe_replenish_recv_window(queue_.readable_bytes()); err != common::IoErr::None) {
-        co_return std::unexpected(err);
+    if (!input_closed_ && abort_reason_ == common::IoErr::None) {
+        if (common::IoErr err = stream.maybe_replenish_recv_window(queue_.readable_bytes());
+            err != common::IoErr::None) {
+            co_return std::unexpected(err);
+        }
     }
     if (queue_.readable_bytes() == 0 && input_closed_) {
         out.mark_complete();
@@ -266,7 +279,7 @@ void Http2BodyRecvState::notify_waiter() noexcept {
     if (!waiter_) {
         return;
     }
-    waiter_->post_resume();
+    waiter_->notify();
 }
 
 } // namespace fiber::http::detail

@@ -83,7 +83,6 @@ public:
         // sum(name + value + 32)) advertised via SETTINGS_MAX_HEADER_LIST_SIZE.
         // Zero disables.
         std::uint32_t max_header_list_size = static_cast<std::uint32_t>(kDefaultMaxHeaderListSize);
-        std::size_t max_free_send_entries = 64;
         // The budget for streams we create, in one knob: it is the assumption
         // before the peer's SETTINGS arrives and the permanent clamp after —
         // the live budget is min(this, the peer's
@@ -93,7 +92,6 @@ public:
         // SETTINGS_MAX_CONCURRENT_STREAMS that we advertise to the peer and
         // enforce for peer-created streams on this connection.
         std::uint32_t local_max_concurrent_streams = 128;
-        std::uint32_t max_local_push_streams = 0;
         std::uint32_t initial_connection_recv_window = 0x7fffffffU;
         std::uint32_t connection_recv_window_low_watermark = 16 * 1024 * 1024;
         std::uint32_t initial_stream_recv_window = 64 * 1024;
@@ -488,17 +486,13 @@ private:
     std::int32_t peer_initial_stream_send_window_ = 65535;
     std::int32_t conn_send_window_ = 65535;
     std::uint32_t peer_max_outbound_frame_size_ = 16384;
-    std::uint32_t peer_max_header_list_size_ = 0xffffffffU;
     bool peer_enable_push_ = true;
     bool peer_settings_received_ = false;
     bool initial_settings_acked_ = false;
     bool peer_enable_connect_protocol_ = false;
     bool local_stream_ids_exhausted_ = false;
     bool local_goaway_sent_ = false;
-    std::uint32_t local_goaway_last_stream_id_ = 0;
     bool peer_goaway_received_ = false;
-    std::uint32_t peer_last_stream_id_ = 0;
-    Http2ErrorCode peer_goaway_error_code_ = Http2ErrorCode::NoError;
     InboundStream inbound_stream_{};
     std::array<std::uint8_t, 8> control_payload_scratch_{};
     std::size_t control_payload_used_ = 0;

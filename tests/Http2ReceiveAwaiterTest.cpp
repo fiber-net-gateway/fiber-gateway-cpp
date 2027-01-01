@@ -3,8 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <cstring>
 #include <exception>
 #include <future>
+#include <thread>
 #include <utility>
 
 #include <fiber/async/CoroutinePromiseBase.h>
@@ -210,6 +212,106 @@ TEST(Http2ReceiveAwaiterTest, DestroyingNotifiedBodyReadCancelsDeferredResume) {
 
     ASSERT_EQ(status, std::future_status::ready);
     EXPECT_EQ(future.get(), 0);
+}
+
+TEST(Http2ReceiveAwaiterTest, NegativeTimeoutImmediatelyTimesOutWithoutHanging) {
+    fiber::event::EventLoopGroup group(1);
+    std::promise<std::pair<IoErr, IoErr>> result;
+    auto future = result.get_future();
+
+    group.start();
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        fiber::mem::BufPool pool;
+        Http2HeaderBlockQueue header_queue(pool);
+        auto header_res = co_await header_queue.read_header(std::chrono::milliseconds(-5));
+
+        Http2BodyRecvState body_state;
+        int owner = 0;
+        Http2Stream stream(&owner, kStreamOps);
+        auto body_res = co_await body_state.read_body(stream, 64, std::chrono::milliseconds(-5));
+
+        result.set_value({header_res ? IoErr::None : header_res.error(), body_res ? IoErr::None : body_res.error()});
+    });
+
+    const auto status = future.wait_for(1s);
+    group.stop();
+    group.join();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    const auto [header_err, body_err] = future.get();
+    EXPECT_EQ(header_err, IoErr::TimedOut);
+    EXPECT_EQ(body_err, IoErr::TimedOut);
+}
+
+TEST(Http2ReceiveAwaiterTest, SameTickNotificationCancelsPendingTimeout) {
+    fiber::event::EventLoopGroup group(1);
+    std::promise<std::pair<IoErr, IoErr>> result;
+    auto future = result.get_future();
+
+    group.start();
+    fiber::async::spawn(group.at(0), [&]() -> DetachedTask {
+        EventLoop &loop = EventLoop::current();
+
+        // Start a header read with a very short timeout, then notify it before
+        // letting the loop run past the timeout deadline in the same tick.
+        fiber::mem::BufPool pool;
+        Http2HeaderBlockQueue header_queue(pool);
+        IoErr header_err = IoErr::Busy;
+        bool header_done = false;
+        fiber::async::spawn(loop, [&]() -> DetachedTask {
+            auto res = co_await header_queue.read_header(1ms);
+            header_err = res ? IoErr::None : res.error();
+            header_done = true;
+        });
+        co_await fiber::async::sleep(0ms);
+        auto *node = header_queue.allocate_node();
+        EXPECT_NE(node, nullptr);
+        if (node != nullptr) {
+            node->head.status_code = 200;
+            EXPECT_EQ(header_queue.push_header_block(node), IoErr::None);
+        }
+        // Sleep inline on the loop thread so the 1ms timer would have expired
+        // if notify_waiter() had not cancelled it.
+        std::this_thread::sleep_for(5ms);
+        while (!header_done) {
+            co_await fiber::async::sleep(1ms);
+        }
+
+        // Same test for Http2BodyRecvState.
+        Http2BodyRecvState body_state;
+        int owner = 0;
+        Http2Stream stream(&owner, kStreamOps);
+        IoErr body_err = IoErr::Busy;
+        bool body_done = false;
+        fiber::async::spawn(loop, [&]() -> DetachedTask {
+            auto res = co_await body_state.read_body(stream, 64, 1ms);
+            body_err = res ? IoErr::None : res.error();
+            body_done = true;
+        });
+        co_await fiber::async::sleep(0ms);
+        fiber::mem::IoBuf buf = fiber::mem::IoBuf::allocate(4);
+        EXPECT_TRUE(buf);
+        if (buf) {
+            std::memcpy(buf.writable_data(), "ping", 4);
+            buf.commit(4);
+            EXPECT_EQ(body_state.push_body(std::move(buf), true), IoErr::None);
+        }
+        std::this_thread::sleep_for(5ms);
+        while (!body_done) {
+            co_await fiber::async::sleep(1ms);
+        }
+
+        result.set_value({header_err, body_err});
+    });
+
+    const auto status = future.wait_for(2s);
+    group.stop();
+    group.join();
+
+    ASSERT_EQ(status, std::future_status::ready);
+    const auto [header_err, body_err] = future.get();
+    EXPECT_EQ(header_err, IoErr::None);
+    EXPECT_EQ(body_err, IoErr::None);
 }
 
 } // namespace

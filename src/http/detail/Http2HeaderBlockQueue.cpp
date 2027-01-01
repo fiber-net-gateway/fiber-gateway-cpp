@@ -36,7 +36,7 @@ public:
         if (state.kind != PollResult::Kind::Wait) {
             return true;
         }
-        if (timeout_.count() == 0) {
+        if (timeout_.count() <= 0) {
             timed_out_ = true;
             return true;
         }
@@ -100,6 +100,16 @@ private:
             awaiter->queue_->waiter_ = nullptr;
         }
         awaiter->post_resume();
+    }
+
+    void notify() noexcept {
+        if (loop_ && timer_entry_.is_in_heap()) {
+            loop_->cancel<HeaderReadAwaiter, &HeaderReadAwaiter::timer_entry_>(*this);
+        }
+        if (queue_ && queue_->waiter_ == this) {
+            queue_->waiter_ = nullptr;
+        }
+        post_resume();
     }
 
     void post_resume() noexcept {
@@ -258,7 +268,7 @@ void Http2HeaderBlockQueue::notify_waiter() noexcept {
     if (!waiter_) {
         return;
     }
-    waiter_->post_resume();
+    waiter_->notify();
 }
 
 } // namespace fiber::http::detail

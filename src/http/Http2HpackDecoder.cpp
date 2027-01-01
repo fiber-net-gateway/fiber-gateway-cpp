@@ -16,18 +16,21 @@ constexpr std::uint32_t kStaticTableEntryCount = Http2HpackStaticTable::kEntryCo
 
 bool Http2HpackDecoder::init(std::uint32_t max_dynamic_table_size, std::uint32_t max_string_size) noexcept {
     release();
-    max_dynamic_table_size_ = max_dynamic_table_size;
     max_string_size_ = max_string_size;
-    return decode_table_.init(max_dynamic_table_size_);
+    return decode_table_.init(max_dynamic_table_size);
 }
 
 void Http2HpackDecoder::release() noexcept {
     decode_table_.release();
     scratch_.reset();
     scratch_cap_ = 0;
+    clear_sink();
+    reset_block_state();
+}
+
+void Http2HpackDecoder::clear_sink() noexcept {
     ctx_ = nullptr;
     ops_ = nullptr;
-    reset_block_state();
 }
 
 void Http2HpackDecoder::begin_block(void *ctx, const Ops *ops) noexcept {
@@ -48,10 +51,8 @@ void Http2HpackDecoder::reset_block_state() noexcept {
     literal_mode_ = LiteralMode::WithoutIndexing;
     string_huffman_ = false;
     allow_table_size_update_ = true;
-    have_literal_name_ = false;
     block_complete_ = false;
     integer_value_ = 0;
-    integer_prefix_max_ = 0;
     integer_shift_ = 0;
     string_length_ = 0;
     string_received_ = 0;
@@ -80,11 +81,11 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::decode(const std::uint8_t *da
                 break;
             case State::LiteralNameLenFirst:
             case State::LiteralValueLenFirst: {
+                constexpr std::uint32_t kPrefixMax = 0x7fU;
                 std::uint8_t byte = *pos++;
                 string_huffman_ = (byte & 0x80U) != 0;
-                integer_prefix_max_ = 0x7fU;
-                integer_value_ = byte & integer_prefix_max_;
-                if (integer_value_ != integer_prefix_max_) {
+                integer_value_ = byte & kPrefixMax;
+                if (integer_value_ != kPrefixMax) {
                     status = prepare_string_accumulator(integer_value_, state_ == State::LiteralNameLenFirst
                                                                                 ? State::LiteralNameData
                                                                                 : State::LiteralValueData);
@@ -101,11 +102,13 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::decode(const std::uint8_t *da
                 break;
         }
         if (status != DecodeStatus::Ok) {
+            clear_sink();
             return status;
         }
     }
 
     if (end_block) {
+        clear_sink();
         if (state_ != State::Ready) {
             return DecodeStatus::CompressionError;
         }
@@ -122,10 +125,10 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_ready(const std::uint8_
 
     std::uint8_t byte = *pos++;
     if ((byte & 0x80U) != 0) {
+        constexpr std::uint32_t kPrefixMax = 0x7fU;
         allow_table_size_update_ = false;
-        integer_prefix_max_ = 0x7fU;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             return handle_indexed_field(integer_value_);
         }
         integer_shift_ = 0;
@@ -134,11 +137,11 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_ready(const std::uint8_
     }
 
     if ((byte & 0x40U) != 0) {
+        constexpr std::uint32_t kPrefixMax = 0x3fU;
         allow_table_size_update_ = false;
         literal_mode_ = LiteralMode::IncrementalIndexing;
-        integer_prefix_max_ = 0x3fU;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             if (integer_value_ == 0) {
                 state_ = State::LiteralNameLenFirst;
             } else {
@@ -155,9 +158,9 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_ready(const std::uint8_
         if (!allow_table_size_update_) {
             return DecodeStatus::CompressionError;
         }
-        integer_prefix_max_ = 0x1fU;
-        integer_value_ = byte & integer_prefix_max_;
-        if (integer_value_ != integer_prefix_max_) {
+        constexpr std::uint32_t kPrefixMax = 0x1fU;
+        integer_value_ = byte & kPrefixMax;
+        if (integer_value_ != kPrefixMax) {
             return apply_table_size_update(integer_value_);
         }
         integer_shift_ = 0;
@@ -165,11 +168,11 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_ready(const std::uint8_
         return DecodeStatus::Ok;
     }
 
+    constexpr std::uint32_t kPrefixMax = 0x0fU;
     allow_table_size_update_ = false;
     literal_mode_ = (byte & 0x10U) != 0 ? LiteralMode::NeverIndexed : LiteralMode::WithoutIndexing;
-    integer_prefix_max_ = 0x0fU;
-    integer_value_ = byte & integer_prefix_max_;
-    if (integer_value_ != integer_prefix_max_) {
+    integer_value_ = byte & kPrefixMax;
+    if (integer_value_ != kPrefixMax) {
         if (integer_value_ == 0) {
             state_ = State::LiteralNameLenFirst;
         } else {
@@ -255,7 +258,6 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_indexed_name(std::uint
     if (entry.name.size() > max_string_size_) {
         return DecodeStatus::LimitExceeded;
     }
-    have_literal_name_ = true;
     DecodeStatus status = ops_->on_indexed_name(ctx_, entry);
     if (status != DecodeStatus::Ok) {
         return status;
@@ -274,7 +276,6 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noex
         if (status != DecodeStatus::Ok) {
             return status;
         }
-        have_literal_name_ = true;
         return handle_literal_value_start();
     }
 
@@ -301,16 +302,13 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noex
 }
 
 Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_literal_value_start() noexcept {
-    if (!have_literal_name_) {
-        return DecodeStatus::CompressionError;
-    }
     state_ = State::LiteralValueLenFirst;
     reset_string_accumulator();
     return DecodeStatus::Ok;
 }
 
 Http2HpackDecoder::DecodeStatus Http2HpackDecoder::apply_table_size_update(std::uint32_t size) noexcept {
-    if (size > max_dynamic_table_size_) {
+    if (size > decode_table_.storage_capacity()) {
         return DecodeStatus::CompressionError;
     }
     decode_table_.set_max_size(size);
@@ -384,7 +382,6 @@ void Http2HpackDecoder::reset_string_accumulator() noexcept {
 }
 
 void Http2HpackDecoder::finish_literal_field() noexcept {
-    have_literal_name_ = false;
     reset_string_accumulator();
     state_ = State::Ready;
 }

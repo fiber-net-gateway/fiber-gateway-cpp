@@ -75,27 +75,27 @@
 
 ---
 
-### 2.2 P1 — 中等生命周期竞态、契约不一致与冗余状态
+### 2.2 P1 — 中等生命周期竞态、契约不一致与冗余状态（✅ 已全部修复）
 
-| 编号 | 位置 | 问题描述 | 建议方案 |
-| :--- | :--- | :--- | :--- |
-| **L-8** | `src/http/Http2Stream.cpp:327-347` | `on_outbound_hook_send_done` 调用 `notify_outbound_send_done` 时未持 `Lease`；此时 `hook.state_` 已为 `Idle` 且 `outbound_kind_` 已清零，若回调同步 `close_rst` 并释放外部 `Lease`，随后访问 `stream->conn_` 会 UAF。 | 在函数入口加 `Lease held(stream);`。 |
-| **L-9** | `src/http/Http2HpackDecoder.cpp:16-30, 105-110` | `decode(..., end_block=true)` 结束后未清空 `ctx_`/`ops_`（残留指向已销毁 Request 的指针）；`max_dynamic_table_size_` 与 `decode_table_.storage_capacity()` 重复且 `release()` 不重置。 | 块结束或致命错误时置空 `ctx_`/`ops_`；删除冗余 `max_dynamic_table_size_`，直接委派给 `decode_table_.storage_capacity()`。 |
-| **L-10** | `src/http/detail/Http2BodyRecvState.cpp:39-112`<br>`src/http/detail/Http2HeaderBlockQueue.cpp:38-108`<br>`include/fiber/http/detail/Http2SendAwaiter.h:52-61` | ① `BodyReadAwaiter`/`HeaderReadAwaiter` 在 `notify_waiter()` 后未取消 `timer_entry_`，同 tick 超时触发会用 `TimedOut` 覆盖已到达的数据或 abort；② 三处 awaiter 用 `timeout_.count() == 0` 判断即时超时，负值会跳过即时超时与定时器导致永久挂起。 | `notify_waiter` 时立刻取消 timer（或直接复用到 `fiber::async::WaitAwaiter`）；三处均改为 `timeout_.count() <= 0`。 |
-| **L-11** | `src/http/Http2ServerConnection.cpp:73-82` | `start()` 参数校验失败时连接保持 `Init`，`wait_closed()` 永久挂起，违背头文件“failed start 也安全”的契约。 | 仿照 `Http2ClientConnection::wait_closed()` 检查 `State::Init` 返回 `IoErr::Invalid`。 |
-| **L-12** | `src/http/detail/Http2BodyRecvState.cpp:215-218`<br>`src/http/ServerHttp2Request.cpp:310-315` | `read_body` 在 `input_closed_`（对端已 `END_STREAM`）或 `abort` 后仍调用 `maybe_replenish_recv_window`，不仅发送无用 `WINDOW_UPDATE`，在连接关闭期间出错时还会丢弃已从 `queue_` 取出的最后一块 `out`。 | 增加 `if (!input_closed_ && abort_reason_ == IoErr::None)` 守卫；服务端丢弃路径在 `end_stream` 时直接返回 `None`。 |
-| **L-13** | `src/http/Http2Connection.cpp:992-997, 2546` | `handle_data_payload` 在流接收窗口超限时已扣减 `conn_recv_window_remaining_`，但未调用 `maybe_replenish_connection_recv_window()` 且未置 `PayloadMode::Discard`；`maybe_enter_closing_from_draining()` 调用 `transition_state(Closing)` 后未像 `enter_closing()` 那样检查回调是否已同步转为 `Closed`。 | 补齐连接窗口回补与 `Discard` 模式设置；在 `transition_state(Closing)` 后增加 `if (state_ == State::Closed) return;`。 |
-| **L-14** | `src/http/Http2ConnectionPoolCore.cpp:403-416, 483-490`<br>`src/http/LocalHttp2ConnectionPoolSet.cpp:92-96` | ① `finish_dial(true)` 未取消组内已武装的 `retry_timer_`，多并发拨号场景下会阻塞后续拨号；② `release_slot` 在存在等待者时先 `park_idle`，在 `max_idle_total == 0` 或空闲满额时会立即误驱逐健康连接；③ `clear_async()` 调 `core.join()`，持续流量下永不返回（活锁）。 | `finish_dial(true)` 取消 `retry_timer_`；有等待者时跳过 `park_idle`；`clear_async()` 改为非 join 或按 epoch 等待。 |
-| **L-15** | `src/http/Http2HpackEncoderIoBufWriter.cpp:71-76`<br>`src/http/Http2HpackEncoder.cpp:367-370`<br>`src/http/Http2PooledExchange.cpp:16-29` | ① `Http2HpackEncoderIoBufWriter::abort()` 未检查 `begun_`，可能误取消共享 `encoder_` 上另一个 writer 的块；② `append_bytes(nullptr, N)` 返回 `None` 会产出截断的 HPACK 块；③ `Http2PooledExchange::reset()` 在流 outbound 仍 `InFlight` 时立即归还 pool lease，造成短暂的并发流超额准入窗口。 | 补 `if (!begun_) return;` 与 `data == nullptr` 返回 `Invalid`；在文档中明确 `Http2LocalStreamGate` 兜底或跟踪未解绑流计数。 |
+| 编号 | 状态 | 位置 | 问题描述 | 修复说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **L-8** | ✅ 已修复 | `src/http/Http2Stream.cpp:327-347` | `on_outbound_hook_send_done` 调用 `notify_outbound_send_done` 时未持 `Lease`；此时 `hook.state_` 已为 `Idle` 且 `outbound_kind_` 已清零，若回调同步 `close_rst` 并释放外部 `Lease`，随后访问 `stream->conn_` 会 UAF。 | 在入口增加 `Lease held(stream);`，补充 `Http2StreamTest` 回归用例并通过 ASan 验证。 |
+| **L-9** | ✅ 已修复 | `src/http/Http2HpackDecoder.cpp:16-30, 105-110` | `decode(..., end_block=true)` 结束后未清空 `ctx_`/`ops_`（残留指向已销毁 Request 的指针）；`max_dynamic_table_size_` 与 `decode_table_.storage_capacity()` 重复且 `release()` 不重置。 | 新增 `clear_sink()` 在 `end_block`、致命错误与 `release()` 时置空 `ctx_`/`ops_`；删除冗余 `max_dynamic_table_size_`，直接委派给 `decode_table_.storage_capacity()`；补充 `Http2HpackDecoderTest` 用例。 |
+| **L-10** | ✅ 已修复 | `src/http/detail/Http2BodyRecvState.cpp:39-112`<br>`src/http/detail/Http2HeaderBlockQueue.cpp:38-108`<br>`include/fiber/http/detail/Http2SendAwaiter.h:52-61` | ① `BodyReadAwaiter`/`HeaderReadAwaiter` 在 `notify_waiter()` 后未取消 `timer_entry_`，同 tick 超时触发会用 `TimedOut` 覆盖已到达的数据或 abort；② 三处 awaiter 用 `timeout_.count() == 0` 判断即时超时，负值会跳过即时超时与定时器导致永久挂起。 | `notify_waiter()` 改为调用 `notify()` 立刻取消 `timer_entry_` 并解绑 `waiter_`；`BodyReadAwaiter`/`HeaderReadAwaiter` 均改为 `timeout_.count() <= 0`（`Http2SendAwaiter` 已在 L-5 修复）；补充 `Http2ReceiveAwaiterTest` 用例。 |
+| **L-11** | ✅ 已修复 | `src/http/Http2ServerConnection.cpp:73-82` | `start()` 参数校验失败时连接保持 `Init`，`wait_closed()` 永久挂起，违背头文件“failed start 也安全”的契约。 | 仿照 `Http2ClientConnection::wait_closed()`，在 `conn_.state() == State::Init` 时直接返回 `IoErr::Invalid`；补充 `Http2ServerConnectionTest` 断言。 |
+| **L-12** | ✅ 已修复 | `src/http/detail/Http2BodyRecvState.cpp:215-218`<br>`src/http/ServerHttp2Request.cpp:310-315` | `read_body` 在 `input_closed_`（对端已 `END_STREAM`）或 `abort` 后仍调用 `maybe_replenish_recv_window`，不仅发送无用 `WINDOW_UPDATE`，在连接关闭期间出错时还会丢弃已从 `queue_` 取出的最后一块 `out`。 | `read_body` 增加 `if (!input_closed_ && abort_reason_ == IoErr::None)` 守卫，`Http2Stream::maybe_replenish_recv_window` 跳过已结束/重置流，服务端丢弃路径在 `end_stream` 时直接返回 `None`；补充 `Http2StreamTest` 与 `Http2ServerConnectionTest` 用例。 |
+| **L-13** | ✅ 已修复 | `src/http/Http2Connection.cpp:992-997, 2546` | `handle_data_payload` 在流接收窗口超限时已扣减 `conn_recv_window_remaining_`，但未调用 `maybe_replenish_connection_recv_window()` 且未置 `PayloadMode::Discard`；`maybe_enter_closing_from_draining()` 调用 `transition_state(Closing)` 后未像 `enter_closing()` 那样检查回调是否已同步转为 `Closed`。 | 补齐流窗口超限分支的 `PayloadMode::Discard` 设置、连接窗口回补与关闭态守卫；在 `maybe_enter_closing_from_draining()` 的 `transition_state(Closing)` 后检查 `state_ == State::Closed \|\| stop_sending_requested_`；补充 `Http2ConnectionTest` 用例。 |
+| **L-14** | ✅ 已修复 | `src/http/Http2ConnectionPoolCore.cpp:403-416, 483-490`<br>`src/http/LocalHttp2ConnectionPoolSet.cpp:92-96` | ① `finish_dial(true)` 未取消组内已武装的 `retry_timer_`，多并发拨号场景下会阻塞后续拨号；② `release_slot` 在存在等待者时先 `park_idle`，在 `max_idle_total == 0` 或空闲满额时会立即误驱逐健康连接；③ `clear_async()` 调 `core.join()`，持续流量下永不返回（活锁）。 | `finish_dial(true)` 取消 `retry_timer_`；有合格等待者时跳过 `park_idle` 并在等待者离开/容量归零时通过 `park_unclaimed_idle()` 兜底回收防孤立；`Http2ConnectionPoolCore` 引入 `clear_epoch_` 按 epoch 排空，使 `LocalHttp2ConnectionPoolSet::clear_async()` 在持续新流量下按 epoch 返回；补充 `Http2ConnectionPoolTest` 与 `LocalHttp2ConnectionPoolSetTest` 用例。 |
+| **L-15** | ✅ 已修复 | `src/http/Http2HpackEncoderIoBufWriter.cpp:71-76`<br>`src/http/Http2HpackEncoder.cpp:367-370`<br>`src/http/Http2PooledExchange.cpp:16-29` | ① `Http2HpackEncoderIoBufWriter::abort()` 未检查 `begun_`，可能误取消共享 `encoder_` 上另一个 writer 的块；② `append_bytes(nullptr, N)` 返回 `None` 会产出截断的 HPACK 块；③ `Http2PooledExchange::reset()` 在流 outbound 仍 `InFlight` 时立即归还 pool lease，造成短暂的并发流超额准入窗口。 | `Http2HpackEncoderIoBufWriter::abort()` 补 `if (!begun_) return;`；`Http2HpackEncoder::append_bytes` 对 `len != 0 && data == nullptr` 返回 `IoErr::Invalid`；在 `Http2PooledExchange.h/.cpp` 明确 `Http2LocalStreamGate` 并发准入兜底契约；补充 `Http2HpackEncoderTest` 用例。 |
 
-#### 可清理的死字段与冗余状态
-* `include/fiber/http/Http2Connection.h:86, 96, 491, 498, 500-501`：`Options::max_free_send_entries`、`Options::max_local_push_streams`（完全未用）；`peer_max_header_list_size_`、`peer_last_stream_id_`、`peer_goaway_error_code_`（只写不读）。
-* `src/http/ServerHttp2Request.h:165-173`：`response_connection_mode_`（未使用）、`handler_done_`（只写不读）、`handler_started_`（与 `request_head_received_` 同步且等价）。
-* `include/fiber/http/Http2HpackDecoder.h:112, 115`：`integer_prefix_max_`、`have_literal_name_`（无跨状态意义）。
-* `include/fiber/http/Http2HpackDecodeTable.h:40, 53, 61`：`kInvalidSlot`、`slot_to_dynamic_index()`、`bytes_cap_`（与 `storage_cap_bytes_` 恒等）。
-* `src/http/Http2HeadersFrameEncoder.h:30, 75, 79-80`：`current_frame_payload_limit_`（恒等于 `options_.max_frame_size`）、`begun_`/`finished_`（可用单字节枚举替代）、`options_.hpack` 与 `encoder_.options_` 重复存储。
-* `include/fiber/http/ClientHttp2Exchange.h:25-34`：继承 `common::NonMovable` 却同时显式声明并实现了移动构造与移动赋值。
-* `include/fiber/http/detail/Http2HeaderBlockQueue.h:18-24`：`HeaderNode` 通过 placement-new 分配在 `BufPool` 中且不调用析构函数，建议补充 `static_assert(std::is_trivially_destructible_v<HeaderNode>)`。
+#### 可清理的死字段与冗余状态（✅ 已全部清理）
+* ~~`include/fiber/http/Http2Connection.h:86, 96, 491, 498, 500-501`：`Options::max_free_send_entries`、`Options::max_local_push_streams`（完全未用）；`peer_max_header_list_size_`、`local_goaway_last_stream_id_`、`peer_last_stream_id_`、`peer_goaway_error_code_`（只写不读）。~~（✅ 已清理）
+* ~~`src/http/ServerHttp2Request.h:165-173`：`response_connection_mode_`（未使用）、`handler_done_`（只写不读）、`handler_started_`（与 `request_head_received_` 同步且等价）。~~（✅ 已清理）
+* ~~`include/fiber/http/Http2HpackDecoder.h:112, 115`：`integer_prefix_max_`、`have_literal_name_`（无跨状态意义）。~~（✅ 已清理）
+* ~~`include/fiber/http/Http2HpackDecodeTable.h:40, 53, 61`：`kInvalidSlot`、`slot_to_dynamic_index()`、`bytes_cap_`（与 `storage_cap_bytes_` 恒等）。~~（✅ 已清理）
+* ~~`src/http/Http2HeadersFrameEncoder.h:30, 75, 79-80`：`current_frame_payload_limit_`（恒等于 `options_.max_frame_size`）、`begun_`/`finished_`（改用单字节 `State` 枚举）、`options_.hpack` 与 `encoder_.options_` 重复存储（改存 `FrameOptions`）。~~（✅ 已清理）
+* ~~`include/fiber/http/ClientHttp2Exchange.h:25-34`：继承 `common::NonMovable` 却同时显式声明并实现了移动构造与移动赋值。~~（✅ 已在 L-2 清理）
+* ~~`include/fiber/http/detail/Http2HeaderBlockQueue.h:18-24`：`HeaderNode` 通过 placement-new 分配在 `BufPool` 中且不调用析构函数，补充 `static_assert(std::is_trivially_destructible_v<HeaderNode>)`。~~（✅ 已补充）
 
 ---
 
@@ -219,12 +219,12 @@
 
 ## 6. 建议落地路线图
 
-### Phase 0（P0 — 正确性与生命周期安全，优先合入）
+### Phase 0（P0 — 正确性与生命周期安全，优先合入，✅ 已全部完成）
 1. ~~`Http2Stream::on_headers_payload_recv` 改为 `(const uint8_t *, size_t)`（修复空/padding 帧 HPACK 污染 Bug + 消除 `retain_slice`）。~~（✅ 已完成）
 2. ~~`~ClientHttp2Exchange()` 及移动赋值自动取消未完结流防 `BufPool` UAF；移除 `ServerHttp2Request::conn_` / `ClientHttp2Request::conn_` 改用 `stream_.conn_`。~~（✅ 已完成）
-3. ~~修复 `Http2SendAwaiter::on_timeout` 多批次丢超时~~（✅ 已完成）、~~`Http2ClientConnection::connect_impl` 挂起竞态~~（✅ 已完成）、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
+3. ~~修复 `Http2SendAwaiter::on_timeout` 多批次丢超时~~（✅ 已完成）、~~`Http2ClientConnection::connect_impl` 挂起竞态~~（✅ 已完成）、~~`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`~~（✅ 已完成）。
 4. ~~修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。~~（✅ 已完成）
-5. ~~修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`~~（✅ 已完成），以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题。
+5. ~~修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`~~（✅ 已完成），~~以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题~~（✅ 已完成）。
 
 ### Phase 1（P1 — 核心内存与 CPU 性能红利）
 1. `Http2Connection` 与 `Http2ServerConnection` 定时器改懒更新，消除热路径二叉堆抖动。

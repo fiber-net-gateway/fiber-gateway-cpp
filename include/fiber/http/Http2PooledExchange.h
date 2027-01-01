@@ -7,6 +7,11 @@ namespace fiber::http {
 
 // Owns one exchange and its admission slot. Declare the lease first so the
 // exchange always releases its stream before the slot goes back to the pool.
+//
+// If reset() cancels a stream that still has an in-flight outbound batch, the
+// pool lease is returned immediately while the stream finishes draining on the
+// wire; Http2LocalStreamGate serializes any transient concurrency over-admission
+// until the draining stream detaches from the connection.
 class Http2PooledExchange : public common::NonCopyable {
 public:
     Http2PooledExchange() noexcept = default;

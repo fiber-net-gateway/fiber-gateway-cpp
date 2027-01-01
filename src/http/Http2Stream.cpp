@@ -153,7 +153,7 @@ void Http2Stream::consume_recv_window(std::uint32_t bytes) noexcept {
 }
 
 common::IoErr Http2Stream::maybe_replenish_recv_window(std::size_t buffered_bytes) noexcept {
-    if (!conn_) {
+    if (!conn_ || remote_end_stream_ || remote_rst_ || local_rst_) {
         return common::IoErr::None;
     }
 
@@ -341,6 +341,11 @@ void Http2Stream::on_outbound_hook_send_done(Http2OutboundHook &hook, common::Io
     FIBER_ASSERT(stream != nullptr);
     FIBER_ASSERT(&stream->outbound_hook_ == &hook);
     FIBER_ASSERT(hook.state_ == Http2OutboundHook::State::Idle);
+
+    // Keep the stream alive across notify_outbound_send_done(): the hook is
+    // already Idle, so a callback that closes the stream and drops external
+    // leases could otherwise destroy it before on_stream_outbound_idle().
+    Lease held(stream);
 
     const bool operation_final_batch = std::exchange(hook.operation_final_batch_, false);
     const bool end_stream = std::exchange(hook.end_stream_, false);

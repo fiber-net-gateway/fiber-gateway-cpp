@@ -247,4 +247,57 @@ TEST(LocalHttp2ConnectionPoolSetTest, CancelingLeaderShutdownAsyncDoesNotDeadloc
     group.join();
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
+
+TEST(LocalHttp2ConnectionPoolSetTest, ClearAsyncCompletesUnderContinuousNewTraffic) {
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) ASSERT guard is opaque to the checker
+    event::EventLoopGroup group(2);
+    http::LocalHttp2ConnectionPoolSet set(group);
+    ASSERT_TRUE(set.init());
+
+    std::atomic<unsigned> old_started{0}, old_canceled{0}, new_started{0}, new_canceled{0};
+    PendingConnector old_connector{.expected_loop = &group.at(1), .started = &old_started, .canceled = &old_canceled};
+    PendingConnector new_connector{.expected_loop = &group.at(1), .started = &new_started, .canceled = &new_canceled};
+    const auto key = *http::HttpConnectionGroupKey::make("127.0.0.1", 80, http::HttpConnectionGroupKey::Scheme::Http);
+    std::promise<void> clear_done;
+    std::promise<void> all_done;
+    auto clear_future = clear_done.get_future();
+    auto all_future = all_done.get_future();
+
+    group.start();
+    async::spawn(group.at(1), [&]() -> async::DetachedTask {
+        // Pre-clear acquire: gets canceled by clear_async(), then immediately
+        // starts a brand new long-lived acquire in the post-clear epoch.
+        auto first = co_await set.acquire(key, {.connect = &PendingConnector::connect, .ctx = &old_connector}, 5s);
+        EXPECT_FALSE(first);
+        EXPECT_EQ(first.error(), common::IoErr::Canceled);
+
+        auto second = co_await set.acquire(key, {.connect = &PendingConnector::connect, .ctx = &new_connector}, 5s);
+        EXPECT_FALSE(second);
+        EXPECT_EQ(second.error(), common::IoErr::Canceled);
+    });
+
+    async::spawn(group.at(0), [&]() -> async::DetachedTask {
+        while (old_started.load(std::memory_order_acquire) != 1) {
+            co_await async::sleep(1ms);
+        }
+        // Must complete once the pre-clear epoch drains even though the second
+        // acquire keeps shard 1 busy in the new epoch.
+        co_await set.clear_async();
+        clear_done.set_value();
+
+        while (new_started.load(std::memory_order_acquire) != 1) {
+            co_await async::sleep(1ms);
+        }
+        co_await set.shutdown_async();
+        all_done.set_value();
+    });
+
+    ASSERT_EQ(clear_future.wait_for(2s), std::future_status::ready);
+    ASSERT_EQ(all_future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(old_canceled.load(std::memory_order_acquire), 1U);
+    EXPECT_EQ(new_canceled.load(std::memory_order_acquire), 1U);
+    group.stop();
+    group.join();
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
 } // namespace

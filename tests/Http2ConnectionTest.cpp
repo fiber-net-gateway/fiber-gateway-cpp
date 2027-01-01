@@ -6820,7 +6820,9 @@ TEST(Http2ConnectionTest, ServerReadBodyReplenishesStreamWindowAfterCrossingLowW
                                                      {":authority", "example.com"},
                                              },
                                              false);
-        request += make_frame(static_cast<std::uint32_t>(body.size()), 0x0, 0x1, 1, body);
+        // Keep the stream open (flags=0x0) so reading 34 bytes crosses the low
+        // watermark while the peer can still send more DATA.
+        request += make_frame(static_cast<std::uint32_t>(body.size()), 0x0, 0x0, 1, body);
 
         auto read_result = std::make_shared<fiber::common::IoResult<void>>();
         auto header_result = std::make_shared<fiber::common::IoResult<void>>();
@@ -9969,5 +9971,141 @@ TEST(Http2ConnectionTest, FinalBatchInFlightTimeoutStillCompletesSuccessAfterDra
                         }
                     }
                 });
+    });
+}
+
+TEST(Http2ConnectionTest, DataExceedingStreamRecvWindowReplenishesConnWindowAndDiscardsChunks) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        fiber::http::Http2Connection::Options options;
+        options.role = fiber::http::Http2Connection::ConnectionRole::Server;
+        options.initial_connection_recv_window = 65535;
+        options.connection_recv_window_low_watermark = 65500;
+        options.initial_stream_recv_window = 50;
+        options.stream_recv_window_low_watermark = 16;
+
+        // Open stream 1 with HEADERS (:method POST, :scheme http, :path /, :authority x),
+        // then send a 100-byte DATA frame split across two TCP reads (exceeds stream
+        // recv window of 50 and drops connection recv window from 65535 to 65435 <= 65500),
+        // followed by a PING to prove the connection stays healthy.
+        const std::string headers_payload("\x83\x86\x84\x01\x01x", 6);
+        const std::string data_frame = make_frame(100, 0x0, 0x1, 1, std::string(100, 'd'));
+        const std::string ping_frame = make_frame(8, 0x6, 0x0, 0, std::string("12345678", 8));
+
+        std::string chunk1 = std::string(kClientConnectionPreface) +
+                             make_frame(headers_payload.size(), 0x1, 0x4, 1, headers_payload) +
+                             data_frame.substr(0, 9 + 40);
+        std::string chunk2 = data_frame.substr(9 + 40) + ping_frame;
+
+        fiber::event::EventLoopGroup group(1);
+        std::promise<std::pair<fiber::common::IoResult<void>, std::string>> done;
+        auto future = done.get_future();
+
+        group.start();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            auto transport = std::make_unique<FakeHttpTransport>(std::vector<std::string>{chunk1, chunk2});
+            auto *raw_transport = transport.get();
+            SendingHttp2Connection connection(std::move(transport), raw_transport, options);
+            auto res = co_await connection.close_gate().join();
+            done.set_value({res, raw_transport->written()});
+            fiber::event::EventLoop::current().stop();
+        });
+
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        auto [run_res, written] = future.get();
+        group.join();
+        ASSERT_TRUE(run_res.has_value());
+
+        constexpr std::uint8_t kPingType = 0x6;
+        constexpr std::uint8_t kWindowUpdateType = 0x8;
+        const auto frames = parse_frames(written);
+        bool saw_rst_flow_control = false;
+        bool saw_conn_window_update = false;
+        bool saw_ping_ack = false;
+        for (const auto &frame: frames) {
+            if (frame.type == kRstStreamFrameType && frame.stream_id == 1 && frame.payload.size() == 4) {
+                const std::uint32_t code = (static_cast<std::uint32_t>(frame.payload[0]) << 24U) |
+                                           (static_cast<std::uint32_t>(frame.payload[1]) << 16U) |
+                                           (static_cast<std::uint32_t>(frame.payload[2]) << 8U) |
+                                           static_cast<std::uint32_t>(frame.payload[3]);
+                if (code == static_cast<std::uint32_t>(fiber::http::Http2ErrorCode::FlowControlError)) {
+                    saw_rst_flow_control = true;
+                }
+            }
+            if (frame.type == kWindowUpdateType && frame.stream_id == 0 && frame.payload.size() == 4) {
+                const std::uint32_t inc = (static_cast<std::uint32_t>(frame.payload[0] & 0x7fU) << 24U) |
+                                          (static_cast<std::uint32_t>(frame.payload[1]) << 16U) |
+                                          (static_cast<std::uint32_t>(frame.payload[2]) << 8U) |
+                                          static_cast<std::uint32_t>(frame.payload[3]);
+                if (inc == 100U) {
+                    saw_conn_window_update = true;
+                }
+            }
+            if (frame.type == kPingType && (frame.flags & 0x1U) != 0 && frame.payload.size() == 8 &&
+                std::memcmp(frame.payload.data(), "12345678", 8) == 0) {
+                saw_ping_ack = true;
+            }
+        }
+        EXPECT_TRUE(saw_rst_flow_control) << describe_frames(frames);
+        EXPECT_TRUE(saw_conn_window_update) << describe_frames(frames);
+        EXPECT_TRUE(saw_ping_ack) << describe_frames(frames);
+    });
+}
+
+TEST(Http2ConnectionTest, DrainingToClosingCallbackSynchronousShutdownIsSafe) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        struct CallbackState {
+            fiber::http::Http2Connection *conn = nullptr;
+            fiber::http::Http2CloseGate *close_gate = nullptr;
+            bool saw_closing = false;
+            bool saw_closed = false;
+        };
+
+        CallbackState cb_state;
+        const fiber::http::Http2Connection::Ops ops{
+                .create_peer_stream = nullptr,
+                .on_state_change =
+                        [](void *ctx, fiber::http::Http2Connection &connection) noexcept {
+                            auto *state = static_cast<CallbackState *>(ctx);
+                            if (connection.state() == fiber::http::Http2Connection::State::Closing) {
+                                state->saw_closing = true;
+                                connection.shutdown(fiber::common::IoErr::Canceled);
+                            } else if (connection.state() == fiber::http::Http2Connection::State::Closed) {
+                                state->saw_closed = true;
+                                state->close_gate->on_connection_closed();
+                            }
+                        },
+                .on_capacity_change = nullptr,
+        };
+
+        fiber::event::EventLoopGroup group(1);
+        std::promise<fiber::http::Http2Connection::CloseResult> done;
+        auto future = done.get_future();
+
+        group.start();
+        fiber::async::spawn(group.at(0), [&]() -> fiber::async::DetachedTask {
+            fiber::http::Http2Connection::Options options;
+            options.role = fiber::http::Http2Connection::ConnectionRole::Client;
+            fiber::http::Http2Connection connection(options, &cb_state, ops);
+            fiber::http::Http2CloseGate close_gate(fiber::event::EventLoop::current(), connection);
+            cb_state.conn = &connection;
+            cb_state.close_gate = &close_gate;
+
+            auto transport =
+                    std::make_unique<FakeHttpTransport>(std::vector<std::string>{}, std::vector<size_t>{}, false, true);
+            EXPECT_EQ(connection.start(std::move(transport)), fiber::common::IoErr::None);
+            connection.state_ = fiber::http::Http2Connection::State::Running;
+            connection.graceful_shutdown();
+
+            auto result = co_await close_gate.join();
+            done.set_value(result);
+            fiber::event::EventLoop::current().stop();
+        });
+
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        auto result = future.get();
+        group.join();
+        EXPECT_TRUE(cb_state.saw_closing);
+        EXPECT_TRUE(cb_state.saw_closed);
+        EXPECT_TRUE(result.has_value());
     });
 }

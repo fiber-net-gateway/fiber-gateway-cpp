@@ -365,8 +365,11 @@ common::IoErr Http2HpackEncoder::append_integer(std::uint8_t first_byte_mask, st
 }
 
 common::IoErr Http2HpackEncoder::append_bytes(const std::uint8_t *data, std::size_t len) noexcept {
-    if (len == 0 || data == nullptr) {
+    if (len == 0) {
         return common::IoErr::None;
+    }
+    if (data == nullptr) {
+        return common::IoErr::Invalid;
     }
     std::size_t offset = 0;
     while (offset < len) {

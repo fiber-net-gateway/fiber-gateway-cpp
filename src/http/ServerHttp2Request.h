@@ -162,14 +162,11 @@ private:
     bool reading_trailers_ = false;
     bool saw_regular_header_in_block_ = false;
     bool request_head_received_ = false;
-    bool handler_started_ = false;
-    bool handler_done_ = false;
     bool discard_request_body_ = false;
     bool response_channel_closed_ = false;
     std::uint8_t pseudo_seen_ = 0;
     bool path_is_asterisk_ = false;
     bool response_raw_ = false;
-    ResponseConnectionMode response_connection_mode_ = ResponseConnectionMode::Auto;
     std::string_view authority_;
     std::string_view pending_name_;
     std::uint64_t pending_name_hash_ = 0;

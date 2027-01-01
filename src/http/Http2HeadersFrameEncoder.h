@@ -48,6 +48,24 @@ public:
     void abort() noexcept;
 
 private:
+    enum class State : std::uint8_t {
+        Idle,
+        Active,
+        Finished,
+    };
+
+    struct FrameOptions {
+        std::uint32_t stream_id = 0;
+        std::uint32_t max_frame_size = 16384;
+        std::uint32_t stream_dependency = 0;
+        std::uint16_t first_frame_payload_cap = 1024;
+        std::uint8_t pad_length = 0;
+        std::uint8_t weight = 16;
+        bool end_stream = false;
+        bool has_priority = false;
+        bool exclusive = false;
+    };
+
     static const Http2HpackEncoder::OutputOps kOutputOps;
 
     [[nodiscard]] common::IoErr open_frame(bool first_frame) noexcept;
@@ -65,18 +83,16 @@ private:
     static void commit_output(void *ctx, std::size_t written) noexcept;
 
     Http2HpackEncoder encoder_;
-    Options options_{};
+    FrameOptions options_{};
 
     Http2OutboundEncodeTarget *target_ = nullptr;
     // Reserved in the target by open_frame() and written by
     // seal_current_frame() once the payload length is known.
     std::uint8_t *current_frame_header_ = nullptr;
-    std::uint32_t current_frame_payload_limit_ = 0;
     std::uint32_t current_payload_written_ = 0;
     std::uint32_t current_suffix_len_ = 0;
     bool current_first_frame_ = false;
-    bool begun_ = false;
-    bool finished_ = false;
+    State state_ = State::Idle;
 };
 
 } // namespace fiber::http

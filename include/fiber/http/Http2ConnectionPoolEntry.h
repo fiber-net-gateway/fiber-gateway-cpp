@@ -38,6 +38,7 @@ public:
     std::size_t active_leases_ = 0;
     std::size_t capacity_cache_ = 0;
     std::uint64_t served_streams_ = 0;
+    std::uint64_t epoch_ = 0;
     std::chrono::steady_clock::time_point idle_since_{};
     State state_ = State::Free;
     bool dialing_ = false;

@@ -56,12 +56,14 @@ struct LocalHttp2ConnectionPoolSet::ClearState : public common::NonCopyable, pub
         FIBER_ASSERT(op.owner != nullptr);
         FIBER_ASSERT(op.core != nullptr);
         op.core->clear();
-        if (op.core->is_drained()) {
+        const std::uint64_t target_epoch = op.core->clear_epoch();
+        if (op.core->is_drained_before(target_epoch)) {
             static_cast<ClearState *>(op.owner)->on_shard_done();
             return;
         }
         op.drain_waiter.cb_ = &ClearState::on_shard_drained;
         op.drain_waiter.ctx_ = op.owner;
+        op.drain_waiter.target_epoch_ = target_epoch;
         op.core->add_drain_waiter(op.drain_waiter);
     }
 
@@ -331,6 +333,7 @@ void LocalHttp2ConnectionPoolSet::run_shutdown_shard(ShardOp &op) noexcept {
     }
     op.drain_waiter.cb_ = &LocalHttp2ConnectionPoolSet::on_shutdown_shard_drained;
     op.drain_waiter.ctx_ = op.owner;
+    op.drain_waiter.target_epoch_ = 0;
     op.core->add_drain_waiter(op.drain_waiter);
 }
 

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "../../async/Task.h"
 #include "../../common/IoError.h"
@@ -22,6 +23,7 @@ public:
         Http2ResponseHead head;
         HeaderNode *next = nullptr;
     };
+    static_assert(std::is_trivially_destructible_v<HeaderNode>);
 
     Http2HeaderBlockQueue(mem::BufPool &pool) noexcept;
     ~Http2HeaderBlockQueue() = default;

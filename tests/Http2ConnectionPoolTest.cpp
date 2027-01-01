@@ -1178,3 +1178,119 @@ TEST(Http2ConnectionPoolTest, NewZeroCapacityDialTakenByOtherReadyConnectionStil
             },
             options);
 }
+
+TEST(Http2ConnectionPoolTest, SuccessfulConcurrentDialCancelsArmedRetryTimer) {
+    auto options = single_connection(1);
+    options.max_connections_per_group = 3;
+    options.max_connections_total = 3;
+    options.max_idle_total = 3;
+    options.max_concurrent_dials_per_group = 2;
+    options.dial_retry_backoff = 5s;
+    options.max_dial_retry_backoff = 5s;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                struct ConcurrentDialCtx {
+                    PoolHarness *h;
+                    std::size_t attempts = 0;
+                    bool first_failed = false;
+                } ctx{.h = &h};
+
+                Http2ConnectionPoolCore::Connector custom{
+                        .connect = [](void *raw, http::Http2ClientConnection &conn,
+                                      const HttpConnectionGroupKey &) noexcept -> Task<common::IoResult<void>> {
+                            auto &c = *static_cast<ConcurrentDialCtx *>(raw);
+                            const std::size_t attempt = ++c.attempts;
+                            ++c.h->dials;
+                            if (attempt == 1) {
+                                co_await async::sleep(5ms);
+                                c.first_failed = true;
+                                co_return std::unexpected(IoErr::ConnRefused);
+                            }
+                            if (attempt == 2) {
+                                // Succeed after attempt 1 fails and arms the 5s retry_timer_.
+                                while (!c.first_failed)
+                                    co_await async::sleep(1ms);
+                                co_await async::sleep(5ms);
+                            }
+                            co_return co_await conn.connect(
+                                    net::SocketAddress(net::IpAddress::loopback_v4(), c.h->port), 1s);
+                        },
+                        .ctx = &ctx};
+
+                Lease lease1;
+                Lease lease2;
+                bool done1 = false;
+                bool done2 = false;
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto res = co_await h.pool.acquire(h.key(), custom, 500ms);
+                    if (res)
+                        lease1 = std::move(*res);
+                    done1 = true;
+                });
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto res = co_await h.pool.acquire(h.key(), custom, 500ms);
+                    if (res)
+                        lease2 = std::move(*res);
+                    done2 = true;
+                });
+                while (!done1 || !done2)
+                    co_await async::sleep(1ms);
+                // Attempt 2 succeeded and must have cancelled the 5s retry_timer_,
+                // allowing attempt 3 to dial immediately for the remaining waiter.
+                EXPECT_TRUE(lease1.valid());
+                EXPECT_TRUE(lease2.valid());
+                EXPECT_EQ(h.dials, 3U);
+            },
+            options);
+}
+
+TEST(Http2ConnectionPoolTest, ReleaseSlotWithWaiterAndZeroMaxIdleHandsOffWithoutEvicting) {
+    auto options = single_connection(1);
+    options.max_idle_total = 0;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto first = co_await h.acquire();
+                EXPECT_TRUE(first);
+                if (!first)
+                    co_return;
+                co_await h.settled(*first);
+                auto *first_conn = &first->connection();
+
+                Lease second_lease;
+                bool second_done = false;
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto res = co_await h.acquire();
+                    EXPECT_TRUE(res);
+                    if (res)
+                        second_lease = std::move(*res);
+                    second_done = true;
+                });
+                co_await async::sleep(5ms);
+                EXPECT_FALSE(second_done);
+
+                // Releasing while a waiter is queued must hand off without evicting
+                // the connection despite max_idle_total == 0.
+                first->reset();
+                while (!second_done)
+                    co_await async::sleep(1ms);
+                EXPECT_TRUE(second_lease.valid());
+                EXPECT_EQ(&second_lease.connection(), first_conn);
+                EXPECT_EQ(h.dials, 1U);
+
+                // If a queued waiter is cancelled after handoff skips park_idle,
+                // destroying the waiter must still park/retire the unclaimed connection.
+                {
+                    auto canceled_acquire = h.pool.acquire(h.key(), h.connector(), 1s);
+                    auto handle = std::move(canceled_acquire).operator co_await().handle;
+                    handle.promise().set_continuation(std::noop_coroutine());
+                    handle.resume();
+                    second_lease.reset();
+                    // Destroy canceled_acquire before its resumed defer runs.
+                }
+                for (int i = 0; i < 200 && h.pool.connection_total() != 0U; ++i)
+                    co_await async::sleep(1ms);
+                EXPECT_EQ(h.pool.connection_total(), 0U);
+                EXPECT_EQ(h.pool.idle_total(), 0U);
+            },
+            options);
+}

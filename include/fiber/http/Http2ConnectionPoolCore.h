@@ -121,6 +121,7 @@ private:
         DrainWaiter *next_ = nullptr;
         Callback cb_ = nullptr;
         void *ctx_ = nullptr;
+        std::uint64_t target_epoch_ = 0;
         event::EventLoop::DeferEntry notify_{};
         bool linked_ = false;
         bool posted_ = false;
@@ -131,6 +132,9 @@ private:
         }
     };
     [[nodiscard]] bool is_drained() const noexcept { return conn_total_ == 0 && acquire_count_ == 0; }
+    [[nodiscard]] std::uint64_t clear_epoch() const noexcept { return clear_epoch_; }
+    [[nodiscard]] std::uint64_t min_active_epoch() const noexcept;
+    [[nodiscard]] bool is_drained_before(std::uint64_t target_epoch) const noexcept;
     void add_drain_waiter(DrainWaiter &waiter) noexcept;
     void remove_drain_waiter(DrainWaiter &waiter) noexcept;
     static Options normalize_options(Options options) noexcept;
@@ -152,6 +156,7 @@ private:
     std::chrono::milliseconds note_dial_failure(Http2ConnectionPoolGroupBucket &bucket, common::IoErr error) noexcept;
     void remove_idle(Http2ConnectionPoolEntry &entry) noexcept;
     void park_idle(Http2ConnectionPoolEntry &entry) noexcept;
+    void park_unclaimed_idle(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void retire(Http2ConnectionPoolEntry &entry) noexcept;
     void schedule_maintenance(Http2ConnectionPoolEntry &entry) noexcept;
     static void maintain_entry(Http2ConnectionPoolEntry *entry) noexcept;
@@ -178,6 +183,7 @@ private:
     std::size_t acquire_count_ = 0;
     std::size_t global_evicting_count_ = 0;
     std::size_t global_waiter_count_ = 0;
+    std::uint64_t clear_epoch_ = 0;
     DrainWaiter *join_head_ = nullptr;
     const std::atomic<bool> *external_shutdown_flag_ = nullptr;
     ConnCountChangedCallback count_cb_ = nullptr;

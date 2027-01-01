@@ -17,6 +17,9 @@ Http2PooledExchange::~Http2PooledExchange() { reset(); }
 void Http2PooledExchange::reset() noexcept {
     // Abort explicitly before releasing the exchange so a failed RST_STREAM
     // can shut down the connection before returning capacity to the pool.
+    // A stream whose outbound batch is still in flight stays attached until
+    // that batch drains; Http2LocalStreamGate enforces the wire concurrency
+    // limit if a newly acquired lease races to attach before detach completes.
     if (auto *stream = ex_.stream();
         stream && stream->attached_to_connection() && !(stream->local_end_stream() && stream->remote_end_stream())) {
         auto aborted = ex_.abort();

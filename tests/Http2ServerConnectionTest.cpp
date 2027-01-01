@@ -530,8 +530,34 @@ TEST(Http2ServerConnectionTest, UnstartedAndFailedStartHaveNoIdleTimer) {
         EXPECT_EQ(connection.start(nullptr), IoErr::Invalid);
         EXPECT_EQ(connection.http2().state(), State::Init);
         EXPECT_FALSE(connection.idle_timer_entry_.is_in_heap());
+        auto before_shutdown = co_await connection.wait_closed();
+        EXPECT_FALSE(before_shutdown.has_value());
+        if (!before_shutdown) {
+            EXPECT_EQ(before_shutdown.error(), IoErr::Invalid);
+        }
         connection.request_shutdown();
         connection.request_shutdown();
         EXPECT_TRUE((co_await connection.wait_closed()).has_value());
+    });
+}
+
+TEST(Http2ServerConnectionTest, DiscardRequestBodyEndStreamDoesNotSendWindowUpdate) {
+    run([]() -> async::Task<void> {
+        http::Http2Connection::Options opts = io_options();
+        opts.initial_stream_recv_window = 64;
+        opts.stream_recv_window_low_watermark = 32;
+        Session s(kIdle, opts, respond);
+        s.preface();
+        s.wire->feed(request(1, false));
+        // Wait for the handler to respond (local_end_stream) and enter discard_request_body_.
+        EXPECT_TRUE(
+                co_await until([&] { return s.wire->written.size() >= 9 && s.wire->frame_count(Type::Headers) >= 1; }));
+        const std::size_t window_updates_before = s.wire->frame_count(Type::WindowUpdate);
+        // Send final DATA frame with END_STREAM that drops recv window below low watermark.
+        s.wire->feed(frame(Type::Data, 0x1, 1, std::string(48, 'z')));
+        EXPECT_TRUE(co_await until([&] { return !s.connection.http2().has_active_streams(); }));
+        co_await async::sleep(5ms);
+        EXPECT_EQ(s.wire->frame_count(Type::WindowUpdate), window_updates_before);
+        co_await s.finish(1);
     });
 }

@@ -318,3 +318,35 @@ TEST(Http2HpackDecoderTest, AcceptsIntegerTerminatedInFourthContinuationByte) {
     const std::uint8_t block[] = {0x3f, 0x80, 0x80, 0x80, 0x00};
     EXPECT_EQ(decoder.decode(block, sizeof(block), true), DecodeStatus::Ok);
 }
+
+TEST(Http2HpackDecoderTest, ClearsSinkAfterEndBlockAndFatalError) {
+    fiber::http::Http2HpackDecoder decoder;
+    ASSERT_TRUE(decoder.init());
+
+    DecoderRecorder recorder;
+    decoder.begin_block(&recorder, &DecoderRecorder::ops());
+    const std::uint8_t valid_block[] = {0x82};
+    ASSERT_EQ(decoder.decode(valid_block, sizeof(valid_block), true), DecodeStatus::Ok);
+    EXPECT_TRUE(decoder.block_complete());
+    ASSERT_EQ(recorder.events.size(), 1U);
+
+    // Subsequent decode without begin_block must fail without touching the old sink.
+    EXPECT_EQ(decoder.decode(valid_block, sizeof(valid_block), true), DecodeStatus::CompressionError);
+    EXPECT_EQ(recorder.events.size(), 1U);
+
+    // Fatal error also clears the sink.
+    decoder.begin_block(&recorder, &DecoderRecorder::ops());
+    const std::uint8_t invalid_index[] = {0x80};
+    EXPECT_EQ(decoder.decode(invalid_index, sizeof(invalid_index), false), DecodeStatus::CompressionError);
+    EXPECT_EQ(decoder.decode(valid_block, sizeof(valid_block), true), DecodeStatus::CompressionError);
+    EXPECT_EQ(recorder.events.size(), 1U);
+}
+
+TEST(Http2HpackDecoderTest, ReleaseResetsMaxDynamicTableSize) {
+    fiber::http::Http2HpackDecoder decoder;
+    ASSERT_TRUE(decoder.init(2048U));
+    EXPECT_EQ(decoder.max_dynamic_table_size(), 2048U);
+
+    decoder.release();
+    EXPECT_EQ(decoder.max_dynamic_table_size(), 0U);
+}

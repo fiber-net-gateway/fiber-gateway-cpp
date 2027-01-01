@@ -37,7 +37,8 @@ namespace {
 class Http2PoolAcquireWaiter {
 public:
     Http2PoolAcquireWaiter(Http2ConnectionPoolCore &pool, Http2ConnectionPoolGroupBucket &bucket,
-                           Clock::time_point deadline) noexcept : pool_(pool), bucket_(bucket) {
+                           Clock::time_point deadline) noexcept :
+        pool_(pool), bucket_(bucket), epoch_(pool.clear_epoch_) {
         prev_ = bucket.wait_tail_;
         if (prev_)
             prev_->next_ = this;
@@ -66,8 +67,10 @@ public:
             bucket_.wait_tail_ = prev_;
         --pool_.acquire_count_;
         pool_.wake_waiters(bucket_);
-        if (!pool_.has_eligible_waiter(bucket_))
+        if (!pool_.has_eligible_waiter(bucket_)) {
+            pool_.park_unclaimed_idle(bucket_);
             pool_.maybe_evict_idle_for_global();
+        }
         pool_.maybe_recycle_bucket(bucket_);
         pool_.notify_drained();
     }
@@ -134,6 +137,7 @@ public:
 
     Http2ConnectionPoolCore &pool_;
     Http2ConnectionPoolGroupBucket &bucket_;
+    std::uint64_t epoch_ = 0;
     Http2PoolAcquireWaiter *prev_ = nullptr;
     Http2PoolAcquireWaiter *next_ = nullptr;
     std::coroutine_handle<> handle_{};
@@ -318,6 +322,7 @@ PoolEntry *Http2ConnectionPoolCore::allocate_entry(Http2ConnectionPoolGroupBucke
     entry->abort_connection_ = false;
     entry->global_eviction_ = false;
     entry->served_streams_ = 0;
+    entry->epoch_ = clear_epoch_;
     entry->capacity_cache_ = 0;
     Http2Connection::Options h2 = options_.h2;
     // The pool's per-connection stream budget overrides whatever the caller
@@ -452,7 +457,8 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
                     if (success) {
                         // The dial owner gets first use; queued callers share the remainder.
                         auto *taken = take_slot(*bucket);
-                        if (taken != entry && entry->state_ == EntryState::Ready && entry->active_leases_ == 0) {
+                        if (taken != entry && entry->state_ == EntryState::Ready && entry->active_leases_ == 0 &&
+                            (shutdown_requested() || !entry->ready_hook_.linked() || !has_eligible_waiter(*bucket))) {
                             park_idle(*entry);
                             if (entry->idle_hook_.linked() &&
                                 (!entry->ready_hook_.linked() || !has_eligible_waiter(*bucket))) {
@@ -494,6 +500,10 @@ void Http2ConnectionPoolCore::finish_dial(PoolEntry &entry, bool success) noexce
     --entry.bucket_->connecting_count_;
     if (success) {
         entry.bucket_->dial_failures_ = 0;
+        if (entry.bucket_->retry_timer_.is_in_heap()) {
+            loop_->cancel<Http2ConnectionPoolGroupBucket, &Http2ConnectionPoolGroupBucket::retry_timer_>(
+                    *entry.bucket_);
+        }
         entry.state_ = EntryState::Ready;
         refresh_capacity(entry);
     } else {
@@ -549,7 +559,13 @@ void Http2ConnectionPoolCore::refresh_capacity(PoolEntry &entry) noexcept {
     // The connection budget already carries the pool's per-connection limit:
     // it was forwarded into the h2 options at construction.
     entry.capacity_cache_ = static_cast<std::size_t>(conn.peer_max_concurrent_streams());
-    set_ready(entry, entry.active_leases_ < entry.capacity_cache_ && conn.accepts_new_local_stream());
+    set_ready(entry, entry.active_leases_ < entry.capacity_cache_ && status == IoErr::None);
+    if (entry.state_ == EntryState::Ready && entry.active_leases_ == 0 && !entry.ready_hook_.linked() &&
+        !entry.idle_hook_.linked() && !shutdown_requested()) {
+        park_idle(entry);
+        if (entry.idle_hook_.linked())
+            maybe_evict_idle_for_global();
+    }
 }
 PoolEntry *Http2ConnectionPoolCore::take_slot(Http2ConnectionPoolGroupBucket &bucket) noexcept {
     while (auto *entry = bucket.ready_.front()) {
@@ -579,10 +595,12 @@ void Http2ConnectionPoolCore::release_slot(PoolEntry &entry) noexcept {
         refresh_capacity(entry);
     }
     if (entry.active_leases_ == 0) {
-        if (entry.state_ == EntryState::Ready)
-            park_idle(entry);
-        else
+        if (entry.state_ == EntryState::Ready) {
+            if (shutdown_requested() || !entry.ready_hook_.linked() || !has_eligible_waiter(*entry.bucket_))
+                park_idle(entry);
+        } else {
             schedule_maintenance(entry);
+        }
     }
     wake_waiters(*entry.bucket_);
     if (entry.idle_hook_.linked() && (!entry.ready_hook_.linked() || !has_eligible_waiter(*entry.bucket_)))
@@ -606,6 +624,17 @@ void Http2ConnectionPoolCore::park_idle(PoolEntry &entry) noexcept {
     while (idle_total_ > options_.max_idle_total)
         retire(*global_idle_.front());
     arm_expiry();
+}
+void Http2ConnectionPoolCore::park_unclaimed_idle(Http2ConnectionPoolGroupBucket &bucket) noexcept {
+    if (shutdown_requested())
+        return;
+    const bool has_waiter = has_eligible_waiter(bucket);
+    for (auto *entry = bucket.all_.front(); entry; entry = bucket.all_.next_of(*entry)) {
+        if (entry->state_ == EntryState::Ready && entry->active_leases_ == 0 && !entry->idle_hook_.linked()) {
+            if (!has_waiter || !entry->ready_hook_.linked())
+                park_idle(*entry);
+        }
+    }
 }
 void Http2ConnectionPoolCore::retire(PoolEntry &entry) noexcept {
     set_ready(entry, false);
@@ -707,12 +736,45 @@ void Http2ConnectionPoolCore::notify_count(Http2ConnectionPoolGroupBucket &bucke
     if (count_cb_)
         count_cb_(count_ctx_, *bucket_index_.key_at(bucket.slot_index()), bucket.total_count_, bucket.ready_count_);
 }
+std::uint64_t Http2ConnectionPoolCore::min_active_epoch() const noexcept {
+    std::uint64_t min_epoch = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t i = 0; i < bucket_index_.slot_capacity(); ++i) {
+        const auto *bucket = static_cast<const Http2ConnectionPoolGroupBucket *>(
+                bucket_index_.bucket_at(static_cast<std::uint32_t>(i)));
+        if (!bucket)
+            continue;
+        for (const auto *entry = bucket->all_.front(); entry; entry = bucket->all_.next_of(*entry))
+            min_epoch = std::min(min_epoch, entry->epoch_);
+        for (const auto *waiter = bucket->wait_head_; waiter; waiter = waiter->next_)
+            min_epoch = std::min(min_epoch, waiter->epoch_);
+    }
+    return min_epoch;
+}
+bool Http2ConnectionPoolCore::is_drained_before(std::uint64_t target_epoch) const noexcept {
+    return is_drained() || min_active_epoch() >= target_epoch;
+}
 void Http2ConnectionPoolCore::notify_drained() noexcept {
-    if (conn_total_ || acquire_count_)
+    if (!join_head_)
         return;
-    while (join_head_) {
-        auto *waiter = join_head_;
-        join_head_ = waiter->next_;
+    const bool full_drained = is_drained();
+    std::uint64_t min_live_epoch = 0;
+    bool min_epoch_computed = false;
+    auto **pos = &join_head_;
+    while (*pos) {
+        auto *waiter = *pos;
+        bool ready = full_drained;
+        if (!ready && waiter->target_epoch_ != 0) {
+            if (!min_epoch_computed) {
+                min_live_epoch = min_active_epoch();
+                min_epoch_computed = true;
+            }
+            ready = min_live_epoch >= waiter->target_epoch_;
+        }
+        if (!ready) {
+            pos = &waiter->next_;
+            continue;
+        }
+        *pos = waiter->next_;
         waiter->next_ = nullptr;
         waiter->linked_ = false;
         waiter->posted_ = true;
@@ -748,6 +810,7 @@ void Http2ConnectionPoolCore::on_expiry(Http2ConnectionPoolCore *pool) noexcept 
     pool->arm_expiry();
 }
 void Http2ConnectionPoolCore::clear() noexcept {
+    ++clear_epoch_;
     if (!conn_total_ && !acquire_count_)
         return;
     FIBER_ASSERT(loop_->in_loop());

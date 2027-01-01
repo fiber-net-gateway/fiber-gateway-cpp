@@ -13,12 +13,11 @@ bool Http2HpackDecodeTable::init(std::uint32_t storage_cap_bytes) noexcept {
     release();
 
     storage_cap_bytes_ = storage_cap_bytes;
-    bytes_cap_ = storage_cap_bytes;
     max_size_ = storage_cap_bytes;
     entry_cap_ = storage_cap_bytes / kEntryOverhead;
 
-    if (bytes_cap_ != 0) {
-        bytes_.reset(new (std::nothrow) char[bytes_cap_]);
+    if (storage_cap_bytes_ != 0) {
+        bytes_.reset(new (std::nothrow) char[storage_cap_bytes_]);
         if (!bytes_) {
             release();
             return false;
@@ -42,7 +41,6 @@ void Http2HpackDecodeTable::release() noexcept {
     entries_.reset();
     bytes_.reset();
     entry_cap_ = 0;
-    bytes_cap_ = 0;
     storage_cap_bytes_ = 0;
     max_size_ = 0;
     current_size_ = 0;
@@ -102,10 +100,10 @@ bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value
         evict_oldest();
     }
 
-    if (bytes_cap_ - bytes_end_ < value_bytes) {
+    if (storage_cap_bytes_ - bytes_end_ < value_bytes) {
         compact_bytes();
     }
-    if (bytes_cap_ - bytes_end_ < value_bytes || entry_cap_ == 0 || !entries_ || !bytes_) {
+    if (storage_cap_bytes_ - bytes_end_ < value_bytes || entry_cap_ == 0 || !entries_ || !bytes_) {
         return false;
     }
 
@@ -155,10 +153,6 @@ bool Http2HpackDecodeTable::get_by_index(std::uint32_t dynamic_index, TableEntry
 
 std::uint32_t Http2HpackDecodeTable::dynamic_index_to_slot(std::uint32_t dynamic_index) const noexcept {
     return (head_ + dynamic_index - 1U) % entry_cap_;
-}
-
-std::uint32_t Http2HpackDecodeTable::slot_to_dynamic_index(std::uint32_t slot) const noexcept {
-    return ((slot + entry_cap_ - head_) % entry_cap_) + 1U;
 }
 
 std::uint32_t Http2HpackDecodeTable::oldest_slot() const noexcept { return dynamic_index_to_slot(count_); }

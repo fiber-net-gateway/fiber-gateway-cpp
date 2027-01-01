@@ -92,7 +92,15 @@ const HttpConnectionGroupKey *HttpConnectionBucketIndex::key_at(std::uint32_t sl
     return slots_[slot_index].key();
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const) non-const twin returns a mutable pointer
 HttpConnectionPoolBucketBase *HttpConnectionBucketIndex::bucket_at(std::uint32_t slot_index) noexcept {
+    if (!slots_ || slot_index >= slot_capacity_ || !slots_[slot_index].occupied()) {
+        return nullptr;
+    }
+    return slots_[slot_index].bucket;
+}
+
+const HttpConnectionPoolBucketBase *HttpConnectionBucketIndex::bucket_at(std::uint32_t slot_index) const noexcept {
     if (!slots_ || slot_index >= slot_capacity_ || !slots_[slot_index].occupied()) {
         return nullptr;
     }

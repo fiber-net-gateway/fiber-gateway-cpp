@@ -78,6 +78,9 @@ common::IoErr Http2ServerConnection::start(std::unique_ptr<HttpTransport> transp
 }
 
 fiber::async::Task<Http2Connection::CloseResult> Http2ServerConnection::wait_closed() noexcept {
+    if (conn_.state() == Http2Connection::State::Init) {
+        co_return std::unexpected(common::IoErr::Invalid);
+    }
     co_return co_await close_gate_.join();
 }
 

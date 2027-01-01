@@ -850,12 +850,32 @@ Http2Connection::InboundResult Http2Connection::handle_data_payload(const FrameH
 
         if (stream->recv_window_remaining() < static_cast<std::int32_t>(fhr.length)) {
             handle_stream_error(fhr.stream_id, Http2ErrorCode::FlowControlError, common::IoErr::Invalid);
+            if (state_ == State::Closing || state_ == State::Closed) {
+                return InboundResult::keep_going();
+            }
+            inbound_stream_.lease.reset();
+            inbound_stream_.stream_id = fhr.stream_id;
+            inbound_stream_.payload_begin = 0;
+            inbound_stream_.payload_end = fhr.length;
+            inbound_stream_.header_block_open = false;
+            inbound_stream_.end_stream_pending = false;
+            inbound_stream_.payload_mode = PayloadMode::Discard;
+            common::IoErr conn_err = maybe_replenish_connection_recv_window();
+            if (conn_err != common::IoErr::None) {
+                return InboundResult::close_now(conn_err);
+            }
+            if (offset + length >= fhr.length) {
+                clear_inbound_stream();
+            }
             return InboundResult::keep_going();
         }
         stream->consume_recv_window(fhr.length);
 
         if (stream->remote_end_stream_) {
             handle_stream_error(fhr.stream_id, Http2ErrorCode::StreamClosed, common::IoErr::Invalid);
+            if (state_ == State::Closing || state_ == State::Closed) {
+                return InboundResult::keep_going();
+            }
             inbound_stream_.lease.reset();
             inbound_stream_.stream_id = fhr.stream_id;
             inbound_stream_.payload_begin = 0;
@@ -975,7 +995,6 @@ void Http2Connection::close_after_connection_error(Http2ErrorCode code) noexcept
         return;
     }
     local_goaway_sent_ = true;
-    local_goaway_last_stream_id_ = last_peer_stream_id_;
     stop_sending_requested_ = true;
     stop_sending_reason_ = reason;
     clear_inbound_stream();
@@ -1504,7 +1523,6 @@ Http2Connection::InboundResult Http2Connection::apply_settings_parameter(std::ui
             peer_max_outbound_frame_size_ = value;
             return InboundResult::keep_going();
         case kSettingsMaxHeaderListSize:
-            peer_max_header_list_size_ = value;
             return InboundResult::keep_going();
         case kSettingsEnableConnectProtocol:
             if (value > 1) {
@@ -1899,17 +1917,14 @@ void Http2Connection::handle_peer_goaway(std::uint32_t last_stream_id, Http2Erro
     apply_peer_goaway(last_stream_id, error_code);
 }
 
-void Http2Connection::apply_peer_goaway(std::uint32_t last_stream_id, Http2ErrorCode error_code) noexcept {
+void Http2Connection::apply_peer_goaway(std::uint32_t last_stream_id, Http2ErrorCode /*error_code*/) noexcept {
     peer_goaway_received_ = true;
-    peer_last_stream_id_ = last_stream_id;
-    peer_goaway_error_code_ = error_code;
     if (state_ == State::Running) {
         transition_state(State::Draining);
     }
     close_streams_after_goaway(last_stream_id);
     if (!local_goaway_sent_ && state_ != State::Closing && state_ != State::Closed) {
-        local_goaway_last_stream_id_ = last_peer_stream_id_;
-        common::IoErr err = send_goaway(local_goaway_last_stream_id_, Http2ErrorCode::NoError);
+        common::IoErr err = send_goaway(last_peer_stream_id_, Http2ErrorCode::NoError);
         if (err != common::IoErr::None) {
             enter_closing(err);
             return;
@@ -2045,8 +2060,7 @@ common::IoErr Http2Connection::start_draining() noexcept {
         return common::IoErr::None;
     }
 
-    local_goaway_last_stream_id_ = last_peer_stream_id_;
-    common::IoErr err = send_goaway(local_goaway_last_stream_id_, Http2ErrorCode::NoError);
+    common::IoErr err = send_goaway(last_peer_stream_id_, Http2ErrorCode::NoError);
     if (err != common::IoErr::None) {
         enter_closing(err);
         return err;
@@ -2517,6 +2531,9 @@ void Http2Connection::maybe_enter_closing_from_draining() noexcept {
     }
 
     transition_state(State::Closing);
+    if (state_ == State::Closed || stop_sending_requested_) {
+        return;
+    }
     close_flush_outbound_ = true;
     stop_sending_requested_ = true;
     stop_sending_reason_ = common::IoErr::Canceled;

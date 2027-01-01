@@ -69,6 +69,9 @@ common::IoErr Http2HpackEncoderIoBufWriter::finish(mem::IoBufChain &out) noexcep
 }
 
 void Http2HpackEncoderIoBufWriter::abort() noexcept {
+    if (!begun_) {
+        return;
+    }
     encoder_.cancel_block();
     block_.clear();
     tail_ = nullptr;

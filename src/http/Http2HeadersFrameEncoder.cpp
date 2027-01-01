@@ -25,16 +25,26 @@ const Http2HpackEncoder::OutputOps Http2HeadersFrameEncoder::kOutputOps{
 };
 
 Http2HeadersFrameEncoder::Http2HeadersFrameEncoder(Options options) noexcept :
-    encoder_(options.hpack), options_(options) {}
+    encoder_(options.hpack), options_{
+                                     .stream_id = options.stream_id,
+                                     .max_frame_size = options.max_frame_size,
+                                     .stream_dependency = options.stream_dependency,
+                                     .first_frame_payload_cap = options.first_frame_payload_cap,
+                                     .pad_length = options.pad_length,
+                                     .weight = options.weight,
+                                     .end_stream = options.end_stream,
+                                     .has_priority = options.has_priority,
+                                     .exclusive = options.exclusive,
+                             } {}
 
 Http2HeadersFrameEncoder::~Http2HeadersFrameEncoder() {
-    if (begun_) {
+    if (state_ == State::Active) {
         abort();
     }
 }
 
 common::IoErr Http2HeadersFrameEncoder::begin(Http2OutboundEncodeTarget &target) noexcept {
-    if (begun_ || finished_) {
+    if (state_ != State::Idle) {
         return common::IoErr::Invalid;
     }
     target_ = &target;
@@ -53,47 +63,47 @@ common::IoErr Http2HeadersFrameEncoder::begin(Http2OutboundEncodeTarget &target)
         reset_state();
         return err;
     }
-    begun_ = true;
+    state_ = State::Active;
     return common::IoErr::None;
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_status(int status_code) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_status(status_code);
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_method(HttpMethod method) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_method(method);
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_scheme(std::string_view scheme) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_scheme(scheme);
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_authority(std::string_view authority) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_authority(authority);
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_path(std::string_view path) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_path(path);
 }
 
 common::IoErr Http2HeadersFrameEncoder::encode_protocol(std::string_view protocol) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_protocol(protocol);
@@ -101,14 +111,14 @@ common::IoErr Http2HeadersFrameEncoder::encode_protocol(std::string_view protoco
 
 common::IoErr Http2HeadersFrameEncoder::encode_field(std::string_view name, std::uint64_t name_hash,
                                                      std::string_view value) noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
     return encoder_.encode_field(name, name_hash, value);
 }
 
 common::IoErr Http2HeadersFrameEncoder::finish() noexcept {
-    if (!begun_ || finished_) {
+    if (state_ != State::Active) {
         return common::IoErr::Invalid;
     }
 
@@ -125,18 +135,20 @@ common::IoErr Http2HeadersFrameEncoder::finish() noexcept {
     }
 
     reset_state();
-    finished_ = true;
+    state_ = State::Finished;
     return common::IoErr::None;
 }
 
 void Http2HeadersFrameEncoder::abort() noexcept {
+    if (state_ != State::Active) {
+        return;
+    }
     encoder_.cancel_block();
     reset_state();
 }
 
 common::IoErr Http2HeadersFrameEncoder::open_frame(bool first_frame) noexcept {
     current_first_frame_ = first_frame;
-    current_frame_payload_limit_ = options_.max_frame_size;
     current_payload_written_ = 0;
     current_suffix_len_ = 0;
     current_frame_header_ = nullptr;
@@ -208,7 +220,6 @@ common::IoErr Http2HeadersFrameEncoder::seal_current_frame(bool end_headers) noe
 
     encode_http2_frame_header(current_frame_header_, current_payload_written_, type, flags, options_.stream_id);
     current_frame_header_ = nullptr;
-    current_frame_payload_limit_ = 0;
     current_payload_written_ = 0;
     current_suffix_len_ = 0;
     current_first_frame_ = false;
@@ -229,10 +240,10 @@ common::IoErr Http2HeadersFrameEncoder::validate_options() const noexcept {
 }
 
 std::size_t Http2HeadersFrameEncoder::current_frame_hpack_remaining() const noexcept {
-    if (current_frame_payload_limit_ < current_payload_written_ + current_suffix_len_) {
+    if (options_.max_frame_size < current_payload_written_ + current_suffix_len_) {
         return 0;
     }
-    return current_frame_payload_limit_ - current_payload_written_ - current_suffix_len_;
+    return options_.max_frame_size - current_payload_written_ - current_suffix_len_;
 }
 
 std::uint32_t Http2HeadersFrameEncoder::first_frame_buf_payload_cap() const noexcept {
@@ -257,11 +268,10 @@ std::size_t Http2HeadersFrameEncoder::fresh_buf_payload_cap() const noexcept {
 void Http2HeadersFrameEncoder::reset_state() noexcept {
     target_ = nullptr;
     current_frame_header_ = nullptr;
-    current_frame_payload_limit_ = 0;
     current_payload_written_ = 0;
     current_suffix_len_ = 0;
     current_first_frame_ = false;
-    begun_ = false;
+    state_ = State::Idle;
 }
 
 void Http2HeadersFrameEncoder::commit_to_output(std::size_t bytes) noexcept {

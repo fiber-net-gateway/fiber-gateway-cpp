@@ -35,6 +35,7 @@ public:
 
     [[nodiscard]] const HttpConnectionGroupKey *key_at(std::uint32_t slot_index) const noexcept;
     [[nodiscard]] HttpConnectionPoolBucketBase *bucket_at(std::uint32_t slot_index) noexcept;
+    [[nodiscard]] const HttpConnectionPoolBucketBase *bucket_at(std::uint32_t slot_index) const noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] std::size_t slot_capacity() const noexcept { return slot_capacity_; }

@@ -262,13 +262,10 @@ common::IoErr ServerHttp2Request::on_header_block_complete(void *owner, bool end
         if (end_stream && request->exchange_.request_body_spec_.is_stream()) {
             request->exchange_.request_body_spec_ = HttpBodySpec::None();
         }
-        if (!request->handler_started_) {
-            request->exchange_.set_io(request);
-            request->handler_started_ = true;
-            fiber::async::spawn([request, lease = request->stream_.lease()]() mutable {
-                return run_handler_task(request, std::move(lease));
-            });
-        }
+        request->exchange_.set_io(request);
+        fiber::async::spawn([request, lease = request->stream_.lease()]() mutable {
+            return run_handler_task(request, std::move(lease));
+        });
         if (end_stream) {
             request->exchange_.request_trailers_complete_ = true;
             request->request_body_recv_.close_input();
@@ -310,6 +307,7 @@ common::IoErr ServerHttp2Request::on_body(void *owner, mem::IoBuf &&buf, bool en
     if (request->discard_request_body_) {
         if (end_stream) {
             request->exchange_.request_trailers_complete_ = true;
+            return common::IoErr::None;
         }
         return request->stream_.maybe_replenish_recv_window(0);
     }
@@ -337,7 +335,6 @@ fiber::async::DetachedTask ServerHttp2Request::run_handler_task(ServerHttp2Reque
     }
 
     co_await (*request->handler_)(request->exchange_);
-    request->handler_done_ = true;
 
     if (request->stream_.local_end_stream() && !request->stream_.remote_end_stream() && !request->stream_.local_rst() &&
         !request->stream_.remote_rst()) {
@@ -472,7 +469,7 @@ fiber::async::Task<common::IoResult<void>> ServerHttp2Request::send_header(HttpE
     if (abort_reason_ != common::IoErr::None) {
         co_return std::unexpected(abort_reason_);
     }
-    if (!handler_started_ || stream_.local_rst() || stream_.remote_rst()) {
+    if (!request_head_received_ || stream_.local_rst() || stream_.remote_rst()) {
         co_return std::unexpected(common::IoErr::Invalid);
     }
     if (stream_.local_end_stream()) {
