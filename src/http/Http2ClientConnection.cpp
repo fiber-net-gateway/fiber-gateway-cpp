@@ -48,6 +48,7 @@ void Http2ClientConnection::on_capacity_change(void *ctx, Http2Connection & /*un
 }
 
 Http2ClientConnection::~Http2ClientConnection() {
+    FIBER_ASSERT(!connecting_);
     FIBER_ASSERT(conn_.state() == Http2Connection::State::Init || close_gate_.closed());
     FIBER_ASSERT(!close_gate_.has_joiners());
 }
@@ -72,11 +73,23 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
     if (!loop_->in_loop()) {
         co_return std::unexpected(common::IoErr::NotSupported);
     }
-    if (conn_.state() != Http2Connection::State::Init) {
+    if (connecting_) {
         co_return std::unexpected(common::IoErr::Busy);
     }
+    if (conn_.state() != Http2Connection::State::Init) {
+        co_return std::unexpected(conn_.state() == Http2Connection::State::Closed ? common::IoErr::Canceled
+                                                                                  : common::IoErr::Busy);
+    }
+    struct ConnectGuard {
+        bool &connecting;
+        explicit ConnectGuard(bool &flag) noexcept : connecting(flag) { connecting = true; }
+        ~ConnectGuard() { connecting = false; }
+    } connect_guard(connecting_);
 
     auto connect_result = co_await net::TcpStream::connect(*loop_, peer, timeout);
+    if (conn_.state() != Http2Connection::State::Init) {
+        co_return std::unexpected(common::IoErr::Canceled);
+    }
     if (!connect_result) {
         co_return std::unexpected(connect_result.error());
     }
@@ -90,7 +103,6 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
     if (!net::SocketAddress::from_sockaddr(reinterpret_cast<const sockaddr *>(&local_storage), local_len, local)) {
         co_return std::unexpected(common::IoErr::NotSupported);
     }
-    local_addr_ = local;
 
     net::AcceptResult accept(connect_result->release_fd(), connect_result->take_peer());
     std::unique_ptr<HttpTransport> transport;
@@ -103,7 +115,12 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
         auto tls_transport = std::move(*transport_result);
 
         auto handshake_result = co_await tls_transport->handshake(tls_param, tls->handshake_timeout);
+        if (conn_.state() != Http2Connection::State::Init) {
+            tls_transport->close();
+            co_return std::unexpected(common::IoErr::Canceled);
+        }
         if (!handshake_result) {
+            tls_transport->close();
             co_return std::unexpected(handshake_result.error());
         }
         if (tls_transport->negotiated_alpn() != kH2Alpn) {
@@ -119,8 +136,11 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
         transport = std::move(*transport_result);
     }
 
+    FIBER_ASSERT(conn_.state() == Http2Connection::State::Init);
+    local_addr_ = local;
     common::IoErr start_err = conn_.start(std::move(transport));
     if (start_err != common::IoErr::None) {
+        local_addr_.reset();
         if (conn_.state() == Http2Connection::State::Closed) {
             (void) co_await close_gate_.join();
         }

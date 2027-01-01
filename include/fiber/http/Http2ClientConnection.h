@@ -69,6 +69,7 @@ private:
     Http2Connection conn_;
     Http2LocalStreamGate stream_gate_;
     Http2CloseGate close_gate_;
+    bool connecting_ = false;
 };
 
 } // namespace fiber::http

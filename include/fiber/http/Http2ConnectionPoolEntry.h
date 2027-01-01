@@ -44,6 +44,7 @@ public:
     bool maintenance_posted_ = false;
     bool has_connection_ = false;
     bool abort_connection_ = false;
+    bool global_eviction_ = false;
     event::EventLoop::DeferEntry maintenance_entry_{};
     Http2CloseGate::ObserverHook closed_observer_{};
     Http2ConnectionPoolEntry *next_free_ = nullptr;

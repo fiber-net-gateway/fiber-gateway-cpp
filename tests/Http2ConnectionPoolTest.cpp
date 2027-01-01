@@ -983,3 +983,198 @@ TEST(Http2ConnectionPoolTest, TryAcquireReusesWithoutDialingOrBarging) {
             },
             single_connection());
 }
+
+TEST(Http2ConnectionPoolTest, MaxIdleTimeoutAndLargeBackoffDoNotOverflowOrSpin) {
+    Http2ConnectionPoolCore::Options idle_opts = single_connection();
+    idle_opts.idle_timeout = std::chrono::milliseconds::max();
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto lease = co_await h.acquire();
+                EXPECT_TRUE(lease);
+                if (!lease)
+                    co_return;
+                co_await h.settled(*lease);
+                lease->reset();
+                co_await async::sleep(15ms);
+                EXPECT_EQ(h.pool.idle_total(), 1U);
+                EXPECT_EQ(h.pool.connection_total(), 1U);
+            },
+            idle_opts);
+
+    Http2ConnectionPoolCore::Options backoff_opts = single_connection();
+    const auto large_base = (std::chrono::milliseconds::max() / 3) * 2;
+    backoff_opts.dial_retry_backoff = large_base;
+    backoff_opts.max_dial_retry_backoff = std::chrono::milliseconds::max();
+    run_case(
+            [large_base](PoolHarness &h) -> Task<void> {
+                std::vector<std::chrono::milliseconds> reported;
+                h.pool.set_dial_failed_callback(
+                        [](void *ctx, const HttpConnectionGroupKey &, IoErr, std::size_t,
+                           std::chrono::milliseconds retry_after) noexcept {
+                            static_cast<std::vector<std::chrono::milliseconds> *>(ctx)->push_back(retry_after);
+                        },
+                        &reported);
+                h.fail_dials = 10;
+                auto res = co_await h.acquire(20ms);
+                EXPECT_FALSE(res);
+                EXPECT_EQ(res.error(), IoErr::TimedOut);
+                EXPECT_EQ(h.dials, 1U);
+                EXPECT_EQ(reported, (std::vector<std::chrono::milliseconds>{large_base}));
+                h.pool.clear_dial_failed_callback();
+            },
+            backoff_opts);
+}
+
+TEST(Http2ConnectionPoolTest, GlobalLimitEvictsIdleConnectionForAnotherGroup) {
+    auto options = single_connection();
+    options.max_connections_total = 1;
+    options.max_idle_total = 1;
+    options.idle_timeout = 60s;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto first = co_await h.pool.acquire(h.key(1), h.connector(), 1s);
+                EXPECT_TRUE(first);
+                if (!first)
+                    co_return;
+                co_await h.settled(*first);
+                first->reset();
+                EXPECT_EQ(h.pool.connection_total(), 1U);
+                EXPECT_EQ(h.pool.idle_total(), 1U);
+
+                auto second = co_await h.pool.acquire(h.key(2), h.connector(), 500ms);
+                EXPECT_TRUE(second);
+                if (second)
+                    EXPECT_EQ(second->key(), h.key(2));
+                EXPECT_EQ(h.dials, 2U);
+                EXPECT_EQ(h.pool.connection_total(), 1U);
+                EXPECT_EQ(h.pool.idle_total(), 0U);
+            },
+            options);
+}
+
+TEST(Http2ConnectionPoolTest, GlobalLimitWaiterWakesWhenBusyConnectionBecomesIdle) {
+    auto options = single_connection();
+    options.max_connections_total = 1;
+    options.max_idle_total = 1;
+    options.idle_timeout = 60s;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto first = co_await h.pool.acquire(h.key(1), h.connector(), 1s);
+                EXPECT_TRUE(first);
+                if (!first)
+                    co_return;
+                co_await h.settled(*first);
+
+                bool done = false;
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto second = co_await h.pool.acquire(h.key(2), h.connector(), 1s);
+                    EXPECT_TRUE(second);
+                    if (second)
+                        EXPECT_EQ(second->key(), h.key(2));
+                    done = true;
+                });
+                co_await async::sleep(5ms);
+                EXPECT_FALSE(done);
+
+                first->reset();
+                while (!done)
+                    co_await async::sleep(1ms);
+                EXPECT_EQ(h.dials, 2U);
+            },
+            options);
+}
+
+TEST(Http2ConnectionPoolTest, GlobalLimitEvictionDoesNotOverEvictOnSingleDemand) {
+    auto options = single_connection();
+    options.max_connections_total = 2;
+    options.max_idle_total = 2;
+    options.idle_timeout = 60s;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto a1 = co_await h.pool.acquire(h.key(1), h.connector(), 1s);
+                auto a2 = co_await h.pool.acquire(h.key(2), h.connector(), 1s);
+                EXPECT_TRUE(a1 && a2);
+                if (!a1 || !a2)
+                    co_return;
+                co_await h.settled(*a1);
+                co_await h.settled(*a2);
+                a1->reset();
+                a2->reset();
+                EXPECT_EQ(h.pool.connection_total(), 2U);
+                EXPECT_EQ(h.pool.idle_total(), 2U);
+
+                auto b = co_await h.pool.acquire(h.key(3), h.connector(), 1s);
+                EXPECT_TRUE(b);
+                if (!b)
+                    co_return;
+                EXPECT_EQ(h.pool.connection_total(), 2U);
+                EXPECT_EQ(h.pool.idle_total(), 1U);
+
+                // The newer idle connection (key 2) must survive and be reused without dialing.
+                auto reused = h.pool.try_acquire(h.key(2));
+                EXPECT_TRUE(reused.has_value());
+                EXPECT_EQ(h.dials, 3U);
+            },
+            options);
+}
+
+TEST(Http2ConnectionPoolTest, NewZeroCapacityDialTakenByOtherReadyConnectionStillParksIdle) {
+    auto options = single_connection(2);
+    options.max_connections_per_group = 2;
+    options.max_connections_total = 2;
+    options.max_idle_total = 2;
+    options.idle_timeout = 25ms;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto a1 = co_await h.acquire();
+                auto a2 = co_await h.acquire();
+                EXPECT_TRUE(a1 && a2);
+                if (!a1 || !a2)
+                    co_return;
+                co_await h.settled(*a1);
+                auto *first_conn = &a1->connection();
+
+                // Second server connection advertises MAX_CONCURRENT_STREAMS = 0.
+                h.server_options.local_max_concurrent_streams = 0;
+
+                struct CustomCtx {
+                    PoolHarness *h;
+                    Lease *lease_to_release;
+                } custom_ctx{.h = &h, .lease_to_release = &*a1};
+
+                Http2ConnectionPoolCore::Connector custom_connector{
+                        .connect = [](void *ctx, http::Http2ClientConnection &conn,
+                                      const HttpConnectionGroupKey &) noexcept -> Task<common::IoResult<void>> {
+                            auto &c = *static_cast<CustomCtx *>(ctx);
+                            ++c.h->dials;
+                            auto res = co_await conn.connect(
+                                    net::SocketAddress(net::IpAddress::loopback_v4(), c.h->port), 1s);
+                            if (!res)
+                                co_return res;
+                            for (int i = 0; i < 1000 && !conn.http2().peer_settings_received(); ++i)
+                                co_await async::sleep(1ms);
+                            EXPECT_TRUE(conn.http2().peer_settings_received());
+                            EXPECT_EQ(conn.http2().peer_max_concurrent_streams(), 0U);
+                            // Put first_conn back into bucket.ready_ before returning success.
+                            c.lease_to_release->reset();
+                            co_return common::IoResult<void>{};
+                        },
+                        .ctx = &custom_ctx};
+
+                auto taken = co_await h.pool.acquire(h.key(), custom_connector, 1s);
+                EXPECT_TRUE(taken);
+                if (!taken)
+                    co_return;
+                EXPECT_EQ(&taken->connection(), first_conn);
+                // The newly dialed zero-capacity connection must be parked in global_idle_.
+                EXPECT_EQ(h.pool.connection_total(), 2U);
+                EXPECT_EQ(h.pool.idle_total(), 1U);
+
+                // It must expire after idle_timeout instead of leaking forever.
+                for (int i = 0; i < 200 && h.pool.connection_total() != 1U; ++i)
+                    co_await async::sleep(1ms);
+                EXPECT_EQ(h.pool.connection_total(), 1U);
+                EXPECT_EQ(h.pool.idle_total(), 0U);
+            },
+            options);
+}

@@ -55,12 +55,14 @@
 * **根因**：`on_timeout()` 仅在 `stream_.cancel_queued_outbound()` 返回 `true` 时调用 `complete(TimedOut)`。当多批次 `Http2DataSendAllOp`（payload > 64 KiB 或被流控拆分）的 Batch 1 正处于 `InFlight` 状态时超时，`cancel_queued_outbound()` 返回 `false`，超时事件被直接丢弃且不再重挂定时器。Batch 1 完成后续传 Batch 2 若被窗口阻塞，协程将永久挂起。
 * **建议方案**：在 `Http2SendAwaiter` 中增加 `bool timed_out_ = false;`；`on_timeout()` 无法撤回 `InFlight` 批次时置位 `timed_out_ = true`，在 `on_send_done` 收到非终批完成回调时立即中止续传并 `complete(TimedOut)`。
 
-#### L-6. `Http2ClientConnection::connect_impl` 挂起期间状态变更触发 `FIBER_ASSERT` 崩溃
+#### L-6. [已修复] `Http2ClientConnection::connect_impl` 挂起期间状态变更触发 `FIBER_ASSERT` 崩溃
+* **状态**：✅ **已修复**（新增 `connecting_` 成员与 RAII `ConnectGuard` 拒绝并发 `connect()` 并在析构时断言 `!connecting_`；在 `TcpStream::connect` 与 `TlsTransport::handshake` 挂起恢复后均重检 `conn_.state() == State::Init`，已关闭时关闭临时 transport 并返回 `IoErr::Canceled`，延迟赋值 `local_addr_` 防止脏状态；补充 `Http2ClientConnectionTest` 3 个回归用例）。
 * **位置**：`src/http/Http2ClientConnection.cpp:73-124`，`src/http/Http2Connection.cpp:190`
 * **根因**：`connect_impl()` 仅在 `co_await TcpStream::connect` 前检查 `conn_.state() != State::Init`。挂起期间 `conn_` 仍为 `Init`：若此时调用 `shutdown()` 将连接置为 `Closed`，或发起第二次并发 `connect()`，恢复后执行 `conn_.start()` 会直接触发 `FIBER_ASSERT(state_ == State::Init)`。
 * **建议方案**：增加 `bool connecting_ = false;` RAII 守卫拒绝并发 `connect()`，并在每次 `co_await` 恢复后重新检查 `conn_.state() == State::Init`，若已关闭则关闭临时 `transport` 并返回 `IoErr::Canceled`。
 
-#### L-7. `Http2ConnectionPoolCore` 三个池状态机缺陷（溢出死循环、全局满载饿死、漏入空闲链）
+#### L-7. [已修复] `Http2ConnectionPoolCore` 三个池状态机缺陷（溢出死循环、全局满载饿死、漏入空闲链）
+* **状态**：✅ **已修复**（新增饱和时间加法 `saturating_add()` 修复 `arm_expiry()`/`on_expiry()`/`retry_timer_` 溢出，`idle_timeout == milliseconds::max()` 跳过挂设定时器，`note_dial_failure()` 改为无溢出饱和倍增；新增 `global_waiter_count_`/`global_evicting_count_`/`global_eviction_` 与 `maybe_evict_idle_for_global()`，在全局上限满载拨号、活跃连接归还变空闲及等待者退出时按需驱逐空闲连接并避免过度驱逐与同组 0 容量自驱逐循环；在 `acquire()` 拨号成功且 `take_slot` 返回其他连接时补齐 `park_idle(*entry)`；补充 `Http2ConnectionPoolTest` 5 个回归用例）。
 * **位置**：`src/http/Http2ConnectionPoolCore.cpp:283-287, 369-384, 617-632`
 * **根因**：
   1. **定时器溢出空转**：`normalize_options` 允许 `idle_timeout == milliseconds::max()`，但 `arm_expiry()` 直接计算 `idle_since_ + options_.idle_timeout` 未做饱和/禁用判断，引发有符号溢出回绕到过去，`on_expiry` 立即触发并无限重挂形成 100% CPU 死循环（`note_dial_failure` 中 `backoff *= 2` 及 `now + retry_after` 也有类似边界风险）。
@@ -220,9 +222,9 @@
 ### Phase 0（P0 — 正确性与生命周期安全，优先合入）
 1. ~~`Http2Stream::on_headers_payload_recv` 改为 `(const uint8_t *, size_t)`（修复空/padding 帧 HPACK 污染 Bug + 消除 `retain_slice`）。~~（✅ 已完成）
 2. ~~`~ClientHttp2Exchange()` 及移动赋值自动取消未完结流防 `BufPool` UAF；移除 `ServerHttp2Request::conn_` / `ClientHttp2Request::conn_` 改用 `stream_.conn_`。~~（✅ 已完成）
-3. ~~修复 `Http2SendAwaiter::on_timeout` 多批次丢超时~~（✅ 已完成）、`Http2ClientConnection::connect_impl` 挂起竞态、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
+3. ~~修复 `Http2SendAwaiter::on_timeout` 多批次丢超时~~（✅ 已完成）、~~`Http2ClientConnection::connect_impl` 挂起竞态~~（✅ 已完成）、`Http2Stream::on_outbound_hook_send_done` 缺 `Lease`。
 4. ~~修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。~~（✅ 已完成）
-5. 修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`，以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题。
+5. ~~修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`~~（✅ 已完成），以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题。
 
 ### Phase 1（P1 — 核心内存与 CPU 性能红利）
 1. `Http2Connection` 与 `Http2ServerConnection` 定时器改懒更新，消除热路径二叉堆抖动。

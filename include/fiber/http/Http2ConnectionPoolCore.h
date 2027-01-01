@@ -139,7 +139,12 @@ private:
     void maybe_recycle_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void destroy_entry(Http2ConnectionPoolEntry &entry) noexcept;
     void finish_dial(Http2ConnectionPoolEntry &entry, bool success) noexcept;
+    [[nodiscard]] bool can_dial_in_group(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
     bool can_dial(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
+    [[nodiscard]] bool has_eligible_waiter(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
+    [[nodiscard]] Http2ConnectionPoolEntry *
+    find_global_eviction_victim(const Http2ConnectionPoolGroupBucket *skip_bucket = nullptr) noexcept;
+    void maybe_evict_idle_for_global(const Http2ConnectionPoolGroupBucket *skip_bucket = nullptr) noexcept;
     Http2ConnectionPoolEntry *take_slot(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void release_slot(Http2ConnectionPoolEntry &entry) noexcept;
     void refresh_capacity(Http2ConnectionPoolEntry &entry) noexcept;
@@ -171,6 +176,8 @@ private:
     std::size_t conn_total_ = 0;
     std::size_t idle_total_ = 0;
     std::size_t acquire_count_ = 0;
+    std::size_t global_evicting_count_ = 0;
+    std::size_t global_waiter_count_ = 0;
     DrainWaiter *join_head_ = nullptr;
     const std::atomic<bool> *external_shutdown_flag_ = nullptr;
     ConnCountChangedCallback count_cb_ = nullptr;
