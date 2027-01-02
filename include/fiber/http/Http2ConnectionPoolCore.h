@@ -142,7 +142,7 @@ private:
     Http2ConnectionPoolEntry *allocate_entry(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void maybe_recycle_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void destroy_entry(Http2ConnectionPoolEntry &entry) noexcept;
-    void finish_dial(Http2ConnectionPoolEntry &entry, bool success) noexcept;
+    void finish_dial(Http2ConnectionPoolEntry &entry, bool success, bool defer_wake = false) noexcept;
     [[nodiscard]] bool can_dial_in_group(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
     bool can_dial(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
     [[nodiscard]] bool has_eligible_waiter(const Http2ConnectionPoolGroupBucket &bucket) const noexcept;
@@ -162,8 +162,12 @@ private:
     static void maintain_entry(Http2ConnectionPoolEntry *entry) noexcept;
     static void on_capacity(void *ctx, Http2Connection &conn) noexcept;
     static void on_closed(void *ctx, Http2Connection &conn, common::IoErr reason) noexcept;
+    void link_active_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
+    void unlink_active_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
+    void link_global_wait_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
+    void unlink_global_wait_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void wake_waiters(Http2ConnectionPoolGroupBucket &bucket) noexcept;
-    void wake_all_groups() noexcept;
+    void wake_global_waiters() noexcept;
     void notify_count(Http2ConnectionPoolGroupBucket &bucket) noexcept;
     void notify_drained() noexcept;
     static void on_retry(Http2ConnectionPoolGroupBucket *bucket) noexcept;
@@ -184,7 +188,12 @@ private:
     std::size_t acquire_count_ = 0;
     std::size_t global_evicting_count_ = 0;
     std::size_t global_waiter_count_ = 0;
+    std::size_t global_wait_bucket_count_ = 0;
     HttpConnectionBucketIndex bucket_index_{};
+    Http2ConnectionPoolGroupBucket *active_bucket_head_ = nullptr;
+    Http2ConnectionPoolGroupBucket *active_bucket_tail_ = nullptr;
+    Http2ConnectionPoolGroupBucket *global_wait_head_ = nullptr;
+    Http2ConnectionPoolGroupBucket *global_wait_tail_ = nullptr;
     Http2PoolIdleList global_idle_{};
     event::EventLoop::TimerEntry expiry_timer_{};
     Http2ConnectionPoolGroupBucket *free_bucket_head_ = nullptr;

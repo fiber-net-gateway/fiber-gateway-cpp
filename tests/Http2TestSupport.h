@@ -151,10 +151,11 @@ struct TestHttp2StreamOwner {
     using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
 
     static void on_abort(void *, fiber::common::IoErr) noexcept {}
-    static DecodeStatus on_indexed_field(void *, fiber::http::Http2HpackDecoder::TableEntryView) noexcept {
+    static DecodeStatus on_indexed_field(void *, const fiber::http::Http2HpackDecoder::TableEntryView &) noexcept {
         return DecodeStatus::Ok;
     }
-    static DecodeStatus on_indexed_name(void *owner, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *owner,
+                                        const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<TestHttp2StreamOwner *>(owner);
         self->pending_name_storage.assign(entry.name.data(), entry.name.size());
         self->pending_name_hash = entry.name_hash;

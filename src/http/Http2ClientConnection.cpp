@@ -1,9 +1,7 @@
 #include <fiber/http/Http2ClientConnection.h>
 
-#include <cerrno>
 #include <memory>
 #include <string_view>
-#include <sys/socket.h>
 
 #include <fiber/http/ClientHttp2Exchange.h>
 #include <fiber/http/HttpTransport.h>
@@ -94,16 +92,6 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
         co_return std::unexpected(connect_result.error());
     }
 
-    sockaddr_storage local_storage{};
-    socklen_t local_len = sizeof(local_storage);
-    if (::getsockname(connect_result->fd(), reinterpret_cast<sockaddr *>(&local_storage), &local_len) != 0) {
-        co_return std::unexpected(common::io_err_from_errno(errno));
-    }
-    net::SocketAddress local;
-    if (!net::SocketAddress::from_sockaddr(reinterpret_cast<const sockaddr *>(&local_storage), local_len, local)) {
-        co_return std::unexpected(common::IoErr::NotSupported);
-    }
-
     net::AcceptResult accept(connect_result->release_fd(), connect_result->take_peer());
     std::unique_ptr<HttpTransport> transport;
     if (tls) {
@@ -137,7 +125,7 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
     }
 
     FIBER_ASSERT(conn_.state() == Http2Connection::State::Init);
-    local_addr_ = local;
+    local_addr_ = transport->local_addr();
     common::IoErr start_err = conn_.start(std::move(transport));
     if (start_err != common::IoErr::None) {
         local_addr_.reset();

@@ -27,7 +27,7 @@ TEST(Http2HpackDiscardSinkTest, DiscardedLiteralIsAvailableToNextHeaderBlock) {
     }
     sink.finish_block();
     auto ops = fiber::http::Http2HpackDiscardSink::ops();
-    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+    ops.on_indexed_field = [](void *, const http::Http2HpackDecoder::TableEntryView &field) noexcept {
         EXPECT_EQ(field.name, "x-test");
         EXPECT_EQ(field.value, "value");
         return DecodeStatus::Ok;
@@ -45,7 +45,7 @@ TEST(Http2HpackDiscardSinkTest, IndexedNameAndHuffmanValueUpdateDynamicTable) {
     const unsigned char bytes[]{0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff};
     ASSERT_EQ(decoder.decode(bytes, sizeof(bytes), true), DecodeStatus::Ok);
     auto ops = fiber::http::Http2HpackDiscardSink::ops();
-    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+    ops.on_indexed_field = [](void *, const http::Http2HpackDecoder::TableEntryView &field) noexcept {
         EXPECT_EQ(field.name, ":authority");
         EXPECT_EQ(field.value, "www.example.com");
         return DecodeStatus::Ok;
@@ -70,7 +70,7 @@ TEST(Http2HpackDiscardSinkTest, EmptyNameAndValueAreIndexedWithoutCrashing) {
         std::vector<std::pair<std::string, std::string>> fields;
     } seen;
     auto ops = fiber::http::Http2HpackDiscardSink::ops();
-    ops.on_indexed_field = [](void *ctx, http::Http2HpackDecoder::TableEntryView field) noexcept {
+    ops.on_indexed_field = [](void *ctx, const http::Http2HpackDecoder::TableEntryView &field) noexcept {
         static_cast<Seen *>(ctx)->fields.emplace_back(field.name, field.value);
         return DecodeStatus::Ok;
     };
@@ -113,7 +113,7 @@ TEST(Http2HpackDiscardSinkTest, StaticNameAndNonIndexedLiteralsAvoidAllocations)
     EXPECT_EQ(sink.value_buffer_capacity(), 0U);
 
     auto ops = fiber::http::Http2HpackDiscardSink::ops();
-    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+    ops.on_indexed_field = [](void *, const http::Http2HpackDecoder::TableEntryView &field) noexcept {
         EXPECT_EQ(field.name, ":authority");
         EXPECT_EQ(field.value, "host");
         return DecodeStatus::Ok;
@@ -143,7 +143,7 @@ TEST(Http2HpackDiscardSinkTest, DynamicIndexedNameSurvivesSelfEviction) {
               DecodeStatus::Ok);
 
     auto ops = fiber::http::Http2HpackDiscardSink::ops();
-    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+    ops.on_indexed_field = [](void *, const http::Http2HpackDecoder::TableEntryView &field) noexcept {
         EXPECT_EQ(field.name, "x-name");
         EXPECT_EQ(field.value, "01234567890123456789");
         return DecodeStatus::Ok;

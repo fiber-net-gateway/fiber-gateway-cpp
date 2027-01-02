@@ -31,6 +31,8 @@ public:
     void set_max_size(std::uint32_t max_size) noexcept;
 
     [[nodiscard]] InsertStatus insert_with_status(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] InsertStatus insert_with_status(std::string_view name, std::uint64_t name_hash,
+                                                  std::string_view value, std::uint8_t flags) noexcept;
     [[nodiscard]] bool insert(std::string_view name, std::string_view value) noexcept;
     // The returned views remain valid until the next mutating table operation.
     [[nodiscard]] bool get_by_index(std::uint32_t dynamic_index, TableEntryView &view) const noexcept;
@@ -56,21 +58,24 @@ private:
     static_assert(sizeof(DynamicEntry) == 20);
 
     [[nodiscard]] bool ensure_storage() noexcept;
+    [[nodiscard]] InsertStatus insert_impl(std::string_view name, std::uint64_t name_hash, std::string_view value,
+                                           std::uint8_t flags, bool has_precomputed_meta) noexcept;
     [[nodiscard]] std::uint32_t dynamic_index_to_slot(std::uint32_t dynamic_index) const noexcept;
     [[nodiscard]] std::uint32_t oldest_slot() const noexcept;
-    void compact_bytes() noexcept;
     void evict_oldest() noexcept;
 
     std::unique_ptr<DynamicEntry[]> entries_;
     std::unique_ptr<char[]> bytes_;
     std::uint32_t entry_cap_ = 0;
     std::uint32_t storage_cap_bytes_ = 0;
+    std::uint32_t bytes_cap_ = 0;
     std::uint32_t max_size_ = 0;
     std::uint32_t current_size_ = 0;
     std::uint32_t count_ = 0;
     std::uint32_t head_ = 0;
     std::uint32_t bytes_begin_ = 0;
     std::uint32_t bytes_end_ = 0;
+    std::uint32_t bytes_wrap_end_ = 0;
 };
 
 } // namespace fiber::http

@@ -95,7 +95,15 @@ void Http2HpackEncoder::reset_block() noexcept {
     output_ops_ = nullptr;
     output_dst_ = nullptr;
     output_len_ = 0;
+    output_uncommitted_ = 0;
     block_open_ = false;
+}
+
+void Http2HpackEncoder::flush_output() noexcept {
+    if (output_uncommitted_ != 0) {
+        output_ops_->commit(output_ctx_, output_uncommitted_);
+        output_uncommitted_ = 0;
+    }
 }
 
 common::IoErr Http2HpackEncoder::begin_block(void *output_ctx, const OutputOps *output_ops) noexcept {
@@ -111,6 +119,7 @@ common::IoErr Http2HpackEncoder::begin_block(void *output_ctx, const OutputOps *
     output_ops_ = output_ops;
     output_dst_ = nullptr;
     output_len_ = 0;
+    output_uncommitted_ = 0;
     block_open_ = true;
 
     common::IoErr err = append_byte(kTableSizeZero);
@@ -229,6 +238,7 @@ common::IoErr Http2HpackEncoder::finish_block() noexcept {
     if (!block_open_) {
         return common::IoErr::Invalid;
     }
+    flush_output();
     reset_block();
     return common::IoErr::None;
 }
@@ -315,7 +325,7 @@ common::IoErr Http2HpackEncoder::append_string(std::string_view value) noexcept 
         }
         output_dst_ += written;
         output_len_ -= written;
-        output_ops_->commit(output_ctx_, written);
+        output_uncommitted_ += written;
         return common::IoErr::None;
     }
 
@@ -334,7 +344,7 @@ common::IoErr Http2HpackEncoder::append_string(std::string_view value) noexcept 
         consumed += result.consumed;
         output_dst_ += result.written;
         output_len_ -= result.written;
-        output_ops_->commit(output_ctx_, result.written);
+        output_uncommitted_ += result.written;
         if (result.code == HpackHuffmanCode::Ok) {
             return consumed == value.size() ? common::IoErr::None : common::IoErr::Invalid;
         }
@@ -346,14 +356,29 @@ common::IoErr Http2HpackEncoder::append_string(std::string_view value) noexcept 
 
 common::IoErr Http2HpackEncoder::append_integer(std::uint8_t first_byte_mask, std::uint8_t prefix_bits,
                                                 std::uint32_t value) noexcept {
-    std::array<std::uint8_t, kIntegerScratchCap> scratch{};
     const std::uint32_t prefix_max = (1U << prefix_bits) - 1U;
-    std::size_t used = 0;
     if (value < prefix_max) {
-        scratch[used++] = static_cast<std::uint8_t>(first_byte_mask | value);
-        return append_bytes(scratch.data(), used);
+        return append_byte(static_cast<std::uint8_t>(first_byte_mask | value));
     }
 
+    if (output_len_ >= kIntegerScratchCap) {
+        std::uint8_t *out = output_dst_;
+        *out++ = static_cast<std::uint8_t>(first_byte_mask | prefix_max);
+        value -= prefix_max;
+        while (value >= 128U) {
+            *out++ = static_cast<std::uint8_t>((value & 0x7fU) | 0x80U);
+            value >>= 7U;
+        }
+        *out++ = static_cast<std::uint8_t>(value);
+        const auto written = static_cast<std::size_t>(out - output_dst_);
+        output_dst_ = out;
+        output_len_ -= written;
+        output_uncommitted_ += written;
+        return common::IoErr::None;
+    }
+
+    std::uint8_t scratch[kIntegerScratchCap];
+    std::size_t used = 0;
     scratch[used++] = static_cast<std::uint8_t>(first_byte_mask | prefix_max);
     value -= prefix_max;
     while (value >= 128U) {
@@ -361,7 +386,7 @@ common::IoErr Http2HpackEncoder::append_integer(std::uint8_t first_byte_mask, st
         value >>= 7U;
     }
     scratch[used++] = static_cast<std::uint8_t>(value);
-    return append_bytes(scratch.data(), used);
+    return append_bytes(scratch, used);
 }
 
 common::IoErr Http2HpackEncoder::append_bytes(const std::uint8_t *data, std::size_t len) noexcept {
@@ -373,21 +398,34 @@ common::IoErr Http2HpackEncoder::append_bytes(const std::uint8_t *data, std::siz
     }
     std::size_t offset = 0;
     while (offset < len) {
-        common::IoErr err = ensure_output(1);
-        if (err != common::IoErr::None) {
-            return err;
+        if (output_len_ == 0) {
+            common::IoErr err = ensure_output(1);
+            if (err != common::IoErr::None) {
+                return err;
+            }
         }
         const std::size_t writable = std::min(output_len_, len - offset);
         std::memcpy(output_dst_, data + offset, writable);
         output_dst_ += writable;
         output_len_ -= writable;
-        output_ops_->commit(output_ctx_, writable);
+        output_uncommitted_ += writable;
         offset += writable;
     }
     return common::IoErr::None;
 }
 
-common::IoErr Http2HpackEncoder::append_byte(std::uint8_t byte) noexcept { return append_bytes(&byte, 1); }
+common::IoErr Http2HpackEncoder::append_byte(std::uint8_t byte) noexcept {
+    if (output_len_ == 0) {
+        common::IoErr err = ensure_output(1);
+        if (err != common::IoErr::None) {
+            return err;
+        }
+    }
+    *output_dst_++ = byte;
+    --output_len_;
+    ++output_uncommitted_;
+    return common::IoErr::None;
+}
 
 common::IoErr Http2HpackEncoder::ensure_output(std::size_t min_bytes) noexcept {
     if (output_len_ >= min_bytes) {
@@ -396,6 +434,7 @@ common::IoErr Http2HpackEncoder::ensure_output(std::size_t min_bytes) noexcept {
     if (output_ops_ == nullptr || output_ctx_ == nullptr) {
         return common::IoErr::Invalid;
     }
+    flush_output();
     output_dst_ = nullptr;
     output_len_ = 0;
     common::IoErr err = output_ops_->acquire(output_ctx_, min_bytes, output_dst_, output_len_);

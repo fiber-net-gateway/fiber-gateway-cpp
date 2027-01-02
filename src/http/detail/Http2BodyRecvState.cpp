@@ -226,8 +226,9 @@ Http2BodyRecvState::read_body(Http2Stream &stream, std::size_t max_bytes, std::c
     }
 
     const std::size_t queued_bytes = queue_.readable_bytes();
-    const std::size_t take = std::min(max_bytes, queued_bytes);
-    if (!queue_.take_prefix(take, out)) {
+    if (max_bytes >= queued_bytes) {
+        out = std::move(queue_);
+    } else if (!queue_.take_prefix(max_bytes, out)) {
         co_return std::unexpected(common::IoErr::NoMem);
     }
     if (!input_closed_ && abort_reason_ == common::IoErr::None) {

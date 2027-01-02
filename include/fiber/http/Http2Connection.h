@@ -414,6 +414,7 @@ private:
         return common::IoErr::None;
     }
 
+    [[nodiscard]] common::IoErr stream_send_status() const noexcept;
     [[nodiscard]] common::IoErr request_stream_send(Http2Stream &stream) noexcept;
     [[nodiscard]] bool cancel_queued_stream_send(Http2Stream &stream) noexcept;
     void cancel_stream_send(Http2Stream &stream, common::IoErr reason) noexcept;

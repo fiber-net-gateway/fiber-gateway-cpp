@@ -145,28 +145,12 @@ const Http2HpackDecoder::Ops &ServerHttp2Request::decoder_ops() noexcept {
     return kOps;
 }
 
-const HeaderMap<ServerHttp2Request::PseudoHeaderRule> &ServerHttp2Request::pseudo_header_map() noexcept {
-    static HeaderMap<PseudoHeaderRule> handlers = []() {
-        HeaderMap<PseudoHeaderRule>::Builder builder(5);
-        builder.insert(":method",
-                       PseudoHeaderRule{.seen_bit = MethodSeen, .handler = &ServerHttp2Request::handle_method});
-        builder.insert(":path", PseudoHeaderRule{.seen_bit = PathSeen, .handler = &ServerHttp2Request::handle_path});
-        builder.insert(":scheme",
-                       PseudoHeaderRule{.seen_bit = SchemeSeen, .handler = &ServerHttp2Request::handle_scheme});
-        builder.insert(":authority",
-                       PseudoHeaderRule{.seen_bit = AuthoritySeen, .handler = &ServerHttp2Request::handle_authority});
-        builder.insert(":protocol",
-                       PseudoHeaderRule{.seen_bit = ProtocolSeen, .handler = &ServerHttp2Request::handle_protocol});
-        return std::move(builder).build();
-    }();
-    return handlers;
-}
-
 ServerHttp2Request::ServerHttp2Request(std::uint32_t stream_id, Http2Connection &conn, const HttpHandler &handler,
                                        detail::SharedHttpHandler handler_owner) noexcept :
     handler_(&handler), handler_owner_(std::move(handler_owner)), stream_(this, stream_ops()),
     exchange_(conn.transport().remote_addr()), request_body_recv_() {
     FIBER_ASSERT(handler_ != nullptr);
+    exchange_.version_ = HttpVersion::HTTP_2_0;
     exchange_.request_body_spec_ = HttpBodySpec::Stream();
 
     const HttpTransport &transport = conn.transport();
@@ -690,12 +674,21 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_name(const s
         return DecodeStatus::CompressionError;
     }
     auto &decode_state = conn->inbound_header_decode_state();
+    std::uint8_t stack_buf[detail::kHuffmanStackBufferSize];
+    bool decoded_on_stack = false;
     std::size_t decoded_len = len;
     if (huffman) {
-        bool ok = false;
-        decoded_len = hpack_huffman_decoded_length(data, len, &ok);
-        if (!ok) {
-            return DecodeStatus::CompressionError;
+        if (len <= detail::kHuffmanStackInputLimit) {
+            if (!detail::decode_huffman_to_stack(data, len, stack_buf, decoded_len)) {
+                return DecodeStatus::CompressionError;
+            }
+            decoded_on_stack = true;
+        } else {
+            bool ok = false;
+            decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+            if (!ok) {
+                return DecodeStatus::CompressionError;
+            }
         }
     }
     const std::size_t max_field = conn->local_max_header_field_size();
@@ -721,8 +714,15 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_name(const s
 
     std::string_view name;
     std::uint64_t name_hash = 0;
-    const DecodeStatus status = huffman ? materialize_name_huffman(data, len, decoded_len, name, name_hash)
-                                        : materialize_name_raw(data, len, name, name_hash);
+    std::uint8_t name_flags = 0;
+    DecodeStatus status = DecodeStatus::Ok;
+    if (decoded_on_stack) {
+        status = materialize_name_raw(stack_buf, decoded_len, name, name_hash, name_flags);
+    } else if (huffman) {
+        status = materialize_name_huffman(data, len, decoded_len, name, name_hash, name_flags);
+    } else {
+        status = materialize_name_raw(data, len, name, name_hash, name_flags);
+    }
     if (status != DecodeStatus::Ok) {
         return status;
     }
@@ -731,7 +731,7 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_name(const s
     decode_state.pending_name_len = name.size();
     decode_state.pending_name_stable = true;
     decode_state.pending_name_discarded = false;
-    decode_state.pending_name_flags = detail::classify_http2_header_name(name, name_hash);
+    decode_state.pending_name_flags = name_flags;
     return DecodeStatus::Ok;
 }
 
@@ -746,12 +746,21 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_value(const 
     if (!decode_state.pending_name_discarded && decode_state.pending_name.data() == nullptr) {
         return DecodeStatus::CompressionError;
     }
+    std::uint8_t stack_buf[detail::kHuffmanStackBufferSize];
+    bool decoded_on_stack = false;
     std::size_t decoded_len = len;
     if (huffman) {
-        bool ok = false;
-        decoded_len = hpack_huffman_decoded_length(data, len, &ok);
-        if (!ok) {
-            return DecodeStatus::CompressionError;
+        if (len <= detail::kHuffmanStackInputLimit) {
+            if (!detail::decode_huffman_to_stack(data, len, stack_buf, decoded_len)) {
+                return DecodeStatus::CompressionError;
+            }
+            decoded_on_stack = true;
+        } else {
+            bool ok = false;
+            decoded_len = hpack_huffman_decoded_length(data, len, &ok);
+            if (!ok) {
+                return DecodeStatus::CompressionError;
+            }
         }
     }
 
@@ -778,8 +787,14 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_value(const 
             return DecodeStatus::Ok;
         }
         std::string_view value;
-        const DecodeStatus status = huffman ? materialize_value_huffman(data, len, decoded_len, value)
-                                            : materialize_value_raw(data, len, value);
+        DecodeStatus status = DecodeStatus::Ok;
+        if (decoded_on_stack) {
+            status = materialize_value_raw(stack_buf, decoded_len, value);
+        } else if (huffman) {
+            status = materialize_value_huffman(data, len, decoded_len, value);
+        } else {
+            status = materialize_value_raw(data, len, value);
+        }
         if (status != DecodeStatus::Ok) {
             return status;
         }
@@ -792,30 +807,42 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_value(const 
         out->name = pending_name;
         out->name_hash = pending_name_hash;
         out->value = value;
+        out->flags = detail::classify_http2_header_field_with_name_flags(pending_name_flags, value);
+        out->has_precomputed_meta = true;
         return DecodeStatus::Ok;
     }
 
     std::string_view value;
-    const DecodeStatus status = huffman ? materialize_value_huffman(data, len, decoded_len, value)
-                                        : materialize_value_raw(data, len, value);
+    DecodeStatus status = DecodeStatus::Ok;
+    if (decoded_on_stack) {
+        status = materialize_value_raw(stack_buf, decoded_len, value);
+    } else if (huffman) {
+        status = materialize_value_huffman(data, len, decoded_len, value);
+    } else {
+        status = materialize_value_raw(data, len, value);
+    }
     if (status != DecodeStatus::Ok) {
         return status;
     }
-    if (out != nullptr && !pending_name_stable) {
-        pending_name = copy_to_pool(pending_name);
-        if (!pending_name.data() && pending_name_len != 0) {
-            return DecodeStatus::NoMem;
+    bool regular_field_valid = false;
+    if (out != nullptr) {
+        if (!pending_name_stable) {
+            pending_name = copy_to_pool(pending_name);
+            if (!pending_name.data() && pending_name_len != 0) {
+                return DecodeStatus::NoMem;
+            }
+            pending_name_stable = true;
         }
-        pending_name_stable = true;
+        const std::uint8_t field_flags = detail::classify_http2_header_field_with_name_flags(pending_name_flags, value);
         out->name = pending_name;
         out->name_hash = pending_name_hash;
         out->value = value;
-    } else if (out != nullptr) {
-        out->name = pending_name;
-        out->name_hash = pending_name_hash;
-        out->value = value;
+        out->flags = field_flags;
+        out->has_precomputed_meta = true;
+        regular_field_valid = (field_flags & Http2HpackTableEntryView::kFlagValidRegularField) != 0;
+    } else {
+        regular_field_valid = detail::is_valid_http2_regular_field_with_name_flags(pending_name_flags, value);
     }
-    const bool regular_field_valid = detail::is_valid_http2_regular_field_with_name_flags(pending_name_flags, value);
     const common::IoErr err =
             commit_field(pending_name, pending_name_hash, value, pending_name_stable, true, regular_field_valid);
     if (err == common::IoErr::NoMem) {
@@ -828,7 +855,7 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::handle_literal_value(const 
 }
 
 ServerHttp2Request::DecodeStatus
-ServerHttp2Request::on_indexed_field(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept {
+ServerHttp2Request::on_indexed_field(void *owner, const Http2HpackDecoder::TableEntryView &entry) noexcept {
     auto *request = static_cast<ServerHttp2Request *>(owner);
     if (request->stream_.conn_ == nullptr) {
         return DecodeStatus::CompressionError;
@@ -853,8 +880,8 @@ ServerHttp2Request::on_indexed_field(void *owner, Http2HpackDecoder::TableEntryV
     return DecodeStatus::Ok;
 }
 
-ServerHttp2Request::DecodeStatus ServerHttp2Request::on_indexed_name(void *owner,
-                                                                     Http2HpackDecoder::TableEntryView entry) noexcept {
+ServerHttp2Request::DecodeStatus
+ServerHttp2Request::on_indexed_name(void *owner, const Http2HpackDecoder::TableEntryView &entry) noexcept {
     auto *request = static_cast<ServerHttp2Request *>(owner);
     if (request->stream_.conn_ == nullptr) {
         return DecodeStatus::CompressionError;
@@ -893,16 +920,20 @@ ServerHttp2Request::DecodeStatus ServerHttp2Request::on_value_huffman(void *owne
 
 ServerHttp2Request::DecodeStatus ServerHttp2Request::materialize_name_raw(const std::uint8_t *data, std::size_t len,
                                                                           std::string_view &out,
-                                                                          std::uint64_t &name_hash) noexcept {
-    const common::IoErr err = detail::materialize_name_raw(exchange_.pool_, data, len, out, name_hash);
+                                                                          std::uint64_t &name_hash,
+                                                                          std::uint8_t &name_flags) noexcept {
+    const common::IoErr err =
+            detail::materialize_name_raw_and_classify(exchange_.pool_, data, len, out, name_hash, name_flags);
     return err == common::IoErr::None ? DecodeStatus::Ok : DecodeStatus::NoMem;
 }
 
 ServerHttp2Request::DecodeStatus ServerHttp2Request::materialize_name_huffman(const std::uint8_t *data, std::size_t len,
                                                                               std::size_t decoded_len,
                                                                               std::string_view &out,
-                                                                              std::uint64_t &name_hash) noexcept {
-    const common::IoErr err = detail::materialize_name_huffman(exchange_.pool_, data, len, decoded_len, out, name_hash);
+                                                                              std::uint64_t &name_hash,
+                                                                              std::uint8_t &name_flags) noexcept {
+    const common::IoErr err = detail::materialize_name_huffman_and_classify(exchange_.pool_, data, len, decoded_len,
+                                                                            out, name_hash, name_flags);
     if (err == common::IoErr::None) {
         return DecodeStatus::Ok;
     }
@@ -933,12 +964,46 @@ common::IoErr ServerHttp2Request::commit_field(std::string_view name, std::uint6
             return common::IoErr::Invalid;
         }
 
-        const auto *rule = pseudo_header_map().get(name);
-        if (!rule || (pseudo_seen_ & rule->seen_bit) != 0) {
-            return common::IoErr::Invalid;
+        static constexpr std::uint32_t kMethodHash = static_cast<std::uint32_t>(http_header_name_hash(":method"));
+        static constexpr std::uint32_t kPathHash = static_cast<std::uint32_t>(http_header_name_hash(":path"));
+        static constexpr std::uint32_t kSchemeHash = static_cast<std::uint32_t>(http_header_name_hash(":scheme"));
+        static constexpr std::uint32_t kAuthorityHash = static_cast<std::uint32_t>(http_header_name_hash(":authority"));
+        static constexpr std::uint32_t kProtocolHash = static_cast<std::uint32_t>(http_header_name_hash(":protocol"));
+
+        switch (static_cast<std::uint32_t>(name_hash)) {
+            case kMethodHash:
+                if (name != ":method" || (pseudo_seen_ & MethodSeen) != 0) {
+                    return common::IoErr::Invalid;
+                }
+                pseudo_seen_ |= MethodSeen;
+                return handle_method(*this, value, value_stable);
+            case kPathHash:
+                if (name != ":path" || (pseudo_seen_ & PathSeen) != 0) {
+                    return common::IoErr::Invalid;
+                }
+                pseudo_seen_ |= PathSeen;
+                return handle_path(*this, value, value_stable);
+            case kSchemeHash:
+                if (name != ":scheme" || (pseudo_seen_ & SchemeSeen) != 0) {
+                    return common::IoErr::Invalid;
+                }
+                pseudo_seen_ |= SchemeSeen;
+                return handle_scheme(*this, value, value_stable);
+            case kAuthorityHash:
+                if (name != ":authority" || (pseudo_seen_ & AuthoritySeen) != 0) {
+                    return common::IoErr::Invalid;
+                }
+                pseudo_seen_ |= AuthoritySeen;
+                return handle_authority(*this, value, value_stable);
+            case kProtocolHash:
+                if (name != ":protocol" || (pseudo_seen_ & ProtocolSeen) != 0) {
+                    return common::IoErr::Invalid;
+                }
+                pseudo_seen_ |= ProtocolSeen;
+                return handle_protocol(*this, value, value_stable);
+            default:
+                return common::IoErr::Invalid;
         }
-        pseudo_seen_ |= rule->seen_bit;
-        return (*rule->handler)(*this, value, value_stable);
     }
 
     decode_state.saw_regular_header = true;
@@ -1038,10 +1103,6 @@ common::IoErr ServerHttp2Request::commit_regular_header(std::string_view name, s
 common::IoErr ServerHttp2Request::apply_regular_header_policy(std::string_view name, std::uint64_t name_hash,
                                                               std::string_view value) noexcept {
     static constexpr std::uint64_t kContentLengthHash = http_header_name_hash("content-length");
-    static constexpr std::uint64_t kTransferEncodingHash = http_header_name_hash("transfer-encoding");
-    if (name_hash == kTransferEncodingHash && name == "transfer-encoding") {
-        return common::IoErr::Invalid;
-    }
     if (name_hash != kContentLengthHash || name != "content-length") {
         return common::IoErr::None;
     }
@@ -1075,7 +1136,6 @@ common::IoErr ServerHttp2Request::handle_method(ServerHttp2Request &request, std
     }
     request.exchange_.method_view_ = method;
     request.exchange_.method_ = parsed;
-    request.exchange_.version_ = HttpVersion::HTTP_2_0;
     return common::IoErr::None;
 }
 
@@ -1087,7 +1147,6 @@ common::IoErr ServerHttp2Request::handle_path(ServerHttp2Request &request, std::
         request.exchange_.uri_.path = "*";
         request.exchange_.uri_.query = {};
         request.exchange_.uri_.exten = {};
-        request.exchange_.version_ = HttpVersion::HTTP_2_0;
         return common::IoErr::None;
     }
     std::string_view path = value_stable ? value : request.copy_to_pool(value);
@@ -1103,7 +1162,6 @@ common::IoErr ServerHttp2Request::handle_path(ServerHttp2Request &request, std::
     if (err != common::IoErr::None) {
         return err;
     }
-    request.exchange_.version_ = HttpVersion::HTTP_2_0;
     return common::IoErr::None;
 }
 
@@ -1117,7 +1175,6 @@ common::IoErr ServerHttp2Request::handle_scheme(ServerHttp2Request &request, std
         return common::IoErr::NoMem;
     }
     request.exchange_.scheme_view_ = scheme;
-    request.exchange_.version_ = HttpVersion::HTTP_2_0;
     return common::IoErr::None;
 }
 
@@ -1145,7 +1202,6 @@ common::IoErr ServerHttp2Request::handle_protocol(ServerHttp2Request &request, s
         return common::IoErr::NoMem;
     }
     request.exchange_.protocol_view_ = protocol;
-    request.exchange_.version_ = HttpVersion::HTTP_2_0;
     return common::IoErr::None;
 }
 

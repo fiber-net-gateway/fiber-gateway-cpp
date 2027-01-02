@@ -51,6 +51,7 @@ private:
     [[nodiscard]] common::IoErr append_bytes(const std::uint8_t *data, std::size_t len) noexcept;
     [[nodiscard]] common::IoErr append_byte(std::uint8_t byte) noexcept;
     [[nodiscard]] common::IoErr ensure_output(std::size_t min_bytes) noexcept;
+    void flush_output() noexcept;
     [[nodiscard]] bool should_huffman_encode(std::string_view value) const noexcept;
     void reset_block() noexcept;
 
@@ -59,6 +60,7 @@ private:
     const OutputOps *output_ops_ = nullptr;
     std::uint8_t *output_dst_ = nullptr;
     std::size_t output_len_ = 0;
+    std::size_t output_uncommitted_ = 0;
     bool block_open_ = false;
 };
 

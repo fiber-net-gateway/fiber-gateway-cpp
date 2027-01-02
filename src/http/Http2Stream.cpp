@@ -213,6 +213,17 @@ common::IoErr Http2Stream::outbound_idle_status() const noexcept {
     return close_reason_;
 }
 
+common::IoErr Http2Stream::outbound_arm_status() const noexcept {
+    const common::IoErr status = outbound_idle_status();
+    if (status != common::IoErr::None) {
+        return status;
+    }
+    if (!conn_) {
+        return common::IoErr::Invalid;
+    }
+    return conn_->stream_send_status();
+}
+
 common::IoErr Http2Stream::try_arm_outbound(const Http2OutboundOperation::Ops &ops, void *ctx,
                                             std::size_t pending_flow_controlled_bytes) noexcept {
     const common::IoErr status = outbound_idle_status();

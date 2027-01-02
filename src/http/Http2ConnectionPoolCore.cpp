@@ -72,6 +72,9 @@ public:
             pool_.maybe_evict_idle_for_global();
         }
         pool_.maybe_recycle_bucket(bucket_);
+        if (pool_.conn_total_ < pool_.options_.max_connections_total && pool_.global_wait_head_ != nullptr) {
+            pool_.wake_global_waiters();
+        }
         pool_.notify_drained();
     }
     class Awaiter {
@@ -122,10 +125,18 @@ public:
         if (waiting_global_ == waiting)
             return;
         waiting_global_ = waiting;
-        if (waiting)
+        if (waiting) {
             ++pool_.global_waiter_count_;
-        else
+            if (bucket_.global_waiter_count_++ == 0) {
+                pool_.link_global_wait_bucket(bucket_);
+            }
+        } else {
             --pool_.global_waiter_count_;
+            FIBER_ASSERT(bucket_.global_waiter_count_ > 0);
+            if (--bucket_.global_waiter_count_ == 0 && bucket_.global_wait_linked_) {
+                pool_.unlink_global_wait_bucket(bucket_);
+            }
+        }
     }
     static void resume(Http2PoolAcquireWaiter *waiter) noexcept {
         waiter->posted_ = false;
@@ -157,9 +168,9 @@ public:
         if (entry_)
             entry_->pool_->finish_dial(*entry_, false);
     }
-    void finish(bool success) noexcept {
+    void finish(bool success, bool defer_wake = false) noexcept {
         auto *entry = std::exchange(entry_, nullptr);
-        entry->pool_->finish_dial(*entry, success);
+        entry->pool_->finish_dial(*entry, success, defer_wake);
     }
 
 private:
@@ -256,8 +267,9 @@ Http2ConnectionPoolCore::Http2ConnectionPoolCore(event::EventLoop &loop, Options
     loop_(&loop), options_(normalize_options(options)) {}
 Http2ConnectionPoolCore::~Http2ConnectionPoolCore() {
     FIBER_ASSERT(conn_total_ == 0 && acquire_count_ == 0 && join_head_ == nullptr);
-    FIBER_ASSERT(global_evicting_count_ == 0 && global_waiter_count_ == 0);
-    FIBER_ASSERT(bucket_index_.empty() && global_idle_.empty());
+    FIBER_ASSERT(global_evicting_count_ == 0 && global_waiter_count_ == 0 && global_wait_bucket_count_ == 0);
+    FIBER_ASSERT(bucket_index_.empty() && active_bucket_head_ == nullptr && global_wait_head_ == nullptr &&
+                 global_idle_.empty());
     FIBER_ASSERT(!expiry_timer_.is_in_heap());
     while (free_entry_head_) {
         auto *entry = free_entry_head_;
@@ -272,7 +284,66 @@ Http2ConnectionPoolCore::~Http2ConnectionPoolCore() {
 }
 bool Http2ConnectionPoolCore::init() noexcept { return bucket_index_.init(options_.initial_group_capacity); }
 bool Http2ConnectionPoolCore::shutdown_requested() const noexcept {
-    return shutdown_ || (external_shutdown_flag_ && external_shutdown_flag_->load(std::memory_order_acquire));
+    return shutdown_ || (external_shutdown_flag_ && external_shutdown_flag_->load(std::memory_order_relaxed));
+}
+
+void Http2ConnectionPoolCore::link_active_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept {
+    FIBER_ASSERT(!bucket.active_linked_);
+    bucket.active_prev_ = active_bucket_tail_;
+    bucket.active_next_ = nullptr;
+    if (active_bucket_tail_)
+        active_bucket_tail_->active_next_ = &bucket;
+    else
+        active_bucket_head_ = &bucket;
+    active_bucket_tail_ = &bucket;
+    bucket.active_linked_ = true;
+}
+
+void Http2ConnectionPoolCore::unlink_active_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept {
+    if (!bucket.active_linked_)
+        return;
+    if (bucket.active_prev_)
+        bucket.active_prev_->active_next_ = bucket.active_next_;
+    else
+        active_bucket_head_ = bucket.active_next_;
+    if (bucket.active_next_)
+        bucket.active_next_->active_prev_ = bucket.active_prev_;
+    else
+        active_bucket_tail_ = bucket.active_prev_;
+    bucket.active_prev_ = nullptr;
+    bucket.active_next_ = nullptr;
+    bucket.active_linked_ = false;
+}
+
+void Http2ConnectionPoolCore::link_global_wait_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept {
+    FIBER_ASSERT(!bucket.global_wait_linked_);
+    bucket.global_wait_prev_ = global_wait_tail_;
+    bucket.global_wait_next_ = nullptr;
+    if (global_wait_tail_)
+        global_wait_tail_->global_wait_next_ = &bucket;
+    else
+        global_wait_head_ = &bucket;
+    global_wait_tail_ = &bucket;
+    bucket.global_wait_linked_ = true;
+    ++global_wait_bucket_count_;
+}
+
+void Http2ConnectionPoolCore::unlink_global_wait_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept {
+    if (!bucket.global_wait_linked_)
+        return;
+    if (bucket.global_wait_prev_)
+        bucket.global_wait_prev_->global_wait_next_ = bucket.global_wait_next_;
+    else
+        global_wait_head_ = bucket.global_wait_next_;
+    if (bucket.global_wait_next_)
+        bucket.global_wait_next_->global_wait_prev_ = bucket.global_wait_prev_;
+    else
+        global_wait_tail_ = bucket.global_wait_prev_;
+    bucket.global_wait_prev_ = nullptr;
+    bucket.global_wait_next_ = nullptr;
+    bucket.global_wait_linked_ = false;
+    FIBER_ASSERT(global_wait_bucket_count_ > 0);
+    --global_wait_bucket_count_;
 }
 
 Http2ConnectionPoolGroupBucket *Http2ConnectionPoolCore::get_bucket(const HttpConnectionGroupKey &key) noexcept {
@@ -290,6 +361,7 @@ Http2ConnectionPoolGroupBucket *Http2ConnectionPoolCore::get_bucket(const HttpCo
     bucket->pool_ = this;
     bucket->next_free_ = nullptr;
     bucket->dial_failures_ = 0;
+    bucket->global_waiter_count_ = 0;
     if (bucket_index_.insert(key, *bucket) != IoErr::None) {
         if (free_bucket_count_ < free_list_cap()) {
             bucket->next_free_ = free_bucket_head_;
@@ -300,15 +372,18 @@ Http2ConnectionPoolGroupBucket *Http2ConnectionPoolCore::get_bucket(const HttpCo
         }
         return nullptr;
     }
+    link_active_bucket(*bucket);
     return bucket;
 }
 void Http2ConnectionPoolCore::maybe_recycle_bucket(Http2ConnectionPoolGroupBucket &bucket) noexcept {
     if (bucket.total_count_ || bucket.connecting_count_ || bucket.wait_head_)
         return;
     FIBER_ASSERT(bucket.all_.empty() && bucket.ready_.empty());
+    FIBER_ASSERT(bucket.global_waiter_count_ == 0 && !bucket.global_wait_linked_);
     if (bucket.retry_timer_.is_in_heap()) {
         loop_->cancel<Http2ConnectionPoolGroupBucket, &Http2ConnectionPoolGroupBucket::retry_timer_>(bucket);
     }
+    unlink_active_bucket(bucket);
     bucket_index_.erase(bucket.slot_index());
     if (free_bucket_count_ < free_list_cap()) {
         bucket.next_free_ = free_bucket_head_;
@@ -460,7 +535,6 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
                     auto result = co_await async::when_any(
                             [&]() { return connector.connect(connector.ctx, entry->connection(), key).select(); },
                             [&]() { return waiter.wait(); });
-                    waiter.dialing_ = false;
                     IoErr dial_error = IoErr::None;
                     if (!result.is<0>())
                         dial_error = waiter.result_ != IoErr::None ? waiter.result_ : IoErr::Canceled;
@@ -474,7 +548,10 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
                         success = false;
                         dial_error = IoErr::Invalid;
                     }
-                    guard.finish(success);
+                    // Defer waking queued waiters until after the dial owner
+                    // takes its own slot (keeping waiter.dialing_ = true so
+                    // has_eligible_waiter ignores the departing dial owner).
+                    guard.finish(success, true);
                     if (success) {
                         // The dial owner gets first use; queued callers share the remainder.
                         auto *taken = take_slot(*bucket);
@@ -488,16 +565,22 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
                         }
                         if (taken)
                             co_return Lease(*taken);
-                    } else if (waiter.result_ == IoErr::None && !shutdown_requested()) {
-                        // Nobody is going to see this error otherwise: an unbounded
-                        // acquire just keeps retrying behind the backoff.
-                        const auto retry_after = note_dial_failure(*bucket, dial_error);
-                        if (!bucket->retry_timer_.is_in_heap()) {
-                            loop_->post_at<Http2ConnectionPoolGroupBucket,
-                                           &Http2ConnectionPoolGroupBucket::retry_timer_,
-                                           &Http2ConnectionPoolCore::on_retry>(
-                                    saturating_add(loop_->now(), retry_after), *bucket);
+                        waiter.dialing_ = false;
+                        wake_waiters(*bucket);
+                    } else {
+                        waiter.dialing_ = false;
+                        if (waiter.result_ == IoErr::None && !shutdown_requested()) {
+                            // Nobody is going to see this error otherwise: an unbounded
+                            // acquire just keeps retrying behind the backoff.
+                            const auto retry_after = note_dial_failure(*bucket, dial_error);
+                            if (!bucket->retry_timer_.is_in_heap()) {
+                                loop_->post_at<Http2ConnectionPoolGroupBucket,
+                                               &Http2ConnectionPoolGroupBucket::retry_timer_,
+                                               &Http2ConnectionPoolCore::on_retry>(
+                                        saturating_add(loop_->now(), retry_after), *bucket);
+                            }
                         }
+                        wake_waiters(*bucket);
                     }
                     continue;
                 }
@@ -515,7 +598,7 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
     }
 }
 
-void Http2ConnectionPoolCore::finish_dial(PoolEntry &entry, bool success) noexcept {
+void Http2ConnectionPoolCore::finish_dial(PoolEntry &entry, bool success, bool defer_wake) noexcept {
     FIBER_ASSERT(entry.dialing_);
     entry.dialing_ = false;
     --entry.bucket_->connecting_count_;
@@ -531,7 +614,9 @@ void Http2ConnectionPoolCore::finish_dial(PoolEntry &entry, bool success) noexce
         entry.abort_connection_ = true;
         retire(entry);
     }
-    wake_waiters(*entry.bucket_);
+    if (!defer_wake) {
+        wake_waiters(*entry.bucket_);
+    }
     if (entry.idle_hook_.linked() && (!entry.ready_hook_.linked() || !has_eligible_waiter(*entry.bucket_)))
         maybe_evict_idle_for_global();
 }
@@ -689,7 +774,7 @@ void Http2ConnectionPoolCore::maintain_entry(PoolEntry *entry) noexcept {
 }
 void Http2ConnectionPoolCore::on_capacity(void *ctx, Http2Connection & /*unused*/) noexcept {
     auto &entry = *static_cast<PoolEntry *>(ctx);
-    if (entry.dialing_)
+    if (entry.dialing_ || entry.state_ != EntryState::Ready)
         return;
     entry.pool_->refresh_capacity(entry);
     entry.pool_->wake_waiters(*entry.bucket_);
@@ -727,34 +812,74 @@ void Http2ConnectionPoolCore::destroy_entry(PoolEntry &entry) noexcept {
     notify_count(bucket);
     wake_waiters(bucket);
     maybe_recycle_bucket(bucket);
-    // Scanning every group only pays off when the global limit is what was
-    // holding other keys back; the common case is a plain per-group release.
+    // Wake queued global-limit waiters fairly in FIFO order when a global slot
+    // opens up, avoiding full-table scans and thundering-herd wakes.
     if (global_limit_was_binding)
-        wake_all_groups();
+        wake_global_waiters();
     notify_drained();
 }
 void Http2ConnectionPoolCore::wake_waiters(Http2ConnectionPoolGroupBucket &bucket) noexcept {
-    if (shutdown_requested())
+    if (shutdown_requested() || !bucket.wait_head_)
         return;
-    const bool has_ready_or_dial = !bucket.ready_.empty() || can_dial(bucket);
-    const bool can_request_eviction = !has_ready_or_dial && can_dial_in_group(bucket) &&
+    std::size_t ready_slots = 0;
+    for (auto *entry = bucket.ready_.front(); entry; entry = bucket.ready_.next_of(*entry)) {
+        if (entry->capacity_cache_ > entry->active_leases_) {
+            ready_slots += entry->capacity_cache_ - entry->active_leases_;
+        }
+    }
+    if (ready_slots != 0) {
+        for (auto *waiter = bucket.wait_head_; waiter && ready_slots != 0; waiter = waiter->next_) {
+            if (waiter->dialing_ || waiter->result_ != IoErr::None)
+                continue;
+            // Count already-signaled waiters against ready_slots so we do not
+            // over-wake more waiters than available stream capacity.
+            if (!waiter->signaled_) {
+                waiter->signal();
+            }
+            --ready_slots;
+        }
+        return;
+    }
+
+    const bool can_dial_now = can_dial(bucket);
+    const bool can_request_eviction = !can_dial_now && can_dial_in_group(bucket) &&
                                       conn_total_ >= options_.max_connections_total &&
                                       find_global_eviction_victim(&bucket) != nullptr;
-    if (!has_ready_or_dial && !can_request_eviction)
+    if (!can_dial_now && !can_request_eviction)
         return;
     for (auto *waiter = bucket.wait_head_; waiter; waiter = waiter->next_) {
         if (waiter->dialing_ || waiter->result_ != IoErr::None)
             continue;
-        if (!has_ready_or_dial && waiter->waiting_global_ && global_evicting_count_ >= global_waiter_count_)
+        if (!can_dial_now && waiter->waiting_global_ && global_evicting_count_ >= global_waiter_count_)
             return;
         waiter->signal();
         break;
     }
 }
-void Http2ConnectionPoolCore::wake_all_groups() noexcept {
-    for (std::size_t i = 0; i < bucket_index_.slot_capacity(); ++i) {
-        if (auto *bucket = bucket_index_.bucket_at(static_cast<std::uint32_t>(i))) {
-            wake_waiters(*static_cast<Http2ConnectionPoolGroupBucket *>(bucket));
+void Http2ConnectionPoolCore::wake_global_waiters() noexcept {
+    if (shutdown_requested() || global_wait_head_ == nullptr || conn_total_ >= options_.max_connections_total)
+        return;
+    std::size_t available_slots = options_.max_connections_total - conn_total_;
+    std::size_t remaining = global_wait_bucket_count_;
+    while (available_slots != 0 && remaining != 0) {
+        auto *bucket = global_wait_head_;
+        FIBER_ASSERT(bucket != nullptr);
+        // Round-robin rotation keeps global dial admission fair across groups.
+        if (global_wait_head_ != global_wait_tail_) {
+            unlink_global_wait_bucket(*bucket);
+            link_global_wait_bucket(*bucket);
+        }
+        --remaining;
+        if (!can_dial(*bucket))
+            continue;
+        for (auto *waiter = bucket->wait_head_; waiter; waiter = waiter->next_) {
+            if (waiter->dialing_ || waiter->result_ != IoErr::None)
+                continue;
+            if (!waiter->signaled_) {
+                waiter->signal();
+            }
+            --available_slots;
+            break;
         }
     }
 }
@@ -764,11 +889,7 @@ void Http2ConnectionPoolCore::notify_count(Http2ConnectionPoolGroupBucket &bucke
 }
 std::uint64_t Http2ConnectionPoolCore::min_active_epoch() const noexcept {
     std::uint64_t min_epoch = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t i = 0; i < bucket_index_.slot_capacity(); ++i) {
-        const auto *bucket = static_cast<const Http2ConnectionPoolGroupBucket *>(
-                bucket_index_.bucket_at(static_cast<std::uint32_t>(i)));
-        if (!bucket)
-            continue;
+    for (const auto *bucket = active_bucket_head_; bucket; bucket = bucket->active_next_) {
         for (const auto *entry = bucket->all_.front(); entry; entry = bucket->all_.next_of(*entry))
             min_epoch = std::min(min_epoch, entry->epoch_);
         for (const auto *waiter = bucket->wait_head_; waiter; waiter = waiter->next_)
@@ -841,17 +962,15 @@ void Http2ConnectionPoolCore::clear() noexcept {
         return;
     FIBER_ASSERT(loop_->in_loop());
     cancel_expiry();
-    for (std::size_t i = 0; i < bucket_index_.slot_capacity(); ++i) {
-        auto *bucket =
-                static_cast<Http2ConnectionPoolGroupBucket *>(bucket_index_.bucket_at(static_cast<std::uint32_t>(i)));
-        if (!bucket)
-            continue;
+    for (auto *bucket = active_bucket_head_; bucket;) {
+        auto *next = bucket->active_next_;
         if (bucket->retry_timer_.is_in_heap())
             loop_->cancel<Http2ConnectionPoolGroupBucket, &Http2ConnectionPoolGroupBucket::retry_timer_>(*bucket);
         for (auto *waiter = bucket->wait_head_; waiter; waiter = waiter->next_)
             waiter->signal(IoErr::Canceled);
         for (auto *entry = bucket->all_.front(); entry; entry = bucket->all_.next_of(*entry))
             retire(*entry);
+        bucket = next;
     }
 }
 void Http2ConnectionPoolCore::shutdown() noexcept {

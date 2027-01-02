@@ -639,18 +639,54 @@ void Http2Connection::clear_transport_callbacks() noexcept {
 
 void Http2Connection::on_read_timer(Http2Connection *connection) noexcept {
     FIBER_ASSERT(connection != nullptr);
+    if (!connection->transport_ || connection->inbound_eof_ ||
+        (connection->state_ != State::Start && connection->state_ != State::Running &&
+         connection->state_ != State::Draining)) {
+        return;
+    }
+    const std::chrono::milliseconds timeout = connection->current_read_timeout();
+    if (timeout == std::chrono::milliseconds::max()) {
+        return;
+    }
+    event::EventLoop &event_loop = connection->transport_->loop();
+    const TimePoint now = event_loop.now();
+    TimePoint base = connection->keepalive_ping_outstanding_ ? connection->inbound_io_.ping_sent_at
+                                                             : connection->inbound_io_.last_inbound_at;
+    if (base == TimePoint{}) {
+        base = now;
+    }
+    const TimePoint deadline = deadline_after(base, timeout);
+    if (now < deadline) {
+        event_loop.post_at<Http2Connection, &Http2Connection::read_timer_entry_, &Http2Connection::on_read_timer>(
+                deadline, *connection);
+        return;
+    }
+
     common::IoErr err = connection->handle_read_timeout();
     if (err != common::IoErr::None) {
         connection->enter_closing(err);
         return;
     }
-    connection->inbound_io_.ping_sent_at = connection->transport_->loop().now();
+    connection->inbound_io_.ping_sent_at = now;
     connection->arm_read_timer();
     connection->schedule_io_pump();
 }
 
 void Http2Connection::on_write_timer(Http2Connection *connection) noexcept {
     FIBER_ASSERT(connection != nullptr);
+    if (!connection->transport_ || connection->outbound_stopped_ || !connection->transport_write_blocked() ||
+        connection->options_.write_timeout == std::chrono::milliseconds::max() || connection->state_ == State::Closed ||
+        connection->write_blocked_at_ == TimePoint{}) {
+        return;
+    }
+    event::EventLoop &event_loop = connection->transport_->loop();
+    const TimePoint now = event_loop.now();
+    const TimePoint deadline = deadline_after(connection->write_blocked_at_, connection->options_.write_timeout);
+    if (now < deadline) {
+        event_loop.post_at<Http2Connection, &Http2Connection::write_timer_entry_, &Http2Connection::on_write_timer>(
+                deadline, *connection);
+        return;
+    }
     connection->enter_closing(common::IoErr::TimedOut);
 }
 
@@ -659,12 +695,22 @@ void Http2Connection::arm_read_timer() noexcept {
         return;
     }
     event::EventLoop &event_loop = transport_->loop();
-    event_loop.cancel<Http2Connection, &Http2Connection::read_timer_entry_>(*this);
     if (inbound_eof_ || (state_ != State::Start && state_ != State::Running && state_ != State::Draining)) {
+        if (read_timer_entry_.is_in_heap()) {
+            event_loop.cancel<Http2Connection, &Http2Connection::read_timer_entry_>(*this);
+        }
         return;
     }
     const std::chrono::milliseconds timeout = current_read_timeout();
     if (timeout == std::chrono::milliseconds::max()) {
+        if (read_timer_entry_.is_in_heap()) {
+            event_loop.cancel<Http2Connection, &Http2Connection::read_timer_entry_>(*this);
+        }
+        return;
+    }
+    // Lazy timer update: keep the existing heap entry across steady-state I/O
+    // and re-arm on expiry if inbound activity pushed the deadline forward.
+    if (read_timer_entry_.is_in_heap()) {
         return;
     }
     TimePoint base = keepalive_ping_outstanding_ ? inbound_io_.ping_sent_at : inbound_io_.last_inbound_at;
@@ -680,16 +726,22 @@ void Http2Connection::arm_write_timer(bool made_progress) noexcept {
         return;
     }
     event::EventLoop &event_loop = transport_->loop();
-    event_loop.cancel<Http2Connection, &Http2Connection::write_timer_entry_>(*this);
     // Armed while bytes wait on the transport: blocked, or accepted and still
-    // draining.
+    // draining. Kept lazily in the timer heap across steady-state I/O so
+    // transient backpressure or partial write progress avoids heap churn.
     if (outbound_stopped_ || !transport_write_blocked() || options_.write_timeout == std::chrono::milliseconds::max() ||
         state_ == State::Closed) {
         write_blocked_at_ = {};
+        if ((outbound_stopped_ || state_ == State::Closed) && write_timer_entry_.is_in_heap()) {
+            event_loop.cancel<Http2Connection, &Http2Connection::write_timer_entry_>(*this);
+        }
         return;
     }
     if (made_progress || write_blocked_at_ == TimePoint{}) {
         write_blocked_at_ = event_loop.now();
+    }
+    if (write_timer_entry_.is_in_heap()) {
+        return;
     }
     event_loop.post_at<Http2Connection, &Http2Connection::write_timer_entry_, &Http2Connection::on_write_timer>(
             deadline_after(write_blocked_at_, options_.write_timeout), *this);
@@ -700,8 +752,12 @@ void Http2Connection::cancel_io_timers() noexcept {
         return;
     }
     event::EventLoop &event_loop = transport_->loop();
-    event_loop.cancel<Http2Connection, &Http2Connection::read_timer_entry_>(*this);
-    event_loop.cancel<Http2Connection, &Http2Connection::write_timer_entry_>(*this);
+    if (read_timer_entry_.is_in_heap()) {
+        event_loop.cancel<Http2Connection, &Http2Connection::read_timer_entry_>(*this);
+    }
+    if (write_timer_entry_.is_in_heap()) {
+        event_loop.cancel<Http2Connection, &Http2Connection::write_timer_entry_>(*this);
+    }
 }
 
 void Http2Connection::finish_connection() noexcept {
@@ -2238,11 +2294,7 @@ void Http2Connection::encode_ready_streams() noexcept {
 }
 
 // Called by the stream once it has bound the operation.
-common::IoErr Http2Connection::request_stream_send(Http2Stream &stream) noexcept {
-    FIBER_ASSERT(stream.conn_ == this);
-    FIBER_ASSERT(stream.outbound_operation_);
-    FIBER_ASSERT(stream.outbound_kind_ == Http2OutboundKind::None);
-    FIBER_ASSERT(stream.outbound_hook_.state_ == Http2OutboundHook::State::Idle);
+common::IoErr Http2Connection::stream_send_status() const noexcept {
     if (state_ == State::Init || state_ == State::Closed || !transport_ || !transport_->valid()) {
         return common::IoErr::Invalid;
     }
@@ -2251,6 +2303,18 @@ common::IoErr Http2Connection::request_stream_send(Http2Stream &stream) noexcept
     }
     if (outbound_closed_ || state_ == State::Closing) {
         return stop_sending_reason_ != common::IoErr::None ? stop_sending_reason_ : common::IoErr::Canceled;
+    }
+    return common::IoErr::None;
+}
+
+common::IoErr Http2Connection::request_stream_send(Http2Stream &stream) noexcept {
+    FIBER_ASSERT(stream.conn_ == this);
+    FIBER_ASSERT(stream.outbound_operation_);
+    FIBER_ASSERT(stream.outbound_kind_ == Http2OutboundKind::None);
+    FIBER_ASSERT(stream.outbound_hook_.state_ == Http2OutboundHook::State::Idle);
+    const common::IoErr status = stream_send_status();
+    if (status != common::IoErr::None) {
+        return status;
     }
 
     stream.outbound_kind_ = stream.outbound_operation_.ops->kind;

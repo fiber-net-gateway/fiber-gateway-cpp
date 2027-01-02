@@ -70,8 +70,15 @@ private:
     std::size_t connecting_count_ = 0;
     // Consecutive failed dials, driving the retry backoff. Reset by a success.
     std::size_t dial_failures_ = 0;
+    std::size_t global_waiter_count_ = 0;
     Http2PoolAcquireWaiter *wait_head_ = nullptr;
     Http2PoolAcquireWaiter *wait_tail_ = nullptr;
+    Http2ConnectionPoolGroupBucket *active_prev_ = nullptr;
+    Http2ConnectionPoolGroupBucket *active_next_ = nullptr;
+    Http2ConnectionPoolGroupBucket *global_wait_prev_ = nullptr;
+    Http2ConnectionPoolGroupBucket *global_wait_next_ = nullptr;
+    bool active_linked_ = false;
+    bool global_wait_linked_ = false;
     // A failed dial retries after a backoff timer, never a busy retry loop.
     event::EventLoop::TimerEntry retry_timer_{};
     Http2ConnectionPoolCore *pool_ = nullptr;

@@ -684,13 +684,15 @@ struct DecodedHeaderBlock {
 
     using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
 
-    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx,
+                                         const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         self->fields.emplace_back(std::string(entry.name), std::string(entry.value));
         return DecodeStatus::Ok;
     }
 
-    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx,
+                                        const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecodedHeaderBlock *>(ctx);
         self->pending_name.assign(entry.name.data(), entry.name.size());
         self->pending_name_hash = entry.name_hash;

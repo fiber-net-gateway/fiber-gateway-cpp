@@ -260,7 +260,7 @@ TEST(Http2ServerConnectionTest, LastStreamRemovalStartsAFullIdleWindow) {
         s.preface(request(1) + request(3));
         EXPECT_TRUE(co_await until([&] { return s.wire->frame_count(Type::Headers) == 2; }));
         EXPECT_TRUE(s.connection.http2().has_active_streams());
-        EXPECT_FALSE(s.connection.idle_timer_entry_.is_in_heap());
+        EXPECT_EQ(s.connection.idle_since_, std::chrono::steady_clock::time_point{});
         s.wire->feed(frame(Type::Data, 1, 1));
         co_await async::sleep(kIdle * 2);
         EXPECT_EQ(s.connection.http2().state(), State::Running);
@@ -281,15 +281,43 @@ TEST(Http2ServerConnectionTest, NewStreamCancelsExpiryAndResetRestartsIt) {
         EXPECT_TRUE(co_await until([&] { return s.connection.idle_timer_entry_.is_in_heap(); }));
         s.wire->feed(request(1));
         EXPECT_TRUE(co_await until([&] { return s.wire->frame_count(Type::Headers) == 1; }));
-        EXPECT_FALSE(s.connection.idle_timer_entry_.is_in_heap());
+        // Lazy idle timer stays in the heap while streams are active, but
+        // idle_since_ is cleared so an expiry callback does not drain.
+        EXPECT_EQ(s.connection.idle_since_, std::chrono::steady_clock::time_point{});
+        EXPECT_TRUE(s.connection.idle_timer_entry_.is_in_heap());
         http::Http2ServerConnection::on_idle_timer(&s.connection);
         EXPECT_EQ(s.connection.http2().state(), State::Running);
         s.wire->feed(frame(Type::RstStream, 0, 1, std::string_view("\0\0\0\x08", 4)));
         EXPECT_TRUE(co_await until([&] { return !s.connection.http2().has_active_streams(); }));
+        EXPECT_NE(s.connection.idle_since_, std::chrono::steady_clock::time_point{});
         EXPECT_TRUE(s.connection.idle_timer_entry_.is_in_heap());
         s.connection.cancel_idle_timer();
+        // Firing before the new idle window elapses re-arms instead of draining.
+        http::Http2ServerConnection::on_idle_timer(&s.connection);
+        EXPECT_EQ(s.connection.http2().state(), State::Running);
+        EXPECT_TRUE(s.connection.idle_timer_entry_.is_in_heap());
+        s.connection.cancel_idle_timer();
+        s.connection.idle_since_ -= 5s;
         http::Http2ServerConnection::on_idle_timer(&s.connection);
         co_await s.finish(1);
+    });
+}
+
+TEST(Http2ServerConnectionTest, LazyIdleTimerSurvivesSerialRequestsWithoutPrematureDrain) {
+    run([]() -> async::Task<void> {
+        Session s(120ms);
+        s.preface();
+        EXPECT_TRUE(co_await until([&] { return s.connection.idle_timer_entry_.is_in_heap(); }));
+
+        // Run three serial 0 -> 1 -> 0 requests spaced across the initial 120ms window.
+        for (std::uint32_t id = 1; id <= 5; id += 2) {
+            co_await async::sleep(60ms);
+            EXPECT_EQ(s.connection.http2().state(), State::Running);
+            s.wire->feed(request(id, true));
+            EXPECT_TRUE(co_await until([&] { return !s.connection.http2().has_active_streams(); }));
+        }
+        EXPECT_EQ(s.connection.http2().state(), State::Running);
+        co_await s.finish(5);
     });
 }
 
@@ -426,6 +454,7 @@ TEST(Http2ServerConnectionTest, ExpiryFirstStopsAdmissionAndFlushesGoaway) {
         EXPECT_TRUE(co_await until([&] { return s.wire->frame_count(Type::Settings) == 2; }));
         s.wire->block_write = true;
         s.connection.cancel_idle_timer();
+        s.connection.idle_since_ -= 5s;
         http::Http2ServerConnection::on_idle_timer(&s.connection);
         EXPECT_EQ(s.connection.http2().state(), State::Closing);
         s.wire->feed(request(1, true));
@@ -462,6 +491,7 @@ TEST(Http2ServerConnectionTest, GracefulCloseWaitsForOutputTheTransportHolds) {
         EXPECT_TRUE(co_await until([&] { return s.wire->frame_count(Type::Settings) == 2; }));
         s.wire->hold_writes = true;
         s.connection.cancel_idle_timer();
+        s.connection.idle_since_ -= 5s;
         http::Http2ServerConnection::on_idle_timer(&s.connection);
         EXPECT_TRUE(co_await until([&] { return !s.wire->held.empty(); }));
         co_await async::sleep(20ms);

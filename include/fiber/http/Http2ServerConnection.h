@@ -71,6 +71,7 @@ private:
     Http2Connection conn_;
     Http2CloseGate close_gate_;
     const std::chrono::milliseconds idle_timeout_;
+    std::chrono::steady_clock::time_point idle_since_{};
     event::EventLoop::TimerEntry idle_timer_entry_{};
     // Membership slot in the owning worker's list (Http2Stream::owned_hook_
     // pattern: private hook, friend reaches it by offset).

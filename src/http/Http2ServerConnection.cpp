@@ -39,18 +39,27 @@ void Http2ServerConnection::on_capacity_change(void *ctx, Http2Connection & /*un
 }
 
 void Http2ServerConnection::sync_idle_timer() noexcept {
-    if (idle_timeout_ == std::chrono::milliseconds::max() || conn_.state() != Http2Connection::State::Running ||
-        conn_.has_active_streams()) {
+    if (idle_timeout_ == std::chrono::milliseconds::max() || conn_.state() != Http2Connection::State::Running) {
+        idle_since_ = {};
         cancel_idle_timer();
+        return;
+    }
+    if (conn_.has_active_streams()) {
+        // Leave any armed timer entry in the heap lazily so serial 0 -> 1 -> 0
+        // RPC traffic avoids per-request timer heap churn.
+        idle_since_ = {};
         return;
     }
     // Capacity notifications also cover SETTINGS. Preserve an existing idle
     // deadline until a stream is actually attached.
+    if (idle_since_ == std::chrono::steady_clock::time_point{}) {
+        idle_since_ = loop_->now();
+    }
     if (idle_timer_entry_.is_in_heap()) {
         return;
     }
     loop_->post_at<Http2ServerConnection, &Http2ServerConnection::idle_timer_entry_,
-                   &Http2ServerConnection::on_idle_timer>(event::EventLoop::current().now() + idle_timeout_, *this);
+                   &Http2ServerConnection::on_idle_timer>(idle_since_ + idle_timeout_, *this);
 }
 
 void Http2ServerConnection::cancel_idle_timer() noexcept {
@@ -60,9 +69,19 @@ void Http2ServerConnection::cancel_idle_timer() noexcept {
 }
 
 void Http2ServerConnection::on_idle_timer(Http2ServerConnection *connection) noexcept {
-    if (connection->conn_.state() == Http2Connection::State::Running && !connection->conn_.has_active_streams()) {
-        connection->request_drain();
+    if (connection->idle_timeout_ == std::chrono::milliseconds::max() ||
+        connection->conn_.state() != Http2Connection::State::Running || connection->conn_.has_active_streams() ||
+        connection->idle_since_ == std::chrono::steady_clock::time_point{}) {
+        return;
     }
+    const auto now = connection->loop_->now();
+    const auto deadline = connection->idle_since_ + connection->idle_timeout_;
+    if (now < deadline) {
+        connection->loop_->post_at<Http2ServerConnection, &Http2ServerConnection::idle_timer_entry_,
+                                   &Http2ServerConnection::on_idle_timer>(deadline, *connection);
+        return;
+    }
+    connection->request_drain();
 }
 
 Http2ServerConnection::~Http2ServerConnection() {

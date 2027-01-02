@@ -1307,3 +1307,85 @@ TEST(Http2ConnectionPoolTest, PollAcquireMissReturnsBusyWithoutCreatingBucket) {
         EXPECT_EQ(h.pool.connection_total(), 0U);
     });
 }
+
+TEST(Http2ConnectionPoolTest, BatchWakesQueuedWaitersWhenMultiplexedConnectionReady) {
+    auto options = single_connection(16);
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                constexpr std::size_t kWaiters = 8;
+                std::vector<Lease> leases(kWaiters);
+                std::size_t completed = 0;
+
+                for (std::size_t i = 0; i < kWaiters; ++i) {
+                    async::spawn(h.loop, [&, i]() -> DetachedTask {
+                        auto res = co_await h.acquire();
+                        EXPECT_TRUE(res);
+                        if (res) {
+                            leases[i] = std::move(*res);
+                        }
+                        ++completed;
+                    });
+                }
+
+                for (int i = 0; i < 200 && completed < kWaiters; ++i) {
+                    co_await async::sleep(1ms);
+                }
+                EXPECT_EQ(completed, kWaiters);
+                EXPECT_EQ(h.dials, 1U);
+                for (std::size_t i = 0; i < kWaiters; ++i) {
+                    EXPECT_TRUE(leases[i].valid());
+                    if (leases[i].valid() && leases[0].valid()) {
+                        EXPECT_EQ(&leases[i].connection(), &leases[0].connection());
+                    }
+                }
+                leases.clear();
+            },
+            options);
+}
+
+TEST(Http2ConnectionPoolTest, GlobalLimitWaitersWakeFairlyInFifoOrder) {
+    auto options = single_connection(1);
+    options.max_connections_total = 1;
+    options.max_idle_total = 0;
+    run_case(
+            [](PoolHarness &h) -> Task<void> {
+                auto first = co_await h.pool.acquire(h.key(1), h.connector());
+                EXPECT_TRUE(first);
+                if (!first)
+                    co_return;
+
+                std::vector<int> acquired_order;
+                bool done_b = false;
+                bool done_c = false;
+
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto res = co_await h.pool.acquire(h.key(2), h.connector());
+                    EXPECT_TRUE(res);
+                    if (res) {
+                        acquired_order.push_back(2);
+                        co_await async::sleep(5ms);
+                    }
+                    done_b = true;
+                });
+                co_await async::sleep(5ms);
+
+                async::spawn(h.loop, [&]() -> DetachedTask {
+                    auto res = co_await h.pool.acquire(h.key(3), h.connector());
+                    EXPECT_TRUE(res);
+                    if (res) {
+                        acquired_order.push_back(3);
+                    }
+                    done_c = true;
+                });
+                co_await async::sleep(5ms);
+
+                first->reset();
+                for (int i = 0; i < 300 && (!done_b || !done_c); ++i) {
+                    co_await async::sleep(1ms);
+                }
+                EXPECT_TRUE(done_b);
+                EXPECT_TRUE(done_c);
+                EXPECT_EQ(acquired_order, (std::vector<int>{2, 3}));
+            },
+            options);
+}

@@ -32,7 +32,7 @@ public:
     [[nodiscard]] async::Task<void> shutdown_async() noexcept;
     using Connector = Http2ConnectionPoolCore::Connector;
     [[nodiscard]] async::Task<common::IoResult<Lease>>
-    acquire(HttpConnectionGroupKey key, Connector connector,
+    acquire(const HttpConnectionGroupKey &key, Connector connector,
             std::chrono::milliseconds timeout = std::chrono::milliseconds::max()) noexcept {
         return current_core().acquire(key, connector, timeout);
     }
@@ -67,10 +67,17 @@ private:
         Http2ConnectionPoolCore::DrainWaiter drain_waiter{};
     };
 
-    struct alignas(Http2ConnectionPoolCore) Slot {
-        std::byte storage[sizeof(Http2ConnectionPoolCore)];
+    static constexpr std::size_t kCacheLineSize = 64;
+    static constexpr std::size_t kSlotAlignment = alignof(Http2ConnectionPoolCore) > kCacheLineSize
+                                                          ? alignof(Http2ConnectionPoolCore)
+                                                          : kCacheLineSize;
+
+    struct alignas(kSlotAlignment) Slot {
+        alignas(Http2ConnectionPoolCore) std::byte storage[sizeof(Http2ConnectionPoolCore)];
         ShardOp shutdown_op{};
     };
+    static_assert(alignof(Slot) >= kCacheLineSize);
+    static_assert(sizeof(Slot) % kCacheLineSize == 0);
 
     void start_shutdown_shards() noexcept;
     static void on_shutdown_shard_notify(ShardOp *op) noexcept;

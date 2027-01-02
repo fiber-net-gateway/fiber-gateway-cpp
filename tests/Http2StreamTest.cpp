@@ -62,11 +62,12 @@ struct OwnedStreamHolder {
     static void on_abort(void * /*unused*/, fiber::common::IoErr /*unused*/) noexcept {}
 
     static DecodeStatus on_indexed_field(void * /*unused*/,
-                                         fiber::http::Http2HpackDecoder::TableEntryView /*unused*/) noexcept {
+                                         const fiber::http::Http2HpackDecoder::TableEntryView & /*unused*/) noexcept {
         return DecodeStatus::Ok;
     }
 
-    static DecodeStatus on_indexed_name(void *owner, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *owner,
+                                        const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<OwnedStreamHolder *>(owner);
         self->pending_name_storage.assign(entry.name.data(), entry.name.size());
         self->pending_name_hash = entry.name_hash;

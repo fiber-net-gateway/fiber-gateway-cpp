@@ -48,17 +48,19 @@ public:
     ~Http2SendAwaiter() { cleanup(true); }
 
     bool await_ready() noexcept {
-        start();
-        if (completed_ || timeout_.count() > 0) {
-            return completed_;
+        if (timeout_.count() <= 0) {
+            if constexpr (kData) {
+                if (op_.flow_controlled_bytes() == 0 && !op_.end_stream()) {
+                    complete(stream_.outbound_idle_status());
+                    return true;
+                }
+            }
+            const common::IoErr status = stream_.outbound_arm_status();
+            complete(status != common::IoErr::None ? status : common::IoErr::TimedOut);
+            return true;
         }
-
-        // A non-positive timeout never waits, and a send only just queued has
-        // nothing encoded yet.
-        const bool canceled = stream_.cancel_queued_outbound();
-        FIBER_ASSERT(canceled);
-        complete(common::IoErr::TimedOut);
-        return true;
+        start();
+        return completed_;
     }
 
     bool await_suspend(std::coroutine_handle<> handle) noexcept {

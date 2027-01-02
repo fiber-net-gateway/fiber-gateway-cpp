@@ -34,13 +34,19 @@ common::IoResult<void> Http2Endpoint::on_start(Server &server) noexcept {
         TcpEndpointBase::on_stop();
         return std::unexpected(common::IoErr::NoMem);
     }
-    request_factory_.emplace(handler_);
     return {};
 }
 
 TcpEndpointWorkerBase *Http2Endpoint::make_worker(event::EventLoop &loop, std::size_t index) noexcept {
     (void) index;
-    return new (std::nothrow) Http2EndpointWorker(loop);
+    if (!handler_) {
+        return nullptr;
+    }
+    detail::SharedHttpHandler worker_handler = detail::SharedHttpHandler::create_local(*handler_);
+    if (!worker_handler) {
+        return nullptr;
+    }
+    return new (std::nothrow) Http2EndpointWorker(loop, std::move(worker_handler));
 }
 
 net::TlsServerParam Http2Endpoint::make_tls_param() const noexcept {
@@ -92,10 +98,10 @@ async::Task<void> Http2Endpoint::serve_connection(TcpEndpointWorkerBase &base_wo
 }
 
 async::Task<void> Http2Endpoint::serve_http1(Http2EndpointWorker &worker,
-                                             std::unique_ptr<HttpTransport> transport) noexcept {
+                                             std::unique_ptr<HttpTransport> transport) const noexcept {
     // Same shape as Http1Endpoint: the session lives on this coroutine's frame
     // and the worker reaches it through its intrusive hook.
-    Http1Connection connection(std::move(transport), *handler_, options_.http1);
+    Http1Connection connection(std::move(transport), worker.handler(), options_.http1);
     worker.http1_connections().link(connection);
     if (worker.draining()) {
         connection.request_drain();
@@ -108,12 +114,8 @@ async::Task<void> Http2Endpoint::serve_http1(Http2EndpointWorker &worker,
 }
 
 async::Task<void> Http2Endpoint::serve_http2(Http2EndpointWorker &worker,
-                                             std::unique_ptr<HttpTransport> transport) noexcept {
-    if (!request_factory_) {
-        transport->close();
-        co_return;
-    }
-    Http2ServerConnection connection(worker.loop(), make_connection_options(), *request_factory_,
+                                             std::unique_ptr<HttpTransport> transport) const noexcept {
+    Http2ServerConnection connection(worker.loop(), make_connection_options(), worker.request_factory(),
                                      options_.http2.idle_timeout);
     if (connection.start(std::move(transport)) != common::IoErr::None) {
         // A connection that reached Closed still has to be awaited so its

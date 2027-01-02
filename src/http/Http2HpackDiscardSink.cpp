@@ -7,6 +7,7 @@
 #include <fiber/http/HttpHeaderHash.h>
 #include <fiber/http/HttpHeaderLimits.h>
 #include "http/Huffman.h"
+#include "http/detail/Http2HeaderDecodeUtil.h"
 
 namespace fiber::http {
 
@@ -57,10 +58,22 @@ void Http2HpackDiscardSink::reset_pending_name() noexcept {
 
 Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::set_literal_name(const std::uint8_t *data, std::size_t len,
                                                                         bool huffman) noexcept {
-    bool valid = true;
-    const std::size_t decoded_len = huffman ? hpack_huffman_decoded_length(data, len, &valid) : len;
-    if (!valid) {
-        return DecodeStatus::CompressionError;
+    std::uint8_t stack_buf[detail::kHuffmanStackBufferSize];
+    bool decoded_on_stack = false;
+    std::size_t decoded_len = len;
+    if (huffman) {
+        if (len <= detail::kHuffmanStackInputLimit) {
+            if (!detail::decode_huffman_to_stack(data, len, stack_buf, decoded_len)) {
+                return DecodeStatus::CompressionError;
+            }
+            decoded_on_stack = true;
+        } else {
+            bool valid = false;
+            decoded_len = hpack_huffman_decoded_length(data, len, &valid);
+            if (!valid) {
+                return DecodeStatus::CompressionError;
+            }
+        }
     }
     if (decoded_len > max_string_size_) {
         return DecodeStatus::LimitExceeded;
@@ -73,7 +86,8 @@ Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::set_literal_name(const st
         pending_name_in_buf_ = false;
         return DecodeStatus::Ok;
     }
-    const auto status = copy_into_buffer(name_, data, len, decoded_len, huffman);
+    const auto status = decoded_on_stack ? copy_into_buffer(name_, stack_buf, decoded_len, decoded_len, false)
+                                         : copy_into_buffer(name_, data, len, decoded_len, huffman);
     if (status != DecodeStatus::Ok) {
         return status;
     }
@@ -103,13 +117,13 @@ Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::account_field(std::size_t
     return DecodeStatus::Ok;
 }
 
-Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::indexed_field(void *ctx,
-                                                                     Http2HpackDecoder::TableEntryView entry) noexcept {
+Http2HpackDecoder::DecodeStatus
+Http2HpackDiscardSink::indexed_field(void *ctx, const Http2HpackDecoder::TableEntryView &entry) noexcept {
     auto &self = *static_cast<Http2HpackDiscardSink *>(ctx);
     return self.account_field(entry.name.size(), entry.value.size());
 }
-Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::indexed_name(void *ctx,
-                                                                    Http2HpackDecoder::TableEntryView entry) noexcept {
+Http2HpackDecoder::DecodeStatus
+Http2HpackDiscardSink::indexed_name(void *ctx, const Http2HpackDecoder::TableEntryView &entry) noexcept {
     auto &self = *static_cast<Http2HpackDiscardSink *>(ctx);
     if (entry.name.size() > self.max_string_size_) {
         return DecodeStatus::LimitExceeded;
@@ -133,11 +147,24 @@ Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::name_huffman(void *ctx, c
 }
 Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::value(const std::uint8_t *data, std::size_t len, bool huffman,
                                                              Http2HpackDecoder::FieldView *out) noexcept {
-    bool valid = true;
-    const std::size_t decoded_len = huffman ? hpack_huffman_decoded_length(data, len, &valid) : len;
-    if (!valid) {
-        reset_pending_name();
-        return DecodeStatus::CompressionError;
+    std::uint8_t stack_buf[detail::kHuffmanStackBufferSize];
+    bool decoded_on_stack = false;
+    std::size_t decoded_len = len;
+    if (huffman) {
+        if (out != nullptr && len <= detail::kHuffmanStackInputLimit) {
+            if (!detail::decode_huffman_to_stack(data, len, stack_buf, decoded_len)) {
+                reset_pending_name();
+                return DecodeStatus::CompressionError;
+            }
+            decoded_on_stack = true;
+        } else {
+            bool valid = false;
+            decoded_len = hpack_huffman_decoded_length(data, len, &valid);
+            if (!valid) {
+                reset_pending_name();
+                return DecodeStatus::CompressionError;
+            }
+        }
     }
     if (decoded_len > max_string_size_) {
         reset_pending_name();
@@ -177,6 +204,13 @@ Http2HpackDecoder::DecodeStatus Http2HpackDiscardSink::value(const std::uint8_t 
         val = "";
     } else if (!huffman) {
         val = {reinterpret_cast<const char *>(data), decoded_len};
+    } else if (decoded_on_stack) {
+        const auto copy_status = copy_into_buffer(value_, stack_buf, decoded_len, decoded_len, false);
+        if (copy_status != DecodeStatus::Ok) {
+            reset_pending_name();
+            return copy_status;
+        }
+        val = view_of(value_);
     } else {
         const auto copy_status = copy_into_buffer(value_, data, len, decoded_len, true);
         if (copy_status != DecodeStatus::Ok) {

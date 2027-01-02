@@ -272,3 +272,24 @@ TEST(HpackHuffmanTest, DecodeReportsNeedMoreForIncompleteCode) {
     EXPECT_EQ(result.consumed, 1U);
     EXPECT_EQ(result.written, 0U);
 }
+
+TEST(HpackHuffmanTest, StackLimitAndLargeInputsRoundTripExactAndChecked) {
+    // '0' has a 5-bit HPACK Huffman code (0x00), so 1024 '0's encode to exactly
+    // 640 bytes (the stack single-pass limit), and 1025 '0's exceed 640 bytes.
+    for (std::size_t len: {std::size_t{1024}, std::size_t{1025}, std::size_t{2048}}) {
+        const std::string text(len, '0');
+        const std::vector<std::uint8_t> encoded_checked = encode_text(text);
+        const std::vector<std::uint8_t> encoded_exact = encode_text_exact(text);
+        EXPECT_EQ(encoded_exact, encoded_checked);
+        if (len == 1024U) {
+            EXPECT_EQ(encoded_exact.size(), 640U);
+        }
+
+        const std::vector<std::uint8_t> decoded_checked = decode_bytes(encoded_exact);
+        const std::vector<std::uint8_t> decoded_exact = decode_bytes_exact(encoded_exact);
+        EXPECT_EQ(decoded_checked.size(), len);
+        EXPECT_EQ(decoded_exact, decoded_checked);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char *>(decoded_checked.data()), decoded_checked.size()),
+                  text);
+    }
+}

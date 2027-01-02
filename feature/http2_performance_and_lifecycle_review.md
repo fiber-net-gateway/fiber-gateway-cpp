@@ -169,21 +169,24 @@
 
 ## 4. CPU 维度评估与优化点
 
-### C-1. [高收益] `EventLoop` 定时器二叉堆高频抖动
+### C-1. [已修复] [高收益] `EventLoop` 定时器二叉堆高频抖动
+* **状态**：✅ **已修复**（`Http2Connection::arm_read_timer`/`on_read_timer` 与 `arm_write_timer`/`on_write_timer` 改为 Nginx 式懒更新定时器，正常收发及短暂写背压/写进展路径 0 次堆操作，到期回调内按真实 deadline 校验并按需重挂；`Http2ServerConnection` 新增 `idle_since_` 成员并改为懒更新空闲定时器，使用 `loop_->now()` 替代 TLS `EventLoop::current().now()`，串行 `0 → 1 → 0` 请求 0 次堆操作；同步更新并补充 `Http2ServerConnectionTest` 用例）。
 * **位置**：`src/http/Http2Connection.cpp:594-605, 679-712`，`src/http/Http2ServerConnection.cpp:35-53`
 * **根因**：
   1. `Http2Connection::drive_io()` 在**每一次 I/O 泵循环**末尾都无条件调用 `arm_read_timer()` 与 `arm_write_timer()`，对 `EventLoop::timers_` 二叉堆执行 `remove + insert`（`O(log N)` × 2），即使本次是纯写操作（`last_inbound_at` 未变）或写阻塞无进展（deadline 未变）。
   2. `Http2ServerConnection::sync_idle_timer()` 在串行 RPC 场景下每个请求 `0 → 1 → 0` 活跃流都做 2 次堆操作（并额外调用 `EventLoop::current().now()` TLS 查询）。
 * **优化方案**：采用 Nginx 式**懒更新定时器**——只挂一次定时器，到期回调内检查 `now - last_inbound_at < timeout`（或 `now - idle_since_ < idle_timeout_`），若未超时则按差值重挂一次。正常收发路径实现 **0 次定时器堆操作**；`sync_idle_timer` 改用 `loop_->now()`。
 
-### C-2. [高收益] 多核 False Sharing 与跨核 `shared_ptr` 原子争用
+### C-2. [已修复] [高收益] 多核 False Sharing 与跨核 `shared_ptr` 原子争用
+* **状态**：✅ **已修复**（`LocalHttp2ConnectionPoolSet::Slot` 改为 `alignas(max(64, alignof(Http2ConnectionPoolCore)))` 并静态断言 `alignof(Slot) >= 64 && sizeof(Slot) % 64 == 0`；`detail::SharedHttpHandler::Control` 改为 `alignas(64)` 并新增 loop-affine 非原子引用计数工厂 `create_local()`，`Http2EndpointWorker` 每 worker 独立持有本地 `SharedHttpHandler` 与 `ServerRequestFactory`，彻底消除多核缓存行伪共享与每请求跨核原子 RMW）。
 * **位置**：`include/fiber/http/LocalHttp2ConnectionPoolSet.h:62-64`，`src/http/ServerRequestFactory.cpp:17-22`，`src/http/ServerHttp2Request.h:155`
 * **根因**：
   1. `LocalHttp2ConnectionPoolSet::Slot` 仅按 `alignof(Http2ConnectionPoolCore)`（8B）对齐，相邻 EventLoop 分片共享同一 64B 缓存行，多核并发 acquire/release 产生持续伪共享。
   2. `Http2Endpoint` 全局共享唯一的 `ServerRequestFactory`，每次创建 `ServerHttp2Request` 都按值拷贝 `std::shared_ptr<const HttpHandler>`，导致全核高频请求在同一控制块上执行原子 `fetch_add` / `fetch_sub` 缓存行乒乓。
 * **优化方案**：`Slot` 改为 `struct alignas(64) Slot`；`ServerRequestFactory` / `HttpHandler` 改为每 worker 独立副本或与 worker 生命周期绑定，消除每请求跨核原子操作。
 
-### C-3. [高收益] HPACK / Huffman 编解码热路径扫描次数与间接调用削减
+### C-3. [已修复] [高收益] HPACK / Huffman 编解码热路径扫描次数与间接调用削减
+* **状态**：✅ **已修复**（`Http2HeaderDecodeUtil` 新增 `len <= 640` 栈缓冲单遍 Huffman 解码与单遍无分支拷贝+哈希+lowercase-tchar 校验，并通过 `Http2HpackDecoder::FieldView` 将预计算 `name_hash`/`flags` 透传至 `Http2HpackDecodeTable::insert_with_status`；`Huffman.cpp` 新增 4-cache-line `kBitLengths`、去除冗余 `keep_low_bits()`、编码热路径采用 32-bit `std::byteswap` 批量写、解码快路径采用合并非法位检测与无分支双字节写；`Http2HpackEncoder` 引入 `output_uncommitted_` 批量 `commit()` 与单字节/变长整数直写；`Http2HpackDecodeTable` 去除 `% entry_cap_` 硬件除法并改用 `2 * storage_cap_bytes_` 回绕环形缓冲彻底消除 `compact_bytes()`；`ServerHttp2Request::commit_field` 改为 `name_hash` `switch` 分发、删除死 `transfer-encoding` 分支并将 `exchange_.version_` 初始化移入构造函数；`Http2HpackDecoder::Ops` 改传 `const TableEntryView &` 且 `resolve_index()` 直接写入输出参数；`Http2HpackStaticTable::StaticEntry` 利用 1B padding 存 `group_len` 消除首轮自比较与多余二次探测；补充 `HpackHuffmanTest`/`Http2HpackDecodeTableTest`/`Http2HpackEncoderTest` 回归用例）。
 * **双遍 Huffman 解码 + 名称 4~6 遍扫描**（`src/http/detail/Http2HeaderDecodeUtil.cpp:25-105`，`src/http/ServerHttp2Request.cpp:649-788`，`src/http/ClientHttp2Request.cpp:413-552`，`src/http/Http2HpackDecoder.cpp:297-303`）：
   * 每个 Huffman 字符串执行 2 遍完整 DFA（先算长再解码）；字面量名称额外执行 `http_header_name_hash`（含无用的 `A-Z` 分支）+ `classify_http2_header_name`；动态表插入时 `Http2HpackDecoder` 又丢弃了 `FieldView::name_hash`，导致 `Http2HpackDecodeTable::insert()` 重算 hash + 重做整字段校验。
   * **优化**：对 `len <= 640`（`decoded_len <= 1024 B`）采用**栈缓冲单遍解码**，融合 hash 与 lowercase-tchar 校验；`decode_table_.insert()` 接收预计算的 `name_hash` 与 `flags`。
@@ -200,7 +203,8 @@
   * `Http2HpackDecoder::Ops`（`include/fiber/http/Http2HpackDecoder.h:40-41`）：48B 的 `TableEntryView` 改为 `const TableEntryView &` 传递；`resolve_index()` 直接写入输出参数。
   * `Http2HpackStaticTable::find()`（`src/http/Http2HpackStaticTable.cpp:150-205`）：利用 `StaticEntry` 剩余的 1B padding 存 `group_len`，消除首轮自比较以及对 47 个唯一常规头的多余二次探测。
 
-### C-4. [中高收益] 连接池调度、链操作与系统调用冗余
+### C-4. [已修复] [中高收益] 连接池调度、链操作与系统调用冗余
+* **状态**：✅ **已修复**（`Http2ConnectionPoolCore` 维护活跃桶链 `active_bucket_head_` 与全局等待拨号 FIFO 队列 `global_wait_head_`，`clear()`/`min_active_epoch()` 仅遍历活跃桶、`wake_global_waiters()` 实现 O(1) 公平轮转唤醒消惊群；`wake_waiters()` 按可用槽位批量唤醒且 `acquire()` 保持 `waiter.dialing_` 至取槽后避免 `finish_dial` 误早退；`on_capacity()` 在非 `Ready` 态跳过无效唤醒；`Http2BodyRecvState::read_body` 对 `max_bytes >= queued_bytes` 改为 O(1) `std::move(queue_)`；`Http2SendAwaiter::await_ready` 对 `timeout <= 0` 通过 `outbound_arm_status()` 直接完成不再入队触发无效 `io_pump`；`Http2ClientConnection::connect_impl` 复用 `transport->local_addr()` 消除重复 `::getsockname()`；`LocalHttp2ConnectionPoolSet::acquire` 改按 `const &` 传 `HttpConnectionGroupKey`；`Http2ConnectionPoolCore::shutdown_requested()` 改用 `memory_order_relaxed`；补充 `Http2ConnectionPoolTest` 回归用例）。
 * **`wake_all_groups()` / `clear()` 全表扫描与惊群**（`src/http/Http2ConnectionPoolCore.cpp:561-594, 638-649`）：按 312B 步长扫描峰值 `slot_capacity_`，且全局上限释放 1 槽时唤醒全部 K 个分组造成惊群和低槽位饥饿。维护活跃桶链表与等待拨号 FIFO 队列，实现 O(1) 公平轮转唤醒。
 * **`wake_waiters()` 串行 1-by-1 唤醒**（`src/http/Http2ConnectionPoolCore.cpp:364-416, 576-587`）：新 H2 多路复用连接建连后有 16~100 个可用槽位，却每次仅唤醒 1 个等待者（且 `acquire` 在 `finish_dial` 前置 `waiter.dialing_ = false` 导致 `finish_dial` 误早退），应仿照 `Http2LocalStreamGate::wake_waiters` 按可用槽位批量唤醒。
 * **`refresh_capacity()` 重复校验**（`src/http/Http2ConnectionPoolCore.cpp:447-455`）：同一函数内连调两次 `local_stream_attach_status()`（单次完整请求累计 8 次），第 2 次可直接复用 `status == IoErr::None`；`on_capacity` 在非 `Ready` 态跳过 `wake_waiters`。
@@ -231,16 +235,16 @@
 4. ~~修复 `LocalHttp2ConnectionPoolSet::AdminAwaiter` 取消 UAF 与关闭竞态，全量清除 `noexcept` 内的 `make_unique` / `make_shared`。~~（✅ 已完成）
 5. ~~修复 `Http2ConnectionPoolCore` 的 `arm_expiry` 溢出、`can_dial` 空闲饿死、`acquire` 漏 `park_idle`~~（✅ 已完成），~~以及 `Http2ServerConnection::wait_closed` / `BodyReadAwaiter` / `HeaderReadAwaiter` 边界问题~~（✅ 已完成）。
 
-### Phase 1（P1 — 核心内存与 CPU 性能红利）
-1. `Http2Connection` 与 `Http2ServerConnection` 定时器改懒更新，消除热路径二叉堆抖动。
-2. `LocalHttp2ConnectionPoolSet::Slot` 加 `alignas(64)` 消伪共享；解决 `ServerRequestFactory` 跨核 `shared_ptr` 原子争用。
+### Phase 1（P1 — 核心内存与 CPU 性能红利，✅ 已全部完成）
+1. ~~`Http2Connection` 与 `Http2ServerConnection` 定时器改懒更新，消除热路径二叉堆抖动。~~（✅ 已完成）
+2. ~~`LocalHttp2ConnectionPoolSet::Slot` 加 `alignas(64)` 消伪共享；解决 `ServerRequestFactory` 跨核 `shared_ptr` 原子争用。~~（✅ 已完成）
 3. ~~消除纯转发协程帧（Server/Client `read_body`/`read_header`/`wait_closed`/`serve_connection`/`try_attach` 快速路径 + 嵌入式 `ServerHttp2Request` 启动）。~~（✅ 已完成）
-4. `Http2HpackDecoder` 增加零拷贝直通路径、透传 `name_hash`/`flags` 至动态表、懒分配动态表并收缩峰值 `scratch_`。
-5. Huffman 单遍栈解码 + 消除 512 KiB `kRoot16DecodeTable` 与 256 运行时重定位（或切换 8 KiB nibble DFA）+ 循环去别名/去 `keep_low_bits`；`Http2HpackEncoder` 批量 `commit()`。
-6. `Http2DataFrameEncoder` 批量/headroom 帧头 + 裸指针直接写入 `target` + 单遍 `take_prefix`。
+4. ~~`Http2HpackDecoder` 增加零拷贝直通路径、透传 `name_hash`/`flags` 至动态表、懒分配动态表并收缩峰值 `scratch_`。~~（✅ 已完成）
+5. ~~Huffman 单遍栈解码 + 消除 512 KiB `kRoot16DecodeTable` 与 256 运行时重定位（或切换 8 KiB nibble DFA）+ 循环去别名/去 `keep_low_bits`；`Http2HpackEncoder` 批量 `commit()`。~~（✅ 已完成）
+6. ~~`Http2DataFrameEncoder` 批量/headroom 帧头 + 裸指针直接写入 `target` + 单遍 `take_prefix`。~~（✅ 已完成）
 
-### Phase 2（P2 — 长尾延迟与大规模并发治理）
-1. `Http2HpackDecodeTable` 改 2× 环形缓冲消除 `compact_bytes()`、去 `%` 除法、`DynamicEntry` 瘦身（32B → 20B）；`Http2HpackDiscardSink` 跳过无效物化。
-2. `HttpConnectionBucketIndex` 与连接池 freelist 加收缩/上限、改 O(1) 等待拨号队列与按槽位批量唤醒。
-3. `ServerHttp2Request` 丢弃体时调用 `exchange_.release_request_memory()`；瞬态解码 scratch 上移至 `Http2Connection`；清理死字段与结构体 padding。
-4. `TcpTransport::try_readv` 扣除 16B `ControlBlock` 并复用链尾 tailroom。
+### Phase 2（P2 — 长尾延迟与大规模并发治理，✅ 已全部完成）
+1. ~~`Http2HpackDecodeTable` 改 2× 环形缓冲消除 `compact_bytes()`、去 `%` 除法、`DynamicEntry` 瘦身（32B → 20B）；`Http2HpackDiscardSink` 跳过无效物化。~~（✅ 已完成）
+2. ~~`HttpConnectionBucketIndex` 与连接池 freelist 加收缩/上限、改 O(1) 等待拨号队列与按槽位批量唤醒。~~（✅ 已完成）
+3. ~~`ServerHttp2Request` 丢弃体时调用 `exchange_.release_request_memory()`；瞬态解码 scratch 上移至 `Http2Connection`；清理死字段与结构体 padding。~~（✅ 已完成）
+4. ~~`TcpTransport::try_readv` 扣除 16B `ControlBlock` 并复用链尾 tailroom。~~（✅ 已完成）

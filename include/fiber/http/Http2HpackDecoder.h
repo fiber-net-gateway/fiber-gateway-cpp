@@ -31,14 +31,16 @@ public:
         std::string_view name;
         std::uint64_t name_hash = 0;
         std::string_view value;
+        std::uint8_t flags = 0;
+        bool has_precomputed_meta = false;
         // When set on an incrementally indexed field, clear the dynamic table
         // instead of inserting (RFC 7541 section 4.4 for oversized entries).
         bool clear_dynamic_table = false;
     };
 
     struct Ops {
-        DecodeStatus (*on_indexed_field)(void *ctx, TableEntryView entry) noexcept = nullptr;
-        DecodeStatus (*on_indexed_name)(void *ctx, TableEntryView entry) noexcept = nullptr;
+        DecodeStatus (*on_indexed_field)(void *ctx, const TableEntryView &entry) noexcept = nullptr;
+        DecodeStatus (*on_indexed_name)(void *ctx, const TableEntryView &entry) noexcept = nullptr;
         DecodeStatus (*on_name_raw)(void *ctx, const std::uint8_t *data, std::size_t len) noexcept = nullptr;
         DecodeStatus (*on_name_huffman)(void *ctx, const std::uint8_t *data, std::size_t len) noexcept = nullptr;
         DecodeStatus (*on_value_raw)(void *ctx, const std::uint8_t *data, std::size_t len,

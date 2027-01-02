@@ -17,9 +17,10 @@ struct StaticEntry {
     std::uint8_t name_len = 0;
     std::uint8_t value_len = 0;
     std::uint8_t flags = 0;
+    std::uint8_t group_len = 1;
 };
 
-static_assert(sizeof(StaticEntry) <= 24);
+static_assert(sizeof(StaticEntry) == 24);
 
 constexpr std::size_t kNameIndexCapacity = 128;
 constexpr std::uint8_t kEmptyIndex = 0;
@@ -39,7 +40,7 @@ static_assert(Http2HpackStaticTable::kEntryCount < 0xffU);
      fiber::http::detail::classify_http2_header_field(name_literal, fiber::http::http_header_name_hash(name_literal),  \
                                                       value_literal)}
 
-constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kEntries{{
+constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kRawEntries{{
         FIBER_HTTP2_STATIC_ENTRY(":authority", ""),
         FIBER_HTTP2_STATIC_ENTRY(":method", "GET"),
         FIBER_HTTP2_STATIC_ENTRY(":method", "POST"),
@@ -114,6 +115,24 @@ constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kEntries{{
     }
     return true;
 }
+
+[[nodiscard]] consteval std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> make_entries() {
+    auto entries = kRawEntries;
+    for (std::size_t i = 0; i < entries.size();) {
+        std::size_t j = i + 1;
+        while (j < entries.size() && same_static_name(entries[i], entries[j])) {
+            ++j;
+        }
+        const auto len = static_cast<std::uint8_t>(j - i);
+        for (std::size_t k = i; k < j; ++k) {
+            entries[k].group_len = len;
+        }
+        i = j;
+    }
+    return entries;
+}
+
+constexpr std::array<StaticEntry, Http2HpackStaticTable::kEntryCount> kEntries = make_entries();
 
 [[nodiscard]] consteval bool names_are_contiguous() {
     for (std::size_t id = 1; id < kEntries.size(); ++id) {
@@ -199,11 +218,9 @@ Http2HpackStaticTable::FindResult Http2HpackStaticTable::find(std::string_view n
     }
 
     const StaticEntry &first = kEntries[result.name_index - 1];
-    for (std::uint32_t index = result.name_index; index <= kEntryCount; ++index) {
+    const std::uint32_t end_index = result.name_index + first.group_len;
+    for (std::uint32_t index = result.name_index; index < end_index; ++index) {
         const StaticEntry &entry = kEntries[index - 1];
-        if (!same_static_name(first, entry)) {
-            break;
-        }
         if (same_bytes(value, std::string_view(entry.value, entry.value_len))) {
             result.exact_index = static_cast<std::uint8_t>(index);
             break;

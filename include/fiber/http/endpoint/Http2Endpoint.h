@@ -3,7 +3,7 @@
 
 #include <cstddef>
 #include <memory>
-#include <optional>
+#include <utility>
 
 #include "../Http1ServerOptions.h"
 #include "../Http2Connection.h"
@@ -21,10 +21,13 @@ namespace fiber::http {
 // negotiate down, HTTP/1 sessions side by side.
 class Http2EndpointWorker final : public TcpEndpointWorkerBase {
 public:
-    using TcpEndpointWorkerBase::TcpEndpointWorkerBase;
+    Http2EndpointWorker(event::EventLoop &loop, detail::SharedHttpHandler handler) noexcept :
+        TcpEndpointWorkerBase(loop), handler_(std::move(handler)), request_factory_(handler_) {}
 
     [[nodiscard]] Http2ConnectionRegistry &http2_connections() noexcept { return http2_; }
     [[nodiscard]] Http1ConnectionRegistry &http1_connections() noexcept { return http1_; }
+    [[nodiscard]] const HttpHandler &handler() const noexcept { return *handler_; }
+    [[nodiscard]] ServerRequestFactory &request_factory() noexcept { return request_factory_; }
 
     void drain() noexcept override {
         TcpEndpointWorkerBase::drain();
@@ -33,6 +36,8 @@ public:
     }
 
 private:
+    detail::SharedHttpHandler handler_{};
+    ServerRequestFactory request_factory_;
     Http2ConnectionRegistry http2_{};
     Http1ConnectionRegistry http1_{};
 };
@@ -89,14 +94,13 @@ private:
     [[nodiscard]] Protocol select_protocol(std::string_view alpn) const noexcept;
     [[nodiscard]] Http2Connection::Options make_connection_options() const noexcept;
 
-    async::Task<void> serve_http1(Http2EndpointWorker &worker, std::unique_ptr<HttpTransport> transport) noexcept;
-    async::Task<void> serve_http2(Http2EndpointWorker &worker, std::unique_ptr<HttpTransport> transport) noexcept;
+    async::Task<void> serve_http1(Http2EndpointWorker &worker, std::unique_ptr<HttpTransport> transport) const noexcept;
+    async::Task<void> serve_http2(Http2EndpointWorker &worker, std::unique_ptr<HttpTransport> transport) const noexcept;
 
     Options options_;
-    // Resolved in on_start(); shared so detached H2 request handlers can
-    // outlive this facade if the endpoint is torn down first.
+    // Resolved in on_start(); cloned into a loop-affine per-worker handler in
+    // make_worker() so workers do not contend on a shared refcount cache line.
     detail::SharedHttpHandler handler_{};
-    std::optional<ServerRequestFactory> request_factory_{};
 };
 
 } // namespace fiber::http

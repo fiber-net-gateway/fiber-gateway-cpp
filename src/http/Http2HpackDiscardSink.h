@@ -23,8 +23,8 @@ public:
 private:
     using DecodeStatus = Http2HpackDecoder::DecodeStatus;
 
-    static DecodeStatus indexed_field(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
-    static DecodeStatus indexed_name(void * /*ctx*/, Http2HpackDecoder::TableEntryView /*entry*/) noexcept;
+    static DecodeStatus indexed_field(void * /*ctx*/, const Http2HpackDecoder::TableEntryView & /*entry*/) noexcept;
+    static DecodeStatus indexed_name(void * /*ctx*/, const Http2HpackDecoder::TableEntryView & /*entry*/) noexcept;
     static DecodeStatus name_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
     static DecodeStatus name_huffman(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/) noexcept;
     static DecodeStatus value_raw(void * /*ctx*/, const std::uint8_t * /*data*/, std::size_t /*len*/,

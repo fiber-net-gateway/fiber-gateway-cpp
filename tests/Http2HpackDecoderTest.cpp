@@ -33,14 +33,16 @@ struct DecodedEvent {
 using DecodeStatus = fiber::http::Http2HpackDecoder::DecodeStatus;
 
 struct DecoderRecorder {
-    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx,
+                                         const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->events.push_back({DecodedEvent::Kind::IndexedField, std::string(entry.name), std::string(entry.value),
                                 entry.name_hash, entry.storage});
         return DecodeStatus::Ok;
     }
 
-    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx,
+                                        const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecoderRecorder *>(ctx);
         self->names.emplace_back(entry.name);
         self->pending_name = self->names.back();

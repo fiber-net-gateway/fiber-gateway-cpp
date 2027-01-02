@@ -69,13 +69,13 @@ struct FixedEncoderOutput {
 struct DecodeRecorder {
     using DecodeStatus = Http2HpackDecoder::DecodeStatus;
 
-    static DecodeStatus on_indexed_field(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx, const Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->fields.emplace_back(std::string(entry.name) + "=" + std::string(entry.value));
         return DecodeStatus::Ok;
     }
 
-    static DecodeStatus on_indexed_name(void *ctx, Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx, const Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<DecodeRecorder *>(ctx);
         self->pending_name = std::string(entry.name);
         self->pending_name_hash = entry.name_hash;
@@ -535,6 +535,68 @@ TEST(Http2HpackEncoderTest, AppendNullNonEmptyFieldReturnsInvalid) {
                   IoErr::Invalid);
         writer.abort();
     });
+}
+
+TEST(Http2HpackEncoderTest, BatchesOutputCommitsAcrossHeaderBlock) {
+    struct CountingOutput {
+        std::array<std::uint8_t, 512> buf{};
+        std::size_t used = 0;
+        std::size_t acquire_calls = 0;
+        std::size_t commit_calls = 0;
+
+        static IoErr acquire(void *ctx, std::size_t min_bytes, std::uint8_t *&dst, std::size_t &len) noexcept {
+            auto *self = static_cast<CountingOutput *>(ctx);
+            ++self->acquire_calls;
+            if (self->buf.size() - self->used < min_bytes) {
+                return IoErr::NoMem;
+            }
+            dst = self->buf.data() + self->used;
+            len = self->buf.size() - self->used;
+            return IoErr::None;
+        }
+
+        static void commit(void *ctx, std::size_t written) noexcept {
+            auto *self = static_cast<CountingOutput *>(ctx);
+            ++self->commit_calls;
+            self->used += written;
+        }
+
+        static const Http2HpackEncoder::OutputOps &ops() noexcept {
+            static const Http2HpackEncoder::OutputOps kOps{.acquire = &CountingOutput::acquire,
+                                                           .commit = &CountingOutput::commit};
+            return kOps;
+        }
+    };
+
+    Http2HpackEncoder encoder({.huffman_threshold = 8});
+    CountingOutput out;
+    ASSERT_EQ(encoder.begin_block(&out, &CountingOutput::ops()), IoErr::None);
+    ASSERT_EQ(encoder.encode_status(200), IoErr::None);
+    ASSERT_EQ(encoder.encode_field("content-type", fiber::http::http_header_name_hash("content-type"),
+                                   "application/json"),
+              IoErr::None);
+    ASSERT_EQ(encoder.encode_field("x-request-id", fiber::http::http_header_name_hash("x-request-id"),
+                                   "req-1234567890-abcdef"),
+              IoErr::None);
+    ASSERT_EQ(encoder.encode_field("cache-control", fiber::http::http_header_name_hash("cache-control"), "no-cache"),
+              IoErr::None);
+    // Nothing committed yet until finish_block() flushes the buffer once.
+    EXPECT_EQ(out.commit_calls, 0U);
+    ASSERT_EQ(encoder.finish_block(), IoErr::None);
+    EXPECT_EQ(out.acquire_calls, 1U);
+    EXPECT_EQ(out.commit_calls, 1U);
+    EXPECT_GT(out.used, 0U);
+
+    Http2HpackDecoder decoder;
+    ASSERT_TRUE(decoder.init());
+    DecodeRecorder recorder;
+    decoder.begin_block(&recorder, &DecodeRecorder::ops());
+    ASSERT_EQ(decoder.decode(out.buf.data(), out.used, true), Http2HpackDecoder::DecodeStatus::Ok);
+    ASSERT_EQ(recorder.fields.size(), 4U);
+    EXPECT_EQ(recorder.fields[0], ":status=200");
+    EXPECT_EQ(recorder.fields[1], "content-type=application/json");
+    EXPECT_EQ(recorder.fields[2], "x-request-id=req-1234567890-abcdef");
+    EXPECT_EQ(recorder.fields[3], "cache-control=no-cache");
 }
 
 } // namespace

@@ -145,6 +145,9 @@ private:
     // Why a send cannot start now: an earlier send still owns the hook or the
     // kind, even after its operation let go, or the stream is closed.
     [[nodiscard]] common::IoErr outbound_idle_status() const noexcept;
+    // Same as outbound_idle_status(), plus connection attachment and outbound
+    // state checks, without enqueueing or scheduling the connection pump.
+    [[nodiscard]] common::IoErr outbound_arm_status() const noexcept;
     // Binds one send operation and queues it on the connection. On failure
     // nothing stays bound.
     [[nodiscard]] common::IoErr try_arm_outbound(const Http2OutboundOperation::Ops &ops, void *ctx,

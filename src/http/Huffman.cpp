@@ -1,8 +1,10 @@
 #include "http/Huffman.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 namespace fiber::http {
@@ -215,19 +217,37 @@ constexpr std::array<EncodeCode, 256> build_ascii_lower_code_table() noexcept {
 
 constexpr std::array<EncodeCode, 256> kAsciiLowerCodeTable = build_ascii_lower_code_table();
 
+constexpr std::array<std::uint8_t, 256> build_bit_length_table(bool ascii_lower) noexcept {
+    std::array<std::uint8_t, 256> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        const auto ch = ascii_lower ? to_lower_ascii(static_cast<std::uint8_t>(i)) : static_cast<std::uint8_t>(i);
+        table[i] = kCodeTable[ch].bit_length;
+    }
+    return table;
+}
+
+constexpr std::array<std::uint8_t, 256> kBitLengths = build_bit_length_table(false);
+constexpr std::array<std::uint8_t, 256> kAsciiLowerBitLengths = build_bit_length_table(true);
+
 static_assert(kAsciiLowerCodeTable['A'].bits == kCodeTable['a'].bits &&
                       kAsciiLowerCodeTable['A'].bit_length == kCodeTable['a'].bit_length,
               "ASCII-lower HPACK Huffman encode table must pre-lowercase uppercase letters");
+static_assert(sizeof(kBitLengths) == 256 && sizeof(kAsciiLowerBitLengths) == 256,
+              "Compact Huffman bit-length tables must fit in 4 cache lines");
 
 constexpr const EncodeCode *select_encode_code_table(HpackHuffmanLowerMode lower_mode) noexcept {
     return lower_mode == HpackHuffmanLowerMode::Ascii ? kAsciiLowerCodeTable.data() : kCodeTable.data();
 }
 
-constexpr std::uint64_t keep_low_bits(std::uint64_t bits, std::uint8_t bit_count) noexcept {
-    if (bit_count == 0) {
-        return 0;
+constexpr const std::uint8_t *select_bit_length_table(HpackHuffmanLowerMode lower_mode) noexcept {
+    return lower_mode == HpackHuffmanLowerMode::Ascii ? kAsciiLowerBitLengths.data() : kBitLengths.data();
+}
+
+inline void store_be32(std::uint8_t *dst, std::uint32_t value) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        value = std::byteswap(value);
     }
-    return bits & ((std::uint64_t{1} << bit_count) - 1U);
+    std::memcpy(dst, &value, sizeof(value));
 }
 
 constexpr std::uint16_t pack_nibble_entry(DecodeTransition transition, bool &emit_state_overflow) noexcept {
@@ -408,6 +428,18 @@ static_assert(build_nibble_decode_table_build().state_count == 256,
               "HPACK Huffman decode table must contain 256 states");
 static_assert(sizeof(kNibbleDecodeTable) == 8192, "HPACK Huffman nibble table must stay 8 KiB");
 static_assert(is_ending_state(kEndingStateMask, 0), "Root state must be a valid HPACK Huffman ending");
+static_assert(
+        []() consteval {
+            for (const auto &row: kNibbleDecodeTable) {
+                for (std::uint16_t entry: row) {
+                    if (entry != kNibbleInvalidEntry && (entry & kNibbleInvalidEntry) != 0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }(),
+        "Bit 14 must be exclusively reserved for invalid nibble transitions");
 
 template<bool CheckDstCap>
 HpackHuffmanEncodeResult hpack_huffman_encode_impl(const std::uint8_t *src, std::size_t len, std::uint8_t *dst,
@@ -420,31 +452,47 @@ HpackHuffmanEncodeResult hpack_huffman_encode_impl(const std::uint8_t *src, std:
 
     for (; consumed < len; ++consumed) {
         const EncodeCode code = code_table[src[consumed]];
+        // Max code length is 30 bits and pending_bits < 32, so pending_bits +
+        // code.bit_length <= 61 <= 64; old emitted high bits shift out safely.
         bit_buffer = (bit_buffer << code.bit_length) | code.bits;
         pending_bits = static_cast<std::uint8_t>(pending_bits + code.bit_length);
 
-        while (pending_bits >= 8) {
-            if constexpr (CheckDstCap) {
-                if (written == dst_cap) {
-                    return {.code = HpackHuffmanCode::OutputFull, .consumed = consumed, .written = written};
+        if (pending_bits >= 32U) {
+            if (!CheckDstCap || written + 4U <= dst_cap) {
+                pending_bits = static_cast<std::uint8_t>(pending_bits - 32U);
+                store_be32(dst + written, static_cast<std::uint32_t>(bit_buffer >> pending_bits));
+                written += 4U;
+            } else {
+                while (pending_bits >= 8U) {
+                    if (written == dst_cap) {
+                        return {.code = HpackHuffmanCode::OutputFull, .consumed = consumed, .written = written};
+                    }
+                    pending_bits = static_cast<std::uint8_t>(pending_bits - 8U);
+                    dst[written++] = static_cast<std::uint8_t>(bit_buffer >> pending_bits);
                 }
             }
-            pending_bits = static_cast<std::uint8_t>(pending_bits - 8);
-            dst[written++] = static_cast<std::uint8_t>((bit_buffer >> pending_bits) & 0xffU);
         }
-        bit_buffer = keep_low_bits(bit_buffer, pending_bits);
     }
 
-    if (pending_bits != 0) {
-        const std::uint8_t pad_bits = static_cast<std::uint8_t>(8 - pending_bits);
-        bit_buffer = (bit_buffer << pad_bits) | ((std::uint64_t{1} << pad_bits) - 1U);
-        pending_bits = static_cast<std::uint8_t>(pending_bits + pad_bits);
+    while (pending_bits >= 8U) {
         if constexpr (CheckDstCap) {
             if (written == dst_cap) {
                 return {.code = HpackHuffmanCode::OutputFull, .consumed = consumed, .written = written};
             }
         }
-        dst[written++] = static_cast<std::uint8_t>(bit_buffer & 0xffU);
+        pending_bits = static_cast<std::uint8_t>(pending_bits - 8U);
+        dst[written++] = static_cast<std::uint8_t>(bit_buffer >> pending_bits);
+    }
+
+    if (pending_bits != 0) {
+        const std::uint8_t pad_bits = static_cast<std::uint8_t>(8U - pending_bits);
+        bit_buffer = (bit_buffer << pad_bits) | ((std::uint64_t{1} << pad_bits) - 1U);
+        if constexpr (CheckDstCap) {
+            if (written == dst_cap) {
+                return {.code = HpackHuffmanCode::OutputFull, .consumed = consumed, .written = written};
+            }
+        }
+        dst[written++] = static_cast<std::uint8_t>(bit_buffer);
     }
 
     return {.code = HpackHuffmanCode::Ok, .consumed = consumed, .written = written};
@@ -463,20 +511,40 @@ HpackHuffmanDecodeResult hpack_huffman_decode_table_impl(HpackHuffmanDecodeState
 
     auto cur_state = static_cast<std::uint8_t>(state.state);
 
+    // Branchless fast loop when at least 2 output bytes remain in dst: avoids
+    // unpredictable per-nibble emit branches while guaranteeing in-bounds stores.
+    if constexpr (WriteOutput && CheckDstCap) {
+        while (consumed < len && written + 2U <= dst_cap) {
+            const std::uint8_t byte = src[consumed];
+            const std::uint16_t hi = kNibbleDecodeTable[cur_state][byte >> 4U];
+            const std::uint8_t hi_emit = static_cast<std::uint8_t>(hi >> 15U);
+            const std::uint8_t mid_state =
+                    hi_emit != 0 ? static_cast<std::uint8_t>((hi >> 8U) & 0x0fU) : static_cast<std::uint8_t>(hi);
+            const std::uint16_t lo = kNibbleDecodeTable[mid_state][byte & 0x0fU];
+            if (((hi | lo) & kNibbleInvalidEntry) != 0) {
+                state.state = cur_state;
+                state.ending = is_ending_state(kEndingStateMask, cur_state);
+                return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
+            }
+            const std::uint8_t lo_emit = static_cast<std::uint8_t>(lo >> 15U);
+            cur_state = lo_emit != 0 ? static_cast<std::uint8_t>((lo >> 8U) & 0x0fU) : static_cast<std::uint8_t>(lo);
+
+            dst[written] = static_cast<std::uint8_t>(hi);
+            written += hi_emit;
+            dst[written] = static_cast<std::uint8_t>(lo);
+            written += lo_emit;
+            ++consumed;
+        }
+    }
+
     for (; consumed < len; ++consumed) {
         const std::uint8_t byte = src[consumed];
         const std::uint16_t hi = kNibbleDecodeTable[cur_state][byte >> 4U];
-        if (hi == kNibbleInvalidEntry) {
-            state.state = cur_state;
-            state.ending = is_ending_state(kEndingStateMask, cur_state);
-            return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
-        }
         const std::uint8_t hi_emit = static_cast<std::uint8_t>(hi >> 15U);
         const std::uint8_t mid_state =
                 hi_emit != 0 ? static_cast<std::uint8_t>((hi >> 8U) & 0x0fU) : static_cast<std::uint8_t>(hi);
-
         const std::uint16_t lo = kNibbleDecodeTable[mid_state][byte & 0x0fU];
-        if (lo == kNibbleInvalidEntry) {
+        if (((hi | lo) & kNibbleInvalidEntry) != 0) {
             state.state = cur_state;
             state.ending = is_ending_state(kEndingStateMask, cur_state);
             return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
@@ -533,10 +601,10 @@ HpackHuffmanDecodeResult hpack_huffman_decode_table_impl(HpackHuffmanDecodeState
 std::size_t hpack_huffman_encoded_length(const std::uint8_t *src, std::size_t len,
                                          HpackHuffmanLowerMode lower_mode) noexcept {
     std::size_t bit_length = 0;
-    const EncodeCode *code_table = select_encode_code_table(lower_mode);
+    const std::uint8_t *bit_lengths = select_bit_length_table(lower_mode);
 
     for (std::size_t i = 0; i < len; ++i) {
-        bit_length += code_table[src[i]].bit_length;
+        bit_length += bit_lengths[src[i]];
     }
 
     return (bit_length + 7U) >> 3U;
@@ -567,13 +635,12 @@ HpackHuffmanEncodeResult hpack_huffman_encode_incremental(HpackHuffmanEncodeStat
     const EncodeCode *code_table = select_encode_code_table(lower_mode);
 
     auto flush_pending = [&]() -> bool {
-        while (state.pending_bits >= 8) {
+        while (state.pending_bits >= 8U) {
             if (written == dst_cap) {
                 return false;
             }
-            state.pending_bits = static_cast<std::uint8_t>(state.pending_bits - 8);
-            dst[written++] = static_cast<std::uint8_t>((state.bit_buffer >> state.pending_bits) & 0xffU);
-            state.bit_buffer = keep_low_bits(state.bit_buffer, state.pending_bits);
+            state.pending_bits = static_cast<std::uint8_t>(state.pending_bits - 8U);
+            dst[written++] = static_cast<std::uint8_t>(state.bit_buffer >> state.pending_bits);
         }
         return true;
     };

@@ -99,13 +99,15 @@ std::string_view decode_status_name(DecodeStatus status) noexcept {
 }
 
 struct ProbeDecoderSink {
-    static DecodeStatus on_indexed_field(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_field(void *ctx,
+                                         const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->headers.push_back({.name = std::string(entry.name), .value = std::string(entry.value)});
         return DecodeStatus::Ok;
     }
 
-    static DecodeStatus on_indexed_name(void *ctx, fiber::http::Http2HpackDecoder::TableEntryView entry) noexcept {
+    static DecodeStatus on_indexed_name(void *ctx,
+                                        const fiber::http::Http2HpackDecoder::TableEntryView &entry) noexcept {
         auto *self = static_cast<ProbeDecoderSink *>(ctx);
         self->names.emplace_back(entry.name);
         self->pending_name = self->names.back();

@@ -303,9 +303,14 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::deliver_string(const std::uin
     if (field_out != nullptr) {
         if (field.clear_dynamic_table) {
             decode_table_.clear();
-        } else if (decode_table_.insert_with_status(field.name, field.value) ==
-                   Http2HpackDecodeTable::InsertStatus::NoMem) {
-            return DecodeStatus::NoMem;
+        } else {
+            const Http2HpackDecodeTable::InsertStatus insert_status =
+                    field.has_precomputed_meta
+                            ? decode_table_.insert_with_status(field.name, field.name_hash, field.value, field.flags)
+                            : decode_table_.insert_with_status(field.name, field.value);
+            if (insert_status == Http2HpackDecodeTable::InsertStatus::NoMem) {
+                return DecodeStatus::NoMem;
+            }
         }
     }
     finish_literal_field();
@@ -346,28 +351,10 @@ bool Http2HpackDecoder::resolve_index(std::uint32_t index, TableEntryView &entry
     }
 
     if (index <= kStaticTableEntryCount) {
-        Http2HpackStaticTable::TableEntryView static_entry;
-        if (!Http2HpackStaticTable::get_by_index(index, static_entry)) {
-            return false;
-        }
-        entry.name = static_entry.name;
-        entry.value = static_entry.value;
-        entry.name_hash = static_entry.name_hash;
-        entry.storage = Http2HpackEntryStorage::Static;
-        entry.flags = static_entry.flags;
-        return true;
+        return Http2HpackStaticTable::get_by_index(index, entry);
     }
 
-    Http2HpackDecodeTable::TableEntryView dynamic_entry;
-    if (!decode_table_.get_by_index(index - kStaticTableEntryCount, dynamic_entry)) {
-        return false;
-    }
-    entry.name = dynamic_entry.name;
-    entry.value = dynamic_entry.value;
-    entry.name_hash = dynamic_entry.name_hash;
-    entry.storage = Http2HpackEntryStorage::Dynamic;
-    entry.flags = dynamic_entry.flags;
-    return true;
+    return decode_table_.get_by_index(index - kStaticTableEntryCount, entry);
 }
 
 bool Http2HpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
