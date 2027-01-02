@@ -138,6 +138,17 @@ common::IoResult<size_t> TcpTransport::try_readv(size_t size, mem::IoBufChain &o
     if (size == 0) {
         return static_cast<size_t>(0);
     }
+    if (mem::IoBuf *tail = out.back(); tail != nullptr && tail->unique() && tail->writable() > 0) {
+        const size_t to_read = std::min(size, tail->writable());
+        auto result = stream_.try_read(tail->writable_data(), to_read);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        if (*result != 0) {
+            out.commit_back(*result);
+        }
+        return *result;
+    }
     mem::IoBuf node = mem::IoBuf::allocate(size);
     if (!node) {
         return std::unexpected(common::IoErr::NoMem);

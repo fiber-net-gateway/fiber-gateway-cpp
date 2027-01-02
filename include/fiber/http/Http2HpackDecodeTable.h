@@ -16,6 +16,12 @@ class Http2HpackDecodeTable : public common::NonCopyable, public common::NonMova
 public:
     using TableEntryView = Http2HpackTableEntryView;
 
+    enum class InsertStatus : std::uint8_t {
+        Inserted = 0,
+        EvictedAll,
+        NoMem,
+    };
+
     Http2HpackDecodeTable() noexcept = default;
     ~Http2HpackDecodeTable() = default;
 
@@ -24,6 +30,7 @@ public:
     void clear() noexcept;
     void set_max_size(std::uint32_t max_size) noexcept;
 
+    [[nodiscard]] InsertStatus insert_with_status(std::string_view name, std::string_view value) noexcept;
     [[nodiscard]] bool insert(std::string_view name, std::string_view value) noexcept;
     // The returned views remain valid until the next mutating table operation.
     [[nodiscard]] bool get_by_index(std::uint32_t dynamic_index, TableEntryView &view) const noexcept;
@@ -33,6 +40,7 @@ public:
     [[nodiscard]] std::uint32_t max_size() const noexcept { return max_size_; }
     [[nodiscard]] std::uint32_t storage_capacity() const noexcept { return storage_cap_bytes_; }
     [[nodiscard]] std::uint32_t max_entries() const noexcept { return entry_cap_; }
+    [[nodiscard]] bool allocated() const noexcept { return bytes_ != nullptr; }
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
 
 private:
@@ -42,12 +50,12 @@ private:
         std::uint32_t data_off = 0;
         std::uint32_t name_len = 0;
         std::uint32_t value_len = 0;
-        std::uint32_t entry_size = 0;
-        std::uint64_t name_hash = 0;
+        std::uint32_t name_hash = 0;
         std::uint8_t flags = 0;
-        bool live = false;
     };
+    static_assert(sizeof(DynamicEntry) == 20);
 
+    [[nodiscard]] bool ensure_storage() noexcept;
     [[nodiscard]] std::uint32_t dynamic_index_to_slot(std::uint32_t dynamic_index) const noexcept;
     [[nodiscard]] std::uint32_t oldest_slot() const noexcept;
     void compact_bytes() noexcept;

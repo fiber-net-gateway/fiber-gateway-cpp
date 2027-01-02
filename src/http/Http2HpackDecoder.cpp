@@ -11,6 +11,8 @@ namespace fiber::http {
 namespace {
 
 constexpr std::uint32_t kStaticTableEntryCount = Http2HpackStaticTable::kEntryCount;
+constexpr std::uint32_t kInitialScratchCapacity = 256U;
+constexpr std::uint32_t kMaxRetainedScratchCapacity = 4096U;
 
 } // namespace
 
@@ -103,12 +105,14 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::decode(const std::uint8_t *da
         }
         if (status != DecodeStatus::Ok) {
             clear_sink();
+            shrink_scratch();
             return status;
         }
     }
 
     if (end_block) {
         clear_sink();
+        shrink_scratch();
         if (state_ != State::Ready) {
             return DecodeStatus::CompressionError;
         }
@@ -226,11 +230,18 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_integer_cont(const std:
 
 Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_string_data(const std::uint8_t *&pos,
                                                                      const std::uint8_t *end) noexcept {
-    std::size_t remaining = string_length_ - string_received_;
-    std::size_t available = static_cast<std::size_t>(end - pos);
-    std::size_t take = remaining < available ? remaining : available;
+    const std::size_t remaining = string_length_ - string_received_;
+    const std::size_t available = static_cast<std::size_t>(end - pos);
+    if (string_received_ == 0 && available >= remaining) {
+        const std::uint8_t *str_data = pos;
+        pos += remaining;
+        string_received_ = string_length_;
+        return deliver_string(str_data, remaining);
+    }
+
+    const std::size_t take = remaining < available ? remaining : available;
     if (take == 0) {
-        return handle_string_complete();
+        return deliver_string(scratch_.get(), string_length_);
     }
 
     if (!ensure_scratch_capacity(string_length_)) {
@@ -239,7 +250,10 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::parse_string_data(const std::
     std::memcpy(scratch_.get() + string_received_, pos, take);
     pos += take;
     string_received_ += static_cast<std::uint32_t>(take);
-    return handle_string_complete();
+    if (string_received_ != string_length_) {
+        return DecodeStatus::Ok;
+    }
+    return deliver_string(scratch_.get(), string_length_);
 }
 
 Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_indexed_field(std::uint32_t index) noexcept {
@@ -265,14 +279,10 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_indexed_name(std::uint
     return handle_literal_value_start();
 }
 
-Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noexcept {
-    if (string_received_ != string_length_) {
-        return DecodeStatus::Ok;
-    }
-
+Http2HpackDecoder::DecodeStatus Http2HpackDecoder::deliver_string(const std::uint8_t *data, std::size_t len) noexcept {
     if (state_ == State::LiteralNameData) {
-        DecodeStatus status = string_huffman_ ? ops_->on_name_huffman(ctx_, scratch_.get(), string_length_)
-                                              : ops_->on_name_raw(ctx_, scratch_.get(), string_length_);
+        DecodeStatus status =
+                string_huffman_ ? ops_->on_name_huffman(ctx_, data, len) : ops_->on_name_raw(ctx_, data, len);
         if (status != DecodeStatus::Ok) {
             return status;
         }
@@ -281,8 +291,8 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noex
 
     FieldView field;
     FieldView *field_out = literal_mode_ == LiteralMode::IncrementalIndexing ? &field : nullptr;
-    DecodeStatus status = string_huffman_ ? ops_->on_value_huffman(ctx_, scratch_.get(), string_length_, field_out)
-                                          : ops_->on_value_raw(ctx_, scratch_.get(), string_length_, field_out);
+    DecodeStatus status = string_huffman_ ? ops_->on_value_huffman(ctx_, data, len, field_out)
+                                          : ops_->on_value_raw(ctx_, data, len, field_out);
     if (status != DecodeStatus::Ok) {
         return status;
     }
@@ -293,8 +303,9 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::handle_string_complete() noex
     if (field_out != nullptr) {
         if (field.clear_dynamic_table) {
             decode_table_.clear();
-        } else {
-            (void) decode_table_.insert(field.name, field.value);
+        } else if (decode_table_.insert_with_status(field.name, field.value) ==
+                   Http2HpackDecodeTable::InsertStatus::NoMem) {
+            return DecodeStatus::NoMem;
         }
     }
     finish_literal_field();
@@ -323,7 +334,10 @@ Http2HpackDecoder::DecodeStatus Http2HpackDecoder::prepare_string_accumulator(st
     string_length_ = string_length;
     string_received_ = 0;
     state_ = data_state;
-    return handle_string_complete();
+    if (string_length_ == 0) {
+        return deliver_string(nullptr, 0);
+    }
+    return DecodeStatus::Ok;
 }
 
 bool Http2HpackDecoder::resolve_index(std::uint32_t index, TableEntryView &entry) const noexcept {
@@ -363,7 +377,18 @@ bool Http2HpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
     if (size > std::numeric_limits<std::uint32_t>::max()) {
         return false;
     }
-    std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[size]);
+    std::size_t target = scratch_cap_ != 0 ? scratch_cap_ : kInitialScratchCapacity;
+    while (target < size) {
+        if (target >= std::numeric_limits<std::uint32_t>::max() / 2U) {
+            target = size;
+            break;
+        }
+        target *= 2U;
+    }
+    if (target > max_string_size_ && size <= max_string_size_) {
+        target = max_string_size_;
+    }
+    std::unique_ptr<std::uint8_t[]> next(new (std::nothrow) std::uint8_t[target]);
     if (!next) {
         return false;
     }
@@ -371,8 +396,15 @@ bool Http2HpackDecoder::ensure_scratch_capacity(std::size_t size) noexcept {
         std::memcpy(next.get(), scratch_.get(), string_received_);
     }
     scratch_ = std::move(next);
-    scratch_cap_ = static_cast<std::uint32_t>(size);
+    scratch_cap_ = static_cast<std::uint32_t>(target);
     return true;
+}
+
+void Http2HpackDecoder::shrink_scratch() noexcept {
+    if (scratch_cap_ > kMaxRetainedScratchCapacity) {
+        scratch_.reset();
+        scratch_cap_ = 0;
+    }
 }
 
 void Http2HpackDecoder::reset_string_accumulator() noexcept {

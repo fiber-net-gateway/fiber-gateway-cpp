@@ -301,7 +301,7 @@ common::IoErr Http2HpackEncoder::append_string(std::string_view value) noexcept 
         return err;
     }
 
-    if (output_len_ < encoded_len) {
+    if (output_len_ == 0) {
         err = ensure_output(encoded_len);
         if (err != common::IoErr::None) {
             return err;

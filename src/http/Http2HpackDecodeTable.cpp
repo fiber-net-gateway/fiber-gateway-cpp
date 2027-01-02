@@ -15,25 +15,26 @@ bool Http2HpackDecodeTable::init(std::uint32_t storage_cap_bytes) noexcept {
     storage_cap_bytes_ = storage_cap_bytes;
     max_size_ = storage_cap_bytes;
     entry_cap_ = storage_cap_bytes / kEntryOverhead;
+    return true;
+}
 
-    if (storage_cap_bytes_ != 0) {
-        bytes_.reset(new (std::nothrow) char[storage_cap_bytes_]);
-        if (!bytes_) {
-            release();
-            return false;
-        }
-    }
-
-    if (entry_cap_ == 0) {
+bool Http2HpackDecodeTable::ensure_storage() noexcept {
+    if (bytes_ && entries_) {
         return true;
     }
-
-    entries_.reset(new (std::nothrow) DynamicEntry[entry_cap_]{});
-    if (!entries_) {
-        release();
+    if (storage_cap_bytes_ == 0 || entry_cap_ == 0) {
         return false;
     }
-
+    std::unique_ptr<char[]> bytes(new (std::nothrow) char[storage_cap_bytes_]);
+    if (!bytes) {
+        return false;
+    }
+    std::unique_ptr<DynamicEntry[]> entries(new (std::nothrow) DynamicEntry[entry_cap_]);
+    if (!entries) {
+        return false;
+    }
+    bytes_ = std::move(bytes);
+    entries_ = std::move(entries);
     return true;
 }
 
@@ -56,9 +57,6 @@ void Http2HpackDecodeTable::clear() noexcept {
     head_ = 0;
     bytes_begin_ = 0;
     bytes_end_ = 0;
-    if (entries_) {
-        std::fill_n(entries_.get(), entry_cap_, DynamicEntry{});
-    }
 }
 
 void Http2HpackDecodeTable::set_max_size(std::uint32_t max_size) noexcept {
@@ -72,28 +70,33 @@ void Http2HpackDecodeTable::set_max_size(std::uint32_t max_size) noexcept {
     }
 }
 
-bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value) noexcept {
+Http2HpackDecodeTable::InsertStatus Http2HpackDecodeTable::insert_with_status(std::string_view name,
+                                                                              std::string_view value) noexcept {
     if (name.size() > std::numeric_limits<std::uint32_t>::max() ||
         value.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return false;
+        return InsertStatus::EvictedAll;
     }
 
     const std::uint64_t value_bytes64 =
             static_cast<std::uint64_t>(name.size()) + static_cast<std::uint64_t>(value.size());
     if (value_bytes64 > std::numeric_limits<std::uint32_t>::max()) {
-        return false;
+        return InsertStatus::EvictedAll;
     }
 
     const std::uint32_t value_bytes = static_cast<std::uint32_t>(value_bytes64);
     const std::uint64_t entry_size64 = value_bytes64 + kEntryOverhead;
     if (entry_size64 > std::numeric_limits<std::uint32_t>::max()) {
-        return false;
+        return InsertStatus::EvictedAll;
     }
 
     const std::uint32_t entry_size = static_cast<std::uint32_t>(entry_size64);
     if (entry_size > max_size_) {
         clear();
-        return false;
+        return InsertStatus::EvictedAll;
+    }
+
+    if (!ensure_storage()) {
+        return InsertStatus::NoMem;
     }
 
     while (current_size_ + entry_size > max_size_ && count_ != 0) {
@@ -103,8 +106,8 @@ bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value
     if (storage_cap_bytes_ - bytes_end_ < value_bytes) {
         compact_bytes();
     }
-    if (storage_cap_bytes_ - bytes_end_ < value_bytes || entry_cap_ == 0 || !entries_ || !bytes_) {
-        return false;
+    if (storage_cap_bytes_ - bytes_end_ < value_bytes) {
+        return InsertStatus::EvictedAll;
     }
 
     const std::uint32_t slot = count_ == 0 ? 0U : (head_ + entry_cap_ - 1U) % entry_cap_;
@@ -116,20 +119,23 @@ bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value
         std::memcpy(dst + name.size(), value.data(), value.size());
     }
 
+    const std::uint64_t name_hash = http_header_name_hash(name);
     DynamicEntry &entry = entries_[slot];
     entry.data_off = bytes_end_;
     entry.name_len = static_cast<std::uint32_t>(name.size());
     entry.value_len = static_cast<std::uint32_t>(value.size());
-    entry.entry_size = entry_size;
-    entry.name_hash = http_header_name_hash(name);
-    entry.flags = detail::classify_http2_header_field(name, entry.name_hash, value);
-    entry.live = true;
+    entry.name_hash = static_cast<std::uint32_t>(name_hash);
+    entry.flags = detail::classify_http2_header_field(name, name_hash, value);
 
     bytes_end_ += value_bytes;
     head_ = slot;
     ++count_;
     current_size_ += entry_size;
-    return true;
+    return InsertStatus::Inserted;
+}
+
+bool Http2HpackDecodeTable::insert(std::string_view name, std::string_view value) noexcept {
+    return insert_with_status(name, value) == InsertStatus::Inserted;
 }
 
 bool Http2HpackDecodeTable::get_by_index(std::uint32_t dynamic_index, TableEntryView &view) const noexcept {
@@ -139,14 +145,10 @@ bool Http2HpackDecodeTable::get_by_index(std::uint32_t dynamic_index, TableEntry
     }
 
     const DynamicEntry &entry = entries_[dynamic_index_to_slot(dynamic_index)];
-    if (!entry.live) {
-        return false;
-    }
-
     const char *base = bytes_.get() + entry.data_off;
     view.name = std::string_view(base, entry.name_len);
     view.value = std::string_view(base + entry.name_len, entry.value_len);
-    view.name_hash = entry.name_hash;
+    view.name_hash = static_cast<std::uint64_t>(entry.name_hash);
     view.flags = entry.flags;
     return true;
 }
@@ -184,11 +186,10 @@ void Http2HpackDecodeTable::evict_oldest() noexcept {
     }
 
     const std::uint32_t slot = oldest_slot();
-    DynamicEntry &entry = entries_[slot];
-    current_size_ -= entry.entry_size;
-    bytes_begin_ += entry.name_len + entry.value_len;
-
-    entry = DynamicEntry{};
+    const DynamicEntry &entry = entries_[slot];
+    const std::uint32_t value_bytes = entry.name_len + entry.value_len;
+    current_size_ -= value_bytes + kEntryOverhead;
+    bytes_begin_ += value_bytes;
 
     --count_;
     if (count_ == 0) {

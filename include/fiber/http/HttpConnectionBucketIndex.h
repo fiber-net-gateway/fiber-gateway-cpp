@@ -67,6 +67,7 @@ private:
     void erase_at(std::size_t slot_index) noexcept;
 
     std::unique_ptr<Slot[]> slots_{};
+    std::size_t initial_slot_capacity_ = 0;
     std::size_t slot_capacity_ = 0;
     std::size_t size_ = 0;
 };

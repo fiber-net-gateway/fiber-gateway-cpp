@@ -37,7 +37,7 @@ public:
     fiber::async::Task<common::IoResult<void>>
     connect(const net::SocketAddress &peer, std::chrono::milliseconds timeout, const HttpClientTlsOptions &tls,
             const net::TcpSocketOptions &tcp = net::kNoDelayTcpSocketOptions) noexcept;
-    fiber::async::Task<Http2Connection::CloseResult> wait_closed() noexcept;
+    [[nodiscard]] Http2CloseGate::JoinAwaiter wait_closed() noexcept;
     // Closure reaches every subscriber through here; observers run before any
     // wait_closed() joiner resumes.
     [[nodiscard]] Http2CloseGate &close_gate() noexcept { return close_gate_; }
@@ -45,7 +45,7 @@ public:
     [[nodiscard]] ClientHttp2Exchange open_exchange() noexcept;
 
     void shutdown(common::IoErr reason = common::IoErr::Canceled) noexcept;
-    fiber::async::Task<Http2Connection::CloseResult> graceful_shutdown() noexcept;
+    [[nodiscard]] Http2CloseGate::JoinAwaiter graceful_shutdown() noexcept;
 
     [[nodiscard]] event::EventLoop &loop() const noexcept;
     [[nodiscard]] Http2Connection &http2() noexcept;

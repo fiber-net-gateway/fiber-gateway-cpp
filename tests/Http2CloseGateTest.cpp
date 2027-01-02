@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <fiber/async/Awaitable.h>
 #include <fiber/async/Sleep.h>
 #include <fiber/async/Spawn.h>
+#include <fiber/async/Timeout.h>
+#include <fiber/async/WhenAny.h>
 #include <fiber/event/EventLoopGroup.h>
 #include <fiber/http/Http2CloseGate.h>
 #include <future>
@@ -120,5 +123,60 @@ TEST(Http2CloseGateTest, PendingTeardownCancelsDeferredEntry) {
             EXPECT_FALSE(owner.gate.closed());
         }
         co_await async::sleep(1ms);
+    });
+}
+
+TEST(Http2CloseGateTest, JoinAwaiterIsSelectableAndRetractsOnCancel) {
+    static_assert(async::SelectableAwaiter<http::Http2CloseGate::JoinAwaiter>);
+    run([]() -> async::Task<void> {
+        Owner owner;
+
+        auto timed_out = co_await async::timeout_for([&]() { return owner.gate.join(); }, 5ms);
+        EXPECT_FALSE(timed_out.has_value());
+        if (!timed_out) {
+            EXPECT_EQ(timed_out.error(), common::IoErr::TimedOut);
+        }
+        EXPECT_FALSE(owner.gate.has_joiners());
+        EXPECT_EQ(owner.gate.joiner_count(), 0U);
+
+        auto ready = co_await async::when_any(
+                [&]() { return owner.gate.join(); },
+                []() { return http::Http2CloseGate::JoinAwaiter::ready_error(common::IoErr::Invalid); });
+        EXPECT_TRUE(ready.is<1>());
+        EXPECT_FALSE(ready.get<1>().has_value());
+        if (!ready.get<1>()) {
+            EXPECT_EQ(ready.get<1>().error(), common::IoErr::Invalid);
+        }
+        EXPECT_FALSE(owner.gate.has_joiners());
+
+        owner.connection.shutdown();
+        EXPECT_TRUE((co_await owner.gate.join()).has_value());
+    });
+}
+
+TEST(Http2CloseGateTest, DestroyingGateCancelsParkedJoinAwaiter) {
+    run([]() -> async::Task<void> {
+        auto owner = std::make_unique<Owner>();
+        std::promise<http::Http2CloseGate::CloseResult> join_done;
+        auto join_future = join_done.get_future();
+
+        async::spawn(event::EventLoop::current(), [&]() -> async::DetachedTask {
+            auto result = co_await owner->gate.join();
+            join_done.set_value(result);
+        });
+
+        co_await async::sleep(2ms);
+        EXPECT_EQ(owner->gate.joiner_count(), 1U);
+        owner.reset();
+
+        co_await async::sleep(2ms);
+        EXPECT_EQ(join_future.wait_for(0s), std::future_status::ready);
+        if (join_future.wait_for(0s) == std::future_status::ready) {
+            auto result = join_future.get();
+            EXPECT_FALSE(result.has_value());
+            if (!result) {
+                EXPECT_EQ(result.error(), common::IoErr::Canceled);
+            }
+        }
     });
 }

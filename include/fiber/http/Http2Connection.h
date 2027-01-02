@@ -68,7 +68,7 @@ public:
 
     struct Options {
         ConnectionRole role = ConnectionRole::Server;
-        std::size_t read_buffer_size = static_cast<std::size_t>(64 * 1024);
+        std::size_t read_buffer_size = static_cast<std::size_t>(64 * 1024) - mem::kIoBufControlBlockSize;
         // Inbound-idle deadline: while running, expiry sends a keepalive PING and
         // the peer then has keepalive grace (one third of this, floored at 10s,
         // scaled down for shorter timeouts) to answer with any inbound bytes
@@ -466,6 +466,58 @@ private:
     void clear_inbound_stream() noexcept;
     [[nodiscard]] Http2Stream::Lease alloc_peer_stream(std::uint32_t stream_id) noexcept;
 
+    // RFC 9113 section 6.10: at most one header block is decoded at a time on a
+    // connection, so transient HPACK block state lives here rather than on
+    // every live stream object.
+    struct InboundHeaderDecodeState {
+        enum class Reject : std::uint8_t {
+            None = 0,
+            ProtocolError,
+            TooLarge,
+        };
+
+        std::string_view pending_name{};
+        std::uint64_t pending_name_hash = 0;
+        std::size_t pending_name_len = 0;
+        std::size_t current_header_list_size = 0;
+        std::uint8_t pending_name_flags = 0;
+        Reject reject = Reject::None;
+        bool pending_name_stable = false;
+        bool pending_name_discarded = false;
+        bool saw_regular_header = false;
+        bool has_status = false;
+
+        void reset_block() noexcept {
+            pending_name = {};
+            pending_name_hash = 0;
+            pending_name_len = 0;
+            current_header_list_size = 0;
+            pending_name_flags = 0;
+            reject = Reject::None;
+            pending_name_stable = false;
+            pending_name_discarded = false;
+            saw_regular_header = false;
+            has_status = false;
+        }
+
+        void clear_pending_name() noexcept {
+            pending_name = {};
+            pending_name_hash = 0;
+            pending_name_len = 0;
+            pending_name_flags = 0;
+            pending_name_stable = false;
+            pending_name_discarded = false;
+        }
+
+        void set_reject(Reject reason) noexcept {
+            if (reject == Reject::None) {
+                reject = reason;
+            }
+        }
+    };
+
+    [[nodiscard]] InboundHeaderDecodeState &inbound_header_decode_state() noexcept { return inbound_header_decode_; }
+
     std::unique_ptr<HttpTransport> transport_;
     Options options_;
     void *ctx_;
@@ -473,34 +525,9 @@ private:
     Http2StreamTable streams_;
     Http2HpackDecoder inbound_hpack_decoder_;
     std::unique_ptr<Http2HpackDiscardSink> discard_sink_;
-    std::uint32_t peer_advertised_max_concurrent_streams_ = 100;
-    std::uint32_t last_peer_stream_id_ = 0;
-    std::uint32_t last_local_stream_id_ = 0;
-    std::uint32_t next_local_stream_id_ = 0;
-    std::size_t peer_active_stream_count_ = 0;
-    std::size_t local_active_stream_count_ = 0;
-    std::uint64_t connection_id_ = next_http_connection_id();
-    std::uint64_t peer_request_count_ = 0;
-    std::int32_t conn_recv_window_remaining_ = 65535;
-    std::uint32_t conn_recv_window_target_ = 65535;
-    std::int32_t peer_initial_stream_send_window_ = 65535;
-    std::int32_t conn_send_window_ = 65535;
-    std::uint32_t peer_max_outbound_frame_size_ = 16384;
-    bool peer_enable_push_ = true;
-    bool peer_settings_received_ = false;
-    bool initial_settings_acked_ = false;
-    bool peer_enable_connect_protocol_ = false;
-    bool local_stream_ids_exhausted_ = false;
-    bool local_goaway_sent_ = false;
-    bool peer_goaway_received_ = false;
+    InboundHeaderDecodeState inbound_header_decode_{};
     InboundStream inbound_stream_{};
-    std::array<std::uint8_t, 8> control_payload_scratch_{};
-    std::size_t control_payload_used_ = 0;
-    std::array<std::uint8_t, 6> settings_scratch_{};
-    std::size_t settings_scratch_used_ = 0;
-    std::array<std::uint8_t, 8> keepalive_ping_payload_{};
-    std::uint64_t keepalive_ping_sequence_ = 0;
-    bool keepalive_ping_outstanding_ = false;
+    InboundIoState inbound_io_{};
     using OutboundHookList = common::IntrusiveList<Http2OutboundHook, offsetof(Http2OutboundHook, queue_hook_)>;
 
     // Streams waiting to encode their next batch; nothing of theirs is
@@ -513,13 +540,6 @@ private:
     // Every encoded byte goes here and must reach the wire: nothing in the
     // chain is withdrawn.
     mem::IoBufChain inflight_outbound_chain_{};
-    // Monotonic byte counts appended to and written from the in-flight chain;
-    // a batch is written once outbound_written_bytes_ reaches its inflight_end_.
-    std::uint64_t outbound_appended_bytes_ = 0;
-    std::uint64_t outbound_written_bytes_ = 0;
-    // Set while a stream encodes onto the in-flight chain.
-    bool outbound_encoding_ = false;
-    InboundIoState inbound_io_{};
     common::IntrusiveList<Http2Stream, offsetof(Http2Stream, owned_hook_)> owned_stream_list_;
     event::EventLoop::DeferEntry io_pump_entry_{};
     event::EventLoop::TimerEntry read_timer_entry_{};
@@ -527,15 +547,51 @@ private:
     std::chrono::steady_clock::time_point write_blocked_at_{};
     FramePayloadHook frame_payload_hook_ = nullptr;
     void *frame_payload_hook_ctx_ = nullptr;
+    std::size_t peer_active_stream_count_ = 0;
+    std::size_t local_active_stream_count_ = 0;
+    std::uint64_t connection_id_ = next_http_connection_id();
+    std::uint64_t peer_request_count_ = 0;
+    // Monotonic byte counts appended to and written from the in-flight chain;
+    // a batch is written once outbound_written_bytes_ reaches its inflight_end_.
+    std::uint64_t outbound_appended_bytes_ = 0;
+    std::uint64_t outbound_written_bytes_ = 0;
+    std::uint64_t keepalive_ping_sequence_ = 0;
+    std::uint64_t pump_turn_ = 0;
+    std::size_t pump_turn_bytes_ = 0;
+    std::size_t control_payload_used_ = 0;
+    std::size_t settings_scratch_used_ = 0;
+    std::uint32_t peer_advertised_max_concurrent_streams_ = 100;
+    std::uint32_t last_peer_stream_id_ = 0;
+    std::uint32_t last_local_stream_id_ = 0;
+    std::uint32_t next_local_stream_id_ = 0;
+    std::int32_t conn_recv_window_remaining_ = 65535;
+    std::uint32_t conn_recv_window_target_ = 65535;
+    std::int32_t peer_initial_stream_send_window_ = 65535;
+    std::int32_t conn_send_window_ = 65535;
+    std::uint32_t peer_max_outbound_frame_size_ = 16384;
+    std::array<std::uint8_t, 8> control_payload_scratch_{};
+    std::array<std::uint8_t, 8> keepalive_ping_payload_{};
+    std::array<std::uint8_t, 6> settings_scratch_{};
     State state_ = State::Init;
+    common::IoErr stop_sending_reason_ = common::IoErr::Canceled;
+    common::IoErr outbound_stop_reason_ = common::IoErr::None;
+    common::IoErr terminal_error_ = common::IoErr::None;
+    bool peer_enable_push_ = true;
+    bool peer_settings_received_ = false;
+    bool initial_settings_acked_ = false;
+    bool peer_enable_connect_protocol_ = false;
+    bool local_stream_ids_exhausted_ = false;
+    bool local_goaway_sent_ = false;
+    bool peer_goaway_received_ = false;
+    bool keepalive_ping_outstanding_ = false;
+    // Set while a stream encodes onto the in-flight chain.
+    bool outbound_encoding_ = false;
     bool stop_sending_requested_ = false;
     bool physical_read_registered_ = false;
     bool physical_write_registered_ = false;
     bool io_pump_posted_ = false;
     bool io_pump_running_ = false;
     bool io_pump_again_ = false;
-    std::uint64_t pump_turn_ = 0;
-    std::size_t pump_turn_bytes_ = 0;
     bool capacity_dispatch_running_ = false;
     bool capacity_dispatch_again_ = false;
     bool state_dispatch_running_ = false;
@@ -545,9 +601,6 @@ private:
     bool close_finished_ = false;
     bool outbound_closed_ = false;
     bool outbound_stopped_ = false;
-    common::IoErr stop_sending_reason_ = common::IoErr::Canceled;
-    common::IoErr outbound_stop_reason_ = common::IoErr::None;
-    common::IoErr terminal_error_ = common::IoErr::None;
 
     friend class Http2Stream;
     friend class ServerHttp2Request;

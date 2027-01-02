@@ -10,7 +10,9 @@
 #include <fiber/async/Spawn.h>
 #include <fiber/common/NonCopyable.h>
 #include <fiber/common/NonMovable.h>
+#include <fiber/event/EventLoop.h>
 #include <fiber/http/HeaderMap.h>
+#include <fiber/http/Http2Connection.h>
 #include <fiber/http/Http2Stream.h>
 #include <fiber/http/HttpExchange.h>
 #include <fiber/http/HttpExchangeIo.h>
@@ -65,12 +67,7 @@ public:
     common::IoResult<void> abort(HttpExchange &exchange, common::IoErr reason) noexcept override;
 
 private:
-    enum class HeaderBlockReject : std::uint8_t {
-        None = 0,
-        ProtocolError,
-        TooLarge,
-    };
-
+    using HeaderBlockReject = Http2Connection::InboundHeaderDecodeState::Reject;
     using DecodeStatus = Http2HpackDecoder::DecodeStatus;
 
     enum PseudoHeaderSeen : std::uint8_t {
@@ -99,11 +96,14 @@ private:
     static const HeaderMap<PseudoHeaderRule> &pseudo_header_map() noexcept;
     ServerHttp2Request(std::uint32_t stream_id, Http2Connection &conn, const HttpHandler &handler,
                        detail::SharedHttpHandler handler_owner = {}) noexcept;
+    ~ServerHttp2Request() override;
     static common::IoErr on_header_block_start(void *owner, Http2HpackDecoder::Sink &sink) noexcept;
     static common::IoErr on_header_block_complete(void *owner, bool end_stream) noexcept;
     static common::IoErr on_body(void *owner, mem::IoBuf &&buf, bool end_stream) noexcept;
     static void on_stream_abort(void *owner, common::IoErr reason) noexcept;
     static void destroy_owner(void *owner) noexcept;
+    void schedule_handler_start() noexcept;
+    static void on_handler_start(ServerHttp2Request *request) noexcept;
     static fiber::async::DetachedTask run_handler_task(ServerHttp2Request *request, Http2Stream::Lease lease) noexcept;
     static DecodeStatus on_indexed_field(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
     static DecodeStatus on_indexed_name(void *owner, Http2HpackDecoder::TableEntryView entry) noexcept;
@@ -120,11 +120,7 @@ private:
                                           bool value_stable) noexcept;
     static common::IoErr handle_protocol(ServerHttp2Request &request, std::string_view value,
                                          bool value_stable) noexcept;
-    void reject_header_block(HeaderBlockReject reason) noexcept {
-        if (header_block_reject_ == HeaderBlockReject::None) {
-            header_block_reject_ = reason;
-        }
-    }
+    void reject_header_block(HeaderBlockReject reason) noexcept;
     [[nodiscard]] DecodeStatus account_field(std::size_t name_len, std::size_t value_len) noexcept;
     [[nodiscard]] DecodeStatus handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept;
     [[nodiscard]] DecodeStatus handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
@@ -156,27 +152,19 @@ private:
     Http2Stream stream_;
     HttpExchange exchange_;
     detail::Http2BodyRecvState request_body_recv_;
-    common::IoErr abort_reason_ = common::IoErr::None;
+    event::EventLoop::DeferEntry handler_start_entry_{};
     ResponseChannelClosedCallback response_channel_closed_callback_ = nullptr;
     void *response_channel_closed_callback_ctx_ = nullptr;
+    std::string_view authority_;
+    std::size_t request_body_received_ = 0;
+    common::IoErr abort_reason_ = common::IoErr::None;
+    std::uint8_t pseudo_seen_ = 0;
     bool reading_trailers_ = false;
-    bool saw_regular_header_in_block_ = false;
     bool request_head_received_ = false;
     bool discard_request_body_ = false;
     bool response_channel_closed_ = false;
-    std::uint8_t pseudo_seen_ = 0;
     bool path_is_asterisk_ = false;
     bool response_raw_ = false;
-    std::string_view authority_;
-    std::string_view pending_name_;
-    std::uint64_t pending_name_hash_ = 0;
-    std::size_t pending_name_len_ = 0;
-    std::size_t current_header_list_size_ = 0;
-    std::size_t request_body_received_ = 0;
-    bool pending_name_stable_ = false;
-    bool pending_name_discarded_ = false;
-    std::uint8_t pending_name_flags_ = 0;
-    HeaderBlockReject header_block_reject_ = HeaderBlockReject::None;
 };
 
 } // namespace fiber::http

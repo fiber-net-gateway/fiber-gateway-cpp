@@ -62,6 +62,8 @@ public:
     [[nodiscard]] DecodeStatus decode(const std::uint8_t *data, std::size_t len, bool end_block) noexcept;
     [[nodiscard]] bool block_complete() const noexcept { return block_complete_; }
     [[nodiscard]] std::uint32_t max_dynamic_table_size() const noexcept { return decode_table_.storage_capacity(); }
+    [[nodiscard]] std::uint32_t scratch_capacity() const noexcept { return scratch_cap_; }
+    [[nodiscard]] bool dynamic_table_allocated() const noexcept { return decode_table_.allocated(); }
 
 private:
     enum class State : std::uint8_t {
@@ -88,12 +90,13 @@ private:
     [[nodiscard]] DecodeStatus parse_string_data(const std::uint8_t *&pos, const std::uint8_t *end) noexcept;
     [[nodiscard]] DecodeStatus handle_indexed_field(std::uint32_t index) noexcept;
     [[nodiscard]] DecodeStatus handle_indexed_name(std::uint32_t index) noexcept;
-    [[nodiscard]] DecodeStatus handle_string_complete() noexcept;
+    [[nodiscard]] DecodeStatus deliver_string(const std::uint8_t *data, std::size_t len) noexcept;
     [[nodiscard]] DecodeStatus handle_literal_value_start() noexcept;
     [[nodiscard]] DecodeStatus apply_table_size_update(std::uint32_t size) noexcept;
     [[nodiscard]] DecodeStatus prepare_string_accumulator(std::uint32_t string_length, State data_state) noexcept;
     [[nodiscard]] bool resolve_index(std::uint32_t index, TableEntryView &entry) const noexcept;
     [[nodiscard]] bool ensure_scratch_capacity(std::size_t size) noexcept;
+    void shrink_scratch() noexcept;
     void clear_sink() noexcept;
     void reset_block_state() noexcept;
     void reset_string_accumulator() noexcept;

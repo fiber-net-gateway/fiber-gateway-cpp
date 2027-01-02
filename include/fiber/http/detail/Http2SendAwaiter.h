@@ -206,9 +206,9 @@ private:
     std::coroutine_handle<> handle_{};
     fiber::event::EventLoop::DeferEntry notify_entry_{};
     fiber::event::EventLoop::TimerEntry timer_entry_{};
-    common::IoErr result_ = common::IoErr::None;
     Op op_;
     std::size_t sent_bytes_ = 0;
+    common::IoErr result_ = common::IoErr::None;
     bool armed_ = false;
     bool completed_ = false;
     bool timed_out_ = false;

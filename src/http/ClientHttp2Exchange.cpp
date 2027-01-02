@@ -145,6 +145,8 @@ public:
 
     fiber::async::Task<common::IoResult<std::size_t>> write_all(mem::IoBufChain chunk,
                                                                 std::chrono::milliseconds timeout) noexcept;
+    fiber::async::Task<common::IoResult<std::size_t>>
+    write_all(const std::uint8_t *buf, std::size_t len, bool end_stream, std::chrono::milliseconds timeout) noexcept;
     fiber::async::Task<common::IoResult<std::size_t>> write(mem::IoBufChain &chunk,
                                                             std::chrono::milliseconds timeout) noexcept;
     fiber::async::Task<common::IoResult<std::size_t>> write(const std::uint8_t *buf, std::size_t len, bool end_stream,
@@ -160,12 +162,7 @@ public:
     [[nodiscard]] const Http2Stream &stream() const noexcept { return stream_; }
 
 private:
-    enum class HeaderBlockReject : std::uint8_t {
-        None = 0,
-        ProtocolError,
-        TooLarge,
-    };
-
+    using HeaderBlockReject = Http2Connection::InboundHeaderDecodeState::Reject;
     using DecodeStatus = Http2HpackDecoder::DecodeStatus;
 
     State() noexcept : stream_(this, stream_ops()), response_header_recv_(pool_) {}
@@ -190,8 +187,8 @@ private:
     void record_request_write_error(common::IoErr error) noexcept;
     void on_stream_aborted(common::IoErr reason) noexcept;
     void reject_header_block(HeaderBlockReject reason) noexcept {
-        if (header_block_reject_ == HeaderBlockReject::None) {
-            header_block_reject_ = reason;
+        if (stream_.conn_ != nullptr) {
+            stream_.conn_->inbound_header_decode_state().set_reject(reason);
         }
     }
     [[nodiscard]] DecodeStatus account_field(std::size_t name_len, std::size_t value_len) noexcept;
@@ -221,21 +218,11 @@ private:
     Http2Stream stream_;
     detail::Http2BodyRecvState response_body_recv_;
     detail::Http2HeaderBlockQueue response_header_recv_;
+    detail::Http2HeaderBlockQueue::HeaderNode *current_header_node_ = nullptr;
     common::IoErr abort_reason_ = common::IoErr::None;
     bool request_headers_sent_ = false;
     bool response_head_received_ = false;
     bool reading_trailers_ = false;
-    bool current_block_has_status_ = false;
-    bool saw_regular_header_in_block_ = false;
-    detail::Http2HeaderBlockQueue::HeaderNode *current_header_node_ = nullptr;
-    std::string_view pending_name_{};
-    std::uint64_t pending_name_hash_ = 0;
-    std::size_t pending_name_len_ = 0;
-    std::size_t current_header_list_size_ = 0;
-    bool pending_name_stable_ = false;
-    bool pending_name_discarded_ = false;
-    std::uint8_t pending_name_flags_ = 0;
-    HeaderBlockReject header_block_reject_ = HeaderBlockReject::None;
 };
 
 const Http2Stream::Ops &ClientHttp2Exchange::State::stream_ops() noexcept {
@@ -287,6 +274,23 @@ ClientHttp2Exchange::State::write_all(mem::IoBufChain chunk, std::chrono::millis
     }
 
     auto result = co_await BodyWriteAllAwaiter(stream_, timeout, std::move(chunk));
+    if (!result) {
+        record_request_write_error(result.error());
+    }
+    co_return result;
+}
+
+fiber::async::Task<common::IoResult<std::size_t>>
+ClientHttp2Exchange::State::write_all(const std::uint8_t *buf, std::size_t len, bool end_stream,
+                                      std::chrono::milliseconds timeout) noexcept {
+    if (len != 0 && buf == nullptr) {
+        co_return std::unexpected(common::IoErr::Invalid);
+    }
+    if (const common::IoErr err = check_can_write_body(); err != common::IoErr::None) {
+        co_return std::unexpected(err);
+    }
+
+    auto result = co_await BodyWriteAllAwaiter(stream_, timeout, buf, len, end_stream);
     if (!result) {
         record_request_write_error(result.error());
     }
@@ -347,7 +351,7 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_start(void *owner, Htt
         return common::IoErr::Invalid;
     }
     auto *request = static_cast<State *>(owner);
-    if (request->current_header_node_ != nullptr) {
+    if (request->current_header_node_ != nullptr || request->stream_.conn_ == nullptr) {
         return common::IoErr::Invalid;
     }
     if (request->response_head_received_) {
@@ -362,16 +366,7 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_start(void *owner, Htt
     if (!request->current_header_node_) {
         return common::IoErr::NoMem;
     }
-    request->pending_name_ = {};
-    request->pending_name_hash_ = 0;
-    request->pending_name_len_ = 0;
-    request->pending_name_stable_ = false;
-    request->pending_name_discarded_ = false;
-    request->pending_name_flags_ = 0;
-    request->current_header_list_size_ = 0;
-    request->header_block_reject_ = HeaderBlockReject::None;
-    request->current_block_has_status_ = false;
-    request->saw_regular_header_in_block_ = false;
+    request->stream_.conn_->inbound_header_decode_state().reset_block();
     sink.ctx = request;
     sink.ops = &decoder_ops();
     return common::IoErr::None;
@@ -382,16 +377,15 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_complete(void *owner, 
         return common::IoErr::Invalid;
     }
     auto *request = static_cast<State *>(owner);
-    if (request->header_block_reject_ != HeaderBlockReject::None) {
+    if (request->stream_.conn_ == nullptr) {
+        return common::IoErr::Invalid;
+    }
+    auto &decode_state = request->stream_.conn_->inbound_header_decode_state();
+    if (decode_state.reject != HeaderBlockReject::None) {
+        const HeaderBlockReject reject = decode_state.reject;
         request->current_header_node_ = nullptr;
-        request->pending_name_ = {};
-        request->pending_name_hash_ = 0;
-        request->pending_name_len_ = 0;
-        request->pending_name_stable_ = false;
-        request->pending_name_discarded_ = false;
-        request->pending_name_flags_ = 0;
-        return request->header_block_reject_ == HeaderBlockReject::TooLarge ? common::IoErr::MessageTooLarge
-                                                                            : common::IoErr::Invalid;
+        decode_state.clear_pending_name();
+        return reject == HeaderBlockReject::TooLarge ? common::IoErr::MessageTooLarge : common::IoErr::Invalid;
     }
     auto *node = request->current_header_node_;
     if (!node) {
@@ -399,16 +393,14 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_complete(void *owner, 
     }
 
     if (request->reading_trailers_) {
-        if (request->current_block_has_status_ || !end_stream) {
+        if (decode_state.has_status || !end_stream) {
             return common::IoErr::Invalid;
         }
         node->head.kind = OutgoingHeaderKind::Trailer;
         node->head.end_stream = end_stream;
         common::IoErr err = request->response_header_recv_.push_header_block(node);
         request->current_header_node_ = nullptr;
-        request->pending_name_ = {};
-        request->pending_name_hash_ = 0;
-        request->pending_name_stable_ = false;
+        decode_state.clear_pending_name();
         if (err != common::IoErr::None) {
             return err;
         }
@@ -419,7 +411,7 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_complete(void *owner, 
         return common::IoErr::None;
     }
 
-    if (!request->current_block_has_status_ || !is_valid_status_code(node->head.status_code)) {
+    if (!decode_state.has_status || !is_valid_status_code(node->head.status_code)) {
         return common::IoErr::Invalid;
     }
     node->head.kind = is_status_informational(node->head.status_code) ? OutgoingHeaderKind::Informational
@@ -430,9 +422,7 @@ common::IoErr ClientHttp2Exchange::State::on_header_block_complete(void *owner, 
     node->head.end_stream = end_stream;
     common::IoErr err = request->response_header_recv_.push_header_block(node);
     request->current_header_node_ = nullptr;
-    request->pending_name_ = {};
-    request->pending_name_hash_ = 0;
-    request->pending_name_stable_ = false;
+    decode_state.clear_pending_name();
     if (err != common::IoErr::None) {
         return err;
     }
@@ -466,29 +456,33 @@ common::IoErr ClientHttp2Exchange::State::on_body(void *owner, mem::IoBuf &&buf,
 
 ClientHttp2Exchange::State::DecodeStatus ClientHttp2Exchange::State::account_field(std::size_t name_len,
                                                                                    std::size_t value_len) noexcept {
-    const Http2Connection *conn = stream_.conn_;
-    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
-    const std::size_t max_list = conn != nullptr ? conn->local_max_header_list_size() : 0;
+    Http2Connection *conn = stream_.conn_;
+    if (conn == nullptr) {
+        return DecodeStatus::CompressionError;
+    }
+    auto &decode_state = conn->inbound_header_decode_state();
+    const std::size_t max_field = conn->local_max_header_field_size();
+    const std::size_t max_list = conn->local_max_header_list_size();
     if (value_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead ||
         name_len > std::numeric_limits<std::size_t>::max() - kHttpHeaderFieldOverhead - value_len) {
         return DecodeStatus::LimitExceeded;
     }
     const std::size_t field_bytes = name_len + value_len;
     const std::size_t field_size = field_bytes + kHttpHeaderFieldOverhead;
-    if (current_header_list_size_ > std::numeric_limits<std::size_t>::max() - field_size) {
+    if (decode_state.current_header_list_size > std::numeric_limits<std::size_t>::max() - field_size) {
         return DecodeStatus::LimitExceeded;
     }
-    current_header_list_size_ += field_size;
+    decode_state.current_header_list_size += field_size;
 
     if (max_list != 0) {
         const std::size_t hard_list_limit = max_list > std::numeric_limits<std::size_t>::max() / 2
                                                     ? std::numeric_limits<std::size_t>::max()
                                                     : max_list * 2;
-        if (current_header_list_size_ > hard_list_limit) {
+        if (decode_state.current_header_list_size > hard_list_limit) {
             return DecodeStatus::LimitExceeded;
         }
-        if (current_header_list_size_ > max_list) {
-            reject_header_block(HeaderBlockReject::TooLarge);
+        if (decode_state.current_header_list_size > max_list) {
+            decode_state.set_reject(HeaderBlockReject::TooLarge);
         }
     }
     if (max_field != 0) {
@@ -499,7 +493,7 @@ ClientHttp2Exchange::State::DecodeStatus ClientHttp2Exchange::State::account_fie
             return DecodeStatus::LimitExceeded;
         }
         if (field_bytes > max_field) {
-            reject_header_block(HeaderBlockReject::TooLarge);
+            decode_state.set_reject(HeaderBlockReject::TooLarge);
         }
     }
     return DecodeStatus::Ok;
@@ -507,6 +501,11 @@ ClientHttp2Exchange::State::DecodeStatus ClientHttp2Exchange::State::account_fie
 
 ClientHttp2Exchange::State::DecodeStatus
 ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::size_t len, bool huffman) noexcept {
+    Http2Connection *conn = stream_.conn_;
+    if (conn == nullptr) {
+        return DecodeStatus::CompressionError;
+    }
+    auto &decode_state = conn->inbound_header_decode_state();
     std::size_t decoded_len = len;
     if (huffman) {
         bool ok = false;
@@ -515,8 +514,7 @@ ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::s
             return DecodeStatus::CompressionError;
         }
     }
-    Http2Connection *conn = stream_.conn_;
-    const std::size_t max_field = conn != nullptr ? conn->local_max_header_field_size() : 0;
+    const std::size_t max_field = conn->local_max_header_field_size();
     if (max_field != 0) {
         const std::size_t hard_field_limit = max_field > std::numeric_limits<std::size_t>::max() / 2
                                                      ? std::numeric_limits<std::size_t>::max()
@@ -525,18 +523,15 @@ ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::s
             return DecodeStatus::LimitExceeded;
         }
         if (decoded_len > max_field) {
-            reject_header_block(HeaderBlockReject::TooLarge);
+            decode_state.set_reject(HeaderBlockReject::TooLarge);
         }
     }
 
-    const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
-    if (header_block_reject_ != HeaderBlockReject::None && decoded_len > max_table) {
-        pending_name_ = {};
-        pending_name_hash_ = 0;
-        pending_name_len_ = decoded_len;
-        pending_name_stable_ = false;
-        pending_name_discarded_ = true;
-        pending_name_flags_ = 0;
+    const std::size_t max_table = conn->inbound_hpack_decoder().max_dynamic_table_size();
+    if (decode_state.reject != HeaderBlockReject::None && decoded_len > max_table) {
+        decode_state.clear_pending_name();
+        decode_state.pending_name_len = decoded_len;
+        decode_state.pending_name_discarded = true;
         return DecodeStatus::Ok;
     }
 
@@ -547,19 +542,24 @@ ClientHttp2Exchange::State::handle_literal_name(const std::uint8_t *data, std::s
     if (status != DecodeStatus::Ok) {
         return status;
     }
-    pending_name_ = name;
-    pending_name_hash_ = name_hash;
-    pending_name_len_ = name.size();
-    pending_name_stable_ = true;
-    pending_name_discarded_ = false;
-    pending_name_flags_ = detail::classify_http2_header_name(name, name_hash);
+    decode_state.pending_name = name;
+    decode_state.pending_name_hash = name_hash;
+    decode_state.pending_name_len = name.size();
+    decode_state.pending_name_stable = true;
+    decode_state.pending_name_discarded = false;
+    decode_state.pending_name_flags = detail::classify_http2_header_name(name, name_hash);
     return DecodeStatus::Ok;
 }
 
 ClientHttp2Exchange::State::DecodeStatus
 ClientHttp2Exchange::State::handle_literal_value(const std::uint8_t *data, std::size_t len, bool huffman,
                                                  Http2HpackDecoder::FieldView *out) noexcept {
-    if (!pending_name_discarded_ && pending_name_.data() == nullptr) {
+    Http2Connection *conn = stream_.conn_;
+    if (conn == nullptr) {
+        return DecodeStatus::CompressionError;
+    }
+    auto &decode_state = conn->inbound_header_decode_state();
+    if (!decode_state.pending_name_discarded && decode_state.pending_name.data() == nullptr) {
         return DecodeStatus::CompressionError;
     }
     std::size_t decoded_len = len;
@@ -571,30 +571,24 @@ ClientHttp2Exchange::State::handle_literal_value(const std::uint8_t *data, std::
         }
     }
 
-    const std::uint64_t pending_name_hash = pending_name_hash_;
-    std::string_view pending_name = pending_name_;
-    const std::size_t pending_name_len = pending_name_len_;
-    bool pending_name_stable = pending_name_stable_;
-    const bool pending_name_discarded = pending_name_discarded_;
-    const std::uint8_t pending_name_flags = pending_name_flags_;
-    pending_name_ = {};
-    pending_name_hash_ = 0;
-    pending_name_len_ = 0;
-    pending_name_stable_ = false;
-    pending_name_discarded_ = false;
-    pending_name_flags_ = 0;
+    const std::uint64_t pending_name_hash = decode_state.pending_name_hash;
+    std::string_view pending_name = decode_state.pending_name;
+    const std::size_t pending_name_len = decode_state.pending_name_len;
+    bool pending_name_stable = decode_state.pending_name_stable;
+    const bool pending_name_discarded = decode_state.pending_name_discarded;
+    const std::uint8_t pending_name_flags = decode_state.pending_name_flags;
+    decode_state.clear_pending_name();
 
     const DecodeStatus limit_status = account_field(pending_name_len, decoded_len);
     if (limit_status != DecodeStatus::Ok) {
         return limit_status;
     }
 
-    if (header_block_reject_ != HeaderBlockReject::None) {
+    if (decode_state.reject != HeaderBlockReject::None) {
         if (out == nullptr) {
             return DecodeStatus::Ok;
         }
-        Http2Connection *conn = stream_.conn_;
-        const std::size_t max_table = conn != nullptr ? conn->inbound_hpack_decoder().max_dynamic_table_size() : 0;
+        const std::size_t max_table = conn->inbound_hpack_decoder().max_dynamic_table_size();
         if (pending_name_discarded || pending_name_len + decoded_len + kHttpHeaderFieldOverhead > max_table) {
             out->clear_dynamic_table = true;
             return DecodeStatus::Ok;
@@ -644,7 +638,7 @@ ClientHttp2Exchange::State::handle_literal_value(const std::uint8_t *data, std::
         return DecodeStatus::NoMem;
     }
     if (err != common::IoErr::None) {
-        reject_header_block(HeaderBlockReject::ProtocolError);
+        decode_state.set_reject(HeaderBlockReject::ProtocolError);
     }
     return DecodeStatus::Ok;
 }
@@ -655,11 +649,15 @@ ClientHttp2Exchange::State::on_indexed_field(void *owner, Http2HpackDecoder::Tab
         return DecodeStatus::CompressionError;
     }
     auto *request = static_cast<State *>(owner);
+    if (request->stream_.conn_ == nullptr) {
+        return DecodeStatus::CompressionError;
+    }
+    auto &decode_state = request->stream_.conn_->inbound_header_decode_state();
     const DecodeStatus limit_status = request->account_field(entry.name.size(), entry.value.size());
     if (limit_status != DecodeStatus::Ok) {
         return limit_status;
     }
-    if (request->header_block_reject_ != HeaderBlockReject::None) {
+    if (decode_state.reject != HeaderBlockReject::None) {
         return DecodeStatus::Ok;
     }
     const bool stable = entry.stable_for_exchange();
@@ -669,7 +667,7 @@ ClientHttp2Exchange::State::on_indexed_field(void *owner, Http2HpackDecoder::Tab
         return DecodeStatus::NoMem;
     }
     if (err != common::IoErr::None) {
-        request->reject_header_block(HeaderBlockReject::ProtocolError);
+        decode_state.set_reject(HeaderBlockReject::ProtocolError);
     }
     return DecodeStatus::Ok;
 }
@@ -680,12 +678,16 @@ ClientHttp2Exchange::State::on_indexed_name(void *owner, Http2HpackDecoder::Tabl
         return DecodeStatus::CompressionError;
     }
     auto *request = static_cast<State *>(owner);
-    request->pending_name_ = entry.name;
-    request->pending_name_hash_ = entry.name_hash;
-    request->pending_name_len_ = entry.name.size();
-    request->pending_name_stable_ = entry.stable_for_exchange();
-    request->pending_name_discarded_ = false;
-    request->pending_name_flags_ = entry.flags;
+    if (request->stream_.conn_ == nullptr) {
+        return DecodeStatus::CompressionError;
+    }
+    auto &decode_state = request->stream_.conn_->inbound_header_decode_state();
+    decode_state.pending_name = entry.name;
+    decode_state.pending_name_hash = entry.name_hash;
+    decode_state.pending_name_len = entry.name.size();
+    decode_state.pending_name_stable = entry.stable_for_exchange();
+    decode_state.pending_name_discarded = false;
+    decode_state.pending_name_flags = entry.flags;
     return DecodeStatus::Ok;
 }
 
@@ -838,7 +840,8 @@ void ClientHttp2Exchange::State::record_request_write_error(common::IoErr error)
 }
 
 common::IoErr ClientHttp2Exchange::State::handle_status(std::string_view value) noexcept {
-    if (reading_trailers_ || current_block_has_status_ || value.size() != 3) {
+    auto &decode_state = stream_.conn_->inbound_header_decode_state();
+    if (reading_trailers_ || decode_state.has_status || value.size() != 3) {
         return common::IoErr::Invalid;
     }
     int status_code = 0;
@@ -849,18 +852,19 @@ common::IoErr ClientHttp2Exchange::State::handle_status(std::string_view value) 
         status_code = (status_code * 10) + (ch - '0');
     }
     current_header_node_->head.status_code = status_code;
-    current_block_has_status_ = true;
+    decode_state.has_status = true;
     return common::IoErr::None;
 }
 
 common::IoErr ClientHttp2Exchange::State::commit_field(std::string_view name, std::uint64_t name_hash,
                                                        std::string_view value, bool name_stable, bool value_stable,
                                                        bool regular_field_valid) noexcept {
-    if (current_header_node_ == nullptr) {
+    if (current_header_node_ == nullptr || stream_.conn_ == nullptr) {
         return common::IoErr::Invalid;
     }
+    auto &decode_state = stream_.conn_->inbound_header_decode_state();
     if (!name.empty() && name.front() == ':') {
-        if (saw_regular_header_in_block_) {
+        if (decode_state.saw_regular_header) {
             return common::IoErr::Invalid;
         }
         if (name == ":status") {
@@ -874,7 +878,7 @@ common::IoErr ClientHttp2Exchange::State::commit_field(std::string_view name, st
 common::IoErr ClientHttp2Exchange::State::commit_regular_header(std::string_view name, std::uint64_t name_hash,
                                                                 std::string_view value, bool name_stable,
                                                                 bool value_stable, bool regular_field_valid) noexcept {
-    if (!current_header_node_) {
+    if (!current_header_node_ || stream_.conn_ == nullptr) {
         return common::IoErr::Invalid;
     }
     if (!regular_field_valid) {
@@ -894,7 +898,7 @@ common::IoErr ClientHttp2Exchange::State::commit_regular_header(std::string_view
     if (current_header_node_->head.headers.add_view(name_copy, value_copy, name_copy.data(), name_hash) == nullptr) {
         return common::IoErr::NoMem;
     }
-    saw_regular_header_in_block_ = true;
+    stream_.conn_->inbound_header_decode_state().saw_regular_header = true;
     return common::IoErr::None;
 }
 
@@ -1033,24 +1037,7 @@ ClientHttp2Exchange::write_all(const std::uint8_t *buf, std::size_t len, bool en
     if (req == nullptr) {
         return make_error_task<std::size_t>(common::IoErr::Invalid);
     }
-
-    mem::IoBufChain chunk;
-    if (end_stream) {
-        chunk.mark_complete();
-    }
-    if (len != 0) {
-        mem::IoBuf owned = mem::IoBuf::allocate(len);
-        if (!owned) {
-            return make_error_task<std::size_t>(common::IoErr::NoMem);
-        }
-        std::memcpy(owned.writable_data(), buf, len);
-        owned.commit(len);
-        if (!chunk.append(std::move(owned))) {
-            return make_error_task<std::size_t>(common::IoErr::NoMem);
-        }
-    }
-
-    return req->write_all(std::move(chunk), timeout);
+    return req->write_all(buf, len, end_stream, timeout);
 }
 
 fiber::async::Task<common::IoResult<std::size_t>>

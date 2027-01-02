@@ -101,7 +101,8 @@
 
 ## 3. 内存维度评估与优化点
 
-### M-1. [高收益] 多层纯转发协程帧造成高频 `::operator new` 堆分配
+### M-1. [已修复] [高收益] 多层纯转发协程帧造成高频 `::operator new` 堆分配
+* **状态**：✅ **已修复**（`ClientHttp2Exchange` 的 `read_body`/`read_header`/`write*`/`send_request_header` 同步 `try_attach` 快速路径已在 L-2 一并压平；本次将 `Http2CloseGate::join()` 改为直接可 `co_await` 且满足 `SelectableAwaiter` 的嵌入式 `Http2CloseGate::JoinAwaiter`、`Http2ServerConnection::wait_closed()` 与 `Http2ClientConnection::wait_closed()`/`graceful_shutdown()` 直接返回 `JoinAwaiter`、`Http2Endpoint::serve_connection()` 改为非协程直转函数，彻底消除每条长连接 3 个常驻堆协程帧；将 `ServerHttp2Request::read_body()` 与 `write_all(buf, len, ...)` 改为非协程直转函数，并在 `ServerHttp2Request` 中引入嵌入式 `DeferEntry` 配合 `DetachedTask::start()` 替代每请求 `fiber::async::spawn` 的 `new SpawnTask`；补充 `Http2CloseGateTest` 与 `Http2ServerConnectionTest` 4 个回归用例并通过 ASan 验证）。
 * **位置**：`src/http/ServerHttp2Request.cpp:461-465, 531-555`，`src/http/ClientHttp2Request.cpp:236-250`，`src/http/ClientHttp2Exchange.cpp:69-182, 211-244`，`src/http/endpoint/Http2Endpoint.cpp:76-132`，`src/http/Http2ServerConnection.cpp:80-82`
 * **根因**：`CoroutinePromiseBase` 未接入对象池，每个协程调用独立向堆分配协程帧：
   * **Client 每次 `read_body` / `read_header`**：堆分配 **3 个协程帧**（`ClientHttp2Exchange` → `ClientHttp2Request` → `Http2BodyRecvState`/`Http2HeaderBlockQueue`），外层两级完全是 `co_return co_await` 转发。
@@ -115,7 +116,8 @@
   3. `ClientHttp2Exchange::send_request_header` 先调用同步 `gate_->try_attach()`，将无拥塞开流从 4 帧降至 1~2 帧。
   4. 为 `ServerHttp2Request` 增加嵌入式 `DeferEntry` 启动 `DetachedTask`，每请求省 1 次 `new SpawnTask`。
 
-### M-2. [高收益] 静态 Huffman 解码表占 ~771 KiB（挤爆 L1/L2 Cache）与 256 个运行时重定位
+### M-2. [已修复] [高收益] 静态 Huffman 解码表占 ~771 KiB（挤爆 L1/L2 Cache）与 256 个运行时重定位
+* **状态**：✅ **已修复**（采用方案 A 将 `src/http/Huffman.cpp` 替换为 `consteval` 构建的 16-bit 压缩 **4-bit nibble DFA** `kNibbleDecodeTable[256][16]` + 32B `kEndingStateMask`，彻底移除 512 KiB `kRoot16DecodeTable`、256 个 `kByteDecodeRow` 全局符号及 256 个 `.data.rel.ro` 运行时重定位；`nm` 实测解码表由 ~771 KiB 降至精确 **8,192 B（8 KiB）**，并将 `cur_state` 缓存于寄存器局部变量消除 `dst` 别名访存；`HpackHuffmanTest` 14 项全绿）。
 * **位置**：`src/http/Huffman.cpp:22-46, 331-354`
 * **实测数据**（通过 `nm -C -S --size-sort build/http2_hpack_probe` 验证）：
   * `kRoot16DecodeTable`：`0x80008` = **524,296 B（512 KiB）**，其中每 64-bit 条目有 28 bit 未用（浪费 224 KiB）。
@@ -126,7 +128,8 @@
   * 方案 A（推荐）：参考 Nginx / nghttp2 实现 **4-bit nibble DFA**，总表仅 **8 KiB**（缩小 ~96×，100% 驻留 L1d）。
   * 方案 B：若保留 8-bit 表，删除低命中率（~12.5%）的 512 KiB `kRoot16DecodeTable`，并将 256 行展平为单块 `constexpr PackedByteEntry[256][256]`（256 KiB，零重定位、去二级指针解引用）。
 
-### M-3. [高收益] `Http2HpackDecoder::scratch_` 冗余拷贝、永久峰值滞留与动态表预分配 8 KiB
+### M-3. [已修复] [高收益] `Http2HpackDecoder::scratch_` 冗余拷贝、永久峰值滞留与动态表预分配 8 KiB
+* **状态**：✅ **已修复**（`Http2HpackDecoder::parse_string_data` 新增连续输入零拷贝直通路径，跨分片时按 256B 起步指数扩容且不 zero-fill，header block 结束及错误时自动释放 `> 4096 B` 的峰值 `scratch_`；`Http2HpackDecodeTable` 改为首次有效 `insert` 时懒分配并通过 `InsertStatus` 向上报告 OOM，`DynamicEntry` 去冗余 `entry_size`/`live` 并将 `name_hash` 缩为 `uint32_t`（`static_assert(sizeof == 20)`，由 32B → 20B）；`Http2HpackDiscardSink` 延迟物化索引名、对 `out == nullptr` 和静态名/原始值零分配零拷贝；补充 `Http2HpackDecodeTableTest`/`Http2HpackDecoderTest`/`Http2HpackDiscardSinkTest` 4 个回归用例并通过 ASan 验证）。
 * **位置**：`src/http/Http2HpackDecoder.cpp:211-225, 366-380`，`src/http/Http2HpackDecodeTable.cpp:12-38`，`src/http/Http2HpackDiscardSink.cpp:23-112`，`src/http/Http2Connection.cpp:175-176`
 * **根因**：
   1. `parse_string_data` 对所有字面量名称/值无条件走 `scratch_` 拷贝，哪怕 99%+ 情况下完整字符串就连续位于 `(pos, end)` 中；且 `ensure_scratch_capacity` 无指数扩容、zero-fill 且**连接存活期内永不释放/收缩**（单个大 Cookie 即可每连接永久钉死高达 64 KiB）。
@@ -137,7 +140,8 @@
   2. `Http2HpackDecodeTable` 改为首次 `insert()` 时懒分配，并精简 `DynamicEntry`（去掉冗余 `entry_size`/`live`、将 `name_hash` 缩为 `uint32_t`，单条由 **32B → 20B**，128 条省 1.5 KiB）。
   3. `Http2HpackDiscardSink` 对 `out == nullptr` 仅做长度与 Huffman 合法性校验，零分配零拷贝。
 
-### M-4. [高收益] 出/入站 `IoBuf` 堆分配风暴与 64 KiB 读缓冲钉死
+### M-4. [已修复] [高收益] 出/入站 `IoBuf` 堆分配风暴与 64 KiB 读缓冲钉死
+* **状态**：✅ **已修复**（`Http2OutboundEncodeTarget` 新增 `append_buf`/`append_prefix` 并将 `append_chain` 改为 O(1) 拼接；`Http2DataFrameEncoder` 优先 `try_prepend_headroom(9)`、多帧共享单块 `remaining_frames * 9` 头 slab、新增裸指针直写 `target.acquire(9 + frame_bytes)` 重载；`Http2DataSendAllOp`/`Http2DataSendSomeOp` 及 Server/Client `write_all(buf, len)` 全部直连裸指针编码消除临时 `IoBuf`/`IoBufChain`；`Http2HpackEncoder::append_string` 保留剩余 tailroom 走增量编码不再丢弃尾空间；`Http2Connection::Options::read_buffer_size` 默认对齐 `64 KiB - kIoBufControlBlockSize`、`Http2Connection::handle_data_payload` 对 `<= 256B` 小 DATA 切片紧缩避免钉死 64 KiB 读块、`TcpTransport::try_readv` 复用链尾 `unique()` tailroom；更新 `Http2HpackEncoderTest` 并补充 `Http2OutboundEncodeTargetTest` 2 个回归用例）。
 * **位置**：`src/http/Http2DataFrameEncoder.cpp:56-68`，`src/http/detail/Http2DataSendOps.cpp:80-95`，`src/http/ServerHttp2Request.cpp:531-555`，`src/http/ClientHttp2Exchange.cpp:95-124`，`src/http/HttpTransport.cpp:136-154`，`include/fiber/http/Http2Connection.h:76`
 * **根因**：
   1. **每 DATA 帧 malloc 9B `IoBuf`**：多帧发送时前帧 payload 占满 tail，后续每 16 KiB 帧调 `target.acquire(9, 9)` 均触发一次独立 `IoBuf::allocate(9)`（1 MiB body = 64 次堆分配）。
@@ -149,7 +153,8 @@
   2. 为 `Http2DataFrameEncoder` 增加裸指针直写重载，直接 `target.acquire(9 + frame_bytes, ...)` 连续写入；`Http2DataSendAllOp` 直接支持 `(const uint8_t *, size_t)`，小响应可零分配直接拼在 `HEADERS` 帧后。
   3. `Http2Connection::Options::read_buffer_size` 默认对齐为 `64 * 1024 - kIoBufControlBlockSize`，并在 `try_readv` 中复用链尾 `unique()` tailroom（或对极小滞留 DATA 切片做紧缩拷贝）。
 
-### M-5. [中高收益] 连接池无界滞留、丢弃体未释放与结构体布局
+### M-5. [已修复] [中高收益] 连接池无界滞留、丢弃体未释放与结构体布局
+* **状态**：✅ **已修复**（`HttpConnectionBucketIndex` 在 `size_ == 0` 时缩容回 `initial_slot_capacity_`（默认 0）；`Http2ConnectionPoolCore` 为 `free_bucket_head_`/`free_entry_head_` 增加 `min(max_connections_total, 64)` 上限、`acquire(..., 0ms)` 轮询模式先 `bucket_index_.find()` 不建空桶，并将冷字段 `options_` 移至类末尾聚集热字段；`ServerHttp2Request` 在 `discard_request_body_` 模式下于 `set_io(nullptr)` 后立即调用 `exchange_.release_request_memory()` 并跳过丢弃态 trailers 存储；将 ~56B 瞬态 HPACK 块解码字段上移至 `Http2Connection::InboundHeaderDecodeState` 并重排 `Http2Connection`/`Http2Stream`/`Http2SendAwaiter` 消除对齐空洞、`Http2DataSendSomeOp` 改为 `union`；补充 `HttpConnectionBucketIndexTest`/`Http2ConnectionPoolTest`/`Http2ServerConnectionTest` 3 个回归用例并通过 ASan 验证）。
 * **连接池无界内存滞留**（`src/http/HttpConnectionBucketIndex.cpp:166-278`，`src/http/Http2ConnectionPoolCore.cpp:229-265, 320-341`）：
   * `HttpConnectionBucketIndex::Slot` 单槽 **312 B** 且永不缩容，`free_bucket_head_` 与 `free_entry_head_`（每项内嵌 ~1.2 KB `Http2ClientConnection`）均无上限。瞬时高基数上游目标可在 16 shard 上永久滞留上百 MB。
   * `acquire(..., 0ms)` 轮询未命中时会先 `get_bucket()` 分配插入（可能触发 rehash）再立即回收。
@@ -229,7 +234,7 @@
 ### Phase 1（P1 — 核心内存与 CPU 性能红利）
 1. `Http2Connection` 与 `Http2ServerConnection` 定时器改懒更新，消除热路径二叉堆抖动。
 2. `LocalHttp2ConnectionPoolSet::Slot` 加 `alignas(64)` 消伪共享；解决 `ServerRequestFactory` 跨核 `shared_ptr` 原子争用。
-3. 消除纯转发协程帧（Server/Client `read_body`/`read_header`/`wait_closed`/`serve_connection`/`try_attach` 快速路径 + 嵌入式 `ServerHttp2Request` 启动）。
+3. ~~消除纯转发协程帧（Server/Client `read_body`/`read_header`/`wait_closed`/`serve_connection`/`try_attach` 快速路径 + 嵌入式 `ServerHttp2Request` 启动）。~~（✅ 已完成）
 4. `Http2HpackDecoder` 增加零拷贝直通路径、透传 `name_hash`/`flags` 至动态表、懒分配动态表并收缩峰值 `scratch_`。
 5. Huffman 单遍栈解码 + 消除 512 KiB `kRoot16DecodeTable` 与 256 运行时重定位（或切换 8 KiB nibble DFA）+ 循环去别名/去 `keep_low_bits`；`Http2HpackEncoder` 批量 `commit()`。
 6. `Http2DataFrameEncoder` 批量/headroom 帧头 + 裸指针直接写入 `target` + 单遍 `take_prefix`。

@@ -9,6 +9,12 @@
 
 namespace fiber::http {
 
+namespace {
+
+async::Task<void> make_noop_task() noexcept { co_return; }
+
+} // namespace
+
 Http2Endpoint::Http2Endpoint(Options options) noexcept :
     TcpEndpointBase(options.address, options.listen, options.tcp, std::move(options.tls)),
     options_(std::move(options)) {}
@@ -74,16 +80,15 @@ async::Task<void> Http2Endpoint::serve_connection(TcpEndpointWorkerBase &base_wo
     auto &worker = static_cast<Http2EndpointWorker &>(base_worker);
     switch (select_protocol(transport->negotiated_alpn())) {
         case Protocol::Http1:
-            co_await serve_http1(worker, std::move(transport));
-            co_return;
+            return serve_http1(worker, std::move(transport));
         case Protocol::Http2:
-            co_await serve_http2(worker, std::move(transport));
-            co_return;
+            return serve_http2(worker, std::move(transport));
         case Protocol::Unsupported:
             transport->close();
-            co_return;
+            return make_noop_task();
     }
-    co_return;
+    transport->close();
+    return make_noop_task();
 }
 
 async::Task<void> Http2Endpoint::serve_http1(Http2EndpointWorker &worker,

@@ -79,6 +79,14 @@ common::IoErr Http2OutboundEncodeTarget::append_copy(const void *src, std::size_
     return common::IoErr::None;
 }
 
+common::IoErr Http2OutboundEncodeTarget::append_buf(mem::IoBuf &&buf) noexcept {
+    if (!buf || buf.readable() == 0) {
+        return common::IoErr::Invalid;
+    }
+    release_pending();
+    return chain_->append(std::move(buf)) ? common::IoErr::None : common::IoErr::NoMem;
+}
+
 common::IoErr Http2OutboundEncodeTarget::append_chain(mem::IoBufChain &&chain) noexcept {
     const std::size_t bytes = chain.readable_bytes();
     if (bytes == 0) {
@@ -88,7 +96,22 @@ common::IoErr Http2OutboundEncodeTarget::append_chain(mem::IoBufChain &&chain) n
     // Room acquired but never committed would otherwise land after these bytes.
     release_pending();
     chain.clear_complete();
-    return chain.take_prefix(bytes, *chain_) ? common::IoErr::None : common::IoErr::NoMem;
+    return chain_->append_chain(std::move(chain)) ? common::IoErr::None : common::IoErr::NoMem;
+}
+
+common::IoErr Http2OutboundEncodeTarget::append_prefix(mem::IoBufChain &src, std::size_t bytes) noexcept {
+    if (bytes == 0 || bytes > src.readable_bytes()) {
+        return common::IoErr::Invalid;
+    }
+    release_pending();
+    const bool had_complete = src.complete();
+    if (!src.take_prefix(bytes, *chain_)) {
+        return common::IoErr::NoMem;
+    }
+    if (had_complete) {
+        chain_->clear_complete();
+    }
+    return common::IoErr::None;
 }
 
 void Http2OutboundEncodeTarget::rollback() noexcept {

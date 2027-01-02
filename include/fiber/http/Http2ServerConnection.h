@@ -44,7 +44,7 @@ public:
     // Resolves once the connection has fully closed; observers see the closure
     // first. Armed in the constructor, so this is safe even for a connection
     // that fails to start or closes immediately.
-    fiber::async::Task<Http2Connection::CloseResult> wait_closed() noexcept;
+    [[nodiscard]] Http2CloseGate::JoinAwaiter wait_closed() noexcept;
 
     // Graceful shutdown: sends GOAWAY so the peer opens no new streams, and
     // lets the streams already running finish. The connection closes itself

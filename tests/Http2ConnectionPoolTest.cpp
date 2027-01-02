@@ -1294,3 +1294,16 @@ TEST(Http2ConnectionPoolTest, ReleaseSlotWithWaiterAndZeroMaxIdleHandsOffWithout
             },
             options);
 }
+
+TEST(Http2ConnectionPoolTest, PollAcquireMissReturnsBusyWithoutCreatingBucket) {
+    run_case([](PoolHarness &h) -> Task<void> {
+        auto miss = co_await h.pool.acquire(h.key(1), h.connector(), 0ms);
+        EXPECT_FALSE(miss);
+        if (!miss) {
+            EXPECT_EQ(miss.error(), IoErr::Busy);
+        }
+        EXPECT_EQ(h.dials, 0U);
+        EXPECT_EQ(h.pool.group_count(), 0U);
+        EXPECT_EQ(h.pool.connection_total(), 0U);
+    });
+}

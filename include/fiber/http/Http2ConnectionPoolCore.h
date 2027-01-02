@@ -171,26 +171,33 @@ private:
     void arm_expiry() noexcept;
     void cancel_expiry() noexcept;
 
+    static constexpr std::size_t kMaxFreeListCap = 64;
+    [[nodiscard]] std::size_t free_list_cap() const noexcept {
+        return options_.max_connections_total < kMaxFreeListCap ? options_.max_connections_total : kMaxFreeListCap;
+    }
+
     event::EventLoop *loop_;
-    Options options_;
-    HttpConnectionBucketIndex bucket_index_{};
-    Http2PoolIdleList global_idle_{};
-    event::EventLoop::TimerEntry expiry_timer_{};
-    Http2ConnectionPoolGroupBucket *free_bucket_head_ = nullptr;
-    Http2ConnectionPoolEntry *free_entry_head_ = nullptr;
+    const std::atomic<bool> *external_shutdown_flag_ = nullptr;
+    bool shutdown_ = false;
     std::size_t conn_total_ = 0;
     std::size_t idle_total_ = 0;
     std::size_t acquire_count_ = 0;
     std::size_t global_evicting_count_ = 0;
     std::size_t global_waiter_count_ = 0;
+    HttpConnectionBucketIndex bucket_index_{};
+    Http2PoolIdleList global_idle_{};
+    event::EventLoop::TimerEntry expiry_timer_{};
+    Http2ConnectionPoolGroupBucket *free_bucket_head_ = nullptr;
+    Http2ConnectionPoolEntry *free_entry_head_ = nullptr;
+    std::size_t free_bucket_count_ = 0;
+    std::size_t free_entry_count_ = 0;
     std::uint64_t clear_epoch_ = 0;
     DrainWaiter *join_head_ = nullptr;
-    const std::atomic<bool> *external_shutdown_flag_ = nullptr;
     ConnCountChangedCallback count_cb_ = nullptr;
     void *count_ctx_ = nullptr;
     DialFailedCallback dial_failed_cb_ = nullptr;
     void *dial_failed_ctx_ = nullptr;
-    bool shutdown_ = false;
+    Options options_;
 };
 
 } // namespace fiber::http

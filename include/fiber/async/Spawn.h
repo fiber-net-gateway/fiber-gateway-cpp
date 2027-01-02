@@ -81,6 +81,15 @@ public:
         }
     }
 
+    // Launches a self-contained detached coroutine without a SpawnTask wrapper.
+    // Must only be called on the coroutine's target EventLoop when all captures
+    // and arguments are already owned by the coroutine frame.
+    void start() && noexcept {
+        handle_type handle = std::exchange(handle_, nullptr);
+        FIBER_ASSERT(handle != nullptr);
+        handle.resume();
+    }
+
 private:
     template<typename F, typename Entry>
     friend struct detail::SpawnTask;

@@ -561,3 +561,109 @@ TEST(Http2ServerConnectionTest, DiscardRequestBodyEndStreamDoesNotSendWindowUpda
         co_await s.finish(1);
     });
 }
+
+TEST(Http2ServerConnectionTest, EmbeddedHandlerStartSurvivesSameBatchReset) {
+    run([]() -> async::Task<void> {
+        bool handler_ran = false;
+        bool saw_closed = false;
+        IoErr read_err = IoErr::None;
+        IoErr null_write_err = IoErr::None;
+        Session s(kIdle, io_options(), [&](http::HttpExchange &exchange) -> async::Task<void> {
+            handler_ran = true;
+            saw_closed = exchange.response_channel_closed();
+            auto read_res = co_await exchange.read_body(1024);
+            if (!read_res) {
+                read_err = read_res.error();
+            }
+            auto write_res = co_await exchange.write_all(nullptr, 1, true);
+            if (!write_res) {
+                null_write_err = write_res.error();
+            }
+        });
+        // Feed HEADERS and RST_STREAM in the same batch so the stream is reset
+        // and detached before the embedded DeferEntry launches the handler.
+        s.preface(request(1, false) + frame(Type::RstStream, 0, 1, std::string_view("\0\0\0\x08", 4)));
+        EXPECT_TRUE(co_await until([&] { return handler_ran; }));
+        EXPECT_TRUE(saw_closed);
+        EXPECT_EQ(read_err, IoErr::Canceled);
+        EXPECT_EQ(null_write_err, IoErr::Invalid);
+        co_await s.finish(1);
+    });
+}
+
+TEST(Http2ServerConnectionTest, DirectReadBodyAndWriteAllBufferRoundTrip) {
+    run([]() -> async::Task<void> {
+        std::string received;
+        bool handler_done = false;
+        Session s(kIdle, io_options(), [&](http::HttpExchange &exchange) -> async::Task<void> {
+            for (;;) {
+                auto chunk = co_await exchange.read_body(1024);
+                EXPECT_TRUE(chunk.has_value());
+                if (!chunk) {
+                    break;
+                }
+                while (const auto *front = chunk->front()) {
+                    const std::size_t n = front->readable();
+                    if (n == 0) {
+                        chunk->drop_empty_front();
+                        continue;
+                    }
+                    received.append(reinterpret_cast<const char *>(front->readable_data()), n);
+                    chunk->consume_and_compact(n);
+                }
+                if (chunk->complete()) {
+                    break;
+                }
+            }
+            auto hdr = co_await exchange.send_header({.status_code = 200, .end_stream = false});
+            EXPECT_TRUE(hdr.has_value());
+            auto bad = co_await exchange.write_all(nullptr, 4, true);
+            EXPECT_FALSE(bad.has_value());
+            if (!bad) {
+                EXPECT_EQ(bad.error(), IoErr::Invalid);
+            }
+            const std::string reply = "echo:" + received;
+            auto sent = co_await exchange.write_all(reinterpret_cast<const std::uint8_t *>(reply.data()), reply.size(),
+                                                    true);
+            EXPECT_TRUE(sent.has_value());
+            if (sent) {
+                EXPECT_EQ(*sent, reply.size());
+            }
+            handler_done = true;
+        });
+        s.preface(request(1, false) + frame(Type::Data, 0x1, 1, "hello-m1"));
+        EXPECT_TRUE(co_await until([&] { return handler_done && !s.connection.http2().has_active_streams(); }));
+        EXPECT_EQ(received, "hello-m1");
+        EXPECT_GE(s.wire->frame_count(Type::Data), 1U);
+        EXPECT_NE(s.wire->written.find("echo:hello-m1"), std::string::npos);
+        co_await s.finish(1);
+    });
+}
+
+TEST(Http2ServerConnectionTest, DiscardRequestBodyReleasesExchangeMemoryAndSkipsTrailers) {
+    run([]() -> async::Task<void> {
+        const http::HttpExchange *seen_exchange = nullptr;
+        bool handler_done = false;
+        Session s(kIdle, io_options(), [&](http::HttpExchange &exchange) -> async::Task<void> {
+            seen_exchange = &exchange;
+            EXPECT_NE(exchange.host_header(), nullptr);
+            EXPECT_GT(exchange.request_headers().size(), 0U);
+            auto hdr = co_await exchange.send_header({.status_code = 204, .end_stream = true});
+            EXPECT_TRUE(hdr.has_value());
+            handler_done = true;
+        });
+        s.preface(request(1, false));
+        EXPECT_TRUE(co_await until([&] { return handler_done && s.wire->frame_count(Type::Headers) >= 1; }));
+        // Wait for run_handler_task cleanup to enter discard_request_body_ and release request memory.
+        EXPECT_TRUE(co_await until([&] {
+            return seen_exchange != nullptr && seen_exchange->request_headers().size() == 0 &&
+                   seen_exchange->host_header() == nullptr;
+        }));
+        // Send DATA followed by trailers with END_STREAM while discarding; trailers must be accepted and not stored.
+        s.wire->feed(frame(Type::Data, 0, 1, "ignored-body") +
+                     frame(Type::Headers, 5, 1, std::string_view("\x00\x09x-trailer\x03val", 15)));
+        EXPECT_TRUE(co_await until([&] { return !s.connection.http2().has_active_streams(); }));
+        EXPECT_EQ(s.wire->frame_count(Type::RstStream), 0U);
+        co_await s.finish(1);
+    });
+}

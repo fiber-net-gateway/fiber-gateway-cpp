@@ -945,9 +945,22 @@ Http2Connection::InboundResult Http2Connection::handle_data_payload(const FrameH
         // stand-in for a drained chain has no control block to retain.
         mem::IoBuf payload;
         if (deliver_len != 0) {
-            payload = buf.retain_slice(chunk_begin, deliver_len);
-            if (!payload) {
-                return InboundResult::close_now(common::IoErr::NoMem);
+            // Compact tiny DATA slices out of large read slabs so a small body
+            // queued in Http2BodyRecvState does not pin a 64 KiB read buffer.
+            constexpr std::size_t kCompactDataSliceMaxBytes = 256;
+            constexpr std::size_t kCompactReadSlabMinCapacity = 4096;
+            if (deliver_len <= kCompactDataSliceMaxBytes && buf.capacity() >= kCompactReadSlabMinCapacity) {
+                payload = mem::IoBuf::allocate(deliver_len);
+                if (!payload) {
+                    return InboundResult::close_now(common::IoErr::NoMem);
+                }
+                std::memcpy(payload.writable_data(), buf.readable_data() + chunk_begin, deliver_len);
+                payload.commit(deliver_len);
+            } else {
+                payload = buf.retain_slice(chunk_begin, deliver_len);
+                if (!payload) {
+                    return InboundResult::close_now(common::IoErr::NoMem);
+                }
             }
         }
         common::IoErr err = stream->on_data_payload_recv(std::move(payload), data_offset, logical_total, end_stream);

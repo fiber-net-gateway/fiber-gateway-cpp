@@ -9,6 +9,8 @@
 #include <fiber/common/mem/IoBuf.h>
 #include <fiber/common/mem/IoBufChain.h>
 #include <fiber/http/Http2Outbound.h>
+#include <fiber/http/Http2Protocol.h>
+#include "http/Http2DataFrameEncoder.h"
 
 #include "LoopTestSupport.h"
 
@@ -155,6 +157,64 @@ TEST(Http2OutboundEncodeTargetTest, AppendChainDropsCompletionMarker) {
 
         EXPECT_FALSE(chain.complete());
         EXPECT_EQ(chain_bytes(chain), "pppppppp");
+    });
+}
+
+TEST(Http2OutboundEncodeTargetTest, DataFrameEncoderRawPointerPacksIntoTailroom) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        IoBufChain chain;
+        ASSERT_TRUE(chain.append(make_buf(128, 4, 'h')));
+        Http2OutboundEncodeTarget target(chain);
+
+        const std::string body = "hello-raw-data";
+        fiber::http::Http2DataFrameEncoder encoder({.stream_id = 3, .max_frame_size = 16384, .end_stream = true});
+        ASSERT_EQ(encoder.encode(target, reinterpret_cast<const std::uint8_t *>(body.data()), body.size()),
+                  IoErr::None);
+
+        // Entire DATA frame (9B header + 14B payload) coalesces into existing tail node.
+        EXPECT_EQ(chain.size(), 1U);
+        EXPECT_EQ(target.total_bytes(), 9U + body.size());
+        const std::string wire = chain_bytes(chain);
+        ASSERT_EQ(wire.size(), 4U + 9U + body.size());
+        EXPECT_EQ(wire.substr(0, 4), "hhhh");
+        EXPECT_EQ(wire.substr(13), body);
+    });
+}
+
+TEST(Http2OutboundEncodeTargetTest, DataFrameEncoderPrependsHeadroomAndSharesHeaderSlab) {
+    ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool &) {
+        // Case 1: payload has >= 9B headroom -> zero extra header node.
+        IoBuf buf = IoBuf::allocate(64);
+        buf.commit(16);
+        buf.consume(9);
+        std::memcpy(buf.readable_data(), "payload", 7);
+        IoBufChain payload;
+        ASSERT_TRUE(payload.append(std::move(buf)));
+        payload.mark_complete();
+
+        IoBufChain chain;
+        Http2OutboundEncodeTarget target(chain);
+        fiber::http::Http2DataFrameEncoder single_enc({.stream_id = 5, .max_frame_size = 16384, .end_stream = true});
+        ASSERT_EQ(single_enc.encode(target, payload, 7), IoErr::None);
+        EXPECT_EQ(chain.size(), 1U);
+        EXPECT_FALSE(chain.complete());
+        EXPECT_EQ(chain_bytes(chain).substr(9), "payload");
+
+        // Case 2: multi-frame without headroom shares one header slab across frames.
+        IoBufChain multi_payload;
+        ASSERT_TRUE(multi_payload.append(make_buf(20, 20, 'x')));
+        IoBufChain multi_chain;
+        Http2OutboundEncodeTarget multi_target(multi_chain);
+        fiber::http::Http2DataFrameEncoder multi_enc({.stream_id = 7, .max_frame_size = 8, .end_stream = true});
+        ASSERT_EQ(multi_enc.encode(multi_target, multi_payload, 20), IoErr::None);
+        // 3 frames: (hdr0, pay0), (hdr1, pay1), (hdr2, pay2). All 3 headers share one slab!
+        ASSERT_EQ(multi_chain.size(), 6U);
+        const fiber::mem::IoBufNode *n0 = multi_chain.front_node();
+        const fiber::mem::IoBufNode *n2 = n0->next->next;
+        const fiber::mem::IoBufNode *n4 = n2->next->next;
+        EXPECT_TRUE(n0->buf.same_storage(n2->buf));
+        EXPECT_TRUE(n0->buf.same_storage(n4->buf));
+        EXPECT_EQ(multi_target.total_bytes(), (3U * 9U) + 20U);
     });
 }
 

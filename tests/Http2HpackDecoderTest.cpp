@@ -350,3 +350,48 @@ TEST(Http2HpackDecoderTest, ReleaseResetsMaxDynamicTableSize) {
     decoder.release();
     EXPECT_EQ(decoder.max_dynamic_table_size(), 0U);
 }
+
+TEST(Http2HpackDecoderTest, ContiguousLiteralSkipsScratchAndOversizedScratchShrinks) {
+    fiber::http::Http2HpackDecoder decoder;
+    ASSERT_TRUE(decoder.init(4096U, 16384U));
+    EXPECT_FALSE(decoder.dynamic_table_allocated());
+    EXPECT_EQ(decoder.scratch_capacity(), 0U);
+
+    DecoderRecorder recorder;
+    decoder.begin_block(&recorder, &DecoderRecorder::ops());
+    const std::uint8_t contiguous[] = {0x00, 0x03, 'f', 'o', 'o', 0x03, 'b', 'a', 'r'};
+    ASSERT_EQ(decoder.decode(contiguous, sizeof(contiguous), true), DecodeStatus::Ok);
+    EXPECT_EQ(decoder.scratch_capacity(), 0U);
+    EXPECT_FALSE(decoder.dynamic_table_allocated());
+    ASSERT_EQ(recorder.events.size(), 2U);
+    EXPECT_EQ(recorder.events[0].name, "foo");
+    EXPECT_EQ(recorder.events[1].value, "bar");
+
+    // Fragmented small string allocates initial scratch (<= 4096) and retains it.
+    recorder.events.clear();
+    decoder.begin_block(&recorder, &DecoderRecorder::ops());
+    ASSERT_EQ(decoder.decode(contiguous, 3, false), DecodeStatus::Ok);
+    ASSERT_EQ(decoder.decode(contiguous + 3, sizeof(contiguous) - 3, true), DecodeStatus::Ok);
+    EXPECT_GT(decoder.scratch_capacity(), 0U);
+    EXPECT_LE(decoder.scratch_capacity(), 4096U);
+
+    // Fragmented large string (> 4096) grows scratch and releases it at block end.
+    recorder.events.clear();
+    std::vector<std::uint8_t> large_block;
+    large_block.push_back(0x00);
+    large_block.push_back(0x01);
+    large_block.push_back('x');
+    // 5000 = 127 + 4873; 4873 = 0x1309 -> 0x09 | 0x80 = 0x89, 0x26
+    large_block.push_back(0x7f);
+    large_block.push_back(0x89);
+    large_block.push_back(0x26);
+    large_block.insert(large_block.end(), 5000U, static_cast<std::uint8_t>('a'));
+
+    decoder.begin_block(&recorder, &DecoderRecorder::ops());
+    ASSERT_EQ(decoder.decode(large_block.data(), 100U, false), DecodeStatus::Ok);
+    EXPECT_GE(decoder.scratch_capacity(), 5000U);
+    ASSERT_EQ(decoder.decode(large_block.data() + 100U, large_block.size() - 100U, true), DecodeStatus::Ok);
+    EXPECT_EQ(decoder.scratch_capacity(), 0U);
+    ASSERT_EQ(recorder.events.size(), 2U);
+    EXPECT_EQ(recorder.events[1].value.size(), 5000U);
+}

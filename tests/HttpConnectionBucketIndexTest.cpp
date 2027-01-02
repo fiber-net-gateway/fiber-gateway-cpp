@@ -150,3 +150,39 @@ TEST(HttpConnectionBucketIndexTest, GrowsAndRewritesBucketSlotIndices) {
         EXPECT_EQ(entry.slot_index, buckets[i].slot_index());
     }
 }
+
+TEST(HttpConnectionBucketIndexTest, ShrinksBackToInitialCapacityWhenDrained) {
+    std::array<HttpConnectionPoolBucketBase, 5> buckets{};
+    HttpConnectionBucketIndex index;
+    ASSERT_TRUE(index.init(0));
+
+    for (std::size_t i = 0; i < buckets.size(); ++i) {
+        ASSERT_EQ(index.insert(make_key(static_cast<std::uint8_t>(i + 1U)), buckets[i]), IoErr::None);
+    }
+    EXPECT_EQ(index.slot_capacity(), 16U);
+
+    for (auto &bucket: buckets) {
+        index.erase(bucket.slot_index());
+    }
+    EXPECT_TRUE(index.empty());
+    EXPECT_EQ(index.slot_capacity(), 0U);
+
+    // Re-inserting after shrink works cleanly.
+    ASSERT_EQ(index.insert(make_key(1), buckets[0]), IoErr::None);
+    EXPECT_EQ(index.slot_capacity(), 8U);
+    index.erase(buckets[0].slot_index());
+    EXPECT_EQ(index.slot_capacity(), 0U);
+
+    // Pre-sized index shrinks back to its initial slot capacity rather than 0.
+    ASSERT_TRUE(index.init(4));
+    EXPECT_EQ(index.slot_capacity(), 8U);
+    for (std::size_t i = 0; i < buckets.size(); ++i) {
+        ASSERT_EQ(index.insert(make_key(static_cast<std::uint8_t>(i + 10U)), buckets[i]), IoErr::None);
+    }
+    EXPECT_EQ(index.slot_capacity(), 16U);
+    for (auto &bucket: buckets) {
+        index.erase(bucket.slot_index());
+    }
+    EXPECT_TRUE(index.empty());
+    EXPECT_EQ(index.slot_capacity(), 8U);
+}

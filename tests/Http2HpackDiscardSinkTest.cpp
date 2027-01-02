@@ -92,3 +92,62 @@ TEST(Http2HpackDiscardSinkTest, RejectsInvalidHuffmanAndDecodedSizeLimit) {
     decoder.begin_block(&sink, &fiber::http::Http2HpackDiscardSink::ops());
     EXPECT_EQ(decode(decoder, std::string("\x00\x05hello\x00", 8)), DecodeStatus::LimitExceeded);
 }
+
+TEST(Http2HpackDiscardSinkTest, StaticNameAndNonIndexedLiteralsAvoidAllocations) {
+    http::Http2HpackDecoder decoder;
+    ASSERT_TRUE(decoder.init());
+    http::Http2HpackDiscardSink sink(65536);
+
+    // Without indexing: static name (:authority, index 1) + Huffman value ("www.example.com").
+    decoder.begin_block(&sink, &fiber::http::Http2HpackDiscardSink::ops());
+    const unsigned char non_indexed[]{0x01, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2,
+                                      0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff};
+    ASSERT_EQ(decoder.decode(non_indexed, sizeof(non_indexed), true), DecodeStatus::Ok);
+    EXPECT_EQ(sink.name_buffer_capacity(), 0U);
+    EXPECT_EQ(sink.value_buffer_capacity(), 0U);
+
+    // With incremental indexing: static name (:authority) + raw value -> still zero IoBuf allocations.
+    decoder.begin_block(&sink, &fiber::http::Http2HpackDiscardSink::ops());
+    ASSERT_EQ(decode(decoder, std::string("\x41\x04host", 6)), DecodeStatus::Ok);
+    EXPECT_EQ(sink.name_buffer_capacity(), 0U);
+    EXPECT_EQ(sink.value_buffer_capacity(), 0U);
+
+    auto ops = fiber::http::Http2HpackDiscardSink::ops();
+    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+        EXPECT_EQ(field.name, ":authority");
+        EXPECT_EQ(field.value, "host");
+        return DecodeStatus::Ok;
+    };
+    decoder.begin_block(&sink, &ops);
+    EXPECT_EQ(decode(decoder, "\xbe"), DecodeStatus::Ok);
+}
+
+TEST(Http2HpackDiscardSinkTest, DynamicIndexedNameSurvivesSelfEviction) {
+    http::Http2HpackDecoder decoder;
+    // Small table so inserting the second entry evicts the first one whose name it references.
+    ASSERT_TRUE(decoder.init(64));
+    http::Http2HpackDiscardSink sink(65536);
+
+    decoder.begin_block(&sink, &fiber::http::Http2HpackDiscardSink::ops());
+    ASSERT_EQ(decode(decoder, std::string("\x40\x06"
+                                          "x-name"
+                                          "\x05"
+                                          "first",
+                                          14)),
+              DecodeStatus::Ok);
+    // Incremental indexing referencing dynamic index 62 (6-bit prefix 62 = 0x7e).
+    decoder.begin_block(&sink, &fiber::http::Http2HpackDiscardSink::ops());
+    ASSERT_EQ(decode(decoder, std::string("\x7e\x14"
+                                          "01234567890123456789",
+                                          22)),
+              DecodeStatus::Ok);
+
+    auto ops = fiber::http::Http2HpackDiscardSink::ops();
+    ops.on_indexed_field = [](void *, http::Http2HpackDecoder::TableEntryView field) noexcept {
+        EXPECT_EQ(field.name, "x-name");
+        EXPECT_EQ(field.value, "01234567890123456789");
+        return DecodeStatus::Ok;
+    };
+    decoder.begin_block(&sink, &ops);
+    EXPECT_EQ(decode(decoder, "\xbe"), DecodeStatus::Ok);
+}

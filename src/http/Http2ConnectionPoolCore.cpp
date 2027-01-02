@@ -279,18 +279,25 @@ Http2ConnectionPoolGroupBucket *Http2ConnectionPoolCore::get_bucket(const HttpCo
     if (auto ref = bucket_index_.find(key))
         return static_cast<Http2ConnectionPoolGroupBucket *>(ref.bucket);
     auto *bucket = free_bucket_head_;
-    if (bucket)
+    if (bucket) {
         free_bucket_head_ = bucket->next_free_;
-    else
+        --free_bucket_count_;
+    } else {
         bucket = new (std::nothrow) Http2ConnectionPoolGroupBucket();
+    }
     if (!bucket)
         return nullptr;
     bucket->pool_ = this;
     bucket->next_free_ = nullptr;
     bucket->dial_failures_ = 0;
     if (bucket_index_.insert(key, *bucket) != IoErr::None) {
-        bucket->next_free_ = free_bucket_head_;
-        free_bucket_head_ = bucket;
+        if (free_bucket_count_ < free_list_cap()) {
+            bucket->next_free_ = free_bucket_head_;
+            free_bucket_head_ = bucket;
+            ++free_bucket_count_;
+        } else {
+            delete bucket;
+        }
         return nullptr;
     }
     return bucket;
@@ -303,15 +310,22 @@ void Http2ConnectionPoolCore::maybe_recycle_bucket(Http2ConnectionPoolGroupBucke
         loop_->cancel<Http2ConnectionPoolGroupBucket, &Http2ConnectionPoolGroupBucket::retry_timer_>(bucket);
     }
     bucket_index_.erase(bucket.slot_index());
-    bucket.next_free_ = free_bucket_head_;
-    free_bucket_head_ = &bucket;
+    if (free_bucket_count_ < free_list_cap()) {
+        bucket.next_free_ = free_bucket_head_;
+        free_bucket_head_ = &bucket;
+        ++free_bucket_count_;
+    } else {
+        delete &bucket;
+    }
 }
 PoolEntry *Http2ConnectionPoolCore::allocate_entry(Http2ConnectionPoolGroupBucket &bucket) noexcept {
     auto *entry = free_entry_head_;
-    if (entry)
+    if (entry) {
         free_entry_head_ = entry->next_free_;
-    else
+        --free_entry_count_;
+    } else {
         entry = new (std::nothrow) PoolEntry();
+    }
     if (!entry)
         return nullptr;
     entry->pool_ = this;
@@ -399,7 +413,18 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
     if (shutdown_requested())
         co_return std::unexpected(IoErr::Canceled);
     const bool poll = timeout <= std::chrono::milliseconds::zero();
-    const auto deadline = poll ? Clock::time_point::max() : saturating_add(loop_->now(), timeout);
+    if (poll) {
+        auto ref = bucket_index_.find(key);
+        if (!ref)
+            co_return std::unexpected(IoErr::Busy);
+        auto &bucket = *static_cast<Http2ConnectionPoolGroupBucket *>(ref.bucket);
+        if (!bucket.wait_head_) {
+            if (auto *entry = take_slot(bucket))
+                co_return Lease(*entry);
+        }
+        co_return std::unexpected(IoErr::Busy);
+    }
+    const auto deadline = saturating_add(loop_->now(), timeout);
     auto *bucket = get_bucket(key);
     if (!bucket)
         co_return std::unexpected(IoErr::NoMem);
@@ -408,10 +433,6 @@ Http2ConnectionPoolCore::acquire(HttpConnectionGroupKey key, Connector connector
     if (!bucket->wait_head_) {
         if (auto *entry = take_slot(*bucket))
             co_return Lease(*entry);
-        if (poll) {
-            maybe_recycle_bucket(*bucket);
-            co_return std::unexpected(IoErr::Busy);
-        }
     }
     Http2PoolAcquireWaiter waiter(*this, *bucket, deadline);
     for (;;) {
@@ -696,8 +717,13 @@ void Http2ConnectionPoolCore::destroy_entry(PoolEntry &entry) noexcept {
     --conn_total_;
     entry.bucket_ = nullptr;
     entry.state_ = EntryState::Free;
-    entry.next_free_ = free_entry_head_;
-    free_entry_head_ = &entry;
+    if (free_entry_count_ < free_list_cap()) {
+        entry.next_free_ = free_entry_head_;
+        free_entry_head_ = &entry;
+        ++free_entry_count_;
+    } else {
+        delete &entry;
+    }
     notify_count(bucket);
     wake_waiters(bucket);
     maybe_recycle_bucket(bucket);

@@ -149,23 +149,23 @@ Http2ClientConnection::connect_impl(net::SocketAddress peer, std::chrono::millis
     co_return common::IoResult<void>{};
 }
 
-fiber::async::Task<Http2Connection::CloseResult> Http2ClientConnection::wait_closed() noexcept {
+Http2CloseGate::JoinAwaiter Http2ClientConnection::wait_closed() noexcept {
     if (conn_.state() == Http2Connection::State::Init) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return Http2CloseGate::JoinAwaiter::ready_error(common::IoErr::Invalid);
     }
-    co_return co_await close_gate_.join();
+    return close_gate_.join();
 }
 
 ClientHttp2Exchange Http2ClientConnection::open_exchange() noexcept { return ClientHttp2Exchange(*this); }
 
 void Http2ClientConnection::shutdown(common::IoErr reason) noexcept { conn_.shutdown(reason); }
 
-fiber::async::Task<Http2Connection::CloseResult> Http2ClientConnection::graceful_shutdown() noexcept {
+Http2CloseGate::JoinAwaiter Http2ClientConnection::graceful_shutdown() noexcept {
     if (conn_.state() == Http2Connection::State::Init) {
-        co_return std::unexpected(common::IoErr::Invalid);
+        return Http2CloseGate::JoinAwaiter::ready_error(common::IoErr::Invalid);
     }
     conn_.graceful_shutdown();
-    co_return co_await wait_closed();
+    return close_gate_.join();
 }
 
 event::EventLoop &Http2ClientConnection::loop() const noexcept {

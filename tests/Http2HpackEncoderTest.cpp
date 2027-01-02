@@ -342,7 +342,7 @@ TEST(Http2HpackEncoderTest, DoesNotHuffmanEncodeValueThatWouldExpand) {
     });
 }
 
-TEST(Http2HpackEncoderTest, UsesNewTailWhenContiguousHuffmanOutputDoesNotFit) {
+TEST(Http2HpackEncoderTest, FillsRemainingTailroomBeforeAllocatingNewNode) {
     ::fiber::test::run_in_loop([&](::fiber::mem::IoBufNodePool & /*pool*/) {
         Http2HpackEncoder encoder({.huffman_threshold = 1});
         Http2HpackEncoderIoBufWriter writer(encoder, 4);
@@ -353,7 +353,7 @@ TEST(Http2HpackEncoderTest, UsesNewTailWhenContiguousHuffmanOutputDoesNotFit) {
         ASSERT_EQ(writer.finish(block), IoErr::None);
         ASSERT_GT(block.size(), 1U);
         ASSERT_NE(block.front(), nullptr);
-        EXPECT_GT(block.front()->writable(), 0U);
+        EXPECT_EQ(block.front()->writable(), 0U);
 
         const std::vector<std::uint8_t> bytes = chain_to_bytes(std::move(block));
         Http2HpackDecoder decoder;

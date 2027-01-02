@@ -171,7 +171,23 @@ private:
     void retain() noexcept;
     void release() noexcept;
 
+    Http2Connection *conn_ = nullptr;
+    void *owner_ = nullptr;
+    const Ops *ops_ = nullptr;
+    Http2OutboundOperation outbound_operation_{};
+    std::size_t outbound_pending_flow_controlled_bytes_ = 0;
+    Http2OutboundHook outbound_hook_{};
+    common::IntrusiveListHook owned_hook_{};
     std::uint32_t stream_id_ = 0;
+    // RFC 7540 allows the stream-level send window to become negative after a
+    // smaller SETTINGS_INITIAL_WINDOW_SIZE is applied to in-flight streams.
+    std::int32_t send_window_ = 65535;
+    std::int32_t recv_window_remaining_ = 65535;
+    std::uint32_t recv_window_target_ = 65535;
+    std::uint32_t recv_window_low_watermark_ = 0;
+    std::uint32_t ref_count_ = 1;
+    Http2OutboundKind outbound_kind_ = Http2OutboundKind::None;
+    common::IoErr close_reason_ = common::IoErr::None;
     bool remote_end_stream_ = false;
     bool remote_rst_ = false;
     bool local_end_stream_ = false;
@@ -180,23 +196,7 @@ private:
     // Opening HEADERS were received or committed to the in-flight chain,
     // which must drain before a later RST_STREAM.
     bool opening_committed_ = false;
-    Http2Connection *conn_ = nullptr;
-    // RFC 7540 allows the stream-level send window to become negative after a
-    // smaller SETTINGS_INITIAL_WINDOW_SIZE is applied to in-flight streams.
-    std::int32_t send_window_ = 65535;
-    std::int32_t recv_window_remaining_ = 65535;
-    std::uint32_t recv_window_target_ = 65535;
-    std::uint32_t recv_window_low_watermark_ = 0;
-    Http2OutboundOperation outbound_operation_{};
-    std::size_t outbound_pending_flow_controlled_bytes_ = 0;
-    Http2OutboundHook outbound_hook_{};
-    Http2OutboundKind outbound_kind_ = Http2OutboundKind::None;
-    common::IntrusiveListHook owned_hook_{};
-    void *owner_ = nullptr;
-    const Ops *ops_ = nullptr;
-    std::uint32_t ref_count_ = 1;
     bool attached_to_connection_ = false;
-    common::IoErr close_reason_ = common::IoErr::None;
 
     friend class ClientHttp2Exchange;
     friend class Http2Connection;

@@ -1,80 +1,81 @@
 #include <fiber/http/Http2CloseGate.h>
 
+#include <chrono>
 #include <coroutine>
 #include <utility>
 
+#include <fiber/async/Awaitable.h>
 #include <fiber/common/Assert.h>
 #include <fiber/event/EventLoop.h>
 
 namespace fiber::http {
 
-class Http2CloseGate::Joiner {
-public:
-    explicit Joiner(Http2CloseGate &gate) noexcept : gate_(&gate), loop_(&event::EventLoop::current()) {
-        gate_->link_joiner(*this);
-    }
+static_assert(fiber::async::SelectableAwaiter<Http2CloseGate::JoinAwaiter>);
 
-    Joiner(const Joiner &) = delete;
-    Joiner &operator=(const Joiner &) = delete;
-    Joiner(Joiner &&) = delete;
-    Joiner &operator=(Joiner &&) = delete;
+Http2CloseGate::JoinAwaiter::JoinAwaiter(Http2CloseGate &gate) noexcept :
+    fiber::async::WaitAwaiter(std::chrono::steady_clock::time_point::max(), &JoinAwaiter::detach_from_gate,
+                              common::IoErr::WouldBlock),
+    gate_(&gate) {}
 
-    ~Joiner() {
-        if (resume_posted_) {
-            loop_->cancel<Joiner, &Joiner::notify_entry_>(*this);
-            resume_posted_ = false;
-        }
-        if (linked_) {
-            gate_->unlink_joiner(*this);
-        }
-    }
+Http2CloseGate::JoinAwaiter::JoinAwaiter(common::IoErr error) noexcept :
+    fiber::async::WaitAwaiter(std::chrono::steady_clock::time_point::max(), &JoinAwaiter::detach_from_gate, error) {
+    FIBER_ASSERT(error != common::IoErr::WouldBlock);
+    mark_completed();
+}
 
-    [[nodiscard]] bool await_ready() const noexcept { return completed_; }
+Http2CloseGate::JoinAwaiter Http2CloseGate::JoinAwaiter::ready_error(common::IoErr error) noexcept {
+    return JoinAwaiter(error);
+}
 
-    bool await_suspend(std::coroutine_handle<> handle) noexcept {
-        handle_ = handle;
+Http2CloseGate::JoinAwaiter::~JoinAwaiter() noexcept { detach(); }
+
+bool Http2CloseGate::JoinAwaiter::await_ready() noexcept {
+    if (completed()) {
         return true;
     }
-
-    [[nodiscard]] common::IoErr await_resume() const noexcept { return result_; }
-
-    // The caller unlinks first: a completed joiner is no longer part of the gate.
-    void complete(common::IoErr reason) noexcept {
-        if (completed_) {
-            return;
-        }
-        completed_ = true;
-        result_ = reason;
-        if (resume_posted_) {
-            return;
-        }
-        resume_posted_ = true;
-        loop_->post_local<Joiner, &Joiner::notify_entry_, &Joiner::on_notify>(*this);
+    FIBER_ASSERT(gate_ != nullptr);
+    FIBER_ASSERT(gate_->loop_->in_loop());
+    if (gate_->closed()) {
+        set_result(gate_->terminal_error());
+        mark_completed();
+        return true;
     }
+    return false;
+}
 
-private:
-    static void on_notify(Joiner *joiner) noexcept {
-        FIBER_ASSERT(joiner != nullptr);
-        joiner->resume_posted_ = false;
-        std::coroutine_handle<> handle = std::exchange(joiner->handle_, {});
-        if (handle) {
-            handle.resume();
-        }
+bool Http2CloseGate::JoinAwaiter::await_suspend(std::coroutine_handle<> handle) noexcept {
+    if (completed()) {
+        return false;
     }
+    FIBER_ASSERT(gate_ != nullptr);
+    FIBER_ASSERT(gate_->loop_->in_loop());
+    if (gate_->closed()) {
+        set_result(gate_->terminal_error());
+        mark_completed();
+        return false;
+    }
+    gate_->link_joiner(*this);
+    begin_wait(handle, *gate_->loop_);
+    return true;
+}
 
-    Http2CloseGate *gate_ = nullptr;
-    event::EventLoop *loop_ = nullptr;
-    std::coroutine_handle<> handle_{};
-    event::EventLoop::DeferEntry notify_entry_{};
-    common::IoErr result_ = common::IoErr::None;
-    bool completed_ = false;
-    bool resume_posted_ = false;
+Http2CloseGate::CloseResult Http2CloseGate::JoinAwaiter::await_resume() noexcept {
+    FIBER_ASSERT(completed());
+    end_wait();
+    detach();
+    gate_ = nullptr;
+    const common::IoErr reason = result();
+    FIBER_ASSERT(reason != common::IoErr::WouldBlock);
+    return reason == common::IoErr::None ? CloseResult{} : CloseResult(std::unexpected(reason));
+}
 
-public:
-    Joiner *prev_ = nullptr;
-    Joiner *next_ = nullptr;
-    bool linked_ = false;
-};
+void Http2CloseGate::JoinAwaiter::detach_from_gate(fiber::async::WaitAwaiter &base) noexcept {
+    auto &self = static_cast<JoinAwaiter &>(base);
+    if (self.linked_) {
+        FIBER_ASSERT(self.gate_ != nullptr);
+        self.gate_->unlink_joiner(self);
+    }
+}
 
 Http2CloseGate::ObserverHook::~ObserverHook() {
     if (linked) {
@@ -95,8 +96,7 @@ Http2CloseGate::~Http2CloseGate() {
     if (phase_ == Phase::Pending) {
         loop_->cancel<Http2CloseGate, &Http2CloseGate::completion_entry_>(*this);
     }
-    while (joiner_head_ != nullptr) {
-        Joiner *joiner = joiner_head_;
+    while (JoinAwaiter *joiner = joiner_head_) {
         unlink_joiner(*joiner);
         joiner->complete(common::IoErr::Canceled);
     }
@@ -122,18 +122,6 @@ bool Http2CloseGate::closed() const noexcept { return phase_ == Phase::Complete;
 
 common::IoErr Http2CloseGate::terminal_error() const noexcept {
     return phase_ == Phase::Open ? connection_->terminal_error() : terminal_error_;
-}
-
-fiber::async::Task<Http2CloseGate::CloseResult> Http2CloseGate::join() noexcept {
-    FIBER_ASSERT(loop_->in_loop());
-    if (closed()) {
-        const common::IoErr reason = terminal_error();
-        co_return reason == common::IoErr::None ? CloseResult{} : CloseResult(std::unexpected(reason));
-    }
-
-    Joiner joiner(*this);
-    const common::IoErr reason = co_await joiner;
-    co_return reason == common::IoErr::None ? CloseResult{} : CloseResult(std::unexpected(reason));
 }
 
 void Http2CloseGate::add_observer(ObserverHook &hook, ObserverCallback callback, void *ctx) noexcept {
@@ -188,13 +176,13 @@ void Http2CloseGate::dispatch() noexcept {
         callback(observer_ctx, *connection_, terminal_error_);
     }
     phase_ = Phase::Complete;
-    while (Joiner *joiner = joiner_head_) {
+    while (JoinAwaiter *joiner = joiner_head_) {
         unlink_joiner(*joiner);
         joiner->complete(terminal_error_);
     }
 }
 
-void Http2CloseGate::link_joiner(Joiner &joiner) noexcept {
+void Http2CloseGate::link_joiner(JoinAwaiter &joiner) noexcept {
     FIBER_ASSERT(!joiner.linked_);
     joiner.prev_ = joiner_tail_;
     joiner.next_ = nullptr;
@@ -208,7 +196,7 @@ void Http2CloseGate::link_joiner(Joiner &joiner) noexcept {
     ++joiner_count_;
 }
 
-void Http2CloseGate::unlink_joiner(Joiner &joiner) noexcept {
+void Http2CloseGate::unlink_joiner(JoinAwaiter &joiner) noexcept {
     FIBER_ASSERT(joiner.linked_);
     if (joiner.prev_ != nullptr) {
         joiner.prev_->next_ = joiner.next_;
@@ -223,6 +211,7 @@ void Http2CloseGate::unlink_joiner(Joiner &joiner) noexcept {
     joiner.prev_ = nullptr;
     joiner.next_ = nullptr;
     joiner.linked_ = false;
+    joiner.gate_ = nullptr;
     FIBER_ASSERT(joiner_count_ != 0);
     --joiner_count_;
 }

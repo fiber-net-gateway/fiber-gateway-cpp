@@ -19,10 +19,11 @@ HttpConnectionBucketIndex::~HttpConnectionBucketIndex() { clear(); }
 
 bool HttpConnectionBucketIndex::init(std::size_t initial_group_capacity) noexcept {
     clear();
-    if (initial_group_capacity == 0) {
+    initial_slot_capacity_ = target_slot_capacity(initial_group_capacity);
+    if (initial_slot_capacity_ == 0) {
         return true;
     }
-    return rehash(target_slot_capacity(initial_group_capacity));
+    return rehash(initial_slot_capacity_);
 }
 
 void HttpConnectionBucketIndex::clear() noexcept {
@@ -282,6 +283,14 @@ void HttpConnectionBucketIndex::erase_at(std::size_t slot_index) noexcept {
     }
 
     --size_;
+    if (size_ == 0 && slot_capacity_ > initial_slot_capacity_) {
+        if (initial_slot_capacity_ == 0) {
+            slots_.reset();
+            slot_capacity_ = 0;
+        } else {
+            (void) rehash(initial_slot_capacity_);
+        }
+    }
 }
 
 } // namespace fiber::http

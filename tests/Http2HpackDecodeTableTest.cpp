@@ -98,3 +98,24 @@ TEST(Http2HpackDecodeTableTest, SetMaxSizeShrinksAndOversizedInsertClearsTable) 
     EXPECT_FALSE(table.insert(large_name, large_value));
     EXPECT_TRUE(table.empty());
 }
+
+TEST(Http2HpackDecodeTableTest, LazyAllocatesOnFirstValidInsert) {
+    Http2HpackDecodeTable table;
+    ASSERT_TRUE(table.init(4096));
+    EXPECT_FALSE(table.allocated());
+
+    const std::string oversized_value = repeated('x', 4096);
+    EXPECT_FALSE(table.insert("big", oversized_value));
+    EXPECT_FALSE(table.allocated());
+
+    ASSERT_TRUE(table.insert("k", "v"));
+    EXPECT_TRUE(table.allocated());
+
+    fiber::http::Http2HpackTableEntryView view;
+    ASSERT_TRUE(table.get_by_index(1, view));
+    EXPECT_EQ(view.name, "k");
+    EXPECT_EQ(view.value, "v");
+
+    table.release();
+    EXPECT_FALSE(table.allocated());
+}

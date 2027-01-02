@@ -19,31 +19,6 @@ struct TrieNode {
     std::uint16_t symbol;
 };
 
-struct PackedRoot16Entry {
-    std::uint64_t value;
-};
-
-struct PackedByteEntry {
-    std::uint32_t value;
-};
-
-struct Root16DecodeTable {
-    std::array<PackedRoot16Entry, 65536> entries{};
-    bool output_overflow = false;
-};
-
-struct ByteDecodeRow {
-    std::array<PackedByteEntry, 256> entries{};
-    bool output_overflow = false;
-};
-
-struct ByteDecodeTables {
-    std::array<const ByteDecodeRow *, 256> rows{};
-    std::uint16_t state_count = 0;
-    bool state_overflow = false;
-    bool output_overflow = false;
-};
-
 struct DecodeBuildTables {
     std::array<TrieNode, 1024> trie{};
     std::array<bool, 1024> ending{};
@@ -58,16 +33,34 @@ struct DecodeBuildTables {
 struct DecodeTransition {
     std::uint16_t next_state = 0;
     std::uint8_t emit_count = 0;
-    std::uint8_t out[3]{};
-    bool accepted = false;
+    std::uint8_t out = 0;
     bool invalid = false;
     bool output_overflow = false;
+};
+
+struct NibbleDecodeTableBuild {
+    std::array<std::array<std::uint16_t, 16>, 256> entries{};
+    std::array<std::uint64_t, 4> ending_mask{};
+    std::uint16_t state_count = 0;
+    bool state_overflow = false;
+    bool output_overflow = false;
+    bool emit_state_overflow = false;
 };
 
 constexpr std::uint16_t kInvalidNode = 0xffffU;
 constexpr std::uint16_t kNoSymbol = 0xffffU;
 constexpr std::uint16_t kEosSymbol = 256U;
 constexpr std::uint16_t kInvalidState = 0xffffU;
+
+// 16-bit packed 4-bit nibble DFA entry:
+//   - bit 15 == 1 (emit): 0x8000 | (next_state[0..14] << 8) | symbol[0..255]
+//     (Because the shortest HPACK Huffman code is 5 bits, consuming 4 bits can
+//      emit at most 1 symbol and leave at most 3 trailing bits -> BFS depth <= 3
+//      -> next_state is always in [0, 14].)
+//   - bit 15 == 0, bit 14 == 1: invalid transition (0x4000)
+//   - bit 15 == 0, bit 14 == 0: no symbol emitted, next_state in bits [0..7]
+constexpr std::uint16_t kNibbleEmitMask = 0x8000U;
+constexpr std::uint16_t kNibbleInvalidEntry = 0x4000U;
 
 constexpr std::array<EncodeCode, 257> kCodeTable{{
         {.bits = 0x00001ff8, .bit_length = 13}, {.bits = 0x007fffd8, .bit_length = 23},
@@ -237,65 +230,22 @@ constexpr std::uint64_t keep_low_bits(std::uint64_t bits, std::uint8_t bit_count
     return bits & ((std::uint64_t{1} << bit_count) - 1U);
 }
 
-constexpr PackedByteEntry pack_byte_entry(DecodeTransition transition) noexcept {
-    return {static_cast<std::uint32_t>(transition.out[0]) | (static_cast<std::uint32_t>(transition.out[1]) << 8U) |
-            (static_cast<std::uint32_t>(transition.next_state) << 16U) |
-            (static_cast<std::uint32_t>(transition.emit_count) << 26U) |
-            (static_cast<std::uint32_t>(transition.accepted) << 28U) |
-            (static_cast<std::uint32_t>(transition.invalid) << 29U)};
+constexpr std::uint16_t pack_nibble_entry(DecodeTransition transition, bool &emit_state_overflow) noexcept {
+    if (transition.invalid) {
+        return kNibbleInvalidEntry;
+    }
+    if (transition.emit_count == 1U) {
+        if (transition.next_state >= 15U) {
+            emit_state_overflow = true;
+            return kNibbleInvalidEntry;
+        }
+        return static_cast<std::uint16_t>(kNibbleEmitMask | (transition.next_state << 8U) | transition.out);
+    }
+    return transition.next_state;
 }
 
-constexpr PackedRoot16Entry pack_root16_entry(DecodeTransition transition) noexcept {
-    return {static_cast<std::uint64_t>(transition.out[0]) | (static_cast<std::uint64_t>(transition.out[1]) << 8U) |
-            (static_cast<std::uint64_t>(transition.out[2]) << 16U) |
-            (static_cast<std::uint64_t>(transition.next_state) << 24U) |
-            (static_cast<std::uint64_t>(transition.emit_count) << 34U) |
-            (static_cast<std::uint64_t>(transition.accepted) << 36U) |
-            (static_cast<std::uint64_t>(transition.invalid) << 37U)};
-}
-
-constexpr std::uint8_t byte_emit_count(PackedByteEntry entry) noexcept {
-    return static_cast<std::uint8_t>((entry.value >> 26U) & 0x03U);
-}
-
-constexpr std::uint8_t root16_emit_count(PackedRoot16Entry entry) noexcept {
-    return static_cast<std::uint8_t>((entry.value >> 34U) & 0x03U);
-}
-
-constexpr std::uint16_t byte_next_state(PackedByteEntry entry) noexcept {
-    return static_cast<std::uint16_t>((entry.value >> 16U) & 0x03ffU);
-}
-
-constexpr std::uint16_t root16_next_state(PackedRoot16Entry entry) noexcept {
-    return static_cast<std::uint16_t>((entry.value >> 24U) & 0x03ffU);
-}
-
-constexpr bool byte_accepted(PackedByteEntry entry) noexcept { return ((entry.value >> 28U) & 0x01U) != 0; }
-
-constexpr bool root16_accepted(PackedRoot16Entry entry) noexcept { return ((entry.value >> 36U) & 0x01U) != 0; }
-
-constexpr bool byte_invalid(PackedByteEntry entry) noexcept { return ((entry.value >> 29U) & 0x01U) != 0; }
-
-constexpr bool root16_invalid(PackedRoot16Entry entry) noexcept { return ((entry.value >> 37U) & 0x01U) != 0; }
-
-constexpr std::uint8_t entry_out0(PackedByteEntry entry) noexcept {
-    return static_cast<std::uint8_t>(entry.value & 0xffU);
-}
-
-constexpr std::uint8_t entry_out1(PackedByteEntry entry) noexcept {
-    return static_cast<std::uint8_t>((entry.value >> 8U) & 0xffU);
-}
-
-constexpr std::uint8_t entry_out0(PackedRoot16Entry entry) noexcept {
-    return static_cast<std::uint8_t>(entry.value & 0xffU);
-}
-
-constexpr std::uint8_t entry_out1(PackedRoot16Entry entry) noexcept {
-    return static_cast<std::uint8_t>((entry.value >> 8U) & 0xffU);
-}
-
-constexpr std::uint8_t entry_out2(PackedRoot16Entry entry) noexcept {
-    return static_cast<std::uint8_t>((entry.value >> 16U) & 0xffU);
+constexpr bool is_ending_state(const std::array<std::uint64_t, 4> &mask, std::uint8_t state) noexcept {
+    return ((mask[state >> 6U] >> (state & 63U)) & std::uint64_t{1}) != 0;
 }
 
 constexpr DecodeTransition invalid_transition() noexcept {
@@ -367,15 +317,14 @@ constexpr void assign_decode_states(DecodeBuildTables &build) noexcept {
     }
 }
 
-constexpr DecodeTransition advance_fixed_bits(const DecodeBuildTables &build, std::uint16_t start_trie_node,
-                                              std::uint32_t bits, std::uint8_t bit_count,
-                                              std::uint8_t max_output) noexcept {
+constexpr DecodeTransition advance_nibble(const DecodeBuildTables &build, std::uint16_t start_trie_node,
+                                          std::uint8_t nibble) noexcept {
     DecodeTransition transition{};
     std::uint16_t node = start_trie_node;
 
-    for (std::uint8_t bit_index = 0; bit_index < bit_count; ++bit_index) {
-        const std::uint8_t shift = static_cast<std::uint8_t>(bit_count - bit_index - 1U);
-        const bool bit = ((bits >> shift) & 0x1U) != 0;
+    for (std::uint8_t bit_index = 0; bit_index < 4U; ++bit_index) {
+        const std::uint8_t shift = static_cast<std::uint8_t>(3U - bit_index);
+        const bool bit = ((nibble >> shift) & 0x1U) != 0;
         node = bit ? build.trie[node].child1 : build.trie[node].child0;
         if (node == kInvalidNode) {
             return invalid_transition();
@@ -388,12 +337,13 @@ constexpr DecodeTransition advance_fixed_bits(const DecodeBuildTables &build, st
         if (symbol == kEosSymbol) {
             return invalid_transition();
         }
-        if (transition.emit_count == max_output || symbol > 0xffU) {
+        if (transition.emit_count != 0 || symbol > 0xffU) {
             transition.invalid = true;
             transition.output_overflow = true;
             return transition;
         }
-        transition.out[transition.emit_count++] = static_cast<std::uint8_t>(symbol);
+        transition.out = static_cast<std::uint8_t>(symbol);
+        transition.emit_count = 1U;
         node = 0;
     }
 
@@ -401,11 +351,10 @@ constexpr DecodeTransition advance_fixed_bits(const DecodeBuildTables &build, st
     if (transition.next_state == kInvalidState) {
         return invalid_transition();
     }
-    transition.accepted = build.ending[node];
     return transition;
 }
 
-constexpr DecodeBuildTables build_decode_build_tables() noexcept {
+consteval NibbleDecodeTableBuild build_nibble_decode_table_build() noexcept {
     DecodeBuildTables build{};
     init_decode_build(build);
     for (std::size_t symbol = 0; symbol < kCodeTable.size(); ++symbol) {
@@ -413,115 +362,52 @@ constexpr DecodeBuildTables build_decode_build_tables() noexcept {
     }
     mark_accepted_endings(build);
     assign_decode_states(build);
-    return build;
-}
 
-constexpr ByteDecodeRow build_byte_decode_row(const DecodeBuildTables &build, std::uint16_t state) noexcept {
-    ByteDecodeRow row{};
-    const PackedByteEntry invalid = pack_byte_entry(invalid_transition());
+    NibbleDecodeTableBuild result{};
+    result.state_count = build.state_count;
+    result.state_overflow = build.state_overflow;
 
-    if (state >= build.state_count) {
-        for (std::uint16_t byte = 0; byte < 256U; ++byte) {
-            row.entries[byte] = invalid;
+    for (std::uint16_t state = 0; state < 256U; ++state) {
+        if (state >= build.state_count) {
+            for (std::uint8_t nibble = 0; nibble < 16U; ++nibble) {
+                result.entries[state][nibble] = kNibbleInvalidEntry;
+            }
+            continue;
         }
-        return row;
-    }
-
-    const std::uint16_t trie_node = build.state_to_trie[state];
-    for (std::uint16_t byte = 0; byte < 256U; ++byte) {
-        const DecodeTransition transition = advance_fixed_bits(build, trie_node, byte, 8, 2);
-        row.entries[byte] = pack_byte_entry(transition);
-        row.output_overflow = row.output_overflow || transition.output_overflow;
-    }
-
-    return row;
-}
-
-constexpr void append_byte_output(DecodeTransition &transition, PackedByteEntry entry) noexcept {
-    const std::uint8_t emit_count = byte_emit_count(entry);
-    if (emit_count >= 1U) {
-        transition.out[transition.emit_count++] = entry_out0(entry);
-    }
-    if (emit_count == 2U) {
-        transition.out[transition.emit_count++] = entry_out1(entry);
-    }
-}
-
-constexpr DecodeTransition compose_root16_entry(PackedByteEntry high, PackedByteEntry low) noexcept {
-    if (byte_invalid(high) || byte_invalid(low)) {
-        return invalid_transition();
-    }
-
-    DecodeTransition transition{};
-    transition.emit_count = static_cast<std::uint8_t>(byte_emit_count(high) + byte_emit_count(low));
-    if (transition.emit_count > 3U) {
-        transition.invalid = true;
-        transition.output_overflow = true;
-        return transition;
-    }
-
-    transition.emit_count = 0;
-    append_byte_output(transition, high);
-    append_byte_output(transition, low);
-    transition.next_state = byte_next_state(low);
-    transition.accepted = byte_accepted(low);
-    return transition;
-}
-
-constexpr Root16DecodeTable build_root16_decode_table(const ByteDecodeTables &byte_tables) noexcept {
-    Root16DecodeTable root{};
-
-    for (std::uint32_t idx = 0; idx < root.entries.size(); ++idx) {
-        const PackedByteEntry high = byte_tables.rows[0]->entries[idx >> 8U];
-        DecodeTransition transition{};
-        if (byte_invalid(high)) {
-            transition = invalid_transition();
-        } else {
-            const PackedByteEntry low = byte_tables.rows[byte_next_state(high)]->entries[idx & 0xffU];
-            transition = compose_root16_entry(high, low);
+        const std::uint16_t trie_node = build.state_to_trie[state];
+        if (build.ending[trie_node]) {
+            result.ending_mask[state >> 6U] |= std::uint64_t{1} << (state & 63U);
         }
-        root.entries[idx] = pack_root16_entry(transition);
-        root.output_overflow = root.output_overflow || transition.output_overflow;
+        for (std::uint8_t nibble = 0; nibble < 16U; ++nibble) {
+            const DecodeTransition transition = advance_nibble(build, trie_node, nibble);
+            result.output_overflow = result.output_overflow || transition.output_overflow;
+            result.entries[state][nibble] = pack_nibble_entry(transition, result.emit_state_overflow);
+        }
     }
 
-    return root;
+    return result;
 }
 
-constexpr DecodeBuildTables kDecodeBuildTables = build_decode_build_tables();
-
-template<std::size_t State>
-constexpr ByteDecodeRow kByteDecodeRow = build_byte_decode_row(kDecodeBuildTables, static_cast<std::uint16_t>(State));
-
-template<std::size_t... States>
-constexpr std::array<const ByteDecodeRow *, sizeof...(States)>
-build_byte_decode_row_refs(std::index_sequence<States...> /*unused*/) noexcept {
-    return {&kByteDecodeRow<States>...};
+consteval std::array<std::array<std::uint16_t, 16>, 256> make_nibble_decode_table() noexcept {
+    return build_nibble_decode_table_build().entries;
 }
 
-template<std::size_t... States>
-constexpr bool byte_decode_rows_output_overflow(std::index_sequence<States...> /*unused*/) noexcept {
-    return (... || kByteDecodeRow<States>.output_overflow);
+consteval std::array<std::uint64_t, 4> make_ending_state_mask() noexcept {
+    return build_nibble_decode_table_build().ending_mask;
 }
 
-constexpr ByteDecodeTables build_byte_decode_tables() noexcept {
-    return {.rows = build_byte_decode_row_refs(std::make_index_sequence<256>{}),
-            .state_count = kDecodeBuildTables.state_count,
-            .state_overflow = kDecodeBuildTables.state_overflow,
-            .output_overflow = byte_decode_rows_output_overflow(std::make_index_sequence<256>{})};
-}
+constexpr std::array<std::array<std::uint16_t, 16>, 256> kNibbleDecodeTable = make_nibble_decode_table();
+constexpr std::array<std::uint64_t, 4> kEndingStateMask = make_ending_state_mask();
 
-constexpr ByteDecodeTables kByteDecodeTables = build_byte_decode_tables();
-constexpr Root16DecodeTable kRoot16DecodeTable = build_root16_decode_table(kByteDecodeTables);
-
-static_assert(!kByteDecodeTables.state_overflow, "HPACK Huffman decode table exceeded state capacity");
-static_assert(!kByteDecodeTables.output_overflow, "HPACK Huffman byte table exceeded packed output capacity");
-static_assert(!kRoot16DecodeTable.output_overflow, "HPACK Huffman root16 table exceeded packed output capacity");
-static_assert(kByteDecodeTables.state_count == 256, "HPACK Huffman decode table must contain 256 states");
-static_assert(root16_emit_count(kRoot16DecodeTable.entries[0]) == 3 &&
-                      entry_out0(kRoot16DecodeTable.entries[0]) == '0' &&
-                      entry_out1(kRoot16DecodeTable.entries[0]) == '0' &&
-                      entry_out2(kRoot16DecodeTable.entries[0]) == '0',
-              "HPACK Huffman root16 table must emit short-code symbols");
+static_assert(!build_nibble_decode_table_build().state_overflow, "HPACK Huffman decode table exceeded state capacity");
+static_assert(!build_nibble_decode_table_build().output_overflow,
+              "HPACK Huffman nibble table exceeded single-symbol output invariant");
+static_assert(!build_nibble_decode_table_build().emit_state_overflow,
+              "HPACK Huffman nibble emit state exceeded 4-bit range");
+static_assert(build_nibble_decode_table_build().state_count == 256,
+              "HPACK Huffman decode table must contain 256 states");
+static_assert(sizeof(kNibbleDecodeTable) == 8192, "HPACK Huffman nibble table must stay 8 KiB");
+static_assert(is_ending_state(kEndingStateMask, 0), "Root state must be a valid HPACK Huffman ending");
 
 template<bool CheckDstCap>
 HpackHuffmanEncodeResult hpack_huffman_encode_impl(const std::uint8_t *src, std::size_t len, std::uint8_t *dst,
@@ -571,75 +457,70 @@ HpackHuffmanDecodeResult hpack_huffman_decode_table_impl(HpackHuffmanDecodeState
     std::size_t written = 0;
     std::size_t consumed = 0;
 
-    if (state.state >= kByteDecodeTables.state_count) {
+    if (state.state >= kNibbleDecodeTable.size()) {
         return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
     }
 
-    while (consumed < len) {
-        if (state.state == 0 && consumed + 1U < len) {
-            const bool has_root_output_space = !WriteOutput || !CheckDstCap || dst_cap - written >= 3U;
-            if (has_root_output_space) {
-                const auto idx = static_cast<std::uint16_t>((static_cast<std::uint16_t>(src[consumed]) << 8U) |
-                                                            src[consumed + 1U]);
-                const PackedRoot16Entry entry = kRoot16DecodeTable.entries[idx];
-                if (root16_invalid(entry)) {
-                    return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
-                }
+    auto cur_state = static_cast<std::uint8_t>(state.state);
 
-                const std::uint8_t emit_count = root16_emit_count(entry);
-                if constexpr (WriteOutput) {
-                    if (emit_count >= 1U) {
-                        dst[written] = entry_out0(entry);
-                    }
-                    if (emit_count >= 2U) {
-                        dst[written + 1U] = entry_out1(entry);
-                    }
-                    if (emit_count == 3U) {
-                        dst[written + 2U] = entry_out2(entry);
-                    }
-                }
-                written += emit_count;
-                consumed += 2U;
-                state.state = root16_next_state(entry);
-                state.ending = root16_accepted(entry);
-                continue;
-            }
-        }
-
-        const PackedByteEntry entry = kByteDecodeTables.rows[state.state]->entries[src[consumed]];
-        if (byte_invalid(entry)) {
+    for (; consumed < len; ++consumed) {
+        const std::uint8_t byte = src[consumed];
+        const std::uint16_t hi = kNibbleDecodeTable[cur_state][byte >> 4U];
+        if (hi == kNibbleInvalidEntry) {
+            state.state = cur_state;
+            state.ending = is_ending_state(kEndingStateMask, cur_state);
             return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
         }
-        const std::uint8_t emit_count = byte_emit_count(entry);
+        const std::uint8_t hi_emit = static_cast<std::uint8_t>(hi >> 15U);
+        const std::uint8_t mid_state =
+                hi_emit != 0 ? static_cast<std::uint8_t>((hi >> 8U) & 0x0fU) : static_cast<std::uint8_t>(hi);
+
+        const std::uint16_t lo = kNibbleDecodeTable[mid_state][byte & 0x0fU];
+        if (lo == kNibbleInvalidEntry) {
+            state.state = cur_state;
+            state.ending = is_ending_state(kEndingStateMask, cur_state);
+            return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
+        }
+        const std::uint8_t lo_emit = static_cast<std::uint8_t>(lo >> 15U);
+        const std::uint8_t next_state =
+                lo_emit != 0 ? static_cast<std::uint8_t>((lo >> 8U) & 0x0fU) : static_cast<std::uint8_t>(lo);
 
         if constexpr (WriteOutput && CheckDstCap) {
+            const std::size_t emit_count = static_cast<std::size_t>(hi_emit) + static_cast<std::size_t>(lo_emit);
             if (written + emit_count > dst_cap) {
+                state.state = cur_state;
+                state.ending = is_ending_state(kEndingStateMask, cur_state);
                 return {.code = HpackHuffmanCode::OutputFull, .consumed = consumed, .written = written};
             }
         }
 
         if constexpr (WriteOutput) {
-            if (emit_count >= 1U) {
-                dst[written] = entry_out0(entry);
+            if (hi_emit != 0) {
+                dst[written++] = static_cast<std::uint8_t>(hi);
             }
-            if (emit_count == 2U) {
-                dst[written + 1U] = entry_out1(entry);
+            if (lo_emit != 0) {
+                dst[written++] = static_cast<std::uint8_t>(lo);
             }
+        } else {
+            written += static_cast<std::size_t>(hi_emit) + static_cast<std::size_t>(lo_emit);
         }
-        written += emit_count;
-        state.state = byte_next_state(entry);
-        state.ending = byte_accepted(entry);
-        ++consumed;
+
+        cur_state = next_state;
     }
 
+    const bool ending = is_ending_state(kEndingStateMask, cur_state);
     if (!last) {
-        if (state.state != 0) {
+        state.state = cur_state;
+        state.ending = ending;
+        if (cur_state != 0) {
             return {.code = HpackHuffmanCode::NeedMore, .consumed = consumed, .written = written};
         }
         return {.code = HpackHuffmanCode::Ok, .consumed = consumed, .written = written};
     }
 
-    if (!state.ending) {
+    if (!ending) {
+        state.state = cur_state;
+        state.ending = false;
         return {.code = HpackHuffmanCode::InvalidEncoding, .consumed = consumed, .written = written};
     }
 

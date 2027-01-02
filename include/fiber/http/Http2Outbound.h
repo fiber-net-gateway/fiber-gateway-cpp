@@ -62,9 +62,13 @@ public:
     void commit(std::size_t bytes) noexcept;
 
     [[nodiscard]] common::IoErr append_copy(const void *src, std::size_t bytes) noexcept;
+    [[nodiscard]] common::IoErr append_buf(mem::IoBuf &&buf) noexcept;
     // Moves the chain's nodes in. Its completion marker belongs to the
     // payload's producer and is dropped.
     [[nodiscard]] common::IoErr append_chain(mem::IoBufChain &&chain) noexcept;
+    // Takes `bytes` from the front of `src` straight onto the target chain,
+    // dropping any transferred completion marker.
+    [[nodiscard]] common::IoErr append_prefix(mem::IoBufChain &src, std::size_t bytes) noexcept;
 
     // Takes back everything appended since construction.
     void rollback() noexcept;
